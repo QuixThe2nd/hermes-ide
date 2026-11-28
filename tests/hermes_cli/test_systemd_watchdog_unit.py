@@ -19,7 +19,7 @@ def test_positive_watchdog_config_generates_notify_unit(monkeypatch):
     unit = gateway_cli.generate_systemd_unit(system=False)
 
     assert "Type=notify" in unit
-    assert "NotifyAccess=main" in unit
+    assert "NotifyAccess=all" in unit
     assert "WatchdogSec=120s" in unit
 
 
