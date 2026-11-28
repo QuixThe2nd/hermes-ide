@@ -67,6 +67,10 @@ import (
 // accepted for WatchdogSec (30s) and systemd SIGABRTs the gateway mid-drain,
 // losing inbound messages (e.g. Discord). NotifyAccess=all lets the
 // successor's MAINPID= notification land.
+//
+// The Python side emits this as the unit directive "NotifyAccess=all\n"
+// (hermes_cli/gateway.py::generate_systemd_unit); tests pin the two
+// spellings to the same value.
 const NotifyAccessDirective = "all"
 
 
