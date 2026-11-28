@@ -73,7 +73,6 @@ import (
 // spellings to the same value.
 const NotifyAccessDirective = "all"
 
-
 // Trigger names the door a restart request arrived through.
 type Trigger string
 
