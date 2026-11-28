@@ -56,6 +56,20 @@ import (
 	"fmt"
 )
 
+// NotifyAccessDirective is the value the generated systemd unit must set
+// NotifyAccess to.
+//
+// The gateway's overlap restart hands MAINPID over to the spawned successor
+// via sd_notify MAINPID=, which systemd rejects under NotifyAccess=main
+// ("reception only permitted for main PID"). The draining predecessor
+// deliberately stops pinging the watchdog (systemd_notify.stop(), which maps
+// to NotifyStoppingOnAction); with main-only access no watchdog ping is
+// accepted for WatchdogSec (30s) and systemd SIGABRTs the gateway mid-drain,
+// losing inbound messages (e.g. Discord). NotifyAccess=all lets the
+// successor's MAINPID= notification land.
+const NotifyAccessDirective = "all"
+
+
 // Trigger names the door a restart request arrived through.
 type Trigger string
 
