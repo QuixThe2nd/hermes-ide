@@ -74,6 +74,37 @@ func TestRenderRejectsUnreadableInput(t *testing.T) {
 	}
 }
 
+// TestRenderIgnoresUnknownInputFields keeps the wire forwards-compatible:
+// the Python twin may send keys the Go build predates (or vice versa), and
+// neither side may fail or let them sway the decision.
+func TestRenderIgnoresUnknownInputFields(t *testing.T) {
+	base := `{
+		"lookup_ok": true,
+		"application": {"owner": {"id": "111111111111111111"}},
+		"persisted_owner": "",
+		"extra_id": ""
+	}`
+	withExtras := `{
+		"lookup_ok": true,
+		"application": {"owner": {"id": "111111111111111111"}, "future_field": 1},
+		"persisted_owner": "",
+		"extra_id": "",
+		"future_top_level": {"nested": true},
+		"application_v2": null
+	}`
+	want, err := render([]byte(base))
+	if err != nil {
+		t.Fatalf("render base: %v", err)
+	}
+	got, err := render([]byte(withExtras))
+	if err != nil {
+		t.Fatalf("render with unknown fields: %v", err)
+	}
+	if string(got) != string(want) {
+		t.Errorf("unknown input fields changed the decision:\nbase:  %s\nextra: %s", want, got)
+	}
+}
+
 // TestRenderOutputShapeIsFixed pins the wire contract the Python twin is
 // compared against: every Decision field is always present, so consumers
 // compare whole decisions rather than presence subsets.

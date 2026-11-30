@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -123,6 +124,26 @@ func TestDecideNeverRefusesWithALiveOwner(t *testing.T) {
 	}
 }
 
+// TestFailureReasonFallbacks pins how the decision narrates a failed lookup:
+// a named error is carried through; an unnamed one degrades to "unknown
+// error" rather than rendering an empty parenthetical in the refusal.
+func TestFailureReasonFallbacks(t *testing.T) {
+	named := Decide(Input{LookupOK: false, LookupError: "HTTP 401"})
+	if !strings.Contains(named.Refusal, "HTTP 401") {
+		t.Errorf("refusal lost the lookup error: %q", named.Refusal)
+	}
+	unnamed := Decide(Input{LookupOK: false})
+	if !strings.Contains(unnamed.Refusal, "unknown error") {
+		t.Errorf("refusal for an unnamed failure must say so: %q", unnamed.Refusal)
+	}
+	// A lookup that succeeded but carried no owner says that instead of
+	// blaming the transport.
+	empty := Decide(Input{LookupOK: true, Application: map[string]any{}})
+	if strings.Contains(empty.Refusal, "unknown error") {
+		t.Errorf("successful lookup must not blame the transport: %q", empty.Refusal)
+	}
+}
+
 func TestSnowflakeValidation(t *testing.T) {
 	valid := []string{"111111111111111111", "  222222222222222222\n", "0"}
 	for _, s := range valid {
@@ -134,6 +155,162 @@ func TestSnowflakeValidation(t *testing.T) {
 	for _, s := range invalid {
 		if Snowflake(s) != "" {
 			t.Errorf("invalid snowflake %q accepted as %q", s, Snowflake(s))
+		}
+	}
+}
+
+// checkInvariants enforces the relationships every decision must satisfy,
+// whatever the input: ok decisions ping the owner first with a prefix that
+// mentions every target exactly once; refusals carry a reason and nothing
+// else. Shared by the property test and the fuzzer.
+func checkInvariants(t *testing.T, in Input, got Decision) {
+	t.Helper()
+	if got.OK {
+		if got.Refusal != "" {
+			t.Errorf("ok decision carries a refusal: %+v", got)
+		}
+		if len(got.Targets) == 0 {
+			t.Fatalf("ok decision has no targets: %+v", got)
+		}
+		if got.Targets[0] != got.Owner {
+			t.Errorf("owner %q is not the first target: %+v", got.Owner, got)
+		}
+		if got.OwnerSource != "live" && got.OwnerSource != "persisted" {
+			t.Errorf("ok decision with unknown owner source %q", got.OwnerSource)
+		}
+		if (got.Warning != "") != (got.OwnerSource == "persisted") {
+			t.Errorf("warning %q inconsistent with source %q", got.Warning, got.OwnerSource)
+		}
+		wantPrefix := ""
+		seen := map[string]int{}
+		for _, target := range got.Targets {
+			if Snowflake(target) == "" {
+				t.Errorf("non-snowflake target %q in %+v", target, got)
+			}
+			seen[target]++
+			wantPrefix += "<@" + target + "> "
+		}
+		for target, n := range seen {
+			if n != 1 {
+				t.Errorf("target %q appears %d times in %+v", target, n, got)
+			}
+		}
+		if got.Prefix != strings.TrimSuffix(wantPrefix, " ")+"\n" {
+			t.Errorf("prefix %q is not the joined mentions + newline for %+v", got.Prefix, got)
+		}
+		return
+	}
+	if got.Refusal == "" {
+		t.Errorf("refusal without a reason: %+v", got)
+	}
+	if got.Owner != "" || got.OwnerSource != "" || got.Prefix != "" ||
+		got.Warning != "" || len(got.Targets) != 0 {
+		t.Errorf("refusal leaks decision fields: %+v", got)
+	}
+}
+
+// candidateValues are the input shapes most likely to break the decision:
+// snowflakes with edge whitespace, empty values, and non-digit lookalikes.
+var candidateValues = []string{
+	"", "   ", "111111111111111111", "222222222222222222", " 333333333333333333 ",
+	"0", "abc", "12 34", "-12", "１２３", "999999999999999999999999999",
+}
+
+// TestDecideInvariantsHoldsAcrossGeneratedInputs walks combinations of the
+// inputs the plugin can actually produce and asserts the contract
+// relationships hold for every one — the branches cases.json names are the
+// recorded points; this covers the space between them.
+func TestDecideInvariantsHoldsAcrossGeneratedInputs(t *testing.T) {
+	owners := []map[string]any{
+		nil,
+		{"owner": map[string]any{"id": "111111111111111111"}},
+		{"owner": map[string]any{"id": "not-a-snowflake"}},
+		{
+			"owner": map[string]any{"id": "444444444444444444"},
+			"team":  map[string]any{"id": "t1", "owner_user_id": "555555555555555555"},
+		},
+		{
+			"owner": map[string]any{"id": "444444444444444444"},
+			"team":  map[string]any{"id": "t1", "owner_user_id": "oops"},
+		},
+	}
+	for _, lookupOK := range []bool{true, false} {
+		for _, app := range owners {
+			for _, persisted := range candidateValues {
+				for _, extra := range candidateValues {
+					in := Input{
+						LookupOK:       lookupOK,
+						LookupError:    "HTTP 503",
+						Application:    app,
+						PersistedOwner: persisted,
+						ExtraID:        extra,
+					}
+					checkInvariants(t, in, Decide(in))
+				}
+			}
+		}
+	}
+}
+
+// FuzzDecide throws arbitrary strings at the decision. Beyond "no panic",
+// the fuzzer asserts the same invariants as the property test: a corrupted
+// or adversarial persisted owner / extra id must never produce a decision
+// that posts without an owner ping.
+func FuzzDecide(f *testing.F) {
+	for _, c := range loadSharedCases(&testing.T{}) {
+		raw, err := json.Marshal(c.Input)
+		if err != nil {
+			f.Fatalf("seed encode: %v", err)
+		}
+		var in Input
+		if err := json.Unmarshal(raw, &in); err != nil {
+			f.Fatalf("seed decode: %v", err)
+		}
+		f.Add(in.LookupOK, in.LookupError, in.PersistedOwner, in.ExtraID)
+	}
+	f.Fuzz(func(t *testing.T, lookupOK bool, lookupErr, persisted, extra string) {
+		in := Input{
+			LookupOK:       lookupOK,
+			LookupError:    lookupErr,
+			PersistedOwner: persisted,
+			ExtraID:        extra,
+		}
+		if lookupOK {
+			in.Application = map[string]any{"owner": map[string]any{"id": persisted}}
+		}
+		checkInvariants(t, in, Decide(in))
+	})
+}
+
+// TestDecisionWireShapeIsStable pins the exact JSON field set of a Decision.
+// The Python twin's contract test compares decisions for exact equality, so
+// an added or renamed Go field silently breaks the twins' agreement only at
+// runtime — this fails first.
+func TestDecisionWireShapeIsStable(t *testing.T) {
+	fields := map[string]bool{
+		"ok": true, "owner": true, "owner_source": true, "targets": true,
+		"prefix": true, "warning": true, "refusal": true,
+	}
+	for _, d := range []Decision{
+		Decide(Input{LookupOK: true, Application: map[string]any{
+			"owner": map[string]any{"id": "111111111111111111"}}}),
+		Decide(Input{LookupOK: false, LookupError: "HTTP 503"}),
+	} {
+		raw, err := json.Marshal(d)
+		if err != nil {
+			t.Fatalf("marshal decision: %v", err)
+		}
+		var wire map[string]any
+		if err := json.Unmarshal(raw, &wire); err != nil {
+			t.Fatalf("re-decode decision: %v", err)
+		}
+		if len(wire) != len(fields) {
+			t.Errorf("decision wire fields changed: %v", wire)
+		}
+		for name := range fields {
+			if _, present := wire[name]; !present {
+				t.Errorf("decision wire lost field %q: %v", name, wire)
+			}
 		}
 	}
 }
