@@ -144,6 +144,135 @@ func TestFailureReasonFallbacks(t *testing.T) {
 	}
 }
 
+// TestDecideMalformedApplicationShapes pins how Decide treats an application
+// payload whose owner/team fields arrived in the wrong JSON shape: a wrong
+// type is "no owner" (never coerced, never a panic), so with nothing
+// persisted the decision is a refusal, and only a valid persisted owner can
+// save it. The refusal wording is pinned verbatim — the Python twin renders
+// the same bytes.
+func TestDecideMalformedApplicationShapes(t *testing.T) {
+	refusal := "could not determine the bot owner's Discord user id " +
+		"(the application response carried no usable owner); " +
+		"refusing to post the start without the owner ping"
+	tests := []struct {
+		name string
+		in   Input
+		want Decision
+	}{
+		{
+			name: "owner_string_nothing_persisted_refuses",
+			in: Input{
+				LookupOK:    true,
+				Application: map[string]any{"owner": "111"},
+			},
+			want: Decision{Targets: []string{}, Refusal: refusal},
+		},
+		{
+			name: "owner_string_uses_persisted",
+			in: Input{
+				LookupOK:       true,
+				Application:    map[string]any{"owner": "111"},
+				PersistedOwner: "222222222222222222",
+			},
+			want: Decision{
+				OK:          true,
+				Owner:       "222222222222222222",
+				OwnerSource: "persisted",
+				Targets:     []string{"222222222222222222"},
+				Prefix:      "<@222222222222222222>\n",
+				Warning: "bot owner lookup failed (the application response " +
+					"carried no usable owner); using the persisted owner " +
+					"222222222222222222",
+			},
+		},
+		{
+			// A numeric id decodes as float64; only string ids are owners.
+			name: "owner_id_number_refuses",
+			in: Input{
+				LookupOK:    true,
+				Application: map[string]any{"owner": map[string]any{"id": float64(111111111111111111)}},
+			},
+			want: Decision{Targets: []string{}, Refusal: refusal},
+		},
+		{
+			name: "owner_id_null_refuses",
+			in: Input{
+				LookupOK:    true,
+				Application: map[string]any{"owner": map[string]any{"id": nil}},
+			},
+			want: Decision{Targets: []string{}, Refusal: refusal},
+		},
+		{
+			// A team key that is not an object still owns the verdict: the
+			// pseudo-user fallback is never reachable.
+			name: "team_list_refuses",
+			in: Input{
+				LookupOK: true,
+				Application: map[string]any{
+					"owner": map[string]any{"id": "999999999999999999"},
+					"team":  []any{"x"},
+				},
+			},
+			want: Decision{Targets: []string{}, Refusal: refusal},
+		},
+		{
+			name: "team_string_refuses",
+			in: Input{
+				LookupOK: true,
+				Application: map[string]any{
+					"owner": map[string]any{"id": "999999999999999999"},
+					"team":  "not-an-object",
+				},
+			},
+			want: Decision{Targets: []string{}, Refusal: refusal},
+		},
+		{
+			name: "team_owner_user_id_number_refuses",
+			in: Input{
+				LookupOK: true,
+				Application: map[string]any{
+					"team": map[string]any{"owner_user_id": float64(333333333333333333)},
+				},
+			},
+			want: Decision{Targets: []string{}, Refusal: refusal},
+		},
+		{
+			// Control row, mirroring the shared table's
+			// team_owned_app_pings_team_owner_not_pseudo_user record.
+			name: "team_object_wins_over_owner",
+			in: Input{
+				LookupOK: true,
+				Application: map[string]any{
+					"owner": map[string]any{"id": "999999999999999999"},
+					"team":  map[string]any{"id": "100000000000000002", "owner_user_id": "333333333333333333"},
+				},
+			},
+			want: Decision{
+				OK:          true,
+				Owner:       "333333333333333333",
+				OwnerSource: "live",
+				Targets:     []string{"333333333333333333"},
+				Prefix:      "<@333333333333333333>\n",
+			},
+		},
+		{
+			name: "empty_application_refuses",
+			in: Input{
+				LookupOK:    true,
+				Application: map[string]any{},
+			},
+			want: Decision{Targets: []string{}, Refusal: refusal},
+		},
+	}
+	for _, tc := range tests {
+		got := Decide(tc.in)
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s:\n got: %+v\nwant: %+v", tc.name, got, tc.want)
+		}
+		checkInvariants(t, tc.in, got)
+	}
+}
+
 func TestSnowflakeValidation(t *testing.T) {
 	valid := []string{"111111111111111111", "  222222222222222222\n", "0"}
 	for _, s := range valid {

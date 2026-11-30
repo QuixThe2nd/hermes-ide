@@ -135,3 +135,140 @@ func TestRenderOutputShapeIsFixed(t *testing.T) {
 		t.Errorf("rendered decision carries unexpected fields: %v", decision)
 	}
 }
+
+// TestRenderRefusalShape pins the refusal wire shape: a lookup failure with
+// no persisted owner renders ok:false with every other decision field at
+// its empty value — and targets as an empty ARRAY, never null, so consumers
+// iterating the wire never special-case a null list.
+func TestRenderRefusalShape(t *testing.T) {
+	out, err := render([]byte(`{
+		"lookup_ok": false,
+		"lookup_error": "",
+		"persisted_owner": "",
+		"extra_id": ""
+	}`))
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	var decision map[string]any
+	if err := json.Unmarshal(out, &decision); err != nil {
+		t.Fatalf("decode rendered decision: %v", err)
+	}
+	if ok, _ := decision["ok"].(bool); ok {
+		t.Errorf("refusal rendered ok: %v", decision)
+	}
+	if refusal, _ := decision["refusal"].(string); refusal == "" {
+		t.Errorf("refusal rendered without a reason: %v", decision)
+	}
+	targets, isList := decision["targets"].([]any)
+	if !isList {
+		t.Fatalf("targets must decode as an array (never null), got %T", decision["targets"])
+	}
+	if len(targets) != 0 {
+		t.Errorf("refusal carries targets: %v", targets)
+	}
+	if decision["owner"] != "" || decision["prefix"] != "" {
+		t.Errorf("refusal leaks owner or prefix: %v", decision)
+	}
+}
+
+// TestRenderOKTargetsNeverNull pins the ok wire shape: targets is a
+// non-empty array headed by the owner snowflake, and the prefix is the
+// mention anchor — "<@"-opened and newline-terminated.
+func TestRenderOKTargetsNeverNull(t *testing.T) {
+	out, err := render([]byte(`{
+		"lookup_ok": true,
+		"application": {"owner": {"id": "111111111111111111"}},
+		"persisted_owner": "",
+		"extra_id": ""
+	}`))
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	var decision map[string]any
+	if err := json.Unmarshal(out, &decision); err != nil {
+		t.Fatalf("decode rendered decision: %v", err)
+	}
+	targets, isList := decision["targets"].([]any)
+	if !isList {
+		t.Fatalf("targets must decode as an array (never null), got %T", decision["targets"])
+	}
+	if len(targets) == 0 || targets[0] != "111111111111111111" {
+		t.Errorf("owner is not the first target: %v", targets)
+	}
+	prefix, _ := decision["prefix"].(string)
+	if !strings.HasPrefix(prefix, "<@") || !strings.HasSuffix(prefix, "\n") {
+		t.Errorf("prefix is not the mention anchor: %q", prefix)
+	}
+}
+
+// TestRenderLookupErrorCarriedIntoRefusal pins that the transport's failure
+// reason survives the wire round trip into the refusal text.
+func TestRenderLookupErrorCarriedIntoRefusal(t *testing.T) {
+	out, err := render([]byte(`{
+		"lookup_ok": false,
+		"lookup_error": "HTTP 401",
+		"persisted_owner": "",
+		"extra_id": ""
+	}`))
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	var decision map[string]any
+	if err := json.Unmarshal(out, &decision); err != nil {
+		t.Fatalf("decode rendered decision: %v", err)
+	}
+	if refusal, _ := decision["refusal"].(string); !strings.Contains(refusal, "HTTP 401") {
+		t.Errorf("refusal lost the lookup error: %q", refusal)
+	}
+}
+
+// TestRenderEmptyAndWhitespaceInput pins the unreadable-input boundary:
+// empty and whitespace-only stdin are errors (never a panic, never a
+// zero-input decision), while a trailing newline after valid JSON — what a
+// pipe actually sends — still renders.
+func TestRenderEmptyAndWhitespaceInput(t *testing.T) {
+	for name, raw := range map[string][]byte{
+		"empty":      {},
+		"whitespace": []byte("  \n\t "),
+	} {
+		if _, err := render(raw); err == nil {
+			t.Errorf("%s input must fail, not render a zero-input decision", name)
+		}
+	}
+	out, err := render([]byte(`{
+		"lookup_ok": true,
+		"application": {"owner": {"id": "111111111111111111"}},
+		"persisted_owner": "",
+		"extra_id": ""
+	}` + "\n"))
+	if err != nil {
+		t.Fatalf("trailing newline must not break the request: %v", err)
+	}
+	var decision map[string]any
+	if err := json.Unmarshal(out, &decision); err != nil {
+		t.Fatalf("decode rendered decision: %v", err)
+	}
+	if ok, _ := decision["ok"].(bool); !ok {
+		t.Errorf("trailing newline changed the decision: %v", decision)
+	}
+}
+
+// TestRenderLargeInput pins that an oversized-but-parseable request — here a
+// 1 MB lookup_error inside a ~1 MB document — renders a decision instead of
+// panicking or erroring; the bridge imposes no size cap of its own.
+func TestRenderLargeInput(t *testing.T) {
+	big := strings.Repeat("x", 1<<20)
+	raw := []byte(`{"lookup_ok": false, "lookup_error": "` + big + `", "persisted_owner": ""}`)
+	out, err := render(raw)
+	if err != nil {
+		t.Fatalf("large input must still render: %v", err)
+	}
+	var decision map[string]any
+	if err := json.Unmarshal(out, &decision); err != nil {
+		t.Fatalf("decode rendered decision: %v", err)
+	}
+	if ok, _ := decision["ok"].(bool); ok {
+		t.Errorf("failed lookup with nothing persisted must refuse: %v", decision["ok"])
+	}
+}
