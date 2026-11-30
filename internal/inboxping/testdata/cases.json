@@ -1,0 +1,281 @@
+{
+  "cases": [
+    {
+      "name": "live_owner_no_extra",
+      "input": {
+        "lookup_ok": true,
+        "application": {"id": "100000000000000001", "owner": {"id": "111111111111111111", "username": "owner"}},
+        "persisted_owner": "",
+        "extra_id": ""
+      },
+      "expect": {
+        "ok": true,
+        "owner": "111111111111111111",
+        "owner_source": "live",
+        "targets": ["111111111111111111"],
+        "prefix": "<@111111111111111111>\n",
+        "warning": "",
+        "refusal": ""
+      }
+    },
+    {
+      "name": "live_owner_with_extra_target",
+      "input": {
+        "lookup_ok": true,
+        "application": {"id": "100000000000000001", "owner": {"id": "111111111111111111"}},
+        "persisted_owner": "",
+        "extra_id": "222222222222222222"
+      },
+      "expect": {
+        "ok": true,
+        "owner": "111111111111111111",
+        "owner_source": "live",
+        "targets": ["111111111111111111", "222222222222222222"],
+        "prefix": "<@111111111111111111> <@222222222222222222>\n",
+        "warning": "",
+        "refusal": ""
+      }
+    },
+    {
+      "name": "extra_equal_to_owner_deduped",
+      "input": {
+        "lookup_ok": true,
+        "application": {"id": "100000000000000001", "owner": {"id": "111111111111111111"}},
+        "persisted_owner": "",
+        "extra_id": "111111111111111111"
+      },
+      "expect": {
+        "ok": true,
+        "owner": "111111111111111111",
+        "owner_source": "live",
+        "targets": ["111111111111111111"],
+        "prefix": "<@111111111111111111>\n",
+        "warning": "",
+        "refusal": ""
+      }
+    },
+    {
+      "name": "extra_non_numeric_ignored",
+      "input": {
+        "lookup_ok": true,
+        "application": {"id": "100000000000000001", "owner": {"id": "111111111111111111"}},
+        "persisted_owner": "",
+        "extra_id": "not-a-snowflake"
+      },
+      "expect": {
+        "ok": true,
+        "owner": "111111111111111111",
+        "owner_source": "live",
+        "targets": ["111111111111111111"],
+        "prefix": "<@111111111111111111>\n",
+        "warning": "",
+        "refusal": ""
+      }
+    },
+    {
+      "name": "extra_whitespace_trimmed",
+      "input": {
+        "lookup_ok": true,
+        "application": {"id": "100000000000000001", "owner": {"id": "111111111111111111"}},
+        "persisted_owner": "",
+        "extra_id": "  222222222222222222  "
+      },
+      "expect": {
+        "ok": true,
+        "owner": "111111111111111111",
+        "owner_source": "live",
+        "targets": ["111111111111111111", "222222222222222222"],
+        "prefix": "<@111111111111111111> <@222222222222222222>\n",
+        "warning": "",
+        "refusal": ""
+      }
+    },
+    {
+      "name": "team_owned_app_pings_team_owner_not_pseudo_user",
+      "input": {
+        "lookup_ok": true,
+        "application": {
+          "id": "100000000000000001",
+          "owner": {"id": "999999999999999999", "username": "team-pseudo-user"},
+          "team": {"id": "100000000000000002", "owner_user_id": "333333333333333333"}
+        },
+        "persisted_owner": "",
+        "extra_id": ""
+      },
+      "expect": {
+        "ok": true,
+        "owner": "333333333333333333",
+        "owner_source": "live",
+        "targets": ["333333333333333333"],
+        "prefix": "<@333333333333333333>\n",
+        "warning": "",
+        "refusal": ""
+      }
+    },
+    {
+      "name": "team_null_falls_back_to_owner_field",
+      "input": {
+        "lookup_ok": true,
+        "application": {"id": "100000000000000001", "owner": {"id": "111111111111111111"}, "team": null},
+        "persisted_owner": "",
+        "extra_id": ""
+      },
+      "expect": {
+        "ok": true,
+        "owner": "111111111111111111",
+        "owner_source": "live",
+        "targets": ["111111111111111111"],
+        "prefix": "<@111111111111111111>\n",
+        "warning": "",
+        "refusal": ""
+      }
+    },
+    {
+      "name": "team_owner_invalid_uses_persisted_never_pseudo_user",
+      "input": {
+        "lookup_ok": true,
+        "application": {
+          "id": "100000000000000001",
+          "owner": {"id": "999999999999999999"},
+          "team": {"id": "100000000000000002", "owner_user_id": "oops"}
+        },
+        "persisted_owner": "444444444444444444",
+        "extra_id": ""
+      },
+      "expect": {
+        "ok": true,
+        "owner": "444444444444444444",
+        "owner_source": "persisted",
+        "targets": ["444444444444444444"],
+        "prefix": "<@444444444444444444>\n",
+        "warning": "bot owner lookup failed (the application response carried no usable owner); using the persisted owner 444444444444444444",
+        "refusal": ""
+      }
+    },
+    {
+      "name": "lookup_failed_uses_persisted_owner_with_warning",
+      "input": {
+        "lookup_ok": false,
+        "lookup_error": "HTTP 401",
+        "persisted_owner": "444444444444444444",
+        "extra_id": "222222222222222222"
+      },
+      "expect": {
+        "ok": true,
+        "owner": "444444444444444444",
+        "owner_source": "persisted",
+        "targets": ["444444444444444444", "222222222222222222"],
+        "prefix": "<@444444444444444444> <@222222222222222222>\n",
+        "warning": "bot owner lookup failed (HTTP 401); using the persisted owner 444444444444444444",
+        "refusal": ""
+      }
+    },
+    {
+      "name": "lookup_failed_nothing_persisted_refuses",
+      "input": {
+        "lookup_ok": false,
+        "lookup_error": "timeout after 10s",
+        "persisted_owner": "",
+        "extra_id": "222222222222222222"
+      },
+      "expect": {
+        "ok": false,
+        "owner": "",
+        "owner_source": "",
+        "targets": [],
+        "prefix": "",
+        "warning": "",
+        "refusal": "could not determine the bot owner's Discord user id (timeout after 10s); refusing to post the start without the owner ping"
+      }
+    },
+    {
+      "name": "lookup_failed_without_reason_renders_unknown_error",
+      "input": {
+        "lookup_ok": false,
+        "persisted_owner": "",
+        "extra_id": ""
+      },
+      "expect": {
+        "ok": false,
+        "owner": "",
+        "owner_source": "",
+        "targets": [],
+        "prefix": "",
+        "warning": "",
+        "refusal": "could not determine the bot owner's Discord user id (unknown error); refusing to post the start without the owner ping"
+      }
+    },
+    {
+      "name": "lookup_ok_without_owner_uses_persisted",
+      "input": {
+        "lookup_ok": true,
+        "application": {"id": "100000000000000001"},
+        "persisted_owner": "444444444444444444",
+        "extra_id": ""
+      },
+      "expect": {
+        "ok": true,
+        "owner": "444444444444444444",
+        "owner_source": "persisted",
+        "targets": ["444444444444444444"],
+        "prefix": "<@444444444444444444>\n",
+        "warning": "bot owner lookup failed (the application response carried no usable owner); using the persisted owner 444444444444444444",
+        "refusal": ""
+      }
+    },
+    {
+      "name": "lookup_ok_without_owner_nothing_persisted_refuses",
+      "input": {
+        "lookup_ok": true,
+        "application": {"id": "100000000000000001"},
+        "persisted_owner": "",
+        "extra_id": ""
+      },
+      "expect": {
+        "ok": false,
+        "owner": "",
+        "owner_source": "",
+        "targets": [],
+        "prefix": "",
+        "warning": "",
+        "refusal": "could not determine the bot owner's Discord user id (the application response carried no usable owner); refusing to post the start without the owner ping"
+      }
+    },
+    {
+      "name": "owner_id_non_numeric_refuses_without_persisted",
+      "input": {
+        "lookup_ok": true,
+        "application": {"id": "100000000000000001", "owner": {"id": "abc123"}},
+        "persisted_owner": "",
+        "extra_id": ""
+      },
+      "expect": {
+        "ok": false,
+        "owner": "",
+        "owner_source": "",
+        "targets": [],
+        "prefix": "",
+        "warning": "",
+        "refusal": "could not determine the bot owner's Discord user id (the application response carried no usable owner); refusing to post the start without the owner ping"
+      }
+    },
+    {
+      "name": "persisted_non_numeric_cannot_save_a_failed_lookup",
+      "input": {
+        "lookup_ok": false,
+        "lookup_error": "HTTP 500",
+        "persisted_owner": "junk",
+        "extra_id": ""
+      },
+      "expect": {
+        "ok": false,
+        "owner": "",
+        "owner_source": "",
+        "targets": [],
+        "prefix": "",
+        "warning": "",
+        "refusal": "could not determine the bot owner's Discord user id (HTTP 500); refusing to post the start without the owner ping"
+      }
+    }
+  ]
+}
