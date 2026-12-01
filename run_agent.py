@@ -2640,12 +2640,21 @@ class AIAgent(
             tool_reason=tool_reason,
         )
 
-    def clear_interrupt(self, *, preserve_redirect: bool = False) -> bool:
+    def clear_interrupt(self, *, preserve_redirect: bool = False, hard_cancel: bool = False) -> bool:
         """Clear the interrupt request and per-thread tool signal.
 
         ``preserve_redirect`` is used only by the conversation loop after it
         intentionally cancels a model request to rebuild that same logical
         turn. Public hard-stop paths keep the default and clear everything.
+
+        ``hard_cancel`` also drops an unconsumed pending steer: the aborted
+        turn's next tool iteration will no longer happen, and re-injecting
+        the note into the post-stop turn would surprise the user. Every
+        other caller (redirect rebuild, error recovery, turn-boundary
+        hygiene) continues this session, so the already-accepted steer must
+        survive for the existing drains — the pre-API inject, the
+        post-batch append, or the finalizer's leftover handoff — instead of
+        silently vanishing after the surface was told it was delivered.
         """
         _redirect_lock = getattr(self, "_pending_redirect_lock", None)
         if _redirect_lock is not None:
@@ -2687,14 +2696,16 @@ class AIAgent(
                     _set_interrupt(False, _wtid)
                 except Exception:
                     pass
-        # A hard interrupt supersedes any pending /steer — the steer was
-        # meant for the agent's next tool-call iteration, which will no
-        # longer happen. Drop it instead of surprising the user with a
-        # late injection on the post-interrupt turn.
-        _steer_lock = getattr(self, "_pending_steer_lock", None)
-        if _steer_lock is not None:
-            with _steer_lock:
-                self._pending_steer = None
+        if hard_cancel:
+            # Hard stop only (see docstring). A hard interrupt supersedes any
+            # pending /steer — the steer was meant for the agent's next
+            # tool-call iteration, which will no longer happen. Drop it
+            # instead of surprising the user with a late injection on the
+            # post-interrupt turn. Soft clears keep it buffered.
+            _steer_lock = getattr(self, "_pending_steer_lock", None)
+            if _steer_lock is not None:
+                with _steer_lock:
+                    self._pending_steer = None
         return True
 
     def steer(
