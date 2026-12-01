@@ -874,12 +874,17 @@ class TestGpgIsolation:
     ):
         monkeypatch.setattr("tools.checkpoint_manager.CHECKPOINT_BASE", checkpoint_base)
         store = _store_path(checkpoint_base)
-        _init_store(store, str(work_dir))
+        assert _init_store(store, str(work_dir)) is None
         for key in ("commit.gpgsign", "tag.gpgSign"):
             result = subprocess.run(
                 ["git", "config", "--file", str(store / "config"), "--get", key],
                 capture_output=True, text=True,
+                # Run from a non-repo cwd: inside a worktree whose gitdir is
+                # unreachable (sandboxed CI), git's repo discovery fails with
+                # "not a git repository" even for a plain --file read.
+                cwd=str(store),
             )
+            assert result.returncode == 0, (key, result.stderr)
             assert result.stdout.strip() == "false", key
 
     def test_checkpoint_works_with_global_gpgsign_and_broken_gpg(
