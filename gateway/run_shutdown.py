@@ -1150,9 +1150,10 @@ class GatewayShutdownMixin:
                 continue
 
             msg = (
-                f"⚠️ Cron job '{job.get('name') or job_id}' was interrupted — "
-                f"the gateway is {action} and killed the run before it "
-                "finished. No result was produced for this run."
+                f"⚠️ Scheduled job '{job.get('name') or job_id}' was cut short because "
+                f"Hermes is {action}; "
+                "no result this run. It will run again on schedule, or run it now with "
+                f"`hermes cron run {job.get('name') or job_id}` once Hermes is back."
             )
             for target in targets:
                 try:
