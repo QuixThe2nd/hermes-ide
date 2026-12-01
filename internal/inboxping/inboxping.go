@@ -27,15 +27,12 @@
 //     hermes_starts never posts an opening the owner is not pinged about,
 //     because a start the human never sees is the bug this contract exists
 //     to kill.
-//   - The configured mention_user_id survives only as an EXTRA target:
-//     it can add a second ping, it can never remove or replace the owner.
-//     A configured value equal to the owner is deduped to one mention; a
-//     non-numeric value is ignored entirely.
-//   - Targets are ordered owner-first. The anchor prefix is every target's
-//     mention joined by a single space and terminated by one newline
-//     ("<@owner> <@extra>\n"), so the ping never sits alone as the anchor
-//     text — the plugin splits the opening with the prefix length reserved
-//     and prepends it afterwards.
+//   - Targets are exactly one entry — the owner. The ping is owner-only,
+//     enforced in code; there is no configured extra target.
+//   - The anchor prefix is the owner's mention terminated by one newline
+//     ("<@owner>\n"), so the ping never sits alone as the anchor text —
+//     the plugin splits the opening with the prefix length reserved and
+//     prepends it afterwards.
 //   - Output shape is fixed and fully populated: ok, owner, owner_source
 //     ("live" | "persisted" | ""), targets, prefix, warning, refusal.
 //     Consumers compare whole decisions, not subsets.
@@ -61,9 +58,6 @@ type Input struct {
 	// PersistedOwner is the owner recorded in plugin state by an earlier
 	// successful lookup ("" when none).
 	PersistedOwner string `json:"persisted_owner"`
-	// ExtraID is the raw configured mention_user_id — unvalidated on
-	// purpose: whether it is a usable snowflake is this decision's call.
-	ExtraID string `json:"extra_id"`
 }
 
 // Decision is the resolved ping plan for one start.
@@ -77,7 +71,7 @@ type Decision struct {
 	// or "persisted" (state fallback). The plugin persists the owner only
 	// on "live".
 	OwnerSource string `json:"owner_source"`
-	// Targets is every user to mention and add to the thread, owner first.
+	// Targets is the single user to mention and add to the thread: the owner.
 	Targets []string `json:"targets"`
 	// Prefix is the anchor mention prefix, newline-terminated.
 	Prefix string `json:"prefix"`
@@ -91,7 +85,7 @@ type Decision struct {
 // Decide resolves the ping plan for one start.
 func Decide(in Input) Decision {
 	if owner, ok := liveOwner(in); ok {
-		return allow(in, owner, "live", "")
+		return allow(owner, "live", "")
 	}
 	reason := in.failureReason()
 	persisted := Snowflake(in.PersistedOwner)
@@ -106,29 +100,20 @@ func Decide(in Input) Decision {
 			),
 		}
 	}
-	return allow(in, persisted, "persisted", fmt.Sprintf(
+	return allow(persisted, "persisted", fmt.Sprintf(
 		"bot owner lookup failed (%s); using the persisted owner %s",
 		reason, persisted,
 	))
 }
 
-// allow builds the owner-first decision: the configured extra target rides
-// along only when it is a valid snowflake that differs from the owner.
-func allow(in Input, owner, source, warning string) Decision {
-	targets := []string{owner}
-	if extra := Snowflake(in.ExtraID); extra != "" && extra != owner {
-		targets = append(targets, extra)
-	}
-	mentions := make([]string, len(targets))
-	for i, target := range targets {
-		mentions[i] = "<@" + target + ">"
-	}
+// allow builds the owner-only decision: one target, one mention.
+func allow(owner, source, warning string) Decision {
 	return Decision{
 		OK:          true,
 		Owner:       owner,
 		OwnerSource: source,
-		Targets:     targets,
-		Prefix:      strings.Join(mentions, " ") + "\n",
+		Targets:     []string{owner},
+		Prefix:      "<@" + owner + ">\n",
 		Warning:     warning,
 	}
 }

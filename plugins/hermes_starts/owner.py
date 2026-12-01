@@ -7,11 +7,11 @@ with; the Go package is the canonical reference (deployments carry no Go
 toolchain), and
 ``tests/plugins/hermes_starts/test_inbox_ping_contract.py`` pins the two
 byte-for-byte over ``internal/inboxping/testdata/cases.json``. The contract
-itself is spelled out in the Go package doc: the ping target is always the
-bot's Discord application owner (``team.owner_user_id`` for team-owned apps,
-never the team pseudo-user), a failed live lookup falls back to the persisted
-owner with a warning or refuses, the configured ``mention_user_id`` survives
-only as an extra target, and targets are ordered owner-first with a
+itself is spelled out in the Go package doc: the ping target is always
+exactly the bot's Discord application owner (``team.owner_user_id`` for
+team-owned apps, never the team pseudo-user) — owner-only, with no
+configured extra target — a failed live lookup falls back to the persisted
+owner with a warning or refuses, and the single target renders a
 newline-terminated mention prefix.
 
 HTTP, state I/O and the Discord calls stay in the plugin; everything here is
@@ -20,7 +20,7 @@ a pure function of its arguments.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 __all__ = ["decide_ping"]
 
@@ -69,19 +69,14 @@ def _failure_reason(lookup_ok: bool, lookup_error: str) -> str:
     return reason or "unknown error"
 
 
-def _allow(owner: str, source: str, extra_id: str, warning: str) -> Dict[str, Any]:
-    """The owner-first decision: the configured extra target rides along
-    only when it is a valid snowflake that differs from the owner."""
-    targets: List[str] = [owner]
-    extra = _snowflake(extra_id)
-    if extra and extra != owner:
-        targets.append(extra)
+def _allow(owner: str, source: str, warning: str) -> Dict[str, Any]:
+    """The owner-only decision: one target, one mention."""
     return {
         "ok": True,
         "owner": owner,
         "owner_source": source,
-        "targets": targets,
-        "prefix": " ".join(f"<@{target}>" for target in targets) + "\n",
+        "targets": [owner],
+        "prefix": f"<@{owner}>\n",
         "warning": warning,
         "refusal": "",
     }
@@ -93,7 +88,6 @@ def decide_ping(
     lookup_error: str = "",
     application: Optional[Dict[str, Any]] = None,
     persisted_owner: str = "",
-    extra_id: str = "",
 ) -> Dict[str, Any]:
     """Resolve the ping plan for one start.
 
@@ -102,7 +96,7 @@ def decide_ping(
     """
     owner = _live_owner(lookup_ok, application)
     if owner:
-        return _allow(owner, "live", extra_id, "")
+        return _allow(owner, "live", "")
     reason = _failure_reason(lookup_ok, lookup_error)
     persisted = _snowflake(persisted_owner)
     if not persisted:
@@ -121,6 +115,6 @@ def decide_ping(
     return _allow(
         persisted,
         "persisted",
-        extra_id,
         f"bot owner lookup failed ({reason}); using the persisted owner {persisted}",
     )
+

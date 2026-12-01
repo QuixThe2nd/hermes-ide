@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import inspect
 import json
 import re
 import stat
@@ -20,8 +21,6 @@ import pytest
 _API_BASE = "https://discord.com/api/v10"
 # The Discord application owner behind the test bot token. Always pinged.
 _OWNER_UID = "234567890123456789"
-# The configured extra ping target, when a test sets mention_user_id.
-_MENTION_UID = "123456789012345678"
 # A team-owned app's human owner (team.owner_user_id) and its pseudo-user.
 _TEAM_OWNER_UID = "345678901234567890"
 _TEAM_PSEUDO_UID = "999999999999999999"
@@ -282,15 +281,15 @@ class TestSplitting:
         assert "".join(parts) == chunk
 
     def test_mention_prefix_stays_with_first_part(self, hermes_starts_module):
-        delivery = f"<@{_MENTION_UID}>\n" + "A" * 1200 + "\n\n" + "B" * 1200
+        delivery = f"<@{_OWNER_UID}>\n" + "A" * 1200 + "\n\n" + "B" * 1200
         parts = hermes_starts_module._split_message(delivery)
         assert len(parts) == 2
-        assert parts[0].startswith(f"<@{_MENTION_UID}>\n")
+        assert parts[0].startswith(f"<@{_OWNER_UID}>\n")
         assert not parts[1].startswith("<@")
         assert all(len(part) <= hermes_starts_module._MAX_MESSAGE_LEN for part in parts)
 
     def test_split_delivery_reserves_mention_room_near_limit(self, hermes_starts_module):
-        prefix = f"<@{_OWNER_UID}> <@{_MENTION_UID}>\n"
+        prefix = f"<@{_OWNER_UID}>\n"
         opening = "x" * 1940
 
         parts = hermes_starts_module._split_delivery(opening, prefix)
@@ -664,77 +663,6 @@ class TestStartSingleMessage:
         assert result["thread_id"] in tracked
 
 
-class TestStartMention:
-    def test_configured_mention_prefixes_anchor_and_joins_thread(
-        self, hermes_starts_module, token_env, discord_router, _isolate_env
-    ):
-        """A configured mention_user_id is an EXTRA target: the owner is
-        pinged first, the configured account second, and both join the
-        thread."""
-        _write_state(_isolate_env)
-        _write_plugin_settings(_isolate_env, {"mention_user_id": _MENTION_UID})
-
-        result = _call(
-            hermes_starts_module,
-            {"kind": "question", "message": "Did you see the deploy?", "next_move": "Take a look"},
-        )
-
-        assert result["success"] is True
-        assert result["mentioned_user_id"] == _OWNER_UID
-        assert result["mentioned_user_ids"] == [_OWNER_UID, _MENTION_UID]
-        assert "warning" not in result
-
-        contents = _posted_contents(discord_router)
-        assert len(contents) == 1
-        assert contents[0].startswith(f"<@{_OWNER_UID}> <@{_MENTION_UID}>\n")
-        assert "Did you see the deploy?" in contents[0]
-
-        assert _endpoints(discord_router) == [
-            ("GET", "/applications/@me"),
-            ("POST", "/channels/channel-existing/messages"),
-            ("POST", "/channels/channel-existing/messages/msg-1/threads"),
-            ("PUT", f"/channels/thread-1/thread-members/{_OWNER_UID}"),
-            ("PUT", f"/channels/thread-1/thread-members/{_MENTION_UID}"),
-        ]
-
-    def test_config_equal_to_owner_mentions_exactly_once(
-        self, hermes_starts_module, token_env, discord_router, _isolate_env
-    ):
-        """A config value equal to the owner dedupes: one mention, one add."""
-        _write_state(_isolate_env)
-        _write_plugin_settings(_isolate_env, {"mention_user_id": _OWNER_UID})
-
-        result = _call(
-            hermes_starts_module, {"kind": "personal", "message": "Dedupe me."}
-        )
-
-        assert result["success"] is True
-        assert result["mentioned_user_ids"] == [_OWNER_UID]
-
-        contents = _posted_contents(discord_router)
-        assert contents == [f"<@{_OWNER_UID}>\nDedupe me."]
-        member_adds = [c for c in discord_router.calls if "/thread-members/" in c["url"]]
-        assert len(member_adds) == 1
-        assert member_adds[0]["url"].endswith(f"/thread-members/{_OWNER_UID}")
-
-    def test_non_numeric_mention_id_is_ignored(
-        self, hermes_starts_module, token_env, discord_router, _isolate_env
-    ):
-        """A non-snowflake config adds no extra target — but the owner ping
-        is not config's to remove."""
-        _write_state(_isolate_env)
-        _write_plugin_settings(_isolate_env, {"mention_user_id": "not-a-snowflake"})
-
-        result = _call(
-            hermes_starts_module, {"kind": "personal", "message": "Hello there."}
-        )
-
-        assert result["success"] is True
-        assert result["mentioned_user_id"] == _OWNER_UID
-        assert result["mentioned_user_ids"] == [_OWNER_UID]
-        assert _posted_contents(discord_router) == [f"<@{_OWNER_UID}>\nHello there."]
-
-
 class TestOwnerPing:
     """The owner ping is enforced in code, not config: every start resolves
     the bot's Discord application owner and refuses to post without one."""
@@ -763,6 +691,82 @@ class TestOwnerPing:
         # lookups that fail.
         saved = json.loads(state_path.read_text(encoding="utf-8"))
         assert saved["owner_user_id"] == _OWNER_UID
+
+    def test_stale_mention_user_id_config_is_ignored_with_warning(
+        self, hermes_starts_module, token_env, discord_router, _isolate_env
+    ):
+        """A leftover mention_user_id that differs from the owner changes
+        nothing about the ping — one mention, the owner — and says so."""
+        _write_state(_isolate_env)
+        _write_plugin_settings(
+            _isolate_env, {"mention_user_id": "999999999999999999"}
+        )
+
+        result = _call(
+            hermes_starts_module,
+            {"kind": "question", "message": "Did you see the deploy?"},
+        )
+
+        assert result["success"] is True
+        assert result["mentioned_user_id"] == _OWNER_UID
+        assert result["mentioned_user_ids"] == [_OWNER_UID]
+        assert "no longer supported" in result["warning"]
+        assert _OWNER_UID in result["warning"]
+
+        contents = _posted_contents(discord_router)
+        assert len(contents) == 1
+        assert contents[0].count("<@") == 1
+        assert contents[0].startswith(f"<@{_OWNER_UID}>\n")
+
+        member_adds = [c["url"] for c in discord_router.calls if "/thread-members/" in c["url"]]
+        assert member_adds == [
+            f"{_API_BASE}/channels/thread-1/thread-members/{_OWNER_UID}"
+        ]
+
+    def test_stale_mention_user_id_equal_to_owner_is_silent(
+        self, hermes_starts_module, token_env, discord_router, _isolate_env
+    ):
+        """A leftover value equal to the owner changed nothing for that
+        install, so the migration warning stays off."""
+        _write_state(_isolate_env)
+        _write_plugin_settings(_isolate_env, {"mention_user_id": _OWNER_UID})
+
+        result = _call(
+            hermes_starts_module, {"kind": "personal", "message": "Dedupe me."}
+        )
+
+        assert result["success"] is True
+        assert result["mentioned_user_ids"] == [_OWNER_UID]
+        assert "warning" not in result
+
+        contents = _posted_contents(discord_router)
+        assert contents == [f"<@{_OWNER_UID}>\nDedupe me."]
+        member_adds = [c for c in discord_router.calls if "/thread-members/" in c["url"]]
+        assert len(member_adds) == 1
+        assert member_adds[0]["url"].endswith(f"/thread-members/{_OWNER_UID}")
+
+    def test_mention_user_id_env_or_settings_never_adds_a_target(
+        self, hermes_starts_module, token_env, discord_router, _isolate_env
+    ):
+        """The removed setting cannot add a target through any path: the
+        decision has no extra-id input and the config reader that fed it is
+        gone."""
+        from plugins.hermes_starts.owner import decide_ping
+
+        assert "extra_id" not in inspect.signature(decide_ping).parameters
+        assert not hasattr(hermes_starts_module, "_configured_extra_mention_id")
+
+        _write_state(_isolate_env)
+        _write_plugin_settings(
+            _isolate_env, {"mention_user_id": "123456789012345678"}
+        )
+
+        result = _call(
+            hermes_starts_module, {"kind": "personal", "message": "Owner only."}
+        )
+
+        assert result["success"] is True
+        assert result["mentioned_user_ids"] == [_OWNER_UID]
 
     def test_team_owned_app_pings_team_owner_not_pseudo_user(
         self, hermes_starts_module, token_env, discord_router, _isolate_env
@@ -993,7 +997,6 @@ class TestLongOpeningSplit:
         self, hermes_starts_module, token_env, discord_router, _isolate_env
     ):
         _write_state(_isolate_env)
-        _write_plugin_settings(_isolate_env, {"mention_user_id": _MENTION_UID})
 
         result = _call(
             hermes_starts_module,
@@ -1010,9 +1013,9 @@ class TestLongOpeningSplit:
         assert all(
             len(part) <= hermes_starts_module._MAX_MESSAGE_LEN for part in contents
         )
-        # The whole opening survives, in order, with the owner-first pings
-        # riding only in the anchor.
-        assert contents[0] == f"<@{_OWNER_UID}> <@{_MENTION_UID}>\n" + "A" * 1200
+        # The whole opening survives, in order, with the owner ping riding
+        # only in the anchor.
+        assert contents[0] == f"<@{_OWNER_UID}>\n" + "A" * 1200
         assert contents[1] == "B" * 1200 + "\n\n*Where I'd take this:* " + "C" * 100
         assert "<@" not in contents[1]
 
@@ -1021,7 +1024,6 @@ class TestLongOpeningSplit:
             ("POST", "/channels/channel-existing/messages"),
             ("POST", "/channels/channel-existing/messages/msg-1/threads"),
             ("PUT", f"/channels/thread-1/thread-members/{_OWNER_UID}"),
-            ("PUT", f"/channels/thread-1/thread-members/{_MENTION_UID}"),
             ("POST", "/channels/thread-1/messages"),
         ]
 
@@ -1031,7 +1033,6 @@ class TestLongOpeningSplit:
         """A mention plus an almost-limit opening must not strand the ping:
         prefixing before splitting used to leave a bare ``<@...>`` anchor."""
         _write_state(_isolate_env)
-        _write_plugin_settings(_isolate_env, {"mention_user_id": _MENTION_UID})
 
         opening = "x" * 1940
         result = _call(
@@ -1041,10 +1042,10 @@ class TestLongOpeningSplit:
 
         assert result["success"] is True
         assert result["mentioned_user_id"] == _OWNER_UID
-        assert result["mentioned_user_ids"] == [_OWNER_UID, _MENTION_UID]
+        assert result["mentioned_user_ids"] == [_OWNER_UID]
 
         contents = _posted_contents(discord_router)
-        prefix = f"<@{_OWNER_UID}> <@{_MENTION_UID}>\n"
+        prefix = f"<@{_OWNER_UID}>\n"
         assert len(contents) == 2
         assert result["channel_message_ids"] == ["msg-1"]
         assert result["thread_message_ids"] == ["msg-2"]
@@ -1131,7 +1132,6 @@ class TestMemberAddFailure:
         self, hermes_starts_module, token_env, discord_router, _isolate_env
     ):
         _write_state(_isolate_env)
-        _write_plugin_settings(_isolate_env, {"mention_user_id": _MENTION_UID})
         discord_router.fail_thread_member = True
 
         result = _call(
@@ -1142,10 +1142,9 @@ class TestMemberAddFailure:
         assert result["success"] is True
         assert result["thread_id"] == "thread-1"
         assert result["mentioned_user_id"] == _OWNER_UID
-        assert result["mentioned_user_ids"] == [_OWNER_UID, _MENTION_UID]
-        # Member-add failures stay non-fatal warnings — one per target.
+        assert result["mentioned_user_ids"] == [_OWNER_UID]
+        # A member-add failure stays a non-fatal warning.
         assert f"thread member add failed for {_OWNER_UID}: HTTP 403" in result["warning"]
-        assert f"thread member add failed for {_MENTION_UID}: HTTP 403" in result["warning"]
         assert result["channel_message_ids"] == ["msg-1"]
         assert result["thread_message_ids"] == []
 
@@ -1153,14 +1152,13 @@ class TestMemberAddFailure:
         # start did not.
         contents = _posted_contents(discord_router)
         assert len(contents) == 1
-        assert contents[0].startswith(f"<@{_OWNER_UID}> <@{_MENTION_UID}>\n")
+        assert contents[0].startswith(f"<@{_OWNER_UID}>\n")
 
         assert _endpoints(discord_router) == [
             ("GET", "/applications/@me"),
             ("POST", "/channels/channel-existing/messages"),
             ("POST", "/channels/channel-existing/messages/msg-1/threads"),
             ("PUT", f"/channels/thread-1/thread-members/{_OWNER_UID}"),
-            ("PUT", f"/channels/thread-1/thread-members/{_MENTION_UID}"),
         ]
 
 
@@ -1169,7 +1167,6 @@ class TestSessionSeeding:
         self, hermes_starts_module, token_env, discord_router, _isolate_env
     ):
         _write_state(_isolate_env)
-        _write_plugin_settings(_isolate_env, {"mention_user_id": _MENTION_UID})
 
         result = _call(
             hermes_starts_module,

@@ -94,9 +94,6 @@ func TestSharedTableCoversTheOwnerContract(t *testing.T) {
 	}
 	required := []string{
 		"live_owner_no_extra",
-		"live_owner_with_extra_target",
-		"extra_equal_to_owner_deduped",
-		"extra_non_numeric_ignored",
 		"team_owned_app_pings_team_owner_not_pseudo_user",
 		"team_owner_invalid_uses_persisted_never_pseudo_user",
 		"lookup_failed_uses_persisted_owner_with_warning",
@@ -289,8 +286,8 @@ func TestSnowflakeValidation(t *testing.T) {
 }
 
 // checkInvariants enforces the relationships every decision must satisfy,
-// whatever the input: ok decisions ping the owner first with a prefix that
-// mentions every target exactly once; refusals carry a reason and nothing
+// whatever the input: ok decisions ping exactly the owner — one target,
+// with a prefix that mentions it once; refusals carry a reason and nothing
 // else. Shared by the property test and the fuzzer.
 func checkInvariants(t *testing.T, in Input, got Decision) {
 	t.Helper()
@@ -298,11 +295,11 @@ func checkInvariants(t *testing.T, in Input, got Decision) {
 		if got.Refusal != "" {
 			t.Errorf("ok decision carries a refusal: %+v", got)
 		}
-		if len(got.Targets) == 0 {
-			t.Fatalf("ok decision has no targets: %+v", got)
+		if len(got.Targets) != 1 {
+			t.Fatalf("ok decision must ping exactly one target, the owner: %+v", got)
 		}
 		if got.Targets[0] != got.Owner {
-			t.Errorf("owner %q is not the first target: %+v", got.Owner, got)
+			t.Errorf("owner %q is not the target: %+v", got.Owner, got)
 		}
 		if got.OwnerSource != "live" && got.OwnerSource != "persisted" {
 			t.Errorf("ok decision with unknown owner source %q", got.OwnerSource)
@@ -310,22 +307,12 @@ func checkInvariants(t *testing.T, in Input, got Decision) {
 		if (got.Warning != "") != (got.OwnerSource == "persisted") {
 			t.Errorf("warning %q inconsistent with source %q", got.Warning, got.OwnerSource)
 		}
-		wantPrefix := ""
-		seen := map[string]int{}
-		for _, target := range got.Targets {
-			if Snowflake(target) == "" {
-				t.Errorf("non-snowflake target %q in %+v", target, got)
-			}
-			seen[target]++
-			wantPrefix += "<@" + target + "> "
+		if Snowflake(got.Targets[0]) == "" {
+			t.Errorf("non-snowflake target %q in %+v", got.Targets[0], got)
 		}
-		for target, n := range seen {
-			if n != 1 {
-				t.Errorf("target %q appears %d times in %+v", target, n, got)
-			}
-		}
-		if got.Prefix != strings.TrimSuffix(wantPrefix, " ")+"\n" {
-			t.Errorf("prefix %q is not the joined mentions + newline for %+v", got.Prefix, got)
+		wantPrefix := "<@" + got.Owner + ">\n"
+		if got.Prefix != wantPrefix {
+			t.Errorf("prefix %q is not the owner mention + newline for %+v", got.Prefix, got)
 		}
 		return
 	}
@@ -366,16 +353,13 @@ func TestDecideInvariantsHoldsAcrossGeneratedInputs(t *testing.T) {
 	for _, lookupOK := range []bool{true, false} {
 		for _, app := range owners {
 			for _, persisted := range candidateValues {
-				for _, extra := range candidateValues {
-					in := Input{
-						LookupOK:       lookupOK,
-						LookupError:    "HTTP 503",
-						Application:    app,
-						PersistedOwner: persisted,
-						ExtraID:        extra,
-					}
-					checkInvariants(t, in, Decide(in))
+				in := Input{
+					LookupOK:       lookupOK,
+					LookupError:    "HTTP 503",
+					Application:    app,
+					PersistedOwner: persisted,
 				}
+				checkInvariants(t, in, Decide(in))
 			}
 		}
 	}
@@ -383,8 +367,8 @@ func TestDecideInvariantsHoldsAcrossGeneratedInputs(t *testing.T) {
 
 // FuzzDecide throws arbitrary strings at the decision. Beyond "no panic",
 // the fuzzer asserts the same invariants as the property test: a corrupted
-// or adversarial persisted owner / extra id must never produce a decision
-// that posts without an owner ping.
+// or adversarial persisted owner must never produce a decision that posts
+// without an owner ping.
 func FuzzDecide(f *testing.F) {
 	for _, c := range loadSharedCases(&testing.T{}) {
 		raw, err := json.Marshal(c.Input)
@@ -395,14 +379,13 @@ func FuzzDecide(f *testing.F) {
 		if err := json.Unmarshal(raw, &in); err != nil {
 			f.Fatalf("seed decode: %v", err)
 		}
-		f.Add(in.LookupOK, in.LookupError, in.PersistedOwner, in.ExtraID)
+		f.Add(in.LookupOK, in.LookupError, in.PersistedOwner)
 	}
-	f.Fuzz(func(t *testing.T, lookupOK bool, lookupErr, persisted, extra string) {
+	f.Fuzz(func(t *testing.T, lookupOK bool, lookupErr, persisted string) {
 		in := Input{
 			LookupOK:       lookupOK,
 			LookupError:    lookupErr,
 			PersistedOwner: persisted,
-			ExtraID:        extra,
 		}
 		if lookupOK {
 			in.Application = map[string]any{"owner": map[string]any{"id": persisted}}

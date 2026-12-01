@@ -76,19 +76,19 @@ func TestRenderRejectsUnreadableInput(t *testing.T) {
 
 // TestRenderIgnoresUnknownInputFields keeps the wire forwards-compatible:
 // the Python twin may send keys the Go build predates (or vice versa), and
-// neither side may fail or let them sway the decision.
+// neither side may fail or let them sway the decision — a leftover extra_id
+// from the removed mention_user_id setting included.
 func TestRenderIgnoresUnknownInputFields(t *testing.T) {
 	base := `{
 		"lookup_ok": true,
 		"application": {"owner": {"id": "111111111111111111"}},
-		"persisted_owner": "",
-		"extra_id": ""
+		"persisted_owner": ""
 	}`
 	withExtras := `{
 		"lookup_ok": true,
 		"application": {"owner": {"id": "111111111111111111"}, "future_field": 1},
 		"persisted_owner": "",
-		"extra_id": "",
+		"extra_id": "222222222222222222",
 		"future_top_level": {"nested": true},
 		"application_v2": null
 	}`
@@ -112,8 +112,7 @@ func TestRenderOutputShapeIsFixed(t *testing.T) {
 	out, err := render([]byte(`{
 		"lookup_ok": true,
 		"application": {"owner": {"id": "111111111111111111"}},
-		"persisted_owner": "",
-		"extra_id": ""
+		"persisted_owner": ""
 	}`))
 	if err != nil {
 		t.Fatalf("render: %v", err)
@@ -144,8 +143,7 @@ func TestRenderRefusalShape(t *testing.T) {
 	out, err := render([]byte(`{
 		"lookup_ok": false,
 		"lookup_error": "",
-		"persisted_owner": "",
-		"extra_id": ""
+		"persisted_owner": ""
 	}`))
 	if err != nil {
 		t.Fatalf("render: %v", err)
@@ -179,8 +177,7 @@ func TestRenderOKTargetsNeverNull(t *testing.T) {
 	out, err := render([]byte(`{
 		"lookup_ok": true,
 		"application": {"owner": {"id": "111111111111111111"}},
-		"persisted_owner": "",
-		"extra_id": ""
+		"persisted_owner": ""
 	}`))
 	if err != nil {
 		t.Fatalf("render: %v", err)
@@ -208,8 +205,7 @@ func TestRenderLookupErrorCarriedIntoRefusal(t *testing.T) {
 	out, err := render([]byte(`{
 		"lookup_ok": false,
 		"lookup_error": "HTTP 401",
-		"persisted_owner": "",
-		"extra_id": ""
+		"persisted_owner": ""
 	}`))
 	if err != nil {
 		t.Fatalf("render: %v", err)
@@ -239,8 +235,7 @@ func TestRenderEmptyAndWhitespaceInput(t *testing.T) {
 	out, err := render([]byte(`{
 		"lookup_ok": true,
 		"application": {"owner": {"id": "111111111111111111"}},
-		"persisted_owner": "",
-		"extra_id": ""
+		"persisted_owner": ""
 	}` + "\n"))
 	if err != nil {
 		t.Fatalf("trailing newline must not break the request: %v", err)

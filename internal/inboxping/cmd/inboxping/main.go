@@ -16,7 +16,7 @@
 //
 //	{"lookup_ok": true, "lookup_error": "",
 //	 "application": {"id": "…", "owner": {"id": "…"}, "team": null},
-//	 "persisted_owner": "", "extra_id": ""}
+//	 "persisted_owner": ""}
 //
 // The output is the full Decision object, every field always present:
 //

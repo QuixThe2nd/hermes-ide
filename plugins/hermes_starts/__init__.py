@@ -746,11 +746,12 @@ def _record_start_epoch() -> None:
         pass
 
 
-def _configured_extra_mention_id() -> str:
-    """The raw ``mention_user_id`` from config.yaml, unvalidated: read live
-    from ``plugins.entries.hermes_starts.settings.mention_user_id``. It is
-    only an EXTRA target — whether it is a usable snowflake (or a duplicate
-    of the owner) is the ping decision's call, not this reader's."""
+def _stale_mention_user_id() -> str:
+    """The leftover ``mention_user_id`` from config.yaml, if one is still set.
+
+    The setting is gone — starts ping only the bot owner, resolved in code —
+    so this reader exists solely to warn about the stale key on the start
+    path. It never feeds the ping decision."""
     try:
         from hermes_cli.config import load_config_readonly
 
@@ -803,7 +804,6 @@ def _resolve_ping_targets(token: str, persist: bool = True) -> Dict[str, Any]:
     from plugins.hermes_starts.owner import decide_ping
 
     persisted = str(_load_state().get(_OWNER_STATE_KEY) or "")
-    extra = _configured_extra_mention_id()
     try:
         application = _discord_request(
             token,
@@ -814,24 +814,37 @@ def _resolve_ping_targets(token: str, persist: bool = True) -> Dict[str, Any]:
     except urllib.error.HTTPError as exc:
         decision = decide_ping(
             lookup_ok=False, lookup_error=f"HTTP {exc.code}",
-            persisted_owner=persisted, extra_id=extra,
+            persisted_owner=persisted,
         )
     except urllib.error.URLError as exc:
         reason = exc.reason if isinstance(exc.reason, str) else str(exc.reason)
         decision = decide_ping(
             lookup_ok=False, lookup_error=reason,
-            persisted_owner=persisted, extra_id=extra,
+            persisted_owner=persisted,
         )
     except Exception as exc:
         decision = decide_ping(
             lookup_ok=False, lookup_error=f"{type(exc).__name__}: {exc}",
-            persisted_owner=persisted, extra_id=extra,
+            persisted_owner=persisted,
         )
     else:
         decision = decide_ping(
             lookup_ok=True, application=application,
-            persisted_owner=persisted, extra_id=extra,
+            persisted_owner=persisted,
         )
+    if decision.get("ok"):
+        # Migration warning only: a leftover mention_user_id never changes
+        # who is pinged. A value equal to the owner changed nothing for that
+        # install, so it stays silent.
+        stale = _stale_mention_user_id()
+        if stale and stale != str(decision["owner"]):
+            note = (
+                "config mention_user_id is no longer supported and was "
+                "ignored; starts ping only the bot owner "
+                f"(resolved: {decision['owner']})"
+            )
+            warning = str(decision.get("warning") or "")
+            decision["warning"] = f"{warning}; {note}" if warning else note
     if persist and decision.get("ok") and decision.get("owner_source") == "live":
         _persist_owner(str(decision["owner"]))
     return decision
