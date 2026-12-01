@@ -68,6 +68,34 @@ from plugins.platforms.matrix.adapter_inbox import MatrixInboxRouter, parse_inbo
 
 logger = logging.getLogger(__name__)
 
+# Matrix clients may reserve ``/``-style commands for their own UX, so Hermes
+# also accepts ``!command`` aliases. group(1) = command name, group(2) = the
+# raw remainder (leading whitespace kept) appended verbatim after rewriting.
+_MATRIX_BANG_COMMAND_RE = re.compile(r"^!([^\s]+)(\s.*)?$", re.DOTALL)
+
+
+def _resolve_matrix_bang_command(name: str) -> Optional[str]:
+    """Map a ``!name`` alias onto a known Hermes slash command, else None.
+
+    Known means either a gateway-dispatchable built-in (registry aliases
+    included) or an installed skill slash command (skill keys are stored
+    slash-prefixed, e.g. "/arxiv").
+    """
+    from hermes_cli.commands import is_gateway_known_command
+
+    lowered = name.lower()
+    if is_gateway_known_command(lowered):
+        return lowered
+    try:
+        from agent.skill_commands import get_skill_commands
+
+        if f"/{lowered}" in get_skill_commands():
+            return lowered
+    except Exception as exc:  # pragma: no cover — skill scan must never break routing
+        logger.debug("Matrix: skill-command lookup failed for !%s: %s", name, exc)
+    return None
+
+
 def _normalize_matrix_bang_command(text: str) -> str:
     """Convert Matrix ``!command`` aliases to normal Hermes ``/command`` text."""
     if not text or not text.startswith("!"):
@@ -2364,6 +2392,17 @@ class MatrixAdapter(BasePlatformAdapter):
                 logger.debug("Matrix: redacted model picker reaction %s (%s)", emoji, evt_id)
             except Exception as exc:
                 logger.debug("Matrix: failed to redact model picker reaction %s: %s", emoji, exc)
+
+    async def _redact_bot_approval_reactions(self, room_id: str, prompt: Any) -> None:
+        """Schedule delayed redaction of bot approval reactions.
+
+        Unlike the model-picker cleanup, approval redactions must not run
+        inline: the user's own resolve reaction may still be in flight, and
+        redacting instantly flickers the prompt before their client renders
+        the outcome. Each redaction rides the shared delayed scheduler.
+        """
+        for evt_id in prompt.bot_reaction_events.values():
+            self._schedule_reaction_redaction(room_id, evt_id, "approval resolved")
 
     def _background_read_receipt(self, room_id: str, event_id: str) -> None:
 
