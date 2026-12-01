@@ -2,9 +2,9 @@
 
 ``plugins/hermes_starts/owner.py`` is the Python twin the runtime decides
 with; ``internal/inboxping`` is the canonical Go twin. Both consume the same
-input (the ``GET /applications/@me`` payload or a lookup-failed marker, the
-persisted owner, and the configured extra id) and must render the identical
-decision — owner, ordered targets, anchor prefix, warning, or refusal. The
+input (the ``GET /applications/@me`` payload or a lookup-failed marker and
+the persisted owner) and must render the identical decision — owner, single
+target, anchor prefix, warning, or refusal. The
 shared table (``internal/inboxping/testdata/cases.json``) pins every branch
 of the contract: this test runs each row through the Python twin and, when a
 Go toolchain is available, through the built ``cmd/inboxping`` binary.

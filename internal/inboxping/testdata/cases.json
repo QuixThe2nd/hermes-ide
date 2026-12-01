@@ -5,8 +5,7 @@
       "input": {
         "lookup_ok": true,
         "application": {"id": "100000000000000001", "owner": {"id": "111111111111111111", "username": "owner"}},
-        "persisted_owner": "",
-        "extra_id": ""
+        "persisted_owner": ""
       },
       "expect": {
         "ok": true,
@@ -14,78 +13,6 @@
         "owner_source": "live",
         "targets": ["111111111111111111"],
         "prefix": "<@111111111111111111>\n",
-        "warning": "",
-        "refusal": ""
-      }
-    },
-    {
-      "name": "live_owner_with_extra_target",
-      "input": {
-        "lookup_ok": true,
-        "application": {"id": "100000000000000001", "owner": {"id": "111111111111111111"}},
-        "persisted_owner": "",
-        "extra_id": "222222222222222222"
-      },
-      "expect": {
-        "ok": true,
-        "owner": "111111111111111111",
-        "owner_source": "live",
-        "targets": ["111111111111111111", "222222222222222222"],
-        "prefix": "<@111111111111111111> <@222222222222222222>\n",
-        "warning": "",
-        "refusal": ""
-      }
-    },
-    {
-      "name": "extra_equal_to_owner_deduped",
-      "input": {
-        "lookup_ok": true,
-        "application": {"id": "100000000000000001", "owner": {"id": "111111111111111111"}},
-        "persisted_owner": "",
-        "extra_id": "111111111111111111"
-      },
-      "expect": {
-        "ok": true,
-        "owner": "111111111111111111",
-        "owner_source": "live",
-        "targets": ["111111111111111111"],
-        "prefix": "<@111111111111111111>\n",
-        "warning": "",
-        "refusal": ""
-      }
-    },
-    {
-      "name": "extra_non_numeric_ignored",
-      "input": {
-        "lookup_ok": true,
-        "application": {"id": "100000000000000001", "owner": {"id": "111111111111111111"}},
-        "persisted_owner": "",
-        "extra_id": "not-a-snowflake"
-      },
-      "expect": {
-        "ok": true,
-        "owner": "111111111111111111",
-        "owner_source": "live",
-        "targets": ["111111111111111111"],
-        "prefix": "<@111111111111111111>\n",
-        "warning": "",
-        "refusal": ""
-      }
-    },
-    {
-      "name": "extra_whitespace_trimmed",
-      "input": {
-        "lookup_ok": true,
-        "application": {"id": "100000000000000001", "owner": {"id": "111111111111111111"}},
-        "persisted_owner": "",
-        "extra_id": "  222222222222222222  "
-      },
-      "expect": {
-        "ok": true,
-        "owner": "111111111111111111",
-        "owner_source": "live",
-        "targets": ["111111111111111111", "222222222222222222"],
-        "prefix": "<@111111111111111111> <@222222222222222222>\n",
         "warning": "",
         "refusal": ""
       }
@@ -99,8 +26,7 @@
           "owner": {"id": "999999999999999999", "username": "team-pseudo-user"},
           "team": {"id": "100000000000000002", "owner_user_id": "333333333333333333"}
         },
-        "persisted_owner": "",
-        "extra_id": ""
+        "persisted_owner": ""
       },
       "expect": {
         "ok": true,
@@ -117,8 +43,7 @@
       "input": {
         "lookup_ok": true,
         "application": {"id": "100000000000000001", "owner": {"id": "111111111111111111"}, "team": null},
-        "persisted_owner": "",
-        "extra_id": ""
+        "persisted_owner": ""
       },
       "expect": {
         "ok": true,
@@ -139,8 +64,7 @@
           "owner": {"id": "999999999999999999"},
           "team": {"id": "100000000000000002", "owner_user_id": "oops"}
         },
-        "persisted_owner": "444444444444444444",
-        "extra_id": ""
+        "persisted_owner": "444444444444444444"
       },
       "expect": {
         "ok": true,
@@ -157,15 +81,14 @@
       "input": {
         "lookup_ok": false,
         "lookup_error": "HTTP 401",
-        "persisted_owner": "444444444444444444",
-        "extra_id": "222222222222222222"
+        "persisted_owner": "444444444444444444"
       },
       "expect": {
         "ok": true,
         "owner": "444444444444444444",
         "owner_source": "persisted",
-        "targets": ["444444444444444444", "222222222222222222"],
-        "prefix": "<@444444444444444444> <@222222222222222222>\n",
+        "targets": ["444444444444444444"],
+        "prefix": "<@444444444444444444>\n",
         "warning": "bot owner lookup failed (HTTP 401); using the persisted owner 444444444444444444",
         "refusal": ""
       }
@@ -175,8 +98,7 @@
       "input": {
         "lookup_ok": false,
         "lookup_error": "timeout after 10s",
-        "persisted_owner": "",
-        "extra_id": "222222222222222222"
+        "persisted_owner": ""
       },
       "expect": {
         "ok": false,
@@ -192,8 +114,7 @@
       "name": "lookup_failed_without_reason_renders_unknown_error",
       "input": {
         "lookup_ok": false,
-        "persisted_owner": "",
-        "extra_id": ""
+        "persisted_owner": ""
       },
       "expect": {
         "ok": false,
@@ -210,8 +131,7 @@
       "input": {
         "lookup_ok": true,
         "application": {"id": "100000000000000001"},
-        "persisted_owner": "444444444444444444",
-        "extra_id": ""
+        "persisted_owner": "444444444444444444"
       },
       "expect": {
         "ok": true,
@@ -228,8 +148,7 @@
       "input": {
         "lookup_ok": true,
         "application": {"id": "100000000000000001"},
-        "persisted_owner": "",
-        "extra_id": ""
+        "persisted_owner": ""
       },
       "expect": {
         "ok": false,
@@ -246,8 +165,7 @@
       "input": {
         "lookup_ok": true,
         "application": {"id": "100000000000000001", "owner": {"id": "abc123"}},
-        "persisted_owner": "",
-        "extra_id": ""
+        "persisted_owner": ""
       },
       "expect": {
         "ok": false,
@@ -264,8 +182,7 @@
       "input": {
         "lookup_ok": false,
         "lookup_error": "HTTP 500",
-        "persisted_owner": "junk",
-        "extra_id": ""
+        "persisted_owner": "junk"
       },
       "expect": {
         "ok": false,
