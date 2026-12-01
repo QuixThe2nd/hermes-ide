@@ -1180,7 +1180,7 @@ def test_two_way_message_agent_still_notifies(tmp_path, monkeypatch):
     result = json.loads(
         bot_mode_dm.message_agent_tool(target="researcher", message="hi", agent=agent)
     )
-    assert result["status"] == "sent"
+    assert result["status"] == "queued"
     assert calls[0]["notify_on_complete"] is True
 
 
