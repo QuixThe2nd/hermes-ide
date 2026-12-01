@@ -186,14 +186,17 @@ TOOLSETS = {
         "tools": ["skills_list"],
         "includes": []
     },
-    
+    # web_search belongs to `web`/`search` only. Listing it here too let
+    # `disabled_toolsets: [browser]` (headless/Docker deployments) strip
+    # web_search from every session, because disabled toolsets are a strict
+    # end-of-pipeline subtraction (#17309, #64503).
     "browser": {
-        "description": "Camofox browser automation for web interaction with web search for finding URLs",
+        "description": "Camofox browser automation for web interaction",
         "tools": [
             "browser_navigate", "browser_snapshot", "browser_click",
             "browser_type", "browser_scroll", "browser_back",
             "browser_press", "browser_get_images",
-            "browser_vision", "browser_console", "web_search"
+            "browser_vision", "browser_console"
         ],
         "includes": []
     },
