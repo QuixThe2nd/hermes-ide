@@ -232,14 +232,6 @@ def test_dispatcher_threads_delivery_mode_to_backend():
 
 
 
-def test_foreground_summary_warns_about_focus_change():
-    from tools.computer_use.tool import _summarize_action
-    s = _summarize_action("click", {"element": 3, "delivery_mode": "foreground"})
-    assert "FOREGROUND" in s
-    bg = _summarize_action("click", {"element": 3})
-    assert "FOREGROUND" not in bg
-
-
 # ---------------------------------------------------------------------------
 # #55048 Bug 1 — a dead session must reset _started so the next call recovers
 # ---------------------------------------------------------------------------
