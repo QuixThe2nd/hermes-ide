@@ -755,19 +755,12 @@ def resolve_toolset(name: str, visited: Set[str] = None, *, include_registry: bo
 
     result = sorted(tools)
     if external_call:
-        try:
-            from tools.registry import registry
-
-            registry_id = id(registry)
-            generation = getattr(registry, "_generation", 0)
-        except Exception:
-            registry_id = 0
-            generation = 0
-        # Entries from previous registry generations are never hit again;
-        # keep the memo bounded across long sessions with many MCP refreshes.
+        # Store under the same key the next call looks up (scope included,
+        # per #106005) — a 4-element store key never matched the 5-element
+        # lookup, so the memo never hit and filled with dead entries.
         if len(_resolve_toolset_memo) >= 256:
             _resolve_toolset_memo.clear()
-        _resolve_toolset_memo[(name, include_registry, registry_id, generation)] = list(result)
+        _resolve_toolset_memo[memo_key] = list(result)
     return result
 
 
