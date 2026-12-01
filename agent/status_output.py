@@ -6,6 +6,7 @@ Extracted from ``run_agent.py``; every method resolves through ``AIAgent``'s MRO
 """
 import logging
 import sys
+import time
 
 from agent.session_activity import ActivityProvenance
 
@@ -176,6 +177,35 @@ class StatusOutputMixin:
 
     def _buffer_status(self, message: str) -> None:
         self._buffer_retry_message("status", message)
+        self._emit_live_retry_progress(message)
+
+    def _emit_live_retry_progress(self, message: str) -> None:
+        """Opt-in live mirror of buffered retry chatter on the ``retry_progress`` rail.
+
+        Off unless the turn set ``_live_retry_status`` (``display.retry_progress``).
+        Live emission is additive: the buffered copy still lands, so drop-on-success /
+        flush-on-failure semantics are unchanged. Throttled to one emission per 5s
+        window; byte-identical repeats are suppressed permanently (a wedged provider
+        retrying the same line every backoff tick must not re-bubble). The throttle
+        bookkeeping advances before the callback fires, so a raising callback can
+        never cause a double-fire — and is swallowed, never breaking the retry loop.
+        """
+        if not getattr(self, "_live_retry_status", False):
+            return
+        callback = getattr(self, "status_callback", None)
+        if callback is None:
+            return
+        now = time.time()
+        if now - getattr(self, "_last_live_retry_emit_ts", 0.0) < 5.0:
+            return
+        if message == getattr(self, "_last_live_retry_text", None):
+            return
+        self._last_live_retry_emit_ts = now
+        self._last_live_retry_text = message
+        try:
+            callback("retry_progress", str(message))
+        except Exception:
+            logger.debug("live retry_progress emission failed", exc_info=True)
 
     def _buffer_diagnostic_status(self, message: str) -> None:
         from gateway.warning_notifications import DiagnosticText
