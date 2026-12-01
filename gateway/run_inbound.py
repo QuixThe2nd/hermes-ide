@@ -2642,7 +2642,7 @@ class GatewayInboundMixin:
                 logger.debug("post-turn hook failed: %s", _goal_exc)
             return _agent_result
         finally:
-            self._restore_pending_one_turn_model_override(_quick_key)
+            self._restore_pending_one_turn_model_override(_quick_key, run_generation=_run_generation)
             # Normal completion/exception/interrupt owns and clears this exact
             # durable marker.  SIGKILL/OOM skips finally, leaving the marker for
             # the next unclean startup's recovery pass.
@@ -2660,8 +2660,18 @@ class GatewayInboundMixin:
             # the lease its own turn acquired, never a newer turn's.
             self._release_turn_lease(_quick_key, _run_generation)
 
-    def _restore_pending_one_turn_model_override(self, session_key: str) -> None:
-        """Restore a per-session model override after ``/model --once`` runs."""
+    def _restore_pending_one_turn_model_override(
+        self, session_key: str, run_generation: int | None = None
+    ) -> None:
+        """Restore a per-session model override after ``/model --once`` runs.
+
+        ``run_generation`` identifies the caller's turn. A finalizer from an
+        OLDER generation must not clobber a successor's freshly armed
+        one-shot, whose snapshot carries a NEWER generation stamp — that
+        stale finalizer is a no-op. Snapshots without a generation stamp
+        (settlement paths: /stop, /new, eviction) restore unconditionally,
+        and the owning turn restores its own (stamp <= caller generation).
+        """
         from gateway.run import logger
 
         if not session_key:
@@ -2669,6 +2679,10 @@ class GatewayInboundMixin:
         try:
             _otr_state = self._peek_session_state(session_key)
             snapshot = _otr_state.conversation.one_turn_restore if _otr_state else None
+            if run_generation is not None and isinstance(snapshot, dict):
+                snap_gen = snapshot.get("run_generation")
+                if snap_gen is not None and int(snap_gen) > int(run_generation):
+                    return  # successor's armed one-shot — leave it untouched
             if _otr_state is not None:
                 _otr_state.conversation.one_turn_restore = None
             if not snapshot:

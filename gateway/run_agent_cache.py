@@ -349,9 +349,15 @@ class GatewayAgentCacheMixin:
         the first temporary model, not the user's standing override. Pass *snapshot* when the
         caller captured the pre-switch state earlier (``/model --once`` applies its override before
         arming); omit it to snapshot now."""
-        conv = self._session_state(session_key).conversation
+        state = self._session_state(session_key)
+        conv = state.conversation
         if not conv.one_turn_restore:
-            conv.one_turn_restore = dict(snapshot) if snapshot is not None else self._snapshot_session_model_override(session_key)
+            snap = dict(snapshot) if snapshot is not None else self._snapshot_session_model_override(session_key)
+            # Stamp the current run generation so a displaced turn's late
+            # finalizer (older generation) recognizes this as a successor's
+            # one-shot and leaves it untouched.
+            snap["run_generation"] = int(state.persistent.run_generation)
+            conv.one_turn_restore = snap
 
     def _restore_session_model_override(self, session_key: str, snapshot: dict) -> None:
         """Restore the session override captured before a one-turn switch."""
@@ -484,12 +490,9 @@ class GatewayAgentCacheMixin:
         state = self._peek_session_state(session_key)
         if state is None or registry is None:
             return False
-        turn = state.turn
-        if turn.lease_token is None or turn.lease_generation != run_generation:
+        token = state.turn.lease_tokens.pop(run_generation, None)
+        if token is None:
             return False
-        token = turn.lease_token
-        turn.lease_token = None
-        turn.lease_generation = None
         try:
             return registry.release(token)
         except Exception:
@@ -516,11 +519,11 @@ class GatewayAgentCacheMixin:
         state = self._peek_session_state(session_key)
         if state is None or registry is None:
             return False
-        turn = state.turn
-        if turn.lease_token is None or turn.lease_generation != run_generation:
+        token = state.turn.lease_tokens.get(run_generation)
+        if token is None:
             return False
         try:
-            return registry.rebind(turn.lease_token, new_session_id)
+            return registry.rebind(token, new_session_id)
         except Exception:
             logger.debug("Failed to rebind turn lease", exc_info=True)
             return False
@@ -640,7 +643,14 @@ class GatewayAgentCacheMixin:
         return persistent.run_generation
 
     def _invalidate_session_run_generation(self, session_key: str, *, reason: str = "") -> int:
-        """Invalidate any in-flight run token for ``session_key``."""
+        """Invalidate any in-flight run token for ``session_key``.
+
+        A stop/new/eviction settles any armed one-shot model override for the
+        displaced turn BEFORE the generation bumps: the displaced turn's late
+        finalizer then finds nothing to restore, and can never clobber a
+        successor's freshly armed ``--once``.
+        """
+        self._restore_pending_one_turn_model_override(session_key)
         generation = self._begin_session_run_generation(session_key)
         if reason:
             logger.info(
