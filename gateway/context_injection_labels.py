@@ -15,6 +15,7 @@ back as plain 2-lists, so both shapes classify.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 # Injection kinds the display layer knows a specific heading for. Anything
@@ -139,6 +140,18 @@ def context_injection_heading_lines(
 _GOAL_CONTINUATION_PREFIX = "[Continuing toward your standing goal"
 _SKILL_INVOCATION_OPEN = '[IMPORTANT: The user has invoked the "'
 
+# Shared-session sender wrapper the gateway prepends when no trusted
+# Discord block anchors the strip (gateway/run_inbound.py
+# _prefix_inbound_sender_context): "[label] ". Same structural form as
+# _SENDER_WRAPPER_RE in agent/memory_provider.py. The goal loop's queued
+# continuation picks up this wrapper in shared multi-user sessions, so the
+# goal anchor below also matches right after exactly ONE leading wrapper
+# (str.startswith at the wrapper's end offset — no re-anchored regex).
+# Anything else leading fails closed: after one peel the remainder must
+# open with the goal prefix itself, so a second wrapper — or a user's own
+# bracket tags — can never misattribute typed text to the goal loop.
+_SENDER_WRAPPER_RE = re.compile(r'^\[[^\]\n]+\] ')
+
 
 def classify_user_message_injection(text: Any) -> Tuple[Optional[str], str]:
     """Anchor a clean user message to the subsystem that assembled it.
@@ -147,11 +160,18 @@ def classify_user_message_injection(text: Any) -> Tuple[Optional[str], str]:
     ``("skill", "<skill name>")`` for skill slash-command bodies, and
     ``(None, "")`` for a message the user typed themselves. Goal beats
     skill: the goal-continuation templates never embed the skill note, so
-    the prefix check is unambiguous.
+    the prefix check is unambiguous. The goal anchor matches at the start
+    of the text, or right after exactly ONE leading ``[label] `` sender
+    wrapper — the shared-session prefix the goal loop's queued
+    continuation picks up. A second wrapper already fails closed: the
+    remainder then starts with ``[b] ``, not the goal prefix.
     """
     if not isinstance(text, str) or not text:
         return (None, "")
     if text.startswith(_GOAL_CONTINUATION_PREFIX):
+        return ("goal", "")
+    wrapper = _SENDER_WRAPPER_RE.match(text)
+    if wrapper is not None and text.startswith(_GOAL_CONTINUATION_PREFIX, wrapper.end()):
         return ("goal", "")
     open_at = text.find(_SKILL_INVOCATION_OPEN)
     if open_at >= 0:

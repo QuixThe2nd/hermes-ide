@@ -411,6 +411,54 @@
       "expect_detail": ""
     },
     {
+      "name": "goal_continuation_single_sender_wrapper",
+      "text": "[bob] [Continuing toward your standing goal]\nGoal: ship it",
+      "expect_kind": "goal",
+      "expect_detail": ""
+    },
+    {
+      "name": "goal_gate_failed_single_sender_wrapper",
+      "text": "[bob] [Continuing toward your standing goal — a quality gate failed]\nGoal: x",
+      "expect_kind": "goal",
+      "expect_detail": ""
+    },
+    {
+      "name": "goal_bracket_followed_by_space_is_goal",
+      "text": "[Continuing toward your standing goal] x",
+      "expect_kind": "goal",
+      "expect_detail": ""
+    },
+    {
+      "name": "single_wrapper_then_goal_bracket_followed_by_space_is_goal",
+      "text": "[a] [Continuing toward your standing goal] x",
+      "expect_kind": "goal",
+      "expect_detail": ""
+    },
+    {
+      "name": "goal_continuation_two_sender_wrappers_classifies_nothing",
+      "text": "[alice] [bob] [Continuing toward your standing goal]\nGoal: x",
+      "expect_kind": "",
+      "expect_detail": ""
+    },
+    {
+      "name": "goal_continuation_other_leading_text_classifies_nothing",
+      "text": "note: [Continuing toward your standing goal]\nGoal: x",
+      "expect_kind": "",
+      "expect_detail": ""
+    },
+    {
+      "name": "mid_text_goal_phrase_mention_classifies_nothing",
+      "text": "todos: pick up [Continuing toward your standing goal] items tomorrow",
+      "expect_kind": "",
+      "expect_detail": ""
+    },
+    {
+      "name": "sender_wrapper_with_newline_classifies_nothing",
+      "text": "[multi\nline] [Continuing toward your standing goal]\nGoal: x",
+      "expect_kind": "",
+      "expect_detail": ""
+    },
+    {
       "name": "skill_invocation_names_the_skill",
       "text": "prefix\n[IMPORTANT: The user has invoked the \"research\" skill, indicating",
       "expect_kind": "skill",
