@@ -1727,11 +1727,7 @@ class GatewayInboundMixin:
                         _quick_key,
                         _reap_sid,
                     )
-                    self._invalidate_session_run_generation(
-                        _quick_key,
-                        reason="reaped_session_eviction",
-                    )
-                    self._release_running_agent_state(_quick_key)
+                    self._hm_evict_running_agent(_quick_key, "reaped_session_eviction")
             except Exception:
                 logger.debug("reaped-session staleness check failed", exc_info=True)
 
