@@ -321,11 +321,15 @@ class TestRefreshActiveFeatures:
         assert ld.refresh_active_features() == {}
 
 
-    def test_restore_snapshot_skips_discord_with_lazy_installs_disabled(
+    def test_restore_snapshot_fails_loudly_with_lazy_installs_disabled(
         self, monkeypatch
     ):
-        """The security opt-out also blocks updater-driven restoration."""
+        """The security opt-out blocks updater-driven restoration - and a restore
+        that cannot run must report "failed", not "skipped": a silent skip would
+        drop the user's features after a managed-runtime rebuild."""
         monkeypatch.setattr(ld, "_allow_lazy_installs", lambda: False)
+        # Not a sealed deployment: the opt-out branch, not the sealed branch, fires.
+        monkeypatch.setattr(ld, "_sealed_without_durable_lazy_target", lambda: False)
         monkeypatch.setattr(ld, "_is_satisfied", lambda spec: False)
         monkeypatch.setattr(
             ld,
@@ -339,7 +343,7 @@ class TestRefreshActiveFeatures:
 
         assert result == {
             "platform.discord": (
-                "skipped: lazy installs disabled "
+                "failed: lazy installs disabled "
                 "(security.allow_lazy_installs=false)"
             )
         }
