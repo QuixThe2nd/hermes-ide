@@ -159,7 +159,7 @@ def test_cli_iteration_budget_notice_honors_policy(tmp_path, monkeypatch, settin
     monkeypatch.setattr(climod, "_cprint", lambda s: out.append(s))
     self = types.SimpleNamespace(agent=types.SimpleNamespace(max_iterations=3, _notification_config=None))
     turn = types.SimpleNamespace(result={"completed": False, "interrupted": False, "api_calls": 3})
-    _cli_block(m, "if turn.result and not turn.result.get(\"completed\")", "# Batch TTS", {"turn": turn, "self": self})
+    _cli_block(m, "if turn.result and not turn.result.get(\"completed\")", "# Re-queue the interrupt message", {"turn": turn, "self": self})
     assert (len(out) == 1 and "Iteration budget reached" in out[0]) is _visible(setting)
 
 
