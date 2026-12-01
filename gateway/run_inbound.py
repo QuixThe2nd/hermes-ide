@@ -1123,6 +1123,13 @@ class GatewayInboundMixin:
 
         if not command or self._hm_bundle_slash_rewrite(event, source, _quick_key, command):
             return None
+        # Registered gateway commands are dispatched by the canonical/quick/plugin
+        # layers above; they never reach skill rewriting in production. A bare test
+        # runner mocks those layers, and a config-gated command with a closed gate
+        # falls through here too — skip the disk scan for both (never a skill).
+        from hermes_cli.commands import is_gateway_known_command
+        if is_gateway_known_command(command):
+            return None
         try:
             from agent.skill_commands import (
                 get_skill_commands, build_skill_invocation_message, resolve_skill_command_key
