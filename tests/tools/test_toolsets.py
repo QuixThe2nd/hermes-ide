@@ -232,7 +232,9 @@ class TestToolsetConsistency:
         on hermes-discord, gated on DISCORD_BOT_TOKEN) are allowed on top —
         the invariant is that the core set is identical across platforms.
         """
-        platforms = ["hermes-cli", "hermes-discord", "hermes-whatsapp", "hermes-matrix", "hermes-webhook"]
+        # hermes-webhook is deliberately excluded: it pins the restricted
+        # _HERMES_WEBHOOK_SAFE_TOOLS set, not the shared core.
+        platforms = ["hermes-cli", "hermes-discord", "hermes-whatsapp", "hermes-matrix"]
         tool_sets = [set(TOOLSETS[p]["tools"]) for p in platforms]
         # All platforms must contain the shared core; platform-specific
         # extras are OK (subset check, not equality).
