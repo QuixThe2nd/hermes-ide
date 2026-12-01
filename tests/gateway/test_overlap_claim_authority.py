@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 from gateway import status as gateway_status
 from gateway.overlap_restart import (
+    _authority_still_held,
     claim_authority_when_lock_frees,
     release_authority,
     start_deferred_adapters,
@@ -33,14 +34,21 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _LOCK_HOLDER_SCRIPT = """
 import os, time
-from gateway.status import acquire_gateway_runtime_lock, release_gateway_runtime_lock, write_pid_file
+from gateway.status import (
+    acquire_gateway_runtime_lock, release_gateway_runtime_lock,
+    remove_pid_file, write_pid_file,
+)
 write_pid_file()
 acquire_gateway_runtime_lock()
 with open({ready!r}, "w") as f:
     f.write("1")
 while not os.path.exists({release!r}):
     time.sleep(0.02)
+# Mirror release_authority(): the lock AND the PID file move at drain start.
+# release_gateway_runtime_lock() drops the flock but leaves the lock file's
+# JSON naming this process — the stale-record state from the live stall.
 release_gateway_runtime_lock()
+remove_pid_file()
 time.sleep(120)
 """
 
@@ -186,6 +194,96 @@ async def test_successor_waits_until_predecessor_releases_lock_while_alive(locke
     on_authoritative.assert_awaited_once()
     assert gateway_status._pid_exists(locked_predecessor.pid), \
         "predecessor is still draining"
+
+@pytest.mark.asyncio
+@pytest.mark.spawns_gateway_lookalike
+async def test_successor_claims_despite_stale_lock_record_after_release(
+        locked_predecessor, monkeypatch):
+    """Regression (live incident 2026-12-02): a released predecessor's stale lock
+    RECORD must not block the claim once the flock is free.
+
+    release_gateway_runtime_lock() drops the flock but leaves gateway.lock's
+    JSON naming the releaser. While the pending successor's own runtime-status
+    record ("starting", stamped at serve() boot) names a live pid,
+    get_running_pid()'s stale-file cleanup never fires, so the stale lock
+    record survives — and treating it as authority spun the claim loop for
+    hours on the live gateway while no process held the runtime lock.
+    """
+    # The test process stands in for the successor gateway: identity checks
+    # must see the gateway command line a real successor would have.
+    real_read_cmdline = gateway_status._read_process_cmdline
+    monkeypatch.setattr(
+        gateway_status, "_read_process_cmdline",
+        lambda pid: "python -m gateway.run" if pid == os.getpid()
+        else real_read_cmdline(pid),
+    )
+    # The successor's own pre-claim status write (serve() stamps "starting").
+    home = Path(os.environ["HERMES_HOME"])
+    gateway_status._write_json_file(gateway_status._get_runtime_status_path(), {
+        "kind": "gateway", "pid": os.getpid(), "gateway_start_time": 4242,
+        "gateway_state": "starting", "hermes_home": str(home),
+        "updated_at": "2026-12-02T00:00:00Z",
+    })
+    runner = _make_claim_runner(locked_predecessor.pid)
+    on_authoritative = AsyncMock()
+
+    task = asyncio.create_task(
+        claim_authority_when_lock_frees(runner, locked_predecessor.pid, on_authoritative)
+    )
+    await asyncio.sleep(0.7)
+    assert not task.done(), "claim must wait while the predecessor physically holds the lock"
+
+    locked_predecessor.release()
+    claimed = await asyncio.wait_for(task, timeout=5.0)
+
+    assert claimed is True
+    on_authoritative.assert_awaited_once()
+    assert gateway_status._pid_exists(locked_predecessor.pid), \
+        "predecessor is still draining"
+
+
+@pytest.mark.spawns_gateway_lookalike
+class TestAuthorityStillHeld:
+    """_authority_still_held: which artifacts mean an ancestor still owns authority."""
+
+    def test_lock_record_without_held_flock_is_not_authority(
+            self, live_predecessor, monkeypatch):
+        """A lock record naming a live pid whose flock is FREE is a released lock."""
+        monkeypatch.setattr(
+            gateway_status, "get_running_pid", lambda *a, **k: None)
+        gateway_status._write_json_file(gateway_status._get_gateway_lock_path(), {
+            "kind": "gateway", "pid": int(live_predecessor),
+            "hermes_home": os.environ["HERMES_HOME"],
+        })
+        assert not gateway_status.is_gateway_runtime_lock_active()
+        assert _authority_still_held(live_predecessor) is False
+
+    def test_lock_record_with_held_flock_is_authority(self, monkeypatch):
+        """The lock record counts while the flock is actually held (by this process)."""
+        assert gateway_status.acquire_gateway_runtime_lock()
+        monkeypatch.setattr(
+            gateway_status, "get_running_pid", lambda *a, **k: None)
+        assert _authority_still_held(os.getpid()) is True
+
+    def test_pid_file_naming_pid_is_authority(self, live_predecessor, monkeypatch):
+        """The PID file naming the pid still blocks the claim on its own."""
+        monkeypatch.setattr(
+            gateway_status, "get_running_pid", lambda *a, **k: None)
+        gateway_status._write_json_file(gateway_status._get_pid_path(), {
+            "kind": "gateway", "pid": int(live_predecessor),
+            "hermes_home": os.environ["HERMES_HOME"],
+        })
+        assert _authority_still_held(live_predecessor) is True
+
+    def test_running_status_naming_pid_is_authority(self, live_predecessor):
+        """get_running_pid() resolving to the pid (live RUNNING status record) blocks."""
+        home = Path(os.environ["HERMES_HOME"])
+        gateway_status._write_json_file(gateway_status._get_runtime_status_path(), {
+            "kind": "gateway", "pid": int(live_predecessor),
+            "gateway_start_time": 4242, "gateway_state": "running",
+            "hermes_home": str(home), "updated_at": "2026-12-02T00:00:00Z",
+        })
+        assert _authority_still_held(live_predecessor) is True
 
 
 @pytest.mark.asyncio
