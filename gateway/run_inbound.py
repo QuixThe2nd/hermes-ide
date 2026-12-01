@@ -3159,49 +3159,6 @@ class GatewayInboundMixin:
         # Incognito sessions drop unbounded history backfill and reply context here, BEFORE
         # either is composed into the turn text (adapters that proved a bounded block flag it).
         self._apply_incognito_inbound_gate(event)
-        if getattr(event, "reply_to_text", None) and event.reply_to_message_id:
-            # disambiguation: it tells the agent *which* prior message the user
-            # is referencing. History can contain the same or similar text
-            # multiple times, and without an explicit pointer the agent has to
-            # guess (or answer for both subjects). Token overhead is minimal.
-            reply_snippet = event.reply_to_text[:500]
-            if getattr(event, "reply_to_is_own_message", False):
-                message_text = (
-                    f'[Replying to your previous message: "{reply_snippet}"]\n\n'
-                    f"{message_text}"
-                )
-            else:
-                message_text = f'[Replying to: "{reply_snippet}"]\n\n{message_text}'
-
-        # Discord: surface the triggering message id per-turn on the user
-        # message rather than in the cached system prompt. message_id changes
-        # every turn, so baking it into build_session_context_prompt() would
-        # bust the agent-cache signature and rebuild the AIAgent every message
-        # (destroying prompt caching). The static IDs block points the agent
-        # here; the volatile id rides the per-turn user content. Prepended
-        # LAST so the note is the message's leading bytes — that prefix is
-        # what strip_discord_triggering_note peels for the persisted copy
-        # (a reply pointer prepended after it would hide the note from the
-        # strip and leak the instruction into the durable transcript).
-        if (
-            source is not None
-            and getattr(source, "platform", None) == Platform.DISCORD
-            and getattr(event, "message_id", None)
-        ):
-            from gateway.session import _discord_tools_loaded as _disc_tools_loaded
-            if _disc_tools_loaded():
-                message_text = (
-                    f"[Triggering message id: `{event.message_id}` — use as "
-                    f"`message_id` for reply/react/pin via the discord tools.]\n\n"
-                    f"{message_text}"
-                )
-
-        # Prepend channel context from history backfill (if any), OUTERMOST so the block reads
-        # history → reply pointer → trigger message. Runs after sender-prefix so the prefix
-        # applies only to the trigger message, not the backfill block.
-        if getattr(event, "channel_context", None):
-            message_text = f"{event.channel_context}\n\n[New message]\n{message_text}"
-
         if "@" in message_text:
             try:
                 from agent.context_references import preprocess_context_references_async
@@ -3310,6 +3267,57 @@ class GatewayInboundMixin:
             except Exception as exc:
                 logger.warning("@ context reference expansion failed: %s", exc)
                 logger.debug("@ context reference expansion failure detail", exc_info=True)
+
+        # Expansion runs BEFORE the reply-pointer / triggering-id / channel-context
+        # prefixes below: ``@file:`` tokens inside quoted or system-injected text are
+        # NOT user-authored requests and must stay literal (no local read).
+
+        if getattr(event, "reply_to_text", None) and event.reply_to_message_id:
+            # disambiguation: it tells the agent *which* prior message the user
+            # is referencing. History can contain the same or similar text
+            # multiple times, and without an explicit pointer the agent has to
+            # guess (or answer for both subjects). Token overhead is minimal.
+            # Keep the quoted text intact (mirrors _prepend_inbound_reply_context):
+            # a truncated preview silently loses later list items, code blocks —
+            # and could cut an ``@file:`` reference mid-token.
+            reply_text = event.reply_to_text
+            if getattr(event, "reply_to_is_own_message", False):
+                message_text = (
+                    f'[Replying to your previous message: "{reply_text}"]\n\n'
+                    f"{message_text}"
+                )
+            else:
+                message_text = f'[Replying to: "{reply_text}"]\n\n{message_text}'
+
+        # Discord: surface the triggering message id per-turn on the user
+        # message rather than in the cached system prompt. message_id changes
+        # every turn, so baking it into build_session_context_prompt() would
+        # bust the agent-cache signature and rebuild the AIAgent every message
+        # (destroying prompt caching). The static IDs block points the agent
+        # here; the volatile id rides the per-turn user content. Prepended
+        # LAST so the note is the message's leading bytes — that prefix is
+        # what strip_discord_triggering_note peels for the persisted copy
+        # (a reply pointer prepended after it would hide the note from the
+        # strip and leak the instruction into the durable transcript).
+        if (
+            source is not None
+            and getattr(source, "platform", None) == Platform.DISCORD
+            and getattr(event, "message_id", None)
+        ):
+            from gateway.session import _discord_tools_loaded as _disc_tools_loaded
+            if _disc_tools_loaded():
+                message_text = (
+                    f"[Triggering message id: `{event.message_id}` — use as "
+                    f"`message_id` for reply/react/pin via the discord tools.]\n\n"
+                    f"{message_text}"
+                )
+
+        # Prepend channel context from history backfill (if any), OUTERMOST so the block reads
+        # history → reply pointer → trigger message. Runs after sender-prefix so the prefix
+        # applies only to the trigger message, not the backfill block.
+        if getattr(event, "channel_context", None):
+            message_text = f"{event.channel_context}\n\n[New message]\n{message_text}"
+
 
         return message_text
 
