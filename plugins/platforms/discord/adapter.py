@@ -5620,7 +5620,13 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         """Build a slash callback rendering ``template`` from its args via ``_run_simple_slash``;
         the introspected signature is synthesised from ``args`` (see ``_NATIVE_SLASH_COMMANDS``)."""
         async def _handler(interaction: discord.Interaction, **kwargs):
-            text = template.format(**kwargs)
+            # Discord forwards only the args the user actually provided; fill
+            # the declared defaults for optional args so the template's
+            # optional placeholders (e.g. {confirm}) never raise KeyError.
+            merged = {name: default for name, _t, default, _d, _c in args
+                      if default is not _REQUIRED}
+            merged.update(kwargs)
+            text = template.format(**merged)
             call_args = (text.strip() if strip else text,) + (() if followup is None else (followup,))
             await self._run_simple_slash(interaction, *call_args)
         _handler.__name__ = prefix + {"bg": "background"}.get(name, name).replace("-", "_")
