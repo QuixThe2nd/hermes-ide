@@ -11,8 +11,6 @@ import pytest
 
 from plugins.platforms.discord.adapter import (  # noqa: E402
     ChoicePickerView,
-    ClarifyChoiceView,
-    ExecApprovalView,
     ModelPickerView,
     SlashConfirmView,
     UpdatePromptView,
