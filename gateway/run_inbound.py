@@ -1391,6 +1391,24 @@ class GatewayInboundMixin:
         # Otherwise control/session commands like /new or /help get silently
         # consumed as update answers instead of being dispatched normally.
         _quick_key = self._session_key_for_source(source)
+        # At-capacity refusal runs BEFORE goal-intent scheduling: a refused new session must
+        # not have classification work (or a session row, via the classification worker's
+        # get_or_create_session) created on its behalf. Control commands (/status etc.) keep
+        # their position-based bypass via the quick-command block below, and overlap-restart
+        # keeps its claim-time handoff, so both are carved out here; the claim further down
+        # re-checks under the cross-process lease either way.
+        _early_limit_message = self._active_session_limit_message(_quick_key)
+        if _early_limit_message is not None and not event.get_command():
+            from gateway.overlap_restart import drop_inbound_session_refusal_during_overlap
+
+            if not drop_inbound_session_refusal_during_overlap(
+                self, _early_limit_message, _quick_key
+            ):
+                logger.info(
+                    "Rejecting new active session %s: max_concurrent_sessions reached",
+                    _quick_key,
+                )
+                return _early_limit_message
         # Auto-goal intent: classify off-path (this schedules retained,
         # profile-scoped work; no classification/HTTP/DB/JSONL work runs
         # inline with the reply) so the decision is ready at the turn boundary.
