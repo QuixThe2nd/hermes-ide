@@ -2545,6 +2545,12 @@ class AIAgent(
                 _cancel_pending_compression_commit()
             self._pending_redirect = None
 
+        if hard_cancel:
+            # Audit trail for #112647: ONE line naming the system producer at
+            # the point the interrupt state is published (the print below is
+            # user-facing chrome gated by quiet_mode; this is not).
+            logger.info("Interrupt requested (hard): %s", tool_interrupt_reason)
+
         # Codex app-server owns its model/tool loop and watches a private
         # interrupt event rather than Hermes' per-thread flag.
         if getattr(self, "api_mode", None) == "codex_app_server":
