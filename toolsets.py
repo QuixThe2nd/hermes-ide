@@ -200,6 +200,23 @@ TOOLSETS = {
         ],
         "includes": []
     },
+    # Atomic credential-vault toolset: the five browser_vault_* tools ride
+    # with the browser through _HERMES_CORE_TOOLS on platform bundles, NOT
+    # through the named `browser` toolset — a named `browser` surface (a
+    # deep-research no-file worker, `hermes -t browser`) must stay free of
+    # vault unlock/fill capability (least privilege). Same split pattern as
+    # `skills_list` above. Deployments that strip the browser via
+    # `disabled_toolsets: [browser]` must now list `browser_vault` too if
+    # they also want the vault tools gone.
+    "browser_vault": {
+        "description": "Credential vault autofill companions for the browser (server-side fill; secrets never enter the conversation)",
+        "tools": [
+            "browser_vault_list", "browser_vault_unlock", "browser_vault_fill",
+            "browser_vault_save_login", "browser_vault_enter_code",
+        ],
+        "includes": []
+    },
+
     
     "cronjob": {
         "description": "Cronjob management tool - create, list, update, pause, resume, remove, and trigger scheduled tasks",
