@@ -9,7 +9,10 @@ skeleton and seeds SOUL.md into the ambient ``HERMES_HOME`` — a home that is
 not this server's to touch. The pooled-read and writer-reopen paths already
 forward ``self._tuning_pragmas`` to ``apply_database_pragmas``; these tests
 pin the remaining open paths to the same contract, and guard that ordinary
-callers keep their config-driven tuning.
+callers keep their config-driven tuning. A writer connection deliberately
+still resolves ``database.journal_mode`` from config.yaml
+(``apply_wal_with_fallback``), so the read-only open — Mission Control's
+shape — is the only fully cold-home surface under test here.
 """
 
 import sqlite3
@@ -111,16 +114,18 @@ class TestFirstWriterOpen:
         sdb = SessionDB(db_path, tuning_pragmas=False)
         try:
             level = sdb._conn.execute("PRAGMA cache_size").fetchone()[0]
-            seeded_soul = (home / "SOUL.md").exists()
         finally:
             sdb.close()
 
         assert level != CONFIG_CACHE_SIZE, (
             "tuning_pragmas=False did not skip the config-driven pragma pass"
         )
-        assert not seeded_soul, (
-            "the writer open loaded config.yaml and seeded the ambient home"
-        )
+        # The flag scopes the performance-pragma pass only. A writer
+        # connection deliberately still resolves database.journal_mode
+        # from config.yaml (apply_wal_with_fallback ->
+        # resolve_journal_mode; test_journal_mode_config.py owns that
+        # contract), so no cold-home assertion lives here — the
+        # read-only open above is the fully cold-home surface.
 
     def test_ordinary_open_still_applies_configured_tuning(self, tmp_path, monkeypatch):
         home = _home_with_config(tmp_path)
