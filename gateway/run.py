@@ -2055,6 +2055,10 @@ def _warm_turn_machinery_sync() -> int:
       probes don't run (and fail cold) inside the user's first turn;
     * ``_resolve_gateway_model_context`` — primes the process-local model
       catalog caches so first-turn AIAgent construction is a cache hit;
+    * the local Python toolchain probe (#106064) — the resolver owns the
+      ``agent.environment_probe`` opt-out read here, remote-backend omission,
+      the single worker and its cache, so the first prompt build finds the
+      line cached instead of blocking on python/pip subprocesses.
     Context files are deliberately NOT warmed here: building them needs the
     active turn's agent, so they stay lazy (upstream 87661da3).
 
@@ -2073,6 +2077,15 @@ def _warm_turn_machinery_sync() -> int:
         logger.info("Model context warmed: %s -> %d tokens (%s)", ctx.model, ctx.context_length, ctx.context_source)
     except Exception:
         logger.debug("model-context warm-up failed (non-fatal)", exc_info=True)
+    from hermes_cli.config import load_config_readonly
+
+    agent_cfg = load_config_readonly().get("agent")
+    if not isinstance(agent_cfg, dict) or agent_cfg.get("environment_probe", True):
+        # The resolver owns remote-backend omission, the single worker, its cache and the bounded
+        # wait; calling it here is what the first prompt build would otherwise do on the hot path.
+        from tools.env_probe import get_environment_probe_line
+
+        get_environment_probe_line()
     return len(tool_defs)
 
 
