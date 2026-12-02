@@ -9669,7 +9669,16 @@ class GatewayRunner(
                 kwargs["scope_id"] = str(data["scope_id"])
         from gateway.session import SessionSource
 
-        return SessionSource(**kwargs)
+        source = SessionSource(**kwargs)
+        # Carry the persisted transport owner as wire-invisible provenance so
+        # ``_restart_notify_payload`` re-persists it byte-for-byte if this
+        # restart is forwarded to yet another generation.
+        from gateway.restart import _MARKER_TRANSPORT_PROFILE_ATTR
+
+        owner = str(data.get("transport_profile", "") or "").strip()
+        if owner:
+            setattr(source, _MARKER_TRANSPORT_PROFILE_ATTR, owner)
+        return source
 
     async def _handle_forwarded_restart(
         self, *, restart_hub: bool, requester: Optional[dict] = None,
