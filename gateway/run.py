@@ -9867,6 +9867,11 @@ class GatewayRunner(
 
             skipped = skip_targets or set()
             message = "♻️ Gateway back online — ready when you are."
+            # Owner-aware in-loop dedup: two marker rows for the same chat can
+            # target different receiving bots; the returned set keeps the
+            # historical (platform, chat, thread) shape for skip_targets
+            # consumers.
+            sent: set[tuple[str, str, Optional[str], Optional[str]]] = set()
             for entry in entries:
                 if not isinstance(entry, dict):
                     continue
@@ -9875,8 +9880,9 @@ class GatewayRunner(
                 if not platform_str or not chat_id:
                     continue
                 thread_id = entry.get("thread_id")
+                owner = str(entry.get("transport_profile") or "").strip() or None
                 target = (str(platform_str), str(chat_id), str(thread_id) if thread_id else None)
-                if target in skipped or target in delivered:
+                if target in skipped or target + (owner,) in sent:
                     logger.info(
                         "Skipping shutdown comeback notice for %s:%s — already notified this boot",
                         platform_str,
@@ -9894,7 +9900,17 @@ class GatewayRunner(
                         )
                         continue
 
-                    transport = resolve_delivery_transport(platform, self.config, self.adapters)
+                    # Deliver through the receiving bot persisted by the ⚠️
+                    # pass (gateway/AGENTS.md § Profile scope). A named but
+                    # disconnected owner fails closed — the default bot never
+                    # impersonates it; rows written before the field existed
+                    # keep the primary-adapters resolution.
+                    adapters = (
+                        self._adapters_for_profile(owner)
+                        if owner is not None
+                        else self.adapters
+                    )
+                    transport = resolve_delivery_transport(platform, self.config, adapters)
                     if transport is None:
                         logger.debug(
                             "Shutdown comeback notice skipped: no live transport for %s",
@@ -9931,6 +9947,7 @@ class GatewayRunner(
                         )
                         continue
 
+                    sent.add(target + (owner,))
                     delivered.add(target)
                     logger.info(
                         "Sent gateway back-online notification to %s:%s",
