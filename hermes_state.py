@@ -4048,7 +4048,10 @@ class SessionDB(
             try:
                 self._conn = conn = self._connect_read_only(timeout=1.0)
                 try:
-                    apply_database_pragmas(conn, db_label="state.db")
+                    apply_database_pragmas(
+                        conn, db_label="state.db",
+                        tuning_config=self._tuning_pragmas,
+                    )
                     cursor = conn.cursor()
                     self._fts_enabled = self._fts_table_probe(cursor, "messages_fts") is True
                     if self._fts_enabled:
@@ -4120,7 +4123,10 @@ class SessionDB(
             # Existing WAL/SHM files may predate the main-file hardening;
             # normalize any sidecars that became visible during WAL setup.
             _secure_state_db_files(self.db_path)
-            apply_database_pragmas(conn, db_label="state.db")
+            apply_database_pragmas(
+                conn, db_label="state.db",
+                tuning_config=self._tuning_pragmas,
+            )
             conn.execute("PRAGMA foreign_keys=ON")
             self._fts_cjk_loaded = load_fts5_cjk_extension(conn)
         except BaseException:
