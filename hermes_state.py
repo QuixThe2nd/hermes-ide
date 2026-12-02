@@ -7584,7 +7584,18 @@ class SessionDB(
                     f"compression cooldown rollback session missing: {session_id}"
                 )
 
-        self._execute_write(_do)
+        try:
+            self._execute_write(_do)
+        except RuntimeError:
+            # A session deleted between snapshot and compensation has no
+            # cooldown state left to restore (#106271): tolerate the no-op,
+            # but only when the row is genuinely gone — a write failure
+            # against an existing session must still surface.
+            if self.get_compression_failure_cooldown_row(session_id).get(
+                "session_exists", False
+            ):
+                raise
+            return
         actual = self.get_compression_failure_cooldown_row(session_id)
         expected = {
             "session_exists": True,
@@ -7592,6 +7603,11 @@ class SessionDB(
             "error": error,
         }
         if actual != expected:
+            if not actual.get("session_exists", False):
+                # Deleted after the compensating write but before verification
+                # (#106271): the compensation target is gone, so there is no
+                # state left that could masquerade as restored.
+                return
             raise RuntimeError(
                 f"compression cooldown rollback verification failed: "
                 f"expected={expected!r}, actual={actual!r}"
@@ -12743,6 +12759,10 @@ class SessionDB(
             include_ancestors=include_ancestors,
             repair_alternation=repair_alternation,
             include_row_ids=include_row_ids,
+            # Live-replay reads need the summary marker visible so the
+            # alternation repair treats the row as a boundary instead of
+            # merging the durable summary into its neighbor.
+            include_summary_markers=repair_alternation,
         )
 
     # Columns every conversation projection decodes. Shared by

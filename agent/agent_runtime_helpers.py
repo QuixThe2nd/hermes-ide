@@ -535,6 +535,10 @@ def _merge_consecutive_users(messages: List[Dict]) -> Tuple[List[Dict], int]:
             # A /steer row that ended the previous run is already persisted; merging the next
             # prompt into it would rewrite it in place and re-break replay parity.
             and prev.get("display_kind") != STEER_DISPLAY_KIND
+            # A compressed-summary row is a durable boundary: merging across it
+            # would absorb the marker into a plain user turn (or drop it).
+            and not prev.get("_compressed_summary")
+            and not msg.get("_compressed_summary")
             # Only merge plain-text content; leave multimodal (list) content alone.
             and isinstance(prev.get("content", ""), str) and isinstance(msg.get("content", ""), str)
         ):

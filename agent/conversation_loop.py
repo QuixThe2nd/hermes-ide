@@ -3954,6 +3954,75 @@ def _run_conversation_inlined(
                             "error": _rep_error,
                         }
 
+                    # ── Detect prompt-filled window (#106120) ──────────
+                    # finish_reason='length' with usage.prompt_tokens ≈ the
+                    # context length means there was no room to generate, not
+                    # that the answer was long.  Continuing appends a fragment
+                    # + nudge — strictly more prompt — so every retry is
+                    # worse.  End the turn on the first truncation and name
+                    # the context window as the cause; a real output-cap
+                    # truncation (plenty of headroom) keeps continuing.
+                    _trunc_prompt_tokens = int(
+                        getattr(getattr(response, "usage", None), "prompt_tokens", 0) or 0
+                    )
+                    _trunc_window = int(
+                        getattr(
+                            getattr(agent, "context_compressor", None),
+                            "context_length",
+                            0,
+                        )
+                        or 0
+                    )
+                    _prompt_filled_window = (
+                        not _trunc_has_tool_calls
+                        and _trunc_prompt_tokens > 0
+                        and _trunc_window > 0
+                        and _trunc_window - _trunc_prompt_tokens < 1024
+                    )
+                    if _prompt_filled_window:
+                        _window_error = (
+                            f"Prompt filled the context window "
+                            f"({_trunc_prompt_tokens:,} of {_trunc_window:,} tokens); "
+                            f"no room left to generate"
+                        )
+                        agent._vprint(
+                            f"{agent.log_prefix}⚠️  Response truncated — the prompt "
+                            f"filled the context window; not requesting a "
+                            f"continuation.",
+                            force=True,
+                        )
+                        _window_partial = (
+                            agent._strip_think_blocks(_trunc_content).strip()
+                            if isinstance(_trunc_content, str)
+                            else ""
+                        )
+                        _window_note = (
+                            "⚠️ **Context window full**\n\n"
+                            f"The prompt already used {_trunc_prompt_tokens:,} of the "
+                            f"model's {_trunc_window:,}-token context window, so the "
+                            "response was cut off by the context window itself, not "
+                            "by the output-token cap — continuing would only make the "
+                            "next prompt larger.\n\n"
+                            "To fix this:\n"
+                            "→ Start a fresh session with `/new`\n"
+                            "→ Or switch to a larger-context model with `/model`"
+                        )
+                        _window_final = (
+                            f"{_window_partial}\n\n{_window_note}"
+                            if _window_partial
+                            else _window_note
+                        )
+                        agent._cleanup_task_resources(effective_task_id)
+                        agent._persist_session(messages, conversation_history)
+                        return {
+                            "final_response": _window_final,
+                            "messages": messages,
+                            "api_calls": api_call_count,
+                            "completed": False,
+                            "partial": True,
+                            "error": _window_error,
+                        }
+
                     if agent.api_mode in {"chat_completions", "anthropic_messages"}:
                         assistant_message = _trunc_msg
                         # ── Content-filter stream stall → fallback (#32421) ──
@@ -7655,6 +7724,12 @@ def _run_conversation_inlined(
                 if (
                     agent.compression_enabled
                     and compression_attempts < max_compression_attempts
+                    # A native-checkpoint latch means last_prompt_tokens is stale:
+                    # wait for the next real usage reading before trusting it
+                    # (#36718's awaiting_real_usage_after_compression window).
+                    and not getattr(
+                        _compressor, "awaiting_real_usage_after_compression", False
+                    )
                     and _compressor.should_compress(_real_tokens)
                 ):
                     compression_attempts += 1
@@ -8216,7 +8291,9 @@ def _run_conversation_inlined(
 
                 from agent.agent_runtime_helpers import (
                     intent_ack_continuation_mode,
+                    looks_like_degenerate_final,
                     promoted_reasoning_announces_action,
+                    tool_results_this_turn,
                     trailing_continue_intent,
                 )
 
@@ -8246,7 +8323,25 @@ def _run_conversation_inlined(
                         or (bool(_promoted) and promoted_reasoning_announces_action(_stall_text))
                     )
                 )
-                if _stall_continue_intent or (
+                # Degenerate-final guard (#103483): the turn did real tool work and
+                # then stopped on a fragment. Same scope knob and the SAME bounded
+                # counter as the ack continuation; the nudge row itself closes the
+                # tool-work window, so a second fragment ends the turn as the answer.
+                _tool_rows = tool_results_this_turn(messages)
+                _degenerate_final = (
+                    bool(getattr(agent, "_stall_guards", True))
+                    and _ack_mode != "off"
+                    and codex_ack_continuations < 2
+                    and _tool_rows > 0
+                    and looks_like_degenerate_final(_stall_text, user_message=user_message)
+                )
+                # Precedence: an announced next action outranks the fragment shape;
+                # the codex ack is last.
+                if _stall_continue_intent:
+                    _continuation_kind = "stall"
+                elif _degenerate_final:
+                    _continuation_kind = "degenerate"
+                elif (
                     _ack_mode != "off"
                     and agent.valid_tool_names
                     and codex_ack_continuations < 2
@@ -8257,11 +8352,22 @@ def _run_conversation_inlined(
                         require_workspace=(_ack_mode == "codex_only"),
                     )
                 ):
-                    if _stall_continue_intent:
+                    _continuation_kind = "ack"
+                else:
+                    _continuation_kind = None
+                if _continuation_kind:
+                    if _continuation_kind == "stall":
                         logger.info(
                             "Stall guard: turn ending on trailing continue-"
                             "intent with no tool calls — re-prompting to act "
                             "(%d/2)", codex_ack_continuations + 1,
+                        )
+                    elif _continuation_kind == "degenerate":
+                        logger.warning(
+                            "Degenerate final: %d-char fragment %r ended the turn "
+                            "after %d tool result(s) — re-prompting (%d/2)",
+                            len(_stall_text), _stall_text[:40], _tool_rows,
+                            codex_ack_continuations + 1,
                         )
                     codex_ack_continuations += 1
                     interim_msg = agent._build_assistant_message(assistant_message, "incomplete")
@@ -8275,7 +8381,10 @@ def _run_conversation_inlined(
 
                     continue_msg = {
                         "role": "user",
-                        "content": _CODEX_ACK_CONTINUATION_NUDGE,
+                        "content": (
+                            _DEGENERATE_FINAL_NUDGE if _continuation_kind == "degenerate"
+                            else _CODEX_ACK_CONTINUATION_NUDGE
+                        ),
                     }
                     append_message(messages, continue_msg)
                     agent._session_messages = messages
