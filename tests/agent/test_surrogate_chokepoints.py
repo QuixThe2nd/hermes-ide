@@ -182,7 +182,10 @@ def test_conversation_loop_sanitizes_api_kwargs_after_build():
     import agent.turn_api_request as rq
 
     src = inspect.getsource(rq.build_api_request)
-    build_idx = src.index("api_kwargs = agent._build_api_kwargs(api_messages)")
+    # #458 (4a595bed06): the build receives the per-attempt send copy
+    # (_send_messages, carrying the delegation runtime note), not the raw
+    # api_messages — the sanitize step must still trail it.
+    build_idx = src.index("api_kwargs = agent._build_api_kwargs(_send_messages)")
     sanitize_idx = src.index("sanitize_outbound_kwargs(agent, api_kwargs)")
     assert build_idx < sanitize_idx
     loop_src = inspect.getsource(cl._run_api_retry_loop)
