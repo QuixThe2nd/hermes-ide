@@ -7714,6 +7714,12 @@ def _run_conversation_inlined(
                 if (
                     agent.compression_enabled
                     and compression_attempts < max_compression_attempts
+                    # A native-checkpoint latch means last_prompt_tokens is stale:
+                    # wait for the next real usage reading before trusting it
+                    # (#36718's awaiting_real_usage_after_compression window).
+                    and not getattr(
+                        _compressor, "awaiting_real_usage_after_compression", False
+                    )
                     and _compressor.should_compress(_real_tokens)
                 ):
                     compression_attempts += 1
