@@ -3525,10 +3525,14 @@ class GatewayTurnMixin:
                                                     try:
                                                         _adapter = self._adapter_for_source(source)
                                                         if _adapter and source.chat_id:
-                                                            await _adapter.send(
+                                                            # emit_warning, not raw send: this is an
+                                                            # engine diagnostic, so it must honor
+                                                            # display.suppress_warning_notifications.
+                                                            await _adapter.emit_warning(
                                                                 source.chat_id,
                                                                 _timeout_msg,
                                                                 metadata=_hyg_meta,
+                                                                logical_platform=source.platform,
                                                             )
                                                     except Exception as _werr:
                                                         logger.warning(
