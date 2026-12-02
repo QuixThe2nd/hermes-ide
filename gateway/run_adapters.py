@@ -1190,6 +1190,7 @@ class GatewayAdapterLifecycleMixin:
                 getattr(self.config, "multiplex_profiles", False)
                 and platform in (Platform.RELAY, Platform.WHATSAPP)
             ):
+                self._note_unserved_secondary_platform(profile_name, platform)
                 continue
             try:
                 with _profile_runtime_scope(profile_home, hydrate_secrets=False):
