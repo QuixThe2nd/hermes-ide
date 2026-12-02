@@ -260,7 +260,9 @@ class GatewayAgentCacheMixin:
             # credential-less override — _resolve_session_agent_runtime falls
             # back to env-based resolution and applies model/provider on top.
             try:
-                runtime = _resolve_runtime_agent_kwargs_for_provider(provider)
+                runtime = _resolve_runtime_agent_kwargs_for_provider(
+                    provider, target_model=persisted.get("model") or None
+                )
                 override["api_key"] = runtime.get("api_key")
                 override["api_mode"] = runtime.get("api_mode")
                 override["credential_pool"] = runtime.get("credential_pool")
@@ -270,8 +272,22 @@ class GatewayAgentCacheMixin:
                 override["requested_provider"] = runtime.get("requested_provider")
                 override["capabilities"] = dict(runtime.get("capabilities") or {})
                 override["max_tokens"] = runtime.get("max_tokens")
-                if not override.get("base_url"):
+                if not override.get("base_url") or provider.strip().lower() in LLAMACPP_ALIASES:
+                    # The managed llama.cpp supervisor owns its live port; a persisted loopback URL from a
+                    # boot that fell back to an ephemeral port would strand the session on a dead endpoint.
                     override["base_url"] = runtime.get("base_url")
+                from hermes_cli.models import (
+                    normalize_opencode_base_url,
+                    opencode_provider_family,
+                )
+
+                if opencode_provider_family(provider) is not None and override.get("base_url"):
+                    # api_mode was just re-derived from the target model; a relay URL persisted by
+                    # an older build for another wire (/v1-stripped) or the other family is healed
+                    # to match (#96066).
+                    override["base_url"] = normalize_opencode_base_url(
+                        provider, override.get("api_mode"), override["base_url"]
+                    )
             except Exception:
                 logger.debug(
                     "Credential re-resolution failed for persisted override "
