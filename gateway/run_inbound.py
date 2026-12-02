@@ -1391,7 +1391,10 @@ class GatewayInboundMixin:
         # Otherwise control/session commands like /new or /help get silently
         # consumed as update answers instead of being dispatched normally.
         _quick_key = self._session_key_for_source(source)
-
+        # Auto-goal intent: classify off-path (this schedules retained,
+        # profile-scoped work; no classification/HTTP/DB/JSONL work runs
+        # inline with the reply) so the decision is ready at the turn boundary.
+        self._schedule_auto_goal_intent(event, _quick_key)
         allow_gateway_control = event.allow_gateway_control
         _up_state = self._peek_session_state(_quick_key)
         if (
@@ -2547,13 +2550,6 @@ class GatewayInboundMixin:
                 _quick_key,
             )
             return _limit_message
-
-        # Auto-goal intent: classify off-path (this schedules retained,
-        # profile-scoped work; no classification/HTTP/DB/JSONL work runs
-        # inline with the reply) so the decision is ready at the turn boundary.
-        # Scheduled only AFTER the active-session claim: a refused session must
-        # not have state created or classification work spawned on its behalf.
-        self._schedule_auto_goal_intent(event, _quick_key)
 
         # ── FIFO orphan rescue (#99882) ────────────────────────────────
         # If this session went idle with a populated overflow (queued
