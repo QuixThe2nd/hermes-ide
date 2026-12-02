@@ -328,6 +328,10 @@ class BrowserSidebarAdapter(HubOverlapClientMixin, BasePlatformAdapter):
             if self._read_task is None or self._read_task.done():
                 raise ConnectionError("browser sidebar hub connection closed during attach")
             self._mark_connected()
+            # Plugin-registered native handlers (ctx.register_platform_handler): the sidebar
+            # has no native client object — the hub socket is the transport — so native=None,
+            # same as whatsapp/webhook. Every connectable adapter wires this (base contract).
+            self._wire_plugin_handlers(None)
             # Register for sidebar tool routing under the OWNING profile's key:
             # connect() always runs inside the profile's runtime scope, so a
             # dispatch under another profile's turn can never find this adapter.
