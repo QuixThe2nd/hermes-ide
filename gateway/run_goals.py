@@ -459,9 +459,12 @@ class GatewayGoalsMixin:
         if state is None or not state.awaiting_response:
             return
 
-        # The --until judge is a sync aux-LLM call — keep it off the event loop.
-        decision = await asyncio.get_running_loop().run_in_executor(
-            None, mgr.complete_tick, final_response or ""
+        # The --until judge is a sync aux-LLM call — keep it off the event loop, but keep the
+        # profile contextvars: bare run_in_executor drops them and complete_tick would persist
+        # into the LAUNCH profile's state.db under multiplex (the loop then stays
+        # awaiting_response forever; see test_loop_completion_persists_into_the_served_profiles_store).
+        decision = await self._run_in_executor_with_context(
+            mgr.complete_tick, final_response or ""
         )
         msg = decision.get("message") or ""
         if msg and source is not None:
