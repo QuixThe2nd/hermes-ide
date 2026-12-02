@@ -12759,6 +12759,10 @@ class SessionDB(
             include_ancestors=include_ancestors,
             repair_alternation=repair_alternation,
             include_row_ids=include_row_ids,
+            # Live-replay reads need the summary marker visible so the
+            # alternation repair treats the row as a boundary instead of
+            # merging the durable summary into its neighbor.
+            include_summary_markers=repair_alternation,
         )
 
     # Columns every conversation projection decodes. Shared by
