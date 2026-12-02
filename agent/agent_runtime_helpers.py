@@ -1795,17 +1795,6 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
             agent.provider, reason, shared, agent._client_log_context(),
         )
         return provider_client
-    # Copilot ACP speaks a stdio JSON-RPC protocol, not OpenAI-over-HTTP: its bundled
-    # ProviderProfile (the create_client carrier) was removed with the provider plugins
-    # (#719), but the overlay provider itself is still selectable
-    # (hermes_cli/providers.py "copilot-acp"), so the marker URL must reach the ACP
-    # client directly. Keyed on provider name or the acp:// marker (prefix, per the
-    # historical branch's semantics) so a path under the same root still resolves.
-    _base_url_l = str(client_kwargs.get("base_url", "") or "").rstrip("/").lower()
-    if (getattr(agent, "provider", "") or "").strip().lower() == "copilot-acp" \
-            or _base_url_l == "acp://copilot" or _base_url_l.startswith("acp://copilot/"):
-        from agent.copilot_acp_client import CopilotACPClient
-        return CopilotACPClient(**client_kwargs)
     from agent.auxiliary_client import _GEMINI_NATIVE_PROVIDER_NAMES
     if agent.provider in _GEMINI_NATIVE_PROVIDER_NAMES:
         client = _gemini_native_client(agent, client_kwargs, httpx_verify, reason=reason, shared=shared)
