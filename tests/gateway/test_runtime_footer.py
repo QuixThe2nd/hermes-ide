@@ -3,12 +3,13 @@ appended to final gateway replies."""
 
 from __future__ import annotations
 
+import inspect
 import os
-from types import SimpleNamespace
+import pathlib
 
 import pytest
 
-from gateway.run_turn import GatewayTurnMixin
+from gateway import run_turn
 from gateway.runtime_footer import (
     _home_relative_cwd,
     _model_short,
@@ -215,21 +216,52 @@ def test_default_fields_have_no_standalone_reasoning_segment():
 # ---------------------------------------------------------------------------
 
 
-class _FooterEffortHost(GatewayTurnMixin):
-    """Bare mixin host carrying the two session hooks GatewayRunner provides."""
+def _live_footer_calls():
+    """The build_footer_line(...) call sites in the live turn handler
+    (gateway/run_turn.py). The handler imports the builder under a local alias
+    inside the method body, so resolve the alias(es) from the import
+    statements first."""
+    import ast
 
-    def _session_key_for_source(self, source):
-        return "footer-test-session"
-
-    def _resident_agent_for(self, session_key):
-        return SimpleNamespace(reasoning_config={"enabled": True, "effort": "medium"})
+    tree = ast.parse(pathlib.Path(run_turn.__file__).read_text(encoding="utf-8"))
+    aliases = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "gateway.runtime_footer":
+            aliases.update(a.asname or a.name for a in node.names
+                           if a.name == "build_footer_line")
+    calls = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if isinstance(node.func, ast.Name) and node.func.id in aliases:
+            calls.append(node)
+        elif isinstance(node.func, ast.Attribute) and node.func.attr == "build_footer_line":
+            calls.append(node)
+    return calls
 
 
 def test_footer_ignores_agent_reasoning_config():
     """A medium effort configured in Hermes' reasoning_config must never reach
-    the footer — the served effort is the provider proxy's to report."""
-    line = _FooterEffortHost()._hmwa_runtime_footer_line(
-        {"model": "claude-opus-5-5"}, object(), 2.0)
+    the footer — the served effort is the provider proxy's to report.
+
+    Retargeted from `_hmwa_runtime_footer_line` (the dead helper #936's test
+    drove directly): the hygiene repair inlined its `build_footer_line` call
+    into `_handle_message_with_agent` — ~2000 lines of live turn machinery,
+    not drivable from a bare host — so the invariant is pinned structurally
+    at the live call site and behaviorally on the builder itself."""
+    calls = _live_footer_calls()
+    assert calls, "live build_footer_line call site vanished from gateway/run_turn.py"
+    for call in calls:
+        assert all(kw.arg and "reasoning" not in kw.arg for kw in call.keywords), (
+            "live footer call site passes reasoning config into build_footer_line")
+    assert not any(
+        "reasoning" in name or name == "effort"
+        for name in inspect.signature(build_footer_line).parameters
+    ), "build_footer_line grew a parameter that could consume agent reasoning config"
+    line = build_footer_line(
+        model="claude-opus-5-5", context_tokens=0, context_length=None,
+        cwd="", turn_seconds=2.0,
+    )
     assert "opus-5-5" in line
     assert "(med.)" not in line
 
