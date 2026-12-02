@@ -115,4 +115,3 @@ class TestApiServerSessionProfileBinding:
             assert get_session_env("HERMES_SESSION_PROFILE") == "nm-media"
         finally:
             clear_session_vars(tokens)
-

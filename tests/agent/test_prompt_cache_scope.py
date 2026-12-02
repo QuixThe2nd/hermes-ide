@@ -541,4 +541,3 @@ class TestPerResponseRunNonceIsolation:
             return kwargs.get("prompt_cache_key")
 
         assert chat_key(self.RESPONSE_1) != chat_key(self.RESPONSE_2)
-

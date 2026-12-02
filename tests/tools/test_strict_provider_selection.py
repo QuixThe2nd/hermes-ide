@@ -180,4 +180,3 @@ class TestWriteProviderConfig:
         _write_provider_config(provider, config)
         assert config["web"]["backend"] == "keenable"
         assert "use_gateway" not in config["web"]
-
