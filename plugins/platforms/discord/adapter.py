@@ -5909,7 +5909,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         parent_id = (self._get_parent_channel_id(interaction.channel) if is_thread else None) or ""
         source = self.build_source(
             chat_id=str(interaction.channel_id), chat_name=chat_name, chat_type=chat_type,
-            user_id=str(interaction.user.id), user_name=interaction.user.display_name,
+            user_id=str(interaction.user.id), user_name=interaction.user.name,
             thread_id=thread_id, chat_topic=chat_topic,
             guild_id=self._interaction_guild_id(interaction), parent_chat_id=parent_id or None,
         )
@@ -5969,7 +5969,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         _parent_id = str(getattr(_parent_channel, "id", "") or "")
         source = self.build_source(
             chat_id=thread_id, chat_name=chat_name, chat_type="thread",
-            user_id=str(interaction.user.id), user_name=interaction.user.display_name,
+            user_id=str(interaction.user.id), user_name=interaction.user.name,
             thread_id=thread_id, chat_topic=chat_topic,
             guild_id=self._interaction_guild_id(interaction), parent_chat_id=_parent_id or None,
         )
