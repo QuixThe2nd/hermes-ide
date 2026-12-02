@@ -50,4 +50,3 @@ class TestImportTimeEnvParsing:
                 assert mod.FOREGROUND_MAX_TIMEOUT == 600
         finally:
             importlib.reload(_tt_mod)
-

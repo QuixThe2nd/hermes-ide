@@ -114,4 +114,3 @@ def test_surviving_manual_entry_is_marked_dead_after_terminal_refresh(monkeypatc
 
     assert [e.id for e in pool._entries] == ["e1"]  # manual rows are never dropped by the quarantine
     assert pool._entries[0].last_status == STATUS_DEAD
-

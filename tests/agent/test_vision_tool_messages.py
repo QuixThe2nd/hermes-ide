@@ -116,5 +116,3 @@ class TestProviderProfileField:
         else:
             # Class-level attribute default
             assert getattr(ProviderProfile, "supports_vision_tool_messages", True) is True
-
-

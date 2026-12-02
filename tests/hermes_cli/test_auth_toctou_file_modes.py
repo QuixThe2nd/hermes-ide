@@ -97,5 +97,3 @@ def test_save_qwen_cli_tokens_writes_0o600_with_0o700_parent(tmp_path, monkeypat
 
     data = json.loads(auth_path.read_text())
     assert data["access_token"] == "qwen-secret"
-
-

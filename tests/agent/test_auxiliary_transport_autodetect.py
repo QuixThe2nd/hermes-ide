@@ -107,5 +107,3 @@ def test_maybe_wrap_anthropic_sdk_missing_falls_back():
 
     assert result is plain_client
     assert not isinstance(result, AnthropicAuxiliaryClient)
-
-

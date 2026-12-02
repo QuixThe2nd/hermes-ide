@@ -159,6 +159,3 @@ def test_agent_init_meta_url_without_provider_implies_codex_responses():
         skip_memory=True,
     )
     assert agent.api_mode == "codex_responses"
-
-
-

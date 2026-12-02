@@ -258,5 +258,3 @@ class TestAuxAzureFoundryEntra:
         http_client = anthropic_kwargs["http_client"]
         hooks = getattr(http_client, "event_hooks", {})
         assert "request" in hooks and len(hooks["request"]) >= 1
-
-
