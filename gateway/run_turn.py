@@ -2580,6 +2580,9 @@ class GatewayTurnMixin:
             # (transports idle out ~30s) so the wire never goes silent long enough to sever.
             _hyg_max_turn_hold_seconds = 10.0
             _hyg_failure_cooldown_seconds = 300.0
+            # Set True only where the compressed transcript actually replaces
+            # `history`; gates the #111988 fail-closed payload bound below.
+            _hyg_landed = False
             _hyg_config_context_length = None
             _hyg_provider = None
             _hyg_base_url = None
@@ -3682,6 +3685,7 @@ class GatewayTurnMixin:
                                         # Reset stored token count — transcript rewritten
                                         session_entry.last_prompt_tokens = 0
                                         history = _compressed
+                                        _hyg_landed = True
                                         _new_count = len(_compressed)
                                         _new_tokens = estimate_messages_tokens_rough(
                                             _compressed
@@ -3692,6 +3696,7 @@ class GatewayTurnMixin:
                                         # Reset counts to match the new active set.
                                         session_entry.last_prompt_tokens = 0
                                         history = _compressed
+                                        _hyg_landed = True
                                         _new_count = len(_compressed)
                                         _new_tokens = estimate_messages_tokens_rough(
                                             _compressed
@@ -3912,6 +3917,28 @@ class GatewayTurnMixin:
                         logger.warning(
                             "Session hygiene auto-compress failed: %s", e
                         )
+
+            # #111988 fail-closed bound: whenever hygiene did not produce a
+            # compressed transcript this turn (disabled, under threshold,
+            # failure cooldown, another compression in flight, turn-hold,
+            # timeout, or an attempt error), the model payload is still
+            # capped at the hard message limit; the stored transcript is
+            # untouched. Below the limit this is the identity.
+            if not _hyg_landed:
+                _bounded_history = bound_model_input_without_hygiene(
+                    history, _hyg_hard_msg_limit
+                )
+                if _bounded_history is not history:
+                    logger.info(
+                        "Session hygiene did not land for %s: bounding the "
+                        "model payload to %s of %s messages (hard limit %s) — "
+                        "the stored transcript is unchanged",
+                        session_entry.session_id,
+                        len(_bounded_history),
+                        len(history),
+                        _hyg_hard_msg_limit,
+                    )
+                    history = _bounded_history
 
         # First-message onboarding -- only on the very first interaction ever.
         # Delivered on the current user message (sidecar), NOT the ephemeral
