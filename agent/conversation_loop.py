@@ -103,7 +103,7 @@ from agent.context_engine import automatic_compaction_status_message  # noqa: F4
 from agent.conversation_compression import (  # noqa: F401
     COMPRESSION_RETRY_CONTEXT_REDUCED_STATUS_TEMPLATE, COMPRESSION_RETRY_MESSAGES_STATUS_TEMPLATE,
     COMPRESSION_RETRY_TOKENS_STATUS_TEMPLATE, COMPRESSION_RETRY_TOO_LARGE_STATUS_TEMPLATE,
-    PRE_API_COMPRESSION_STATUS_TEMPLATE, compression_blocked_transiently,
+    PRE_API_COMPRESSION_STATUS_TEMPLATE, _reset_read_dedup_caches, compression_blocked_transiently,
     compression_skipped_due_to_lock, context_compression_timed_out,
     conversation_history_after_compression)
 from agent.display import KawaiiSpinner  # noqa: F401
@@ -4618,8 +4618,10 @@ def _run_conversation_inlined(
                             # state.db UPDATE here stalled the tool loop for
                             # up to hundreds of ms per API call). Drained at
                             # turn finalize via _persist_session.
+                            from agent.turn_usage import _agent_session_source  # late: run_agent imports this module
                             agent._session_db.queue_token_counts(
                                 agent.session_id,
+                                source=_agent_session_source(agent),
                                 input_tokens=canonical_usage.input_tokens,
                                 output_tokens=canonical_usage.output_tokens,
                                 cache_read_tokens=canonical_usage.cache_read_tokens,
@@ -5635,7 +5637,7 @@ def _run_conversation_inlined(
                             agent, messages, conversation_history
                         )
                         if len(messages) < original_len or old_ctx > _reduced_ctx:
-                            agent._buffer_status(
+                            agent._buffer_diagnostic_status(
                                 COMPRESSION_RETRY_CONTEXT_REDUCED_STATUS_TEMPLATE.format(
                                     new_ctx=_reduced_ctx, old_ctx=old_ctx
                                 )
@@ -5841,7 +5843,7 @@ def _run_conversation_inlined(
                             "failed": True,
                             "compression_exhausted": True,
                         }
-                    agent._buffer_status(f"⚠️  Request payload too large (413) — compression attempt {compression_attempts}/{max_compression_attempts}...")
+                    agent._buffer_diagnostic_status(f"⚠️  Request payload too large (413) — compression attempt {compression_attempts}/{max_compression_attempts}...")
 
                     original_len = len(messages)
                     # A 413 is a BYTE-size error, so this branch scores
@@ -5916,9 +5918,9 @@ def _run_conversation_inlined(
                     )
                     if made_progress:
                         if len(messages) < original_len:
-                            agent._buffer_status(COMPRESSION_RETRY_MESSAGES_STATUS_TEMPLATE.format(before=original_len, after=len(messages)))
+                            agent._buffer_diagnostic_status(COMPRESSION_RETRY_MESSAGES_STATUS_TEMPLATE.format(before=original_len, after=len(messages)))
                         else:
-                            agent._buffer_status(
+                            agent._buffer_diagnostic_status(
                                 f"🗜️ Compressed {original_bytes:,} → {new_bytes:,} "
                                 f"payload bytes, retrying..."
                             )
@@ -5930,7 +5932,7 @@ def _run_conversation_inlined(
                             api_messages,
                             remember_model=False,
                         ):
-                            agent._buffer_status(
+                            agent._buffer_diagnostic_status(
                                 "📐 Compression could not reduce the request further — "
                                 "removed retained vision payloads and retrying..."
                             )
@@ -6067,9 +6069,9 @@ def _run_conversation_inlined(
                             )
                             new_tokens = estimate_messages_tokens_rough(messages)
                             if len(messages) < original_len:
-                                agent._buffer_status(COMPRESSION_RETRY_MESSAGES_STATUS_TEMPLATE.format(before=original_len, after=len(messages)))
+                                agent._buffer_diagnostic_status(COMPRESSION_RETRY_MESSAGES_STATUS_TEMPLATE.format(before=original_len, after=len(messages)))
                             elif new_tokens > 0 and new_tokens < original_tokens * 0.95:
-                                agent._buffer_status(COMPRESSION_RETRY_TOKENS_STATUS_TEMPLATE.format(before=original_tokens, after=new_tokens))
+                                agent._buffer_diagnostic_status(COMPRESSION_RETRY_TOKENS_STATUS_TEMPLATE.format(before=original_tokens, after=new_tokens))
                         except Exception:
                             # Compression must never turn an output-cap error
                             # fatal — fall through and retry on max_tokens alone.
@@ -6196,7 +6198,7 @@ def _run_conversation_inlined(
                             "failed": True,
                             "compression_exhausted": True,
                         }
-                    agent._buffer_status(COMPRESSION_RETRY_TOO_LARGE_STATUS_TEMPLATE.format(tokens=approx_tokens, attempt=compression_attempts, cap=max_compression_attempts))
+                    agent._buffer_diagnostic_status(COMPRESSION_RETRY_TOO_LARGE_STATUS_TEMPLATE.format(tokens=approx_tokens, attempt=compression_attempts, cap=max_compression_attempts))
 
                     original_len = len(messages)
                     original_tokens = estimate_messages_tokens_rough(messages)
@@ -6273,9 +6275,9 @@ def _run_conversation_inlined(
 
                     if len(messages) < original_len or (new_tokens > 0 and new_tokens < original_tokens * 0.95) or (new_ctx and new_ctx < old_ctx):
                         if len(messages) < original_len:
-                            agent._buffer_status(COMPRESSION_RETRY_MESSAGES_STATUS_TEMPLATE.format(before=original_len, after=len(messages)))
+                            agent._buffer_diagnostic_status(COMPRESSION_RETRY_MESSAGES_STATUS_TEMPLATE.format(before=original_len, after=len(messages)))
                         elif new_tokens > 0 and new_tokens < original_tokens * 0.95:
-                            agent._buffer_status(COMPRESSION_RETRY_TOKENS_STATUS_TEMPLATE.format(before=original_tokens, after=new_tokens))
+                            agent._buffer_diagnostic_status(COMPRESSION_RETRY_TOKENS_STATUS_TEMPLATE.format(before=original_tokens, after=new_tokens))
                         time.sleep(2)  # Brief pause between compression retries
                         # Rebuild the complete request before the next provider
                         # call and force normal preflight to honor it. Message
@@ -7848,6 +7850,11 @@ def _run_conversation_inlined(
                             # this turn's fresh, not-yet-persisted rows into history_ids
                             # and skip writing them.
                             messages = _pruned_msgs
+                            # A committed prune is a content-loss boundary like compaction: demoted
+                            # skill_view / read_file bodies survive only as one-line markers, so the
+                            # repeat-read dedup must stop answering "unchanged" for them or the
+                            # reload the marker asks for is refused (#112763).
+                            _reset_read_dedup_caches(effective_task_id, session_id=agent.session_id or "")
                 
                 # Save session log incrementally (so progress is visible even if interrupted)
                 agent._session_messages = messages
