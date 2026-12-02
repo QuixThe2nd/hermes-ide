@@ -139,9 +139,11 @@ def _optional_module(name: str, unavailable_log: str) -> Any:
         return None
 
 
-# Under the hermes dir so it survives restarts/reloads — same as the Baileys bridge.
-_INBOUND_MEDIA_CACHE = Path(get_hermes_dir("platforms/whatsapp_cloud/media", "whatsapp_cloud/media"))
 
+# Under the hermes dir so it survives restarts/reloads — same as the Baileys
+# bridge. Import-time default for the primary; a secondary-profile adapter
+# re-scopes it to its own profile's home (:meth:`_inbound_media_cache_dir`).
+_INBOUND_MEDIA_CACHE = Path(get_hermes_dir("platforms/whatsapp_cloud/media", "whatsapp_cloud/media"))
 
 def check_whatsapp_cloud_requirements() -> bool:
     """aiohttp (webhook server) + httpx (Graph API) — both default deps."""
@@ -618,14 +620,31 @@ class WhatsAppCloudAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         blob_resp = await self._graph_get(temp_url, headers, "bytes", media_id)
         if blob_resp is None:
             return None, None
-        _INBOUND_MEDIA_CACHE.mkdir(parents=True, exist_ok=True)
-        out_path = _INBOUND_MEDIA_CACHE / f"{media_id}{ext_hint or _ext_for_mime(mime) or '.bin'}"
+        cache_dir = self._inbound_media_cache_dir()
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        out_path = cache_dir / f"{media_id}{ext_hint or _ext_for_mime(mime) or '.bin'}"
         try:
             out_path.write_bytes(blob_resp.content)
         except OSError:
             logger.exception("[whatsapp_cloud] failed to write cached media (id=%s)", media_id)
             return None, None
         return str(out_path), mime or None
+
+    def _inbound_media_cache_dir(self) -> Path:
+        """Media cache dir scoped to the owning profile's home: a secondary
+        adapter's inbound media never lands in the default profile's home
+        (local-only storage paths; the primary keeps the import-time default,
+        honouring a populated legacy ``whatsapp_cloud/media`` dir)."""
+        owner = getattr(self, "_owner_profile", None)
+        if not owner:
+            return _INBOUND_MEDIA_CACHE
+        from hermes_cli.profiles import get_profile_dir
+
+        return Path(get_hermes_dir(
+            "platforms/whatsapp_cloud/media",
+            "whatsapp_cloud/media",
+            home=get_profile_dir(owner),
+        ))
 
     # ------------------------------------------------------------------ inbound
     async def _handle_health(self, request: "web.Request") -> "web.Response":
