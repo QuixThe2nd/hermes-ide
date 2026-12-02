@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import logging
 import math
 import os
@@ -28,6 +27,11 @@ logger = logging.getLogger(__name__)
 GATEWAY_SERVICE_RESTART_EXIT_CODE = 75
 # A hub-started successor already owns new work; systemd must not start a third.
 GATEWAY_OVERLAP_RESTART_EXIT_CODE = 76
+
+# Wire-invisible provenance: the transport owner persisted in a comeback marker
+# survives ``_source_from_restart_notify_payload`` rebuilds, so a forwarded
+# restart re-persists the same owner instead of silently dropping it.
+_MARKER_TRANSPORT_PROFILE_ATTR = "_restart_marker_transport_profile"
 # EX_CONFIG (sysexits.h): fatal configuration error (token collision, no platforms);
 # the s6 finish script maps it to exit 125 so the supervisor stops restarting.
 # See #51228.
@@ -443,6 +447,14 @@ def _restart_notify_payload(
         "chat_type": source.chat_type if source is not None else None,
     }
     if source is not None:
+        # The canonical transport owner (the bot that RECEIVED the event) rides
+        # the marker so the comeback notice leaves through that bot after the
+        # restart — never the runtime profile's own bot or, by default-bot
+        # heuristic, a disconnected secondary's replacement. Persisted only
+        # when known; pre-field markers keep their legacy resolution.
+        owner = _marker_transport_owner(source)
+        if owner is not None:
+            data["transport_profile"] = owner
         if getattr(source, "profile", None):
             # Owning profile rides the marker so the comeback notice leaves through
             # that profile's own bot after the restart (never the default bot).
@@ -458,6 +470,20 @@ def _restart_notify_payload(
     if message_id:
         data["message_id"] = message_id
     return data
+
+
+def _marker_transport_owner(source: SessionSource) -> Optional[str]:
+    """The receiving bot to persist on a comeback marker: the pinned
+    ``RoutingIdentity``'s ``transport_profile`` (multiplexed ingress), else the
+    owner a marker rebuild carried across a forwarded restart. ``None`` when
+    nothing resolved the transport — it is never guessed."""
+    from gateway.session_identity import transport_profile_of
+
+    owner = transport_profile_of(source)
+    if owner is not None:
+        return owner
+    carried = getattr(source, _MARKER_TRANSPORT_PROFILE_ATTR, None)
+    return carried.strip() if isinstance(carried, str) and carried.strip() else None
 
 
 async def _forward_restart_if_superseded(
@@ -612,7 +638,12 @@ async def queue_user_restart(
         # every other step before the drain hand-off.
         if source is not None:
             try:
-                runner._restart_command_source = dataclasses.replace(
+                # Keep the pinned RoutingIdentity on the replacement
+                # (``dataclasses.replace`` would drop it): ``_transport_owner``
+                # resolves it so the comeback marker persists the receiving bot.
+                from gateway.session_identity import replace_source
+
+                runner._restart_command_source = replace_source(
                     source,
                     message_id=str(message_id)
                     if message_id is not None

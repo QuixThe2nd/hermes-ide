@@ -1273,21 +1273,26 @@ class GatewayShutdownMixin:
 
         base_msg = "⚠️ Gateway shutting down"
 
-        notified: set[tuple[str, str, Optional[str]]] = set()
+        notified: set[tuple[str, str, Optional[str], Optional[str]]] = set()
         # Routing snapshot per target that actually received the ⚠️, so the
         # next boot can pair it with a ♻️ back-online notice. Keyed by the
         # same dedup key as ``notified`` and populated only after a
         # successful send — a chat that never got the warning is owed no
         # comeback. Persisted at every exit of this method, including the
         # two that skip the notification-channel broadcast below.
-        warned_targets: dict[tuple[str, str, Optional[str]], Dict[str, Any]] = {}
+        warned_targets: dict[
+            tuple[str, str, Optional[str], Optional[str]], Dict[str, Any]
+        ] = {}
         for session_key in active:
             source = None
             try:
                 if getattr(self, "session_store", None) is not None:
                     await self.async_session_store._ensure_loaded()
                     entry = self.session_store._entries.get(session_key)
-                    source = getattr(entry, "origin", None) if entry else None
+                    # Re-pin the restored identity (persisted
+                    # ``transport_profile``) so the receiving bot — never the
+                    # runtime profile's heuristic — decides who warns.
+                    source = self._restored_source(entry) if entry else None
             except Exception as e:
                 logger.debug(
                     "Failed to load session origin for shutdown notification %s: %s",
@@ -1314,16 +1319,35 @@ class GatewayShutdownMixin:
                 thread_id = _parsed.get("thread_id")
                 profile_name = _parsed.get("profile")
 
-            # Deduplicate only identical delivery targets. Thread/topic-aware
-            # platforms can share a parent chat while still routing to distinct
-            # destinations via metadata.
-            dedup_key = (platform_str, chat_id, str(thread_id) if thread_id else None)
+            # The receiving bot is part of the delivery target's identity: two
+            # sessions in the same chat owned by different transports are
+            # distinct targets — deduping them into one silently drops the
+            # warning (and its persisted comeback target) for one profile.
+            transport_owner = None
+            if source is not None:
+                from gateway.session_identity import transport_profile_of
+
+                transport_owner = transport_profile_of(source)
+            dedup_key = (
+                platform_str,
+                chat_id,
+                str(thread_id) if thread_id else None,
+                transport_owner,
+            )
             if dedup_key in notified:
                 continue
 
             try:
                 platform = Platform(platform_str)
-                adapter = self._adapters_for_profile(profile_name).get(platform)
+                # The receiving bot warns: a pinned identity names it and fails
+                # closed when that bot is offline (never borrows another
+                # profile's bot for the ⚠️); a legacy identity-less source
+                # keeps the unique-owner heuristic.
+                adapter = (
+                    self._delivery_adapter_for(source)
+                    if source is not None
+                    else self._adapters_for_profile(profile_name).get(platform)
+                )
                 if not adapter:
                     continue
 
@@ -1341,7 +1365,7 @@ class GatewayShutdownMixin:
                         restart_platform = restart_source.platform.value
                         restart_chat_id = str(restart_source.chat_id)
                         restart_thread_id = str(restart_source.thread_id) if restart_source.thread_id else None
-                        if (restart_platform, restart_chat_id, restart_thread_id) == dedup_key:
+                        if (restart_platform, restart_chat_id, restart_thread_id) == dedup_key[:3]:
                             reply_to_message_id = getattr(restart_source, "message_id", None)
                     except Exception:
                         pass
@@ -1375,6 +1399,10 @@ class GatewayShutdownMixin:
                 }
                 if thread_id:
                     entry["thread_id"] = str(thread_id)
+                if transport_owner:
+                    # The receiving bot rides the marker so the ♻️ comeback
+                    # leaves through it — never another profile's bot.
+                    entry["transport_profile"] = transport_owner
                 if chat_type:
                     entry["chat_type"] = chat_type
                 if reply_to_message_id:
@@ -1457,7 +1485,10 @@ class GatewayShutdownMixin:
                 continue
 
             dedup_key = (platform.value, str(home.chat_id), str(home.thread_id) if home.thread_id else None)
-            if dedup_key in notified:
+            # Compare against the session pings' (platform, chat, thread)
+            # prefix only: session keys now carry the transport owner as a
+            # fourth element, and the channel broadcast is owner-less.
+            if dedup_key in {n[:3] for n in notified}:
                 continue
 
             try:
@@ -1480,14 +1511,14 @@ class GatewayShutdownMixin:
                     )
                     continue
 
-                notified.add(dedup_key)
+                notified.add(dedup_key + (None,))
                 home_entry: Dict[str, Any] = {
                     "platform": platform.value,
                     "chat_id": str(home.chat_id),
                 }
                 if home.thread_id:
                     home_entry["thread_id"] = str(home.thread_id)
-                warned_targets[dedup_key] = home_entry
+                warned_targets[dedup_key + (None,)] = home_entry
                 logger.info(
                     "Sent shutdown notification to %s channel %s:%s",
                     # This loop only ever sends to a configured notification
