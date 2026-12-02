@@ -1135,6 +1135,13 @@ class GatewayAdapterLifecycleMixin:
         for platform, platform_config in profile_cfg.platforms.items():
             if not platform_config.enabled:
                 continue
+            # Runtime re-scan of a served profile (config/.env changed): only platforms that are not
+            # already live or queued for reconnect are built — never a second poller on the same bot
+            # (a15b8982d4; dropped when the wave-2 restore-shadow consolidation picked the pre-fix
+            # facade copy in 2cf94b0c42).
+            if platform in profile_map or platform in (
+                    (getattr(self, "_profile_failed_platforms", None) or {}).get(profile_name) or {}):
+                continue
             # A platform enabled in a secondary profile's config.yaml may
             # have no credential in that profile's secret scope — the shared
             # YAML enables it for the default profile only (#84079). Building
