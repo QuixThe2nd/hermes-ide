@@ -2151,6 +2151,41 @@ class GatewayTurnMixin:
             persist_user_display_kind, session_entry.session_id, owner,
         ), _session_env_tokens
 
+    def _build_turn_footer_line(self, agent_result, *, turn_seconds, response_time,
+                                api_calls, turn_ended_at=None) -> str:
+        """Runtime-metadata footer for the FINAL message of the turn; always on.
+
+        Extracted from the inline build in ``_handle_message_with_agent`` so the
+        #936 invariant is testable on live code: the served effort is the
+        provider proxy's to report, so nothing here reads the resident agent's
+        reasoning_config. ``turn_ended_at`` is the ``time.perf_counter()`` stamp
+        taken when the response text was finalized (it bounds the footer's
+        ``save`` phase span); ``None`` drops that span (tests)."""
+        _footer_line = ""
+        try:
+            from gateway.run import _terminal_scope_cwd
+            from gateway.runtime_footer import build_footer_line as _bfl
+            from gateway.runtime_footer import footer_phase_times as _ftp
+            _footer_line = _bfl(
+                model=agent_result.get("model"),
+                context_tokens=agent_result.get("last_prompt_tokens", 0) or 0,
+                context_length=agent_result.get("context_length") or None,
+                cwd=_terminal_scope_cwd(""),
+                turn_seconds=turn_seconds,
+                turn_time=response_time,
+                api_time=agent_result.get("api_time"),
+                tool_time=agent_result.get("tool_time"),
+                api_calls=api_calls,
+                tool_calls=agent_result.get("tool_calls"),
+                phase_times=_ftp(agent_result, turn_ended_at=turn_ended_at),
+                requested_model=agent_result.get("requested_model"),
+                served_model=agent_result.get("served_model"),
+            )
+        except Exception as _footer_err:
+            logger.debug("runtime_footer build failed: %s", _footer_err)
+            _footer_line = ""
+        return _footer_line
+
     async def _handle_message_with_agent(self, event, source, _quick_key: str, run_generation: int):
         """Inner handler that runs under the _running_agents sentinel guard."""
         from gateway.run import (
@@ -4156,28 +4191,13 @@ class GatewayTurnMixin:
                 # Runtime-metadata footer — only on the FINAL message of the turn.
                 # When streaming already delivered the body, we can't mutate the sent
                 # text, so we fire a separate trailing send below.
-                _footer_line = ""
-                try:
-                    from gateway.runtime_footer import build_footer_line as _bfl
-                    from gateway.runtime_footer import footer_phase_times as _ftp
-                    _footer_line = _bfl(
-                        model=agent_result.get("model"),
-                        context_tokens=agent_result.get("last_prompt_tokens", 0) or 0,
-                        context_length=agent_result.get("context_length") or None,
-                        cwd=_terminal_scope_cwd(""),
-                        turn_seconds=_turn_seconds,
-                        turn_time=_response_time,
-                        api_time=agent_result.get("api_time"),
-                        tool_time=agent_result.get("tool_time"),
-                        api_calls=_api_calls,
-                        tool_calls=agent_result.get("tool_calls"),
-                        phase_times=_ftp(agent_result, turn_ended_at=_response_ended_at),
-                        requested_model=agent_result.get("requested_model"),
-                        served_model=agent_result.get("served_model"),
-                    )
-                except Exception as _footer_err:
-                    logger.debug("runtime_footer build failed: %s", _footer_err)
-                    _footer_line = ""
+                _footer_line = self._build_turn_footer_line(
+                    agent_result,
+                    turn_seconds=_turn_seconds,
+                    response_time=_response_time,
+                    api_calls=_api_calls,
+                    turn_ended_at=_response_ended_at,
+                )
                 if _footer_line and response and not agent_result.get("already_sent") and not _intentional_silence:
                     response = f"{response}\n\n{_footer_line}"
 
