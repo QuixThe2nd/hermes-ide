@@ -3944,6 +3944,75 @@ def _run_conversation_inlined(
                             "error": _rep_error,
                         }
 
+                    # ── Detect prompt-filled window (#106120) ──────────
+                    # finish_reason='length' with usage.prompt_tokens ≈ the
+                    # context length means there was no room to generate, not
+                    # that the answer was long.  Continuing appends a fragment
+                    # + nudge — strictly more prompt — so every retry is
+                    # worse.  End the turn on the first truncation and name
+                    # the context window as the cause; a real output-cap
+                    # truncation (plenty of headroom) keeps continuing.
+                    _trunc_prompt_tokens = int(
+                        getattr(getattr(response, "usage", None), "prompt_tokens", 0) or 0
+                    )
+                    _trunc_window = int(
+                        getattr(
+                            getattr(agent, "context_compressor", None),
+                            "context_length",
+                            0,
+                        )
+                        or 0
+                    )
+                    _prompt_filled_window = (
+                        not _trunc_has_tool_calls
+                        and _trunc_prompt_tokens > 0
+                        and _trunc_window > 0
+                        and _trunc_window - _trunc_prompt_tokens < 1024
+                    )
+                    if _prompt_filled_window:
+                        _window_error = (
+                            f"Prompt filled the context window "
+                            f"({_trunc_prompt_tokens:,} of {_trunc_window:,} tokens); "
+                            f"no room left to generate"
+                        )
+                        agent._vprint(
+                            f"{agent.log_prefix}⚠️  Response truncated — the prompt "
+                            f"filled the context window; not requesting a "
+                            f"continuation.",
+                            force=True,
+                        )
+                        _window_partial = (
+                            agent._strip_think_blocks(_trunc_content).strip()
+                            if isinstance(_trunc_content, str)
+                            else ""
+                        )
+                        _window_note = (
+                            "⚠️ **Context window full**\n\n"
+                            f"The prompt already used {_trunc_prompt_tokens:,} of the "
+                            f"model's {_trunc_window:,}-token context window, so the "
+                            "response was cut off by the context window itself, not "
+                            "by the output-token cap — continuing would only make the "
+                            "next prompt larger.\n\n"
+                            "To fix this:\n"
+                            "→ Start a fresh session with `/new`\n"
+                            "→ Or switch to a larger-context model with `/model`"
+                        )
+                        _window_final = (
+                            f"{_window_partial}\n\n{_window_note}"
+                            if _window_partial
+                            else _window_note
+                        )
+                        agent._cleanup_task_resources(effective_task_id)
+                        agent._persist_session(messages, conversation_history)
+                        return {
+                            "final_response": _window_final,
+                            "messages": messages,
+                            "api_calls": api_call_count,
+                            "completed": False,
+                            "partial": True,
+                            "error": _window_error,
+                        }
+
                     if agent.api_mode in {"chat_completions", "anthropic_messages"}:
                         assistant_message = _trunc_msg
                         # ── Content-filter stream stall → fallback (#32421) ──
