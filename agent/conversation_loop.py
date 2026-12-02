@@ -103,7 +103,7 @@ from agent.context_engine import automatic_compaction_status_message  # noqa: F4
 from agent.conversation_compression import (  # noqa: F401
     COMPRESSION_RETRY_CONTEXT_REDUCED_STATUS_TEMPLATE, COMPRESSION_RETRY_MESSAGES_STATUS_TEMPLATE,
     COMPRESSION_RETRY_TOKENS_STATUS_TEMPLATE, COMPRESSION_RETRY_TOO_LARGE_STATUS_TEMPLATE,
-    PRE_API_COMPRESSION_STATUS_TEMPLATE, compression_blocked_transiently,
+    PRE_API_COMPRESSION_STATUS_TEMPLATE, _reset_read_dedup_caches, compression_blocked_transiently,
     compression_skipped_due_to_lock, context_compression_timed_out,
     conversation_history_after_compression)
 from agent.display import KawaiiSpinner  # noqa: F401
@@ -7848,6 +7848,11 @@ def _run_conversation_inlined(
                             # this turn's fresh, not-yet-persisted rows into history_ids
                             # and skip writing them.
                             messages = _pruned_msgs
+                            # A committed prune is a content-loss boundary like compaction: demoted
+                            # skill_view / read_file bodies survive only as one-line markers, so the
+                            # repeat-read dedup must stop answering "unchanged" for them or the
+                            # reload the marker asks for is refused (#112763).
+                            _reset_read_dedup_caches(effective_task_id, session_id=agent.session_id or "")
                 
                 # Save session log incrementally (so progress is visible even if interrupted)
                 agent._session_messages = messages
