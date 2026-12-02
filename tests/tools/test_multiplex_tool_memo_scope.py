@@ -57,13 +57,16 @@ def test_config_caches_are_keyed_by_profile(two_profiles):
     cam._cmd_timeout_resolved, cam._cached_cmd_timeout = False, None
 
     def read_all():
+        # bt._get_command_timeout left browser_tool with the non-camofox
+        # backends (07dfc63666, #664); browser.command_timeout's surviving
+        # reader is cam._get_command_timeout, kept below.
         return (tol.get_tool_output_limits()["max_bytes"], ft._get_max_read_chars(),
-                bt._get_command_timeout(), bt.get_browser_snapshot_threshold(), cam._get_command_timeout())
+                bt.get_browser_snapshot_threshold(), cam._get_command_timeout())
 
-    assert _under(prof_a, read_all) == (222, 222, 33, 3300, 33)
-    assert _under(prof_b, read_all) == (888, 888, 77, 7700, 77)
+    assert _under(prof_a, read_all) == (222, 222, 3300, 33)
+    assert _under(prof_b, read_all) == (888, 888, 7700, 77)
     # Per-profile slots stay hot — switching back is not a single-slot ping-pong.
-    assert _under(prof_a, read_all) == (222, 222, 33, 3300, 33)
+    assert _under(prof_a, read_all) == (222, 222, 3300, 33)
 
 
 def test_schema_path_hints_follow_active_profile(two_profiles):
