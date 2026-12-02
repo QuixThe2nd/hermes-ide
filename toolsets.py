@@ -205,16 +205,19 @@ TOOLSETS = {
     # through the named `browser` toolset — a named `browser` surface (a
     # deep-research no-file worker, `hermes -t browser`) must stay free of
     # vault unlock/fill capability (least privilege). Same split pattern as
-    # `skills_list` above. Deployments that strip the browser via
-    # `disabled_toolsets: [browser]` must now list `browser_vault` too if
-    # they also want the vault tools gone.
+    # `skills_list` above. `rides_with` keeps the one coupling the split
+    # needs: the vault family rides the browser's PRESENCE, so the model
+    # tools' disable path strips the rider whenever its parent is disabled
+    # (`disabled_toolsets: [browser]` removes normal browser AND vault
+    # tools), while naming `browser` still never carries the vault in.
     "browser_vault": {
         "description": "Credential vault autofill companions for the browser (server-side fill; secrets never enter the conversation)",
         "tools": [
             "browser_vault_list", "browser_vault_unlock", "browser_vault_fill",
             "browser_vault_save_login", "browser_vault_enter_code",
         ],
-        "includes": []
+        "includes": [],
+        "rides_with": ("browser",),
     },
 
     
@@ -650,6 +653,20 @@ def get_toolset(name: str, *, include_registry: bool = True) -> Optional[Dict[st
         "tools": registry.get_tool_names_for_toolset(registry_toolset),
         "includes": [],
     }
+
+
+def toolsets_riding_with(name: str) -> List[str]:
+    """Toolsets whose tools ride *name*'s presence but are not members of it.
+
+    A ``rides_with`` toolset (browser_vault → browser) is deliberately absent
+    from the named toolset it rides: naming ``browser`` must never carry the
+    vault unlock/fill capability in (least privilege for ``-t web,browser``).
+    Its tools reach a session only through the core composite, so they must
+    also leave with the parent: the model-tools disable path subtracts the
+    riders' tools together with the disabled toolset's own tools, keeping
+    ``disabled_toolsets: [browser]`` a strip of the whole browser family.
+    """
+    return sorted(k for k, v in TOOLSETS.items() if name in (v.get("rides_with") or ()))
 
 
 def bundle_non_core_tools(toolset_name: str) -> Set[str]:

@@ -327,6 +327,60 @@ class TestVaultLocalKillSwitch:
         assert json.loads(result)["success"] is True
 
 
+class TestBrowserDisableStripsVault:
+    """The vault family rides `_HERMES_CORE_TOOLS` beside the normal browser tools but is deliberately
+    NOT a member of the named `browser` toolset (least privilege for `-t web,browser`). The split
+    dropped the disable coupling: `disabled_toolsets: [browser]` stripped navigation while the five
+    browser_vault_* tools kept riding the core composite. `rides_with` restores the coupling — naming
+    `browser` still never carries the vault in, and disabling it strips the whole family."""
+
+    @staticmethod
+    def _names(enabled, disabled=None):
+        with patch("hermes_cli.config.load_config", return_value={}):
+            defs = get_tool_definitions(enabled_toolsets=enabled, disabled_toolsets=disabled)
+        return {d["function"]["name"] for d in defs}
+
+    def test_disabling_browser_strips_normal_and_vault_tools(self):
+        names = self._names(["hermes-cli"], ["browser"])
+        assert not any(n.startswith("browser_") for n in names)
+
+    def test_platform_disabled_list_strips_the_whole_browser_family(self):
+        from hermes_cli.tools_config import _get_platform_tools
+
+        config = {"agent": {"disabled_toolsets": ["browser"]}}
+        with patch("hermes_cli.config.load_config", return_value={}):
+            toolsets = sorted(_get_platform_tools(config, "cli"))
+        assert "browser" not in toolsets
+        assert "browser_vault" not in toolsets
+        assert not any(n.startswith("browser_") for n in self._names(toolsets))
+
+    def test_disabling_browser_removes_only_the_browser_family(self):
+        plain = self._names(["hermes-cli"])
+        stripped = self._names(["hermes-cli"], ["browser"])
+        family = {n for n in plain if n.startswith("browser_")}
+        assert stripped == plain - family
+
+    def test_plain_browser_session_keeps_navigation_and_vault(self):
+        names = self._names(["hermes-cli"])
+        assert "browser_navigate" in names
+        assert set(_VAULT_TOOL_NAMES) <= names
+
+    def test_named_browser_surface_stays_free_of_vault(self):
+        names = self._names(["web", "browser"])
+        assert "browser_navigate" in names
+        assert not any(n.startswith("browser_vault_") for n in names)
+
+    def test_explicit_vault_opt_out_leaves_navigation(self):
+        names = self._names(["hermes-cli"], ["browser_vault"])
+        assert "browser_navigate" in names
+        assert not any(n.startswith("browser_vault_") for n in names)
+
+    def test_disabling_an_unrelated_toolset_leaves_the_browser_family(self):
+        names = self._names(["hermes-cli"], ["cronjob"])
+        assert "browser_navigate" in names
+        assert set(_VAULT_TOOL_NAMES) <= names
+
+
 class TestBrowserVaultTools:
     def test_empty_vault_stays_available_with_browser(self, tmp_path):
         """An empty vault still exposes save-login; browser availability controls the tool family."""
