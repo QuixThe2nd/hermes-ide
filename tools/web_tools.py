@@ -41,17 +41,14 @@ import logging
 import os
 import re
 import asyncio
-from typing import List, Dict, Any, Optional, TYPE_CHECKING
+from typing import List, Dict, Any, Optional, TYPE_CHECKING  # noqa: F401 — TYPE_CHECKING/Dict are compat re-exports (compat_manifest.json)
 import httpx  # noqa: F401 — kept at module top so tests can patch tools.web_tools.httpx
 # After the web-provider plugin migration (PR #25182), the Firecrawl SDK
 # proxy, client construction, and response-shape normalizers all live in
 # plugins.web.firecrawl.provider. We re-export the names that external
 # code, integration tests, and unit-test patches reach for so the public
 # surface stays stable.
-if TYPE_CHECKING:
-    from firecrawl import Firecrawl  # noqa: F401 — type hints only
 from plugins.web.firecrawl.provider import (
-    Firecrawl,  # noqa: F401  # re-exported for tests that mock.patch("tools.web_tools.Firecrawl")
     _firecrawl_backend_help_suffix,
     _get_firecrawl_client,  # noqa: F401  # re-exported for tests that `from tools.web_tools import _get_firecrawl_client`
     _get_firecrawl_gateway_url,
@@ -84,15 +81,19 @@ _async_parallel_client: Optional[Any] = None
 _exa_client: Optional[Any] = None
 
 from tools.debug_helpers import DebugSession
-# Imported solely so unit tests can monkeypatch these names on
-# tools.web_tools (the firecrawl plugin reads them via its own import chain).
-from tools.managed_tool_gateway import (  # noqa: F401 — backward-compat names for tests
-    build_vendor_gateway_url,
-    resolve_managed_tool_gateway,
-)
-from tools.tool_backend_helpers import prefers_gateway  # noqa: F401
-from tools.url_safety import async_is_safe_url, normalize_url_for_request, sensitive_query_param_name
+from tools import url_safety as _url_safety
+from tools import web_tools_truncate as _truncate
+from tools.url_safety import async_is_safe_url
 from tools.web_tools_extract import _retry_extract_errors_on_fallbacks
+# Canonical one-shot keyless rescue lives in the sibling; bound here so the
+# module-global patch seams (tests patch tools.web_tools._rescue_eligible)
+# keep working.
+from tools.web_tools_rescue import (  # noqa: F401
+    _rescue_eligible,
+    _rescue_extract,
+    _rescue_search,
+    _ring_vendor_keyless,
+)
 import sys
 
 logger = logging.getLogger(__name__)
@@ -473,58 +474,6 @@ def _ddgs_package_importable() -> bool:
 
 # ─── One-shot keyless rescue (keyed/configured backend failed) ───────────────
 
-def _keyless_rescue_enabled() -> bool:
-    """Read ``web.keyless_rescue`` from config (default: enabled).
-
-    Also implicitly off whenever the keyless tier itself is disabled
-    (``web.keyless_fallback: false``).
-    """
-    cfg = _load_web_config()
-    if not cfg.get("keyless_rescue", True):
-        return False
-    try:
-        from agent.web_search_registry import _keyless_tier_enabled
-
-        return _keyless_tier_enabled()
-    except Exception as exc:  # noqa: BLE001 — registry optional
-        logger.debug("keyless rescue tier check failed: %s", exc)
-        return False
-
-
-def _rescue_eligible(provider) -> bool:
-    """True when a failed call on *provider* should get a one-shot rescue.
-
-    Eligible: the call ran a keyed/configured path — either a non-ring
-    backend (searxng, brave-free, xai, custom plugins, managed gateway) or
-    a ring vendor operating in keyed mode. NOT eligible: the call already
-    went through the keyless ring (its failure means the ring was walked;
-    re-walking would just repeat it).
-    """
-    if not _keyless_rescue_enabled():
-        return False
-    if provider is None:
-        return False
-    try:
-        from plugins.web.keyless_mcp import _KEYLESS_RING, use_keyless
-
-        name = getattr(provider, "name", "")
-        if name in _KEYLESS_RING:
-            key_var = {
-                "exa": "EXA_API_KEY",
-                "parallel": "PARALLEL_API_KEY",
-                "firecrawl": "FIRECRAWL_API_KEY",
-                "keenable": "KEENABLE_API_KEY",
-            }.get(name, "")
-            from agent.web_search_provider import get_provider_env
-
-            api_key = get_provider_env(key_var) if key_var else ""
-            # Keyless-mode ring vendors already walked the ring on failure.
-            return not use_keyless(name, api_key)
-        return True
-    except Exception as exc:  # noqa: BLE001 — rescue is best-effort
-        logger.debug("rescue eligibility check failed: %s", exc)
-        return False
-
 
 def _should_search_rescue_after_failure(provider) -> bool:
     """Gate one-shot keyless rescue after a search failure.
@@ -542,118 +491,18 @@ def _should_search_rescue_after_failure(provider) -> bool:
     if _get_fallback_backends("search", primary=getattr(provider, "name", None)):
         return True
     try:
-        from plugins.web.keyless_mcp import _KEYLESS_RING, use_keyless
+        from plugins.web.keyless_mcp import _KEYLESS_RING
 
         name = getattr(provider, "name", "")
         if name not in _KEYLESS_RING:
             return False
-        key_var = {
-            "exa": "EXA_API_KEY",
-            "parallel": "PARALLEL_API_KEY",
-            "firecrawl": "FIRECRAWL_API_KEY",
-            "keenable": "KEENABLE_API_KEY",
-        }.get(name, "")
-        from agent.web_search_provider import get_provider_env
-
-        api_key = get_provider_env(key_var) if key_var else ""
-        return not use_keyless(name, api_key)
+        # A ring vendor that walked the keyless ring already failed there —
+        # re-walking repeats it. Gateway-routed, self-hosted and keyed calls
+        # did NOT walk the ring, so their failure is rescueable.
+        return not _ring_vendor_keyless(name)
     except Exception as exc:  # noqa: BLE001 — rescue is best-effort
         logger.debug("search rescue gate check failed: %s", exc)
         return False
-
-
-def _rescue_search(provider_name: str, original_error: str, query: str, limit: int) -> dict:
-    """One-shot keyless-ring rescue for a failed keyed/configured search.
-
-    Stateless by design: this call alone routes to the free-tier ring; the
-    NEXT web_search call attempts the chosen backend again. The result is
-    annotated with the original backend failure so the model (and the
-    user) can see the configured backend needs attention.
-    """
-    from plugins.web.keyless_mcp import search_with_failover
-
-    logger.warning(
-        "web_search backend '%s' failed (%s); one-shot keyless rescue",
-        provider_name, (original_error or "")[:200],
-    )
-    rescued = search_with_failover(provider_name, query, limit)
-    if rescued.get("success"):
-        data = rescued.setdefault("data", {})
-        data["rescued_from"] = provider_name
-        data["backend_error"] = (
-            f"Configured backend '{provider_name}' failed this call "
-            f"({(original_error or 'unknown error')[:300]}); result served "
-            "by the keyless free tier. The next call will use "
-            f"'{provider_name}' again."
-        )
-        return rescued
-    # Ring also failed: surface the ORIGINAL backend error (it names the
-    # user's configured setup) with the rescue note appended.
-    return {
-        "success": False,
-        "error": (
-            f"{original_error or 'search failed'} "
-            f"(keyless rescue also failed: {rescued.get('error', 'unknown')})"
-        ),
-    }
-
-
-def _policy_blocked_result(result: dict) -> bool:
-    """True when an extract result failed because of the user's website
-    policy — an intentional refusal, never a backend outage. Policy blocks
-    must NOT be rescued: routing the same URL through the keyless ring
-    would fetch content the user explicitly blocked."""
-    if result.get("blocked_by_policy"):
-        return True
-    return "blocked by website policy" in str(result.get("error") or "").lower()
-
-
-def _rescue_extract(provider_name: str, urls: list, results: list) -> list:
-    """One-shot keyless-ring rescue for a failed keyed/configured extract.
-
-    Fires only when EVERY url failed (whole-backend failure); partial
-    results are page problems and pass through untouched. Stateless —
-    the next web_extract call attempts the chosen backend again.
-
-    Website-policy refusals are intentional, not failures: entries flagged
-    by ``_policy_blocked_result`` are never re-fetched through the ring and
-    their original (blocked) results are preserved verbatim.
-    """
-    from plugins.web.keyless_mcp import extract_with_failover
-
-    # Partition out policy blocks. Rescue only genuine backend failures.
-    if len(results) == len(urls):
-        rescue_idx = [i for i, r in enumerate(results) if not _policy_blocked_result(r)]
-    else:  # defensive: provider broke order parity — treat all as rescueable
-        rescue_idx = list(range(len(results)))
-    if not rescue_idx:
-        return results  # every failure is an intentional policy block
-
-    rescue_urls = [urls[i] for i in rescue_idx] if len(results) == len(urls) else list(urls)
-    original_error = next(
-        (results[i].get("error") for i in rescue_idx if results[i].get("error")),
-        "extract failed",
-    )
-    logger.warning(
-        "web_extract backend '%s' failed all %d URL(s) (%s); one-shot keyless rescue",
-        provider_name, len(rescue_urls), (original_error or "")[:200],
-    )
-    rescued = extract_with_failover(provider_name, list(rescue_urls))
-    rescued_errors = [r.get("error", "") for r in rescued]
-    if rescued and all(e for e in rescued_errors):
-        return results  # rescue also failed everywhere: keep original errors
-    for r in rescued:
-        if not r.get("error"):
-            meta = r.setdefault("metadata", {})
-            if isinstance(meta, dict):
-                meta["rescued_from"] = provider_name
-                meta["backend_error"] = (original_error or "")[:300]
-    if len(rescued) == len(rescue_idx) and len(results) == len(urls):
-        merged = list(results)
-        for pos, i in enumerate(rescue_idx):
-            merged[i] = rescued[pos]
-        return merged
-    return rescued
 
 
 # ─── Firecrawl Client ────────────────────────────────────────────────────────
@@ -695,181 +544,11 @@ def _web_requires_env() -> list[str]:
 #   - parallel: plugins/web/parallel/provider.py
 #   - tavily:   plugins/web/tavily/provider.py
 #   - firecrawl: plugins/web/firecrawl/provider.py
-# The names from the firecrawl plugin (Firecrawl proxy, _get_firecrawl_client,
-# _to_plain_object, _normalize_result_list, _extract_web_search_results,
-# _extract_scrape_payload, _is_tool_gateway_ready, etc.) are re-exported at
-# the top of this module for backward-compat with integration tests and
-# unit-test patches.
-
-
-# Default budget (characters) of clean page text sent to the model. Pages at
-# or under this size are returned whole; larger pages are head+tail truncated
-# and the full text is stored on disk (see _store_full_text). Spending context,
-# not API dollars — so this is generous relative to the old 5k summary cap.
-# Override via web.extract_char_limit in config.yaml.
-DEFAULT_EXTRACT_CHAR_LIMIT = 15000
-
-# Hard ceiling on the full-text file written to cache/web. The truncate-store
-# path otherwise calls path.write_text(content, encoding="utf-8") with no upper bound, so a
-# multi-MB page (some backends return very large markdown) writes unbounded
-# bytes to disk on every extract. Cap the stored copy; the model only ever
-# sees char_limit anyway, and a 2MB page is already far more than any single
-# read_file paging session needs. Mirrors the pre-truncate-store era's 2MB
-# refusal ceiling, but stores (capped) instead of refusing.
-MAX_STORED_TEXT_CHARS = 2_000_000
-
+# The old facade re-exports (Firecrawl, prefers_gateway, the truncate/store
+# helpers, ...) resolve lazily through the PLUGIN-COMPAT block at the bottom
+# of this module (hermes_cli.plugin_compat), so external plugins keep working
+# until the compat layer is removed on 2026-09-14.
 _debug = DebugSession("web_tools", env_var="WEB_TOOLS_DEBUG")
-
-
-def _get_extract_char_limit() -> int:
-    """Resolve the per-page char budget from config, clamped to a sane range."""
-    try:
-        configured = _load_web_config().get("extract_char_limit")
-        if configured is not None:
-            value = int(configured)
-            # Floor at 2k (below that the footer dominates), no hard ceiling
-            # beyond a generous guard so a typo can't blow up context.
-            return max(2000, min(value, 500_000))
-    except (TypeError, ValueError):
-        pass
-    return DEFAULT_EXTRACT_CHAR_LIMIT
-
-
-def convert_base64_images_to_links(text: str) -> str:
-    """Replace inline base64 image blobs with labeled markdown links.
-
-    base64 image payloads are token bombs (a single inline PNG can be tens of
-    thousands of characters), so we never send the raw bytes to the model. But
-    we preserve the fact that an image was there, and its alt text, as an
-    inspectable placeholder. Real (http/https) markdown image links are left
-    untouched so the agent can ``web_extract`` / ``vision_analyze`` them.
-
-    Transformations:
-      ``![alt](data:image/png;base64,AAAA...)``  -> ``[IMAGE: alt](base64 image omitted)``
-      ``(data:image/png;base64,AAAA...)``        -> ``[IMAGE]``
-      bare ``data:image/...;base64,AAAA...``     -> ``[IMAGE]``
-    """
-    # 1. Markdown image with base64 source -> keep alt text, drop the blob.
-    def _md_repl(m: "re.Match[str]") -> str:
-        alt = (m.group("alt") or "").strip()
-        return f"[IMAGE: {alt}]" if alt else "[IMAGE]"
-
-    md_b64 = re.compile(
-        r"!\[(?P<alt>[^\]]*)\]\(\s*data:image/[^;]+;base64,[A-Za-z0-9+/=\s]+\)"
-    )
-    out = md_b64.sub(_md_repl, text)
-
-    # 2. Parenthesised base64 (non-markdown) and 3. bare base64 -> [IMAGE].
-    out = re.sub(r"\(\s*data:image/[^;]+;base64,[A-Za-z0-9+/=\s]+\)", "[IMAGE]", out)
-    out = re.sub(r"data:image/[^;]+;base64,[A-Za-z0-9+/=]+", "[IMAGE]", out)
-    return out
-
-
-def _store_full_text(url: str, content: str) -> Optional[str]:
-    """Write the full extracted page to cache/web and return its absolute path.
-
-    The file is mounted read-only into remote backends (Docker/Modal/SSH) via
-    credential_files._CACHE_DIRS, so the agent's terminal/read_file tools can
-    page through the complete text on any backend. Returns None on failure
-    (storage is best-effort; truncated content is still returned to the model).
-    """
-    try:
-        import hashlib
-        from urllib.parse import urlparse
-        from hermes_constants import get_hermes_dir
-
-        cache_dir = get_hermes_dir("cache/web", "web_cache")
-        cache_dir.mkdir(parents=True, exist_ok=True)
-
-        host = (urlparse(url).hostname or "page").replace(":", "_")
-        slug = re.sub(r"[^A-Za-z0-9._-]", "-", host)[:60].strip("-") or "page"
-        digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:10]
-        path = cache_dir / f"{slug}-{digest}.md"
-        # Bound the stored copy so a pathologically large page can't write
-        # unbounded bytes to disk. If capped, append a marker so a reader of
-        # the file knows it isn't the literal complete page.
-        if len(content) > MAX_STORED_TEXT_CHARS:
-            content = (
-                content[:MAX_STORED_TEXT_CHARS]
-                + f"\n\n[... stored copy truncated at {MAX_STORED_TEXT_CHARS:,} chars "
-                f"of {len(content):,}; re-extract a more specific URL for the rest ...]"
-            )
-        from tools.spill_safety import write_text_exclusive
-
-        # Deterministic filename in a well-known dir: refuse symlinks via
-        # lstat-unlink + exclusive create. Re-extraction of the same URL
-        # legitimately overwrites (same slug-digest name). Not private:
-        # cache/web is bind-mounted into remote backends whose container UID
-        # must be able to read it, and content is fetched public text.
-        write_text_exclusive(path, content, private=False, overwrite=True)
-        return str(path)
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("Failed to store full web_extract text for %s: %s", url, exc)
-        return None
-
-
-def _truncate_with_footer(
-    content: str,
-    url: str,
-    char_limit: int,
-) -> tuple[str, bool]:
-    """Return (model_text, was_truncated) for one page's clean content.
-
-    Pages at or under ``char_limit`` are returned whole. Larger pages get a
-    head+tail window (~75% head / ~25% tail) cut on a markdown line boundary
-    where possible, plus an explicit footer telling the model exactly how much
-    it is seeing, where the full text is stored, and which read_file call pages
-    in the omitted middle. Deterministic — no model involvement.
-    """
-    if len(content) <= char_limit:
-        return content, False
-
-    head_budget = int(char_limit * 0.75)
-    tail_budget = char_limit - head_budget
-
-    head = content[:head_budget]
-    tail = content[-tail_budget:]
-    # Snap the head cut back to the last newline so we don't slice mid-line.
-    nl = head.rfind("\n")
-    if nl > head_budget * 0.5:
-        head = head[:nl]
-    # Snap the tail cut forward to the next newline for the same reason.
-    nl = tail.find("\n")
-    if 0 <= nl < tail_budget * 0.5:
-        tail = tail[nl + 1:]
-
-    total = len(content)
-    stored_path = _store_full_text(url, content)
-
-    footer_lines = [
-        "",
-        "─" * 8 + " [TRUNCATED] " + "─" * 8,
-        f"Showing {len(head):,} chars (head) + {len(tail):,} chars (tail) "
-        f"of {total:,} total clean characters.",
-    ]
-    if stored_path:
-        # The omitted middle begins right after the head we're showing. Give
-        # the model a concrete starting line (head line count + 1) so its first
-        # read_file lands in the gap instead of guessing <line>. read_file is
-        # 1-indexed; +1 moves past the last head line we already showed.
-        middle_start_line = head.count("\n") + 2
-        footer_lines.append(f"Full text saved to: {stored_path}")
-        footer_lines.append(
-            f'To read the omitted middle: read_file path="{stored_path}" '
-            f"offset={middle_start_line} limit=200  (the file is the complete page; "
-            f"raise/lower offset to page through it)."
-        )
-    else:
-        footer_lines.append(
-            "Full text could not be stored; re-run web_extract on a more "
-            "specific URL or use browser_navigate for the complete page."
-        )
-    footer_lines.append("─" * 29)
-
-    model_text = head + "\n\n[... middle omitted — see footer ...]\n\n" + tail
-    model_text += "\n" + "\n".join(footer_lines)
-    return model_text, True
-
 
 
 # ─── Exa / Parallel inline helpers — moved into plugins ──────────────────────
@@ -1320,7 +999,7 @@ async def web_extract_tool(
                 ),
             }
             continue
-        normalized_url = normalize_url_for_request(_url)
+        normalized_url = _url_safety.normalize_url_for_request(_url)
         if (
             _PREFIX_RE.search(_url)
             or _PREFIX_RE.search(unquote(_url))
@@ -1332,7 +1011,7 @@ async def web_extract_tool(
                 "error": "Blocked: URL contains what appears to be an API key or token. "
                          "Secrets must not be sent in URLs.",
             })
-        sensitive_query_key = sensitive_query_param_name(normalized_url)
+        sensitive_query_key = _url_safety.sensitive_query_param_name(normalized_url)
         if sensitive_query_key:
             return json.dumps({
                 "success": False,
@@ -1663,50 +1342,12 @@ async def web_extract_tool(
         debug_call_data["pages_extracted"] = pages_extracted
         debug_call_data["original_response_size"] = len(json.dumps(response))
 
-        effective_char_limit = char_limit if char_limit is not None else _get_extract_char_limit()
-        try:
-            effective_char_limit = max(2000, min(int(effective_char_limit), 500_000))
-        except (TypeError, ValueError):
-            effective_char_limit = DEFAULT_EXTRACT_CHAR_LIMIT
-
-        # Truncate-and-store: no LLM. For each result, convert inline base64
-        # images to labeled placeholders (keeping alt text + real image URLs),
-        # then return the clean content directly if within budget, or a
-        # head+tail window plus a footer pointing at the stored full text.
+        # Truncate-and-store: no LLM. The canonical pipeline lives in
+        # tools/web_tools_truncate: base64 placeholders, head+tail window with
+        # a footer pointing at the stored full text, per-page metrics, trim.
         debug_call_data["processing_applied"].append("truncate_and_store")
-        for result in response.get("results", []):
-            if result.get("error"):
-                continue
-            url = result.get("url", "")
-            raw_content = result.get("raw_content", "") or result.get("content", "")
-            if not raw_content:
-                continue
-            clean = convert_base64_images_to_links(raw_content)
-            model_text, truncated = _truncate_with_footer(clean, url, effective_char_limit)
-            result["content"] = model_text
-            if truncated:
-                debug_call_data["pages_truncated"] += 1
-                debug_call_data["truncation_metrics"].append({
-                    "url": url,
-                    "original_size": len(clean),
-                    "sent_size": len(model_text),
-                })
-                logger.info("%s (truncated %d -> %d chars)", url, len(clean), len(model_text))
-            else:
-                logger.info("%s (%d chars, whole)", url, len(clean))
-
-        # Trim output to minimal fields per entry: title, content, error
-        trimmed_results = [
-            {
-                "url": r.get("url", ""),
-                "title": r.get("title", ""),
-                "content": r.get("content", ""),
-                "error": r.get("error"),
-                **({  "blocked_by_policy": r["blocked_by_policy"]} if "blocked_by_policy" in r else {}),
-            }
-            for r in response.get("results", [])
-        ]
-        trimmed_response = {"results": trimmed_results}
+        _truncate._truncate_results(response.get("results", []), _truncate._effective_char_limit(char_limit), debug_call_data)
+        trimmed_response = {"results": _truncate._trim_results(response.get("results", []))}
 
         if trimmed_response.get("results") == []:
             result_json = tool_error("Content was inaccessible or not found")
@@ -1716,7 +1357,7 @@ async def web_extract_tool(
         # base64 images were already converted to placeholders per-result above;
         # this is a belt-and-suspenders sweep over the serialized JSON in case a
         # provider tucked a blob somewhere unexpected (e.g. metadata).
-        cleaned_result = convert_base64_images_to_links(result_json)
+        cleaned_result = _truncate.convert_base64_images_to_links(result_json)
 
         debug_call_data["final_response_size"] = len(cleaned_result)
         debug_call_data["processing_applied"].append("base64_image_conversion")
@@ -1868,7 +1509,7 @@ if __name__ == "__main__":
         sys.exit(1)
 
     print("🛠️  Web tools ready for use!")
-    print(f"   Extract char limit: {_get_extract_char_limit()} chars "
+    print(f"   Extract char limit: {_truncate._get_extract_char_limit()} chars "
           "(pages over this are truncated; full text stored in cache/web)")
 
     # Show debug mode status
@@ -1971,3 +1612,32 @@ registry.register(
     emoji="📄",
     max_result_size_chars=100_000,
 )
+
+
+# ---- BEGIN PLUGIN-COMPAT (revert-scheduled; see COMPAT_MANIFEST.md) ----
+# Names external plugins imported from this module before the Sep 2026 decomposition.
+# Internal code MUST NOT use these (scripts/check_compat_pointers.py fails CI if it does).
+# The whole block is removed by reverting the commit that added it.
+
+
+_PLUGIN_COMPAT_LAZY = {
+    'DEFAULT_EXTRACT_CHAR_LIMIT': ('tools.web_tools_truncate', 'DEFAULT_EXTRACT_CHAR_LIMIT'),
+    'Firecrawl': ('plugins.web.firecrawl.provider', 'Firecrawl'),
+    'MAX_STORED_TEXT_CHARS': ('tools.web_tools_truncate', 'MAX_STORED_TEXT_CHARS'),
+    'build_vendor_gateway_url': ('tools.managed_tool_gateway', 'build_vendor_gateway_url'),
+    'normalize_url_for_request': ('tools.url_safety', 'normalize_url_for_request'),
+    'prefers_gateway': ('tools.tool_backend_helpers', 'prefers_gateway'),
+    'resolve_managed_tool_gateway': ('tools.managed_tool_gateway', 'resolve_managed_tool_gateway'),
+    'sensitive_query_param_name': ('tools.url_safety', 'sensitive_query_param_name'),
+}
+
+
+def __getattr__(name):  # PEP 562 — lazy so no import cycles
+    target = _PLUGIN_COMPAT_LAZY.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+    from hermes_cli.plugin_compat import warn_once
+    warn_once(__name__, name, *target)
+    return getattr(importlib.import_module(target[0]), target[1])
+# ---- END PLUGIN-COMPAT ----

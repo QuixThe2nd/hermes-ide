@@ -16,12 +16,14 @@ def test_group_schema_tracks_delivery_policy_without_mutating_previous_definitio
     snapshots = []
     for config in ({}, {"independent_completions": True}, {"independent_completions": False}):
         monkeypatch.setattr(delegate_tool_config, "_cfg", lambda: config)
-        definition = registry.get_definitions({"delegate_task"})[0]
+        # The advertised schema is delegate_agent; delegate_task is a hidden
+        # legacy alias (advertise=False) excluded from get_definitions.
+        definition = registry.get_definitions({"delegate_agent"})[0]
         enabled = config.get("independent_completions", False)
         task = definition["function"]["parameters"]["properties"]["tasks"]["items"]
         assert ("group" in task["properties"]) == enabled
         assert ("group" in definition["function"]["description"]) == enabled
-        assert json.dumps(registry.get_definitions({"delegate_task"})[0]) == json.dumps(definition)
+        assert json.dumps(registry.get_definitions({"delegate_agent"})[0]) == json.dumps(definition)
         for previous, serialized in snapshots:
             assert json.dumps(previous) == serialized
         snapshots.append((definition, json.dumps(definition)))

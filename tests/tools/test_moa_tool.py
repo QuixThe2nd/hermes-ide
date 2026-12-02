@@ -20,7 +20,6 @@ def configured_moa(monkeypatch):
                         "provider": "openai-codex",
                         "model": "gpt-5.6-sol",
                     },
-                    "reference_max_tokens": 500,
                 }
             },
         }
@@ -79,7 +78,10 @@ def test_moa_ask_uses_default_references_without_calling_aggregator(
     assert seen["reference_models"] == configured_moa["moa"]["presets"]["homelab"][
         "reference_models"
     ]
-    assert seen["max_tokens"] == 500
+    # User-configured output caps were removed on purpose (fd3565deec):
+    # _normalize_preset drops preset-level reference_max_tokens, so the
+    # fan-out receives None and the provider default applies.
+    assert seen["max_tokens"] is None
     # Live advisor progress is wired: the fan-out receives a callable.
     assert callable(seen["progress_callback"])
     rendered = seen["ref_messages"][0]["content"]

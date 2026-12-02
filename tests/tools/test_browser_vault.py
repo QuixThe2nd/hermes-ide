@@ -305,15 +305,14 @@ class TestVaultLocalKillSwitch:
         from model_tools import get_tool_definitions
 
         with patch("hermes_cli.config.load_config", return_value={"vault": {"local": {"enabled": False}}}):
-            defs = get_tool_definitions(enabled_toolsets=["browser"])
+            defs = get_tool_definitions(enabled_toolsets=["browser_vault"])
         names = [d["function"]["name"] for d in defs]
         assert not any(n.startswith("browser_vault_") for n in names)
-        assert "browser_navigate" in names
 
     def test_key_absent_keeps_all_five(self):
         import model_tools  # noqa: F401 — triggers discovery
         with patch("hermes_cli.config.load_config", return_value={}):
-            names = {d["function"]["name"] for d in get_tool_definitions(enabled_toolsets=["browser"])}
+            names = {d["function"]["name"] for d in get_tool_definitions(enabled_toolsets=["browser_vault"])}
         assert set(_VAULT_TOOL_NAMES) <= names
 
     def test_handler_still_registered_when_gated(self):

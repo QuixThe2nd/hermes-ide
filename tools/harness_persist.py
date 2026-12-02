@@ -85,7 +85,7 @@ def launch_detached_service(
     runner.write_text(
         "import subprocess, sys\n"
         "from pathlib import Path\n"
-        "proc = subprocess.run(sys.argv[2:])\n"
+        "proc = subprocess.run(sys.argv[2:], stdin=subprocess.DEVNULL)\n"
         "Path(sys.argv[1]).write_text(str(proc.returncode))\n"
         "raise SystemExit(proc.returncode)\n",
         encoding="utf-8",
