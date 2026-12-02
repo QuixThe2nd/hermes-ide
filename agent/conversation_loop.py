@@ -4618,8 +4618,10 @@ def _run_conversation_inlined(
                             # state.db UPDATE here stalled the tool loop for
                             # up to hundreds of ms per API call). Drained at
                             # turn finalize via _persist_session.
+                            from agent.turn_usage import _agent_session_source  # late: run_agent imports this module
                             agent._session_db.queue_token_counts(
                                 agent.session_id,
+                                source=_agent_session_source(agent),
                                 input_tokens=canonical_usage.input_tokens,
                                 output_tokens=canonical_usage.output_tokens,
                                 cache_read_tokens=canonical_usage.cache_read_tokens,

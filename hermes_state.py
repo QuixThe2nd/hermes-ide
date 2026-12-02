@@ -8720,7 +8720,7 @@ class SessionDB(
     _TOKEN_DELTA_COST_FIELDS = ("estimated_cost_usd", "actual_cost_usd")
     _TOKEN_DELTA_ROUTE_FIELDS = (
         "model", "cost_status", "cost_source", "pricing_version",
-        "billing_provider", "billing_base_url", "billing_mode",
+        "billing_provider", "billing_base_url", "billing_mode", "source",
     )
 
     def queue_token_counts(self, session_id: str, **kwargs) -> None:
@@ -8990,6 +8990,7 @@ class SessionDB(
         billing_mode: Optional[str] = None,
         api_call_count: int = 0,
         absolute: bool = False,
+        source: Optional[str] = None,
     ) -> None:
         """Update token counters and backfill model if not already set.
 
@@ -8999,12 +9000,19 @@ class SessionDB(
         When *absolute* is True, values are **set directly** — use this when
         the caller already holds cumulative totals (gateway path, where the
         cached agent accumulates across messages).
+
+        ``source`` is the session's real surface for the row-existence guard;
+        callers that don't know it leave the placeholder.
         """
         # Ensure the session row exists so the UPDATE doesn't silently affect
         # 0 rows.  Under concurrent load (cron + delegate_agent) the
         # initial create_session() may have failed due to SQLite locking.
-        # INSERT OR IGNORE is cheap and idempotent.
-        self._insert_session_row(session_id, "unknown", model=model)
+        # INSERT OR IGNORE is cheap and idempotent.  When this guard is the
+        # FIRST writer it must carry the agent's real source: the turn lease
+        # treats an existing row as proof the create already happened, so the
+        # creator never returns to repair an anonymous ``unknown`` placeholder
+        # (#111999).
+        self._insert_session_row(session_id, source or "unknown", model=model)
         if absolute:
             sql = """UPDATE sessions SET
                    input_tokens = ?,
