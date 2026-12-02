@@ -123,7 +123,7 @@ if not _loaded_env_paths:
 
 from model_tools import get_toolset_for_tool
 from tools.terminal_tool_lifecycle import cleanup_vm, get_active_env
-from tools.interrupt import set_interrupt as _set_interrupt
+from tools.interrupt import set_interrupt as _set_interrupt, request_yield as _request_yield
 from tools.browser_tool_lifecycle import cleanup_browser
 
 from agent.memory_provider import is_trivial_prompt
@@ -2788,11 +2788,25 @@ class AIAgent(
 
         # Never kill a tool merely to deliver conversational guidance. The
         # existing steer drain puts it on the final tool result before the next
-        # model decision, including delegate_agent children.
+        # model decision, including delegate_agent children. A foreground
+        # terminal command would park that delivery until it exits (a 5-minute
+        # `sleep` poller, a build), so ask the tool workers to YIELD: the local
+        # backend hands the live process to the background registry and
+        # returns; tools that don't yield are unaffected.
         if getattr(self, "_executing_tools", False):
             if on_accept is None:
-                return self.steer(cleaned)
-            return self.steer(cleaned, on_accept=on_accept)
+                accepted = self.steer(cleaned)
+            else:
+                accepted = self.steer(cleaned, on_accept=on_accept)
+            if accepted:
+                tracker = getattr(self, "_tool_worker_threads", None)
+                tracker_lock = getattr(self, "_tool_worker_threads_lock", None)
+                if tracker is not None and tracker_lock is not None:
+                    with tracker_lock:
+                        worker_tids = list(tracker)
+                    for tid in worker_tids:
+                        _request_yield(tid)
+            return accepted
 
         _model_active = getattr(self, "_model_request_active", None)
         _redirect_lock = getattr(self, "_pending_redirect_lock", None)

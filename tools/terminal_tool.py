@@ -71,6 +71,7 @@ from tools.terminal_tool_lifecycle import (
     _evict_environment_for_task, cleanup_all_environments, ensure_task_env,
     cleanup_vm, get_active_env, is_persistent_env,
 )
+from tools.terminal_tool_background import _YIELDED_NOTE, yield_to_background_handler
 from tools.terminal_tool_config import (
     _is_container_backend, _is_host_cwd, _is_unusable_container_cwd, _parse_env_var,
     _plugin_env_flag, _quiet, _safe_getcwd, _tenv, _tenv_bool,
@@ -2539,6 +2540,13 @@ def terminal_tool(
                         # reads, RPC reads) intentionally stay unbounded.
                         "bounded_capture": True,
                     }
+                    _yield_handler = yield_to_background_handler(
+                        command=command, env_type=env_type, cwd=command_cwd,
+                        effective_task_id=effective_task_id, task_id=task_id,
+                        session_key=session_key,
+                    )
+                    if _yield_handler is not None:
+                        execute_kwargs["yield_handler"] = _yield_handler
                     result = env.execute(command, **execute_kwargs)
                 except Exception as e:
                     error_str = str(e).lower()
@@ -2570,6 +2578,17 @@ def terminal_tool(
                 
                 # Got a result
                 break
+
+            # Yielded to background mid-command (a user message arrived while it
+            # ran): the live process was adopted by the process registry as a
+            # notify-on-complete session — return immediately without the
+            # foreground result pipeline (no cwd was observed; nothing exited).
+            if (result or {}).get("yielded_session_id"):
+                return json.dumps({
+                    "output": result.get("output", ""), "exit_code": None, "error": None,
+                    "status": "yielded_to_background", "session_id": result["yielded_session_id"],
+                    "pid": result.get("pid"), "notify_on_complete": True, "note": _YIELDED_NOTE,
+                }, ensure_ascii=False)
 
             # Dual-write (cwd rearch step 1): the env's post-command tracking
             # (marker parse / local sync) has just updated env.cwd with the
