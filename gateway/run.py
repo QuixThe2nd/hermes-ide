@@ -3124,16 +3124,10 @@ from contextlib import (
 
 # Platforms that bind a host TCP port (HTTP/webhook listeners). In a profile
 # multiplexer the default profile owns the single shared listener and serves
-# every profile through the /p/<profile>/ URL prefix, so a SECONDARY profile
-# enabling one of these is always a misconfiguration. We skip that secondary
-# profile (SecondaryPortBindingConfigError) so a single bad profile cannot
-# take down the whole multiplexer. The set lives in gateway.config so the
-# dashboard's pre-write validation enforces the same policy.
-from gateway.config import (
-    PORT_BINDING_PLATFORM_VALUES as _PORT_BINDING_PLATFORM_VALUES,
-    SHARED_LISTENER_MIRROR_PLATFORMS,
-    platform_binds_port as _platform_binds_port,
-)
+# every profile through the /p/<profile>/ URL prefix: a SECONDARY profile's
+# port-binder is built in shared-listener mode (gateway/platforms/shared_ingress.py),
+# and api_server/webhook are mirrored on the default's listener. The set lives in
+# gateway.config so the migration preflight enforces the same policy.
 
 
 class MultiplexConfigError(RuntimeError):
@@ -3145,8 +3139,6 @@ class MultiplexConfigError(RuntimeError):
     """
 
 
-class SecondaryPortBindingConfigError(MultiplexConfigError):
-    """A secondary profile conflicts with the multiplexer's shared listener."""
 class HygieneTurnHoldExceeded(Exception):
     """The hygiene-compression turn-hold budget elapsed while the summary
     model was still streaming progress.
