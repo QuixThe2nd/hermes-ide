@@ -252,6 +252,7 @@ def spawn_replacement_gateway(
     argv = [interpreter, "-m", "gateway.run"]
     kwargs: dict = {
         "cwd": project_root,
+        "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
     }
