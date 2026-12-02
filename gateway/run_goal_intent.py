@@ -125,10 +125,13 @@ class GatewayGoalIntentMixin:
 
         sid = ""
         try:
-            session_entry = await self.async_session_store.get_or_create_session(
-                source, touch_activity=False
-            )
-            sid = str(getattr(session_entry, "session_id", "") or "")
+            # Lookup-only: classification must never CREATE a session. A session new enough to
+            # have no persisted routing entry has no goal state either, so sid="" classifies
+            # identically — and a turn refused at the active-session limit then leaves no
+            # session row behind (at-capacity refusal must not touch the store).
+            session_key = self._session_key_for_source(source)
+            session_entry = await self.async_session_store.lookup_by_session_key(session_key)
+            sid = str(getattr(session_entry, "session_id", "") or "") if session_entry else ""
         except Exception as exc:
             logger.debug("auto-goal session resolution failed: %s", exc)
         loop = asyncio.get_running_loop()
