@@ -442,6 +442,10 @@ def _restart_notify_payload(
         "chat_type": source.chat_type if source is not None else None,
     }
     if source is not None:
+        if getattr(source, "profile", None):
+            # Owning profile rides the marker so the comeback notice leaves through
+            # that profile's own bot after the restart (never the default bot).
+            data["profile"] = source.profile
         if source.delivered_via_upstream_relay is True:
             data["delivered_via_upstream_relay"] = True
             if source.user_id:

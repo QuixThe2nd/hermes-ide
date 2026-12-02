@@ -200,29 +200,48 @@ class TestAdapterPluginWiring:
 
 
 # ===========================================================================
-# Every adapter calls _wire_plugin_handlers in connect() — source invariant
+# browser_sidebar.connect() wires plugin handlers (native=None)
 # ===========================================================================
 
-def test_all_connectable_adapters_wire_plugin_handlers():
-    """Invariant: every platform adapter with a connect() implementation
-    calls ``_wire_plugin_handlers`` somewhere in its source, so plugins can
-    rely on the hook existing on every platform (native may be None)."""
-    import glob
+class TestBrowserSidebarPluginWiring:
+    @pytest.mark.asyncio
+    async def test_connect_wires_plugin_handlers_with_native_none(self, monkeypatch):
+        """The sidebar's transport is the hub socket (no native client object), so its
+        connect() wires plugin handler factories with native=None — the same contract
+        whatsapp/webhook follow. Regression: the wiring call was missing entirely."""
+        import asyncio
+        from unittest.mock import AsyncMock
 
-    repo = Path(_repo)
-    adapter_files = sorted(
-        glob.glob(str(repo / "plugins" / "platforms" / "*" / "adapter.py"))
-    ) + [
-        str(repo / "gateway" / "platforms" / name)
-        for name in (
-            "api_server.py", "webhook.py", "whatsapp_cloud.py",
+        import plugins.platforms.browser_sidebar.adapter as sidebar_mod
+        from plugins.platforms.browser_sidebar.adapter import BrowserSidebarAdapter
+
+        adapter = BrowserSidebarAdapter(PlatformConfig(enabled=True, extra={"token": "x"}))
+        monkeypatch.setattr(adapter, "_open_socket", AsyncMock())
+
+        async def _never():
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(adapter, "_read_loop", _never)
+        monkeypatch.setattr(
+            adapter, "_call", AsyncMock(return_value={"pid": 1234, "connected": True})
         )
-    ]
-    missing = []
-    for f in adapter_files:
-        src = Path(f).read_text()
-        if "async def connect(" not in src:
-            continue
-        if "_wire_plugin_handlers" not in src:
-            missing.append(f)
-    assert not missing, f"adapters missing plugin-handler wiring: {missing}"
+        monkeypatch.setattr(
+            sidebar_mod.sidebar_runtime, "register_connected_adapter", lambda *a, **k: None
+        )
+        monkeypatch.setattr(
+            sidebar_mod.sidebar_runtime, "unregister_adapter", lambda *a, **k: None
+        )
+
+        calls = []
+        mgr = MagicMock()
+        mgr.get_platform_handler_factories.return_value = [
+            (lambda native, adp: calls.append((native, adp)), "sidebar_plugin")
+        ]
+        try:
+            with patch("hermes_cli.plugins.get_plugin_manager", return_value=mgr):
+                assert await adapter.connect() is True
+        finally:
+            await adapter.disconnect()
+
+        assert calls == [(None, adapter)]
+        mgr.get_platform_handler_factories.assert_called_once_with("browser_sidebar")

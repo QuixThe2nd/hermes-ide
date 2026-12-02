@@ -2510,9 +2510,7 @@ class GatewayTurnMixin:
                 self._clear_session_env(_session_env_tokens)
                 raise
             if _lease_token is not None:
-                _lease_state = self._session_state(_quick_key).turn
-                _lease_state.lease_token = _lease_token
-                _lease_state.lease_generation = run_generation
+                self._session_state(_quick_key).turn.lease_tokens[run_generation] = _lease_token
 
         # A turn only becomes durable recovery work after it owns (or has
         # explicitly degraded past) the per-session lease.  Marking before the
@@ -5137,16 +5135,19 @@ class GatewayTurnMixin:
                 return await self._execute_mcp_reload(event)
         try:
             from tools.mcp_tool import shutdown_mcp_servers, discover_mcp_tools, _servers, _lock
-            from tools.mcp_tool import _server_scope_keys, reprobe_tool_availability
+            from tools.mcp_tool import _server_visible_in_scope, reprobe_tool_availability
+            from tools.mcp_tool_scope import _key_name
             from tools.registry import registry
 
             reload_scope = registry.current_scope_key() if multiplex else None
 
             def _scoped_server_names() -> set:
+                # Ledger keys may be scope tuples (scope, name); report the bare
+                # server name, and include shared connections this scope adopted.
                 with _lock:
                     return {
-                        name for name in _servers
-                        if reload_scope is None or _server_scope_keys.get(name) == reload_scope
+                        _key_name(key) for key in _servers
+                        if reload_scope is None or _server_visible_in_scope(key, reload_scope)
                     }
 
             # Capture old server names before shutdown
@@ -5196,43 +5197,7 @@ class GatewayTurnMixin:
             # that was just added or reconnected. The user has already
             # consented to the prompt-cache invalidation via the slash-confirm
             # gate in _handle_reload_mcp_command before we reach this point.
-            try:
-                from tools.mcp_tool import refresh_agent_mcp_tools
-                _cache = getattr(self, "_agent_cache", None)
-                _cache_lock = getattr(self, "_agent_cache_lock", None)
-                if _cache_lock is not None and _cache:
-                    # Multiplex: only this profile's sessions. Rebuilding
-                    # another profile's agent inside this scope would hand it
-                    # this profile's tool registry.
-                    _ns_prefix = (
-                        _session_key_namespace(event.source.profile) + ":"
-                        if multiplex else None
-                    )
-                    with _cache_lock:
-                        for _sess_key, _entry in list(_cache.items()):
-                            if _ns_prefix and not str(_sess_key).startswith(_ns_prefix):
-                                continue
-                            try:
-                                _agent = _entry[0] if isinstance(_entry, tuple) else _entry
-                            except Exception:
-                                continue
-                            if _agent is None:
-                                continue
-                            # Preserve each cached agent's build-time toolset
-                            # selection EXACTLY: a gateway session built with a
-                            # restricted enabled_toolsets (e.g. ["safe"]) must
-                            # NOT silently gain tools after a reload. This is the
-                            # opposite of the interactive CLI/TUI /reload-mcp,
-                            # which is a single user re-applying their own config
-                            # edit; gateway agents are per-session and may be
-                            # deliberately locked down. (Contract is asserted by
-                            # test_reload_mcp_preserves_per_agent_toolset_overrides.)
-                            refresh_agent_mcp_tools(_agent, quiet_mode=True)
-            except Exception as _exc:
-                logger.debug(
-                    "Failed to update cached agent tools after MCP reload: %s",
-                    _exc,
-                )
+            self._mcp_reload_refresh_cached_agents(multiplex, event.source.profile)
 
             # Inject a message at the END of the session history so the
             # model knows tools changed on its next turn.  Appended after

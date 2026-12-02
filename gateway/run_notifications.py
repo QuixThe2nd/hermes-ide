@@ -734,7 +734,10 @@ class GatewayNotificationsMixin:
             # a missing transport or failed send cannot strand the requester.
             clear_notify = False
             clear_notify = self._mark_and_schedule_restart_requester_resume(data)
-            transport = resolve_delivery_transport(platform, self.config, self.adapters)
+            # Deliver through the requesting profile's own adapters — never the
+            # default profile's bot for a secondary session (fail closed).
+            transport = resolve_delivery_transport(
+                platform, self.config, self._adapters_for_profile(data.get("profile")))
             if transport is None:
                 logger.debug(
                     "Restart notification skipped: no live transport for %s",

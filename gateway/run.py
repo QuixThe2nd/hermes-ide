@@ -845,11 +845,13 @@ def _redact_gateway_user_facing_secrets(text: str) -> str:
 # first because a quota/429 envelope often also carries an auth-shaped preamble ("Provider
 # authentication failed: ... quota exhausted (429) ... Credentials are still valid") and re-auth can
 # never fix a quota, so text with both signals must fail safe toward the quota reply (#89401). Copy
-# names the slash command the chat user can run; raw provider text stays in the gateway log.
+# names the slash command the chat user can run where one exists; the auth reply is operator-directed
+# instead (``hermes auth`` on the host) since /login was removed (#763). Raw provider text stays in
+# the gateway log.
 _PROVIDER_ERROR_REPLIES = (
     (_GATEWAY_RATE_LIMIT_RE, "⏱️ The AI model service is rate-limiting requests. Wait a moment, then use /retry."),
     (_GATEWAY_AUTH_ERROR_RE, "⚠️ Sign-in to the AI model service failed. Ask whoever runs this bot "
-                             "to reconnect the provider with `hermes auth` or run `hermes doctor` on the host."),
+                             "to reconnect it with `hermes auth` or run `hermes doctor` on the host."),
     (_GATEWAY_PROVIDER_POLICY_RE, "⚠️ The AI model service rejected this request. Try rephrasing your "
                                   "message, or use /model to switch models."),
     (_GATEWAY_CONNECTION_ERROR_RE, "⚠️ The AI model service isn't reachable right now — the configured model "
@@ -2053,6 +2055,10 @@ def _warm_turn_machinery_sync() -> int:
       probes don't run (and fail cold) inside the user's first turn;
     * ``_resolve_gateway_model_context`` — primes the process-local model
       catalog caches so first-turn AIAgent construction is a cache hit;
+    * the local Python toolchain probe (#106064) — the resolver owns the
+      ``agent.environment_probe`` opt-out read here, remote-backend omission,
+      the single worker and its cache, so the first prompt build finds the
+      line cached instead of blocking on python/pip subprocesses.
     Context files are deliberately NOT warmed here: building them needs the
     active turn's agent, so they stay lazy (upstream 87661da3).
 
@@ -2071,6 +2077,15 @@ def _warm_turn_machinery_sync() -> int:
         logger.info("Model context warmed: %s -> %d tokens (%s)", ctx.model, ctx.context_length, ctx.context_source)
     except Exception:
         logger.debug("model-context warm-up failed (non-fatal)", exc_info=True)
+    from hermes_cli.config import load_config_readonly
+
+    agent_cfg = load_config_readonly().get("agent")
+    if not isinstance(agent_cfg, dict) or agent_cfg.get("environment_probe", True):
+        # The resolver owns remote-backend omission, the single worker, its cache and the bounded
+        # wait; calling it here is what the first prompt build would otherwise do on the hot path.
+        from tools.env_probe import get_environment_probe_line
+
+        get_environment_probe_line()
     return len(tool_defs)
 
 
@@ -3122,16 +3137,10 @@ from contextlib import (
 
 # Platforms that bind a host TCP port (HTTP/webhook listeners). In a profile
 # multiplexer the default profile owns the single shared listener and serves
-# every profile through the /p/<profile>/ URL prefix, so a SECONDARY profile
-# enabling one of these is always a misconfiguration. We skip that secondary
-# profile (SecondaryPortBindingConfigError) so a single bad profile cannot
-# take down the whole multiplexer. The set lives in gateway.config so the
-# dashboard's pre-write validation enforces the same policy.
-from gateway.config import (
-    PORT_BINDING_PLATFORM_VALUES as _PORT_BINDING_PLATFORM_VALUES,
-    SHARED_LISTENER_MIRROR_PLATFORMS,
-    platform_binds_port as _platform_binds_port,
-)
+# every profile through the /p/<profile>/ URL prefix: a SECONDARY profile's
+# port-binder is built in shared-listener mode (gateway/platforms/shared_ingress.py),
+# and api_server/webhook are mirrored on the default's listener. The set lives in
+# gateway.config so the migration preflight enforces the same policy.
 
 
 class MultiplexConfigError(RuntimeError):
@@ -3143,8 +3152,6 @@ class MultiplexConfigError(RuntimeError):
     """
 
 
-class SecondaryPortBindingConfigError(MultiplexConfigError):
-    """A secondary profile conflicts with the multiplexer's shared listener."""
 class HygieneTurnHoldExceeded(Exception):
     """The hygiene-compression turn-hold budget elapsed while the summary
     model was still streaming progress.
@@ -4142,26 +4149,6 @@ def _resolve_runtime_agent_kwargs() -> dict:
     _primary_model = (_model_cfg.get("default") or "").strip()
     _primary_provider = (_model_cfg.get("provider") or "").strip()
 
-    def _max_tokens_for(runtime: dict):
-        """Hermes fork: global model.max_tokens (or HERMES_MAX_TOKENS) wins; else a
-        per-provider custom_providers ``max_output_tokens`` cap from the resolved runtime."""
-        model_cfg = _get_model_config()
-        max_tokens = None
-        _env_mt = os.environ.get("HERMES_MAX_TOKENS")
-        if _env_mt:
-            try:
-                max_tokens = int(_env_mt)
-            except (ValueError, TypeError):
-                max_tokens = None
-        elif isinstance(model_cfg, dict):
-            mt = model_cfg.get("max_tokens")
-            if isinstance(mt, int):
-                max_tokens = mt
-        if max_tokens is None:
-            _runtime_mot = runtime.get("max_output_tokens")
-            if isinstance(_runtime_mot, int) and _runtime_mot > 0:
-                max_tokens = _runtime_mot
-        return max_tokens
 
     try:
         runtime, fallback_entry = resolve_runtime_with_fallback(_load_gateway_config())
@@ -4191,7 +4178,9 @@ def _resolve_runtime_agent_kwargs() -> dict:
         "args": list(runtime.get("args") or []),
         "credential_pool": runtime.get("credential_pool"),
         "request_overrides": runtime.get("request_overrides"),
-        "max_tokens": _max_tokens_for(runtime),
+        # User configuration must not impose generation caps (fd3565deec);
+        # wire budgets remain internal. None = provider default.
+        "max_tokens": None,
         "capabilities": capabilities,
     }
     if fallback_entry is not None:
@@ -9670,6 +9659,8 @@ class GatewayRunner(
         }
         if data.get("thread_id"):
             kwargs["thread_id"] = str(data["thread_id"])
+        if data.get("profile"):
+            kwargs["profile"] = str(data["profile"])
         if data.get("delivered_via_upstream_relay") is True:
             kwargs["delivered_via_upstream_relay"] = True
             if data.get("user_id"):

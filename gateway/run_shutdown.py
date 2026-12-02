@@ -1150,9 +1150,10 @@ class GatewayShutdownMixin:
                 continue
 
             msg = (
-                f"⚠️ Cron job '{job.get('name') or job_id}' was interrupted — "
-                f"the gateway is {action} and killed the run before it "
-                "finished. No result was produced for this run."
+                f"⚠️ Scheduled job '{job.get('name') or job_id}' was cut short because "
+                f"Hermes is {action}; "
+                "no result this run. It will run again on schedule, or run it now with "
+                f"`hermes cron run {job.get('name') or job_id}` once Hermes is back."
             )
             for target in targets:
                 try:
@@ -1304,6 +1305,7 @@ class GatewayShutdownMixin:
                 platform_str = source.platform.value
                 chat_id = str(source.chat_id)
                 thread_id = source.thread_id
+                profile_name = getattr(source, "profile", None)
             else:
                 # Fall back to parsing the session key when no persisted
                 # origin is available (legacy sessions/tests).
@@ -1313,6 +1315,7 @@ class GatewayShutdownMixin:
                 platform_str = _parsed["platform"]
                 chat_id = _parsed["chat_id"]
                 thread_id = _parsed.get("thread_id")
+                profile_name = _parsed.get("profile")
 
             # Deduplicate only identical delivery targets. Thread/topic-aware
             # platforms can share a parent chat while still routing to distinct
@@ -1323,7 +1326,7 @@ class GatewayShutdownMixin:
 
             try:
                 platform = Platform(platform_str)
-                adapter = self.adapters.get(platform)
+                adapter = self._adapters_for_profile(profile_name).get(platform)
                 if not adapter:
                     continue
 
