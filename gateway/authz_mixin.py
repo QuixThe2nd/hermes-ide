@@ -111,12 +111,6 @@ def _principal_matches_allowlist(source, user_id: str, allowed_ids: set) -> bool
     if "@" in user_id:
         check_ids.add(user_id.split("@")[0])
 
-    platform_value = source.platform.value if source.platform is not None else None
-    # SimpleX: user_id is the numeric contactId but the UI only shows display names,
-    # so an operator-written allowlist entry is the display name, not the id.
-    if platform_value == "simplex" and source.user_name:
-        check_ids.add(source.user_name)
-
     # WhatsApp (Baileys + Cloud): phone<->LID / JID aliases match the same principal.
     if source.platform in {Platform.WHATSAPP, Platform.WHATSAPP_CLOUD}:
         allowed_ids = set().union(*(_expand_whatsapp_auth_aliases(a) for a in allowed_ids)) or allowed_ids
