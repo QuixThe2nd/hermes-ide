@@ -1,7 +1,7 @@
 """Webhook egress under multiplex stays bound to the routed profile (#65939, #84266).
 
-A ``/p/<profile>/`` route's reply, deliver_only message, home-channel fallback and
-``github_comment`` credential all belong to THAT profile; a default-bound route never
+A ``/p/<profile>/`` route's reply, deliver_only message and ``github_comment``
+credential all belong to THAT profile; a default-bound route never
 borrows a secondary's adapter. Real ``GatewayAuthorizationMixin`` resolver, real
 ``load_gateway_config`` against a temp HERMES_HOME — no patched predicates.
 """
@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from gateway.authz_mixin import GatewayAuthorizationMixin
-from gateway.config import GatewayConfig, HomeChannel, Platform, PlatformConfig
+from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.api_server import APIServerAdapter, _api_request_profile
 from gateway.platforms.base import SendResult
 from gateway.platforms.webhook import WebhookAdapter
@@ -39,7 +39,7 @@ def _webhook(runner) -> WebhookAdapter:
 
 @pytest.fixture
 def profile_homes(tmp_path, monkeypatch):
-    """Default home with a DEFAULT-HOME Slack home channel; ``profiles/sec`` with SEC-HOME + its own GH_TOKEN."""
+    """Default home; ``profiles/sec`` with its own Slack adapter config + its own GH_TOKEN."""
     home = tmp_path / ".hermes"
     sec = home / "profiles" / "sec"
     sec.mkdir(parents=True)
@@ -47,23 +47,21 @@ def profile_homes(tmp_path, monkeypatch):
     monkeypatch.setattr("hermes_cli.profiles._get_default_hermes_home", lambda: home)
     monkeypatch.setattr("hermes_cli.profiles._get_profiles_root", lambda: home / "profiles")
     (sec / "config.yaml").write_text(
-        "gateway:\n  multiplex_profiles: true\nplatforms:\n  slack:\n    enabled: true\n"
-        "    home_channel:\n      platform: slack\n      chat_id: SEC-HOME\n")
+        "gateway:\n  multiplex_profiles: true\nplatforms:\n  slack:\n    enabled: true\n")
     (sec / ".env").write_text("GH_TOKEN=sec-token\n")
     monkeypatch.setenv("GH_TOKEN", "default-token")  # multiplex: os.environ == the default profile
     default_cfg = GatewayConfig()
-    default_cfg.platforms[Platform.SLACK] = PlatformConfig(
-        enabled=True, home_channel=HomeChannel(platform=Platform.SLACK, chat_id="DEFAULT-HOME", name="Home"))
+    default_cfg.platforms[Platform.SLACK] = PlatformConfig(enabled=True)
     return default_cfg
 
 
 @pytest.mark.asyncio
-async def test_routed_profile_delivers_via_its_own_adapter_and_home_channel(profile_homes):
+async def test_routed_profile_delivers_via_its_own_adapter(profile_homes):
     default, secondary = _target(), _target()
     adapter = _webhook(_Runner({Platform.SLACK: default}, {"sec": {Platform.SLACK: secondary}}, profile_homes))
 
     result = await adapter._deliver_cross_platform(
-        "slack", "hi", {"deliver": "slack", "deliver_extra": {}, "profile": "sec"})
+        "slack", "hi", {"deliver": "slack", "deliver_extra": {"chat_id": "SEC-HOME"}, "profile": "sec"})
 
     assert result.success
     default.send.assert_not_awaited()
