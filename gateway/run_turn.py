@@ -1680,17 +1680,6 @@ class GatewayTurnMixin:
         prefix = format_reasoning_prefix(last_reasoning, _platform_config_key(source.platform))
         return f"{prefix}\n\n{response}" if prefix else response
 
-    def _footer_reasoning_effort(self, session_key):
-        """Footer ``reasoning`` value from the resident agent's resolved reasoning_config:
-        ``off`` when disabled, the effort string when set, else None (field skipped)."""
-        agent = self._resident_agent_for(session_key) if session_key else None
-        cfg = getattr(agent, "reasoning_config", None) or {}
-        if cfg.get("enabled") is False:
-            return "off"
-        effort = cfg.get("effort")
-        return effort if isinstance(effort, str) and effort else None
-
-
     async def _hmwa_post_turn_hooks(self, hook_ctx, agent_result, response):
         """agent:end hook, process-watcher scheduling, and watch-notification drain."""
         from gateway.run import logger
@@ -4185,7 +4174,6 @@ class GatewayTurnMixin:
                         phase_times=_ftp(agent_result, turn_ended_at=_response_ended_at),
                         requested_model=agent_result.get("requested_model"),
                         served_model=agent_result.get("served_model"),
-                        reasoning_effort=self._footer_reasoning_effort(session_key),
                     )
                 except Exception as _footer_err:
                     logger.debug("runtime_footer build failed: %s", _footer_err)
