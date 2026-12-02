@@ -4,9 +4,11 @@ appended to final gateway replies."""
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 
 import pytest
 
+from gateway.run_turn import GatewayTurnMixin
 from gateway.runtime_footer import (
     _home_relative_cwd,
     _model_short,
@@ -201,8 +203,7 @@ def test_default_fields_include_timing_and_exclude_optins():
 
 
 def test_default_fields_have_no_standalone_reasoning_segment():
-    """Order contract: the effort shorthand rides the model field, so there is
-    no trailing reasoning segment; tool_calls stays last."""
+    """Order contract: there is no standalone reasoning segment; tool_calls stays last."""
     from gateway.runtime_footer import _DEFAULT_FIELDS
 
     assert "reasoning" not in _DEFAULT_FIELDS
@@ -210,46 +211,27 @@ def test_default_fields_have_no_standalone_reasoning_segment():
 
 
 # ---------------------------------------------------------------------------
-# reasoning effort — parenthesized shorthand riding the model field
+# reasoning effort is the provider proxy's to report, never Hermes config
 # ---------------------------------------------------------------------------
 
 
-def test_effort_renders_as_shorthand_after_model():
-    out = format_runtime_footer(
-        model="opus-5-5", context_tokens=0, context_length=None, cwd="",
-        reasoning_effort="medium", fields=("model",),
-    )
-    assert out == "opus-5-5 (med.)"
+class _FooterEffortHost(GatewayTurnMixin):
+    """Bare mixin host carrying the two session hooks GatewayRunner provides."""
+
+    def _session_key_for_source(self, source):
+        return "footer-test-session"
+
+    def _resident_agent_for(self, session_key):
+        return SimpleNamespace(reasoning_config={"enabled": True, "effort": "medium"})
 
 
-@pytest.mark.parametrize(
-    "effort,tag",
-    [("minimal", "min."), ("low", "low"), ("xhigh", "xhigh"), ("off", "off")],
-)
-def test_effort_levels_other_than_medium_render_verbatim(effort, tag):
-    out = format_runtime_footer(
-        model="opus-5-5", context_tokens=0, context_length=None, cwd="",
-        reasoning_effort=effort, fields=("model",),
-    )
-    assert out == f"opus-5-5 ({tag})"
-
-
-def test_effort_skipped_when_unset():
-    """None (no reachable agent / no effort) leaves the model alone."""
-    out = format_runtime_footer(
-        model="m", context_tokens=0, context_length=None, cwd="",
-        reasoning_effort=None, fields=("model",),
-    )
-    assert out == "m"
-
-
-def test_effort_dropped_when_no_model():
-    """With no model to carry it, the effort is not rendered at all."""
-    out = format_runtime_footer(
-        model=None, context_tokens=0, context_length=None, cwd="",
-        reasoning_effort="medium", fields=("model",),
-    )
-    assert out == ""
+def test_footer_ignores_agent_reasoning_config():
+    """A medium effort configured in Hermes' reasoning_config must never reach
+    the footer — the served effort is the provider proxy's to report."""
+    line = _FooterEffortHost()._hmwa_runtime_footer_line(
+        {"model": "claude-opus-5-5"}, object(), 2.0)
+    assert "opus-5-5" in line
+    assert "(med.)" not in line
 
 
 def test_enabled_without_fields_gives_timing():
@@ -262,16 +244,14 @@ def test_enabled_without_fields_gives_timing():
 
 
 def test_footer_compact_reference_case():
-    """Contract case from the compact-format change: a claude model with
-    medium effort and no tool activity drops the maker prefix, rides the
-    effort as a parenthetical, renders `tools 0`, and has no trailing
-    reasoning segment. Vendor-prefixed input gives the same line."""
+    """Compact-format contract case: a claude model with no tool activity drops
+    the maker prefix, renders `tools 0`, and has no reasoning segment or effort
+    parenthetical. Vendor-prefixed input gives the same line."""
     common = dict(
         context_tokens=23_000, context_length=100_000,
-        turn_time=14.9, api_time=11.0, tool_time=0.0,
-        api_calls=1, tool_calls=0, reasoning_effort="medium",
+        turn_time=14.9, api_time=11.0, tool_time=0.0, api_calls=1, tool_calls=0,
     )
-    expected = "opus-5-5 (med.) · 23% · 15s · api 11s · tools 0 · other 3.9s · 1 call"
+    expected = "opus-5-5 · 23% · 15s · api 11s · tools 0 · other 3.9s · 1 call"
     assert build_footer_line(model="claude-opus-5-5", **common) == expected
     assert build_footer_line(model="anthropic/claude-opus-5-5", **common) == expected
 
