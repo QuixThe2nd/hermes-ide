@@ -44,6 +44,11 @@ _MAX_MESSAGE_LEN = 1950
 _HIST_KEY = "start_history"
 _RESERVATION_KEY = "pending_start"
 _DEDUP_TASK = "hermes_starts_dedup"
+_OWNER_STATE_KEY = "owner_user_id"
+# The owner lookup runs under the state lock on the start path, so it must
+# be bounded: a hung Discord API defers the start instead of holding the
+# lock forever.
+_OWNER_LOOKUP_TIMEOUT_SECONDS = 10.0
 _DEDUP_TIMEOUT_SECONDS = 45.0
 _DEDUP_COSMETIC_RATIO = 0.95
 _DEDUP_WINDOW_DAYS = 10
@@ -300,10 +305,11 @@ def _load_state(strict: bool = False) -> Dict[str, Any]:
         "counter": counter,
         "last_start_epoch": last_start_epoch,
     }
-    # The dedup corpus and any in-flight reservation are carried through
-    # *raw*: whether they are well-formed is decided where they are read,
-    # so a corrupt record defers a start instead of being silently dropped.
-    for key in (_HIST_KEY, _RESERVATION_KEY):
+    # The dedup corpus, any in-flight reservation, and the persisted owner
+    # are carried through *raw*: whether they are well-formed is decided
+    # where they are read, so a corrupt record defers a start instead of
+    # being silently dropped.
+    for key in (_HIST_KEY, _RESERVATION_KEY, _OWNER_STATE_KEY):
         if key in data:
             state[key] = data[key]
     return state
@@ -320,7 +326,7 @@ def _save_state(state: Dict[str, Any]) -> None:
         "counter": int(state.get("counter") or 0),
         "last_start_epoch": int(state.get("last_start_epoch") or 0),
     }
-    for key in (_HIST_KEY, _RESERVATION_KEY):
+    for key in (_HIST_KEY, _RESERVATION_KEY, _OWNER_STATE_KEY):
         if key in state:
             payload[key] = state[key]
     # Atomic replace + fsync: a start that died mid-write must leave either the
@@ -478,22 +484,25 @@ def _split_message(content: str, max_len: int = _MAX_MESSAGE_LEN) -> List[str]:
     return messages
 
 
-def _split_delivery(content: str, mention_uid: str) -> List[str]:
+def _split_delivery(content: str, mention_prefix: str) -> List[str]:
     """Split an opening for delivery, reserving room for the mention prefix.
 
-    The channel anchor is the opening itself, so the mention is prepended
-    after splitting rather than before: the first part always carries
-    opening text alongside the ping — never the ping alone — and every
-    part still fits within ``_MAX_MESSAGE_LEN``.
+    ``mention_prefix`` is the resolved owner-first ping prefix (for example
+    ``"<@111> <@222>\\n"``), produced by the ping decision; an empty prefix
+    disables prefixing. The channel anchor is the opening itself, so the
+    prefix is prepended after splitting rather than before: the first part
+    always carries opening text alongside the pings — never the pings alone
+    — and every part still fits within ``_MAX_MESSAGE_LEN``.
     """
-    if not mention_uid:
+    if not mention_prefix:
         return _split_message(content)
-    prefix = f"<@{mention_uid}>\n"
-    parts = _split_message(content, _MAX_MESSAGE_LEN - len(prefix))
-    return [prefix + parts[0]] + parts[1:]
+    parts = _split_message(content, _MAX_MESSAGE_LEN - len(mention_prefix))
+    return [mention_prefix + parts[0]] + parts[1:]
 
 
-def _discord_request(token: str, method: str, url: str, body: Any = None) -> Dict[str, Any]:
+def _discord_request(
+    token: str, method: str, url: str, body: Any = None, timeout: Optional[float] = None
+) -> Dict[str, Any]:
     data = None
     headers = {
         "Authorization": f"Bot {token}",
@@ -503,7 +512,11 @@ def _discord_request(token: str, method: str, url: str, body: Any = None) -> Dic
     if body is not None:
         data = json.dumps(body).encode("utf-8")
     request = urllib.request.Request(url, data=data, method=method, headers=headers)
-    with urllib.request.urlopen(request) as response:
+    # timeout stays opt-in: unset keeps the socket default every caller has
+    # always had; only the owner lookup (which runs under the state lock)
+    # passes one.
+    open_kwargs = {"timeout": timeout} if timeout is not None else {}
+    with urllib.request.urlopen(request, **open_kwargs) as response:
         raw = response.read().decode("utf-8")
         if not raw:
             return {}
@@ -733,15 +746,12 @@ def _record_start_epoch() -> None:
         pass
 
 
-def _mention_user_id() -> str:
-    """Discord user ID to ping on new starts.
+def _stale_mention_user_id() -> str:
+    """The leftover ``mention_user_id`` from config.yaml, if one is still set.
 
-    Read live from ``plugins.entries.hermes_starts.settings.mention_user_id``
-    in config.yaml. The mention prefixes the opening message in the channel,
-    which both pings the user and anchors the thread. The same ID is then
-    added as a member of the created thread. Empty string disables both.
-    A configured numeric ID always pings, regardless of the time of day.
-    """
+    The setting is gone — starts ping only the bot owner, resolved in code —
+    so this reader exists solely to warn about the stale key on the start
+    path. It never feeds the ping decision."""
     try:
         from hermes_cli.config import load_config_readonly
 
@@ -750,10 +760,94 @@ def _mention_user_id() -> str:
         return ""
     entry = ((cfg.get("plugins") or {}).get("entries") or {}).get("hermes_starts") or {}
     settings = entry.get("settings") or {}
-    uid = str(settings.get("mention_user_id") or "").strip()
-    if not uid.isdigit():
-        return ""
-    return uid
+    return str(settings.get("mention_user_id") or "").strip()
+
+
+# -- owner ping --------------------------------------------------------------
+#
+# Every start pings the bot's owner, enforced here rather than configured:
+# the owner is resolved live from GET /applications/@me before anything posts
+# and persisted as the fallback for a failed lookup. A start whose owner
+# cannot be determined is refused — a start the owner never sees is the bug
+# this exists to kill.
+
+
+def _persist_owner(owner: str) -> None:
+    """Record a live-resolved owner as the fallback for later failed lookups.
+
+    The read is strict on purpose: an unparseable state file must never be
+    clobbered by the persist.
+    """
+    try:
+        state = _load_state(strict=True)
+    except Exception:
+        return
+    if str(state.get(_OWNER_STATE_KEY) or "") == owner:
+        return
+    state[_OWNER_STATE_KEY] = owner
+    try:
+        _save_state(state)
+    except Exception:
+        pass
+
+
+def _resolve_ping_targets(token: str, persist: bool = True) -> Dict[str, Any]:
+    """The owner-ping decision for one start, resolved before anything posts.
+
+    Returns the decision dict from ``plugins/hermes_starts/owner.py``. With
+    ``persist`` true (the default), a live-resolved owner is persisted for
+    later failed lookups; with it false the persist is left to the caller,
+    for paths that must not write state until a later gate allows the start.
+    The persisted fallback is read either way, so a failed lookup can still
+    fall back to it.
+    """
+    from plugins.hermes_starts.owner import decide_ping
+
+    persisted = str(_load_state().get(_OWNER_STATE_KEY) or "")
+    try:
+        application = _discord_request(
+            token,
+            "GET",
+            f"{_DISCORD_API_BASE}/applications/@me",
+            timeout=_OWNER_LOOKUP_TIMEOUT_SECONDS,
+        )
+    except urllib.error.HTTPError as exc:
+        decision = decide_ping(
+            lookup_ok=False, lookup_error=f"HTTP {exc.code}",
+            persisted_owner=persisted,
+        )
+    except urllib.error.URLError as exc:
+        reason = exc.reason if isinstance(exc.reason, str) else str(exc.reason)
+        decision = decide_ping(
+            lookup_ok=False, lookup_error=reason,
+            persisted_owner=persisted,
+        )
+    except Exception as exc:
+        decision = decide_ping(
+            lookup_ok=False, lookup_error=f"{type(exc).__name__}: {exc}",
+            persisted_owner=persisted,
+        )
+    else:
+        decision = decide_ping(
+            lookup_ok=True, application=application,
+            persisted_owner=persisted,
+        )
+    if decision.get("ok"):
+        # Migration warning only: a leftover mention_user_id never changes
+        # who is pinged. A value equal to the owner changed nothing for that
+        # install, so it stays silent.
+        stale = _stale_mention_user_id()
+        if stale and stale != str(decision["owner"]):
+            note = (
+                "config mention_user_id is no longer supported and was "
+                "ignored; starts ping only the bot owner "
+                f"(resolved: {decision['owner']})"
+            )
+            warning = str(decision.get("warning") or "")
+            decision["warning"] = f"{warning}; {note}" if warning else note
+    if persist and decision.get("ok") and decision.get("owner_source") == "live":
+        _persist_owner(str(decision["owner"]))
+    return decision
 
 
 # -- duplicate-start gate ----------------------------------------------------
@@ -1588,6 +1682,12 @@ def _handle_start_unlocked(args: Dict[str, Any], token: str) -> str:
     next_move = str(args.get("next_move") or "").strip()
 
     try:
+        # The owner ping is resolved before anything posts — including
+        # first-run provisioning: a refusal leaves zero Discord POSTs, no
+        # reservation, and an unchanged counter.
+        ping = _resolve_ping_targets(token)
+        if not ping.get("ok"):
+            return json.dumps({"success": False, "error": ping["refusal"]})
         state = _load_state()
         if not state["channel_id"]:
             setup_result = json.loads(_handle_setup({"channel_name": _DEFAULT_CHANNEL_NAME}, token))
@@ -1614,7 +1714,7 @@ def _handle_start_unlocked(args: Dict[str, Any], token: str) -> str:
 
         composed = _compose_message(message, next_move)
         return _send_reserved_start(
-            token, state, _next_start_number(state), kind, composed
+            token, state, _next_start_number(state), kind, composed, ping
         )
     except urllib.error.HTTPError as exc:
         return json.dumps({"success": False, "error": f"HTTP error: {exc.code}"})
@@ -1635,6 +1735,14 @@ def _handle_start_locked(
     # provisioned, checked or written until this read has succeeded.
     state = _load_state(strict=True)
 
+    # Before provisioning (which posts the welcome embed), the reservation
+    # and any Discord POST: no owner, no start. The persist is deferred to
+    # after the dedup gate below: persisting here would race the gate's own
+    # history-bootstrap save, which is built from the state dict loaded at
+    # the top of this function and would drop ``owner_user_id``.
+    ping = _resolve_ping_targets(token, persist=False)
+    if not ping.get("ok"):
+        return json.dumps({"success": False, "error": ping["refusal"]})
     if not state["channel_id"]:
         setup_result = json.loads(_handle_setup({"channel_name": _DEFAULT_CHANNEL_NAME}, token))
         if not setup_result.get("success"):
@@ -1678,6 +1786,11 @@ def _handle_start_locked(
             "dedup_deferred": True,
             "error": f"start not sent: {gate_error}",
         })
+    # Persist the live-resolved owner only now that the gate has allowed the
+    # start: a refusal above leaves nothing persisted, and a duplicate verdict
+    # leaves the persisted fallback untouched.
+    if ping.get("owner_source") == "live":
+        _persist_owner(str(ping["owner"]))
 
     # Derived only now, from a fresh read under the lock: the check above may
     # have bootstrapped the corpus from the inbox, and that read can hold starts
@@ -1687,7 +1800,7 @@ def _handle_start_locked(
     state = _load_state(strict=True)
     number = _next_start_number(state)
     _reserve_start(number, kind, composed)
-    return _send_reserved_start(token, state, number, kind, composed)
+    return _send_reserved_start(token, state, number, kind, composed, ping)
 
 
 def _send_reserved_start(
@@ -1696,6 +1809,7 @@ def _send_reserved_start(
     number: int,
     kind: str,
     composed: str,
+    ping: Dict[str, Any],
 ) -> str:
     """Send the opening a reservation already claims. Caller holds the lock.
 
@@ -1707,10 +1821,12 @@ def _send_reserved_start(
     try:
         thread_name = f"Start #{number} — {kind}"
 
-        # Every inbox opener uses the same delivery path: the configured owner
-        # mention, lossless splitting, anchor, thread, and member add cannot be
-        # bypassed by an individual caller. Callbacks retain the reservation's
-        # crash-recovery milestones at the moment each Discord id becomes known.
+        # Every inbox opener uses the same delivery path: the owner-first
+        # ping (already resolved, before anything posted), lossless
+        # splitting, anchor, thread, and member adds cannot be bypassed by
+        # an individual caller. Callbacks retain the reservation's
+        # crash-recovery milestones at the moment each Discord id becomes
+        # known.
         from plugins.hermes_starts.threads import _deliver_inbox_opening
 
         delivered = _deliver_inbox_opening(
@@ -1719,6 +1835,9 @@ def _send_reserved_start(
             thread_name,
             composed,
             require_thread=False,
+            mention_targets=[str(uid) for uid in ping["targets"]],
+            mention_prefix=str(ping["prefix"]),
+            owner_warning=str(ping.get("warning") or ""),
             on_anchor=lambda anchor_id: _update_reservation(
                 number, stage="anchor_posted", anchor_id=anchor_id
             ),
@@ -1726,7 +1845,7 @@ def _send_reserved_start(
                 number, stage="thread_created", thread_id=thread_id
             ),
         )
-        mention_uid = str(delivered["mention_user_id"])
+        mention_uids = [str(uid) for uid in delivered["mention_user_ids"]]
         anchor_id = str(delivered["message_id"])
         thread_id = str(delivered["thread_id"])
         channel_message_ids: List[str] = list(delivered["channel_message_ids"])
@@ -1756,8 +1875,10 @@ def _send_reserved_start(
             "channel_message_ids": channel_message_ids,
             "thread_message_ids": thread_message_ids,
         }
-        if mention_uid:
-            result["mentioned_user_id"] = mention_uid
+        # The owner ping is guaranteed by the delivery path: the start always
+        # reports who was pinged, owner first.
+        result["mentioned_user_id"] = mention_uids[0]
+        result["mentioned_user_ids"] = mention_uids
         if thread_id:
             result["thread_id"] = thread_id
             result["thread_name"] = thread_name

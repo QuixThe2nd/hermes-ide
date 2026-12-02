@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import inspect
 import json
 import re
 import stat
 import sys
+import time
 import urllib.error
 from io import BytesIO
 from pathlib import Path
@@ -17,7 +19,13 @@ from unittest.mock import MagicMock
 import pytest
 
 _API_BASE = "https://discord.com/api/v10"
-_MENTION_UID = "123456789012345678"
+# The Discord application owner behind the test bot token. Always pinged.
+_OWNER_UID = "234567890123456789"
+# A team-owned app's human owner (team.owner_user_id) and its pseudo-user.
+_TEAM_OWNER_UID = "345678901234567890"
+_TEAM_PSEUDO_UID = "999999999999999999"
+# An owner persisted in state.json by an earlier successful lookup.
+_PERSISTED_UID = "456789012345678901"
 
 
 @pytest.fixture(autouse=True)
@@ -49,21 +57,28 @@ def token_env(_isolate_env):
     return env_path
 
 
-def _write_state(home: Path, counter: int = 0, channel_id: str = "channel-existing") -> Path:
+def _write_state(
+    home: Path,
+    counter: int = 0,
+    channel_id: str = "channel-existing",
+    owner: str = "",
+    history: List[Dict[str, Any]] = None,
+) -> Path:
     state_path = home / "hermes_starts" / "state.json"
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(
-        json.dumps(
-            {
-                "guild_id": "guild-1",
-                "channel_id": channel_id,
-                "channel_name": "inbox",
-                "welcome_message_id": "msg-0",
-                "counter": counter,
-            }
-        ),
-        encoding="utf-8",
-    )
+    payload: Dict[str, Any] = {
+        "guild_id": "guild-1",
+        "channel_id": channel_id,
+        "channel_name": "inbox",
+        "welcome_message_id": "msg-0",
+        "counter": counter,
+    }
+    if owner:
+        # The fallback an earlier successful live lookup recorded.
+        payload["owner_user_id"] = owner
+    if history is not None:
+        payload["start_history"] = history
+    state_path.write_text(json.dumps(payload), encoding="utf-8")
     return state_path
 
 
@@ -94,6 +109,15 @@ class MockDiscordRouter:
     def __init__(self) -> None:
         self.calls: List[Dict[str, Any]] = []
         self.guilds: List[Dict[str, str]] = [{"id": "guild-1", "name": "Test Guild"}]
+        # What GET /applications/@me answers: the bot's application, owned by
+        # _OWNER_UID. Tests swap this for a team-owned app or set
+        # fail_application to make the lookup fail.
+        self.application: Dict[str, Any] = {
+            "id": "bot-1",
+            "name": "TestBot",
+            "owner": {"id": _OWNER_UID, "username": "owner"},
+        }
+        self.fail_application = False
         self.channel_counter = 0
         self.message_counter = 0
         self.thread_counter = 0
@@ -102,7 +126,7 @@ class MockDiscordRouter:
         self.fail_thread_member = False
         self.thread_returns_no_id = False
 
-    def __call__(self, request):
+    def __call__(self, request, timeout=None):
         self.calls.append(
             {
                 "method": request.method,
@@ -113,6 +137,13 @@ class MockDiscordRouter:
         )
         url = request.full_url
         method = request.method
+
+        if method == "GET" and url.endswith("/applications/@me"):
+            if self.fail_application:
+                raise urllib.error.HTTPError(
+                    url, 500, "Server Error", hdrs=None, fp=BytesIO(b'{"message": "no app"}')
+                )
+            return self._response(self.application)
 
         if method == "GET" and url.endswith("/users/@me/guilds"):
             return self._response(self.guilds)
@@ -250,22 +281,22 @@ class TestSplitting:
         assert "".join(parts) == chunk
 
     def test_mention_prefix_stays_with_first_part(self, hermes_starts_module):
-        delivery = f"<@{_MENTION_UID}>\n" + "A" * 1200 + "\n\n" + "B" * 1200
+        delivery = f"<@{_OWNER_UID}>\n" + "A" * 1200 + "\n\n" + "B" * 1200
         parts = hermes_starts_module._split_message(delivery)
         assert len(parts) == 2
-        assert parts[0].startswith(f"<@{_MENTION_UID}>\n")
+        assert parts[0].startswith(f"<@{_OWNER_UID}>\n")
         assert not parts[1].startswith("<@")
         assert all(len(part) <= hermes_starts_module._MAX_MESSAGE_LEN for part in parts)
 
     def test_split_delivery_reserves_mention_room_near_limit(self, hermes_starts_module):
-        prefix = f"<@{_MENTION_UID}>\n"
+        prefix = f"<@{_OWNER_UID}>\n"
         opening = "x" * 1940
 
-        parts = hermes_starts_module._split_delivery(opening, _MENTION_UID)
+        parts = hermes_starts_module._split_delivery(opening, prefix)
 
         assert parts[0].startswith(prefix)
-        # The anchor carries opening text after the ping — packed into the
-        # room the split reserved for the prefix — never the ping alone.
+        # The anchor carries opening text after the pings — packed into the
+        # room the split reserved for the prefix — never the pings alone.
         assert set(parts[0][len(prefix):]) == {"x"}
         assert len(parts[0]) == hermes_starts_module._MAX_MESSAGE_LEN
         assert parts[0][len(prefix):] + "".join(parts[1:]) == opening
@@ -274,7 +305,7 @@ class TestSplitting:
         )
         assert "<@" not in "".join(parts[1:])
 
-        # Without a mention, delivery splitting is the plain split.
+        # Without a prefix, delivery splitting is the plain split.
         assert hermes_starts_module._split_delivery(opening, "") == (
             hermes_starts_module._split_message(opening)
         )
@@ -354,9 +385,11 @@ class TestHttpErrors:
     def test_http_error_returns_failure_without_raising(
         self, hermes_starts_module, token_env, monkeypatch, _isolate_env
     ):
-        _write_state(_isolate_env)
+        # The owner is persisted, so the lookup's HTTP 500 falls back and the
+        # start reaches the anchor POST — whose failure is what this tests.
+        _write_state(_isolate_env, owner=_OWNER_UID)
 
-        def _raise_http(request):
+        def _raise_http(request, **_kwargs):
             raise urllib.error.HTTPError(
                 request.full_url, 500, "Server Error", hdrs=None, fp=BytesIO(b"{}")
             )
@@ -534,22 +567,29 @@ class TestStartSingleMessage:
         assert result["thread_message_ids"] == []
         assert "channel_stub_message_id" not in result
         assert "warning" not in result
+        # No config needed: the owner is resolved from Discord and pinged.
+        assert result["mentioned_user_id"] == _OWNER_UID
+        assert result["mentioned_user_ids"] == [_OWNER_UID]
 
         contents = _posted_contents(discord_router)
         assert len(contents) == 1
         assert contents[0] == (
+            f"<@{_OWNER_UID}>\n"
             "The inbox channel should thread itself.\n"
             "\n"
             "*Where I'd take this:* Anchor the thread on the opening."
         )
 
-        # Order matters: the opening must exist before a thread can anchor on it.
+        # Order matters: the owner resolves before anything posts, and the
+        # opening must exist before a thread can anchor on it.
         assert _endpoints(discord_router) == [
+            ("GET", "/applications/@me"),
             ("POST", "/channels/channel-existing/messages"),
             ("POST", "/channels/channel-existing/messages/msg-1/threads"),
+            ("PUT", f"/channels/thread-1/thread-members/{_OWNER_UID}"),
         ]
 
-        thread_body = json.loads(discord_router.calls[1]["body"])
+        thread_body = json.loads(discord_router.calls[2]["body"])
         assert thread_body["name"] == "Start #1 — idea"
         assert thread_body["type"] == 11
 
@@ -568,7 +608,7 @@ class TestStartSingleMessage:
         assert result["success"] is True
 
         contents = _posted_contents(discord_router)
-        assert contents == ["You shipped three things this week."]
+        assert contents == [f"<@{_OWNER_UID}>\nYou shipped three things this week."]
         assert "Where I'd take this" not in contents[0]
 
     def test_start_auto_provisions_when_unprovisioned(
@@ -591,15 +631,20 @@ class TestStartSingleMessage:
         assert result["thread_id"] == "thread-1"
 
         contents = _posted_contents(discord_router)
-        assert contents == ["Needs a home\n\n*Where I'd take this:* Create the channel"]
+        assert contents == [
+            f"<@{_OWNER_UID}>\nNeeds a home\n\n*Where I'd take this:* Create the channel"
+        ]
 
+        # The owner lookup precedes every POST — even first-run provisioning.
         assert _endpoints(discord_router) == [
+            ("GET", "/applications/@me"),
             ("GET", "/users/@me/guilds"),
             ("POST", "/guilds/guild-1/channels"),
             ("POST", "/channels/channel-1/messages"),
             ("PUT", "/channels/channel-1/pins/msg-1"),
             ("POST", "/channels/channel-1/messages"),
             ("POST", "/channels/channel-1/messages/msg-2/threads"),
+            ("PUT", f"/channels/thread-1/thread-members/{_OWNER_UID}"),
         ]
 
     def test_thread_marks_participation_for_gateway_replies(
@@ -618,46 +663,323 @@ class TestStartSingleMessage:
         assert result["thread_id"] in tracked
 
 
-class TestStartMention:
-    def test_configured_mention_prefixes_anchor_and_joins_thread(
+class TestOwnerPing:
+    """The owner ping is enforced in code, not config: every start resolves
+    the bot's Discord application owner and refuses to post without one."""
+
+    def test_owner_pinged_without_config(
         self, hermes_starts_module, token_env, discord_router, _isolate_env
     ):
+        state_path = _write_state(_isolate_env)
+
+        result = _call(
+            hermes_starts_module, {"kind": "idea", "message": "Ping the boss."}
+        )
+
+        assert result["success"] is True
+        assert result["mentioned_user_id"] == _OWNER_UID
+        assert result["mentioned_user_ids"] == [_OWNER_UID]
+        contents = _posted_contents(discord_router)
+        assert contents == [f"<@{_OWNER_UID}>\nPing the boss."]
+        assert _endpoints(discord_router) == [
+            ("GET", "/applications/@me"),
+            ("POST", "/channels/channel-existing/messages"),
+            ("POST", "/channels/channel-existing/messages/msg-1/threads"),
+            ("PUT", f"/channels/thread-1/thread-members/{_OWNER_UID}"),
+        ]
+        # The live-resolved owner is persisted as the fallback for later
+        # lookups that fail.
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        assert saved["owner_user_id"] == _OWNER_UID
+
+    def test_stale_mention_user_id_config_is_ignored_with_warning(
+        self, hermes_starts_module, token_env, discord_router, _isolate_env
+    ):
+        """A leftover mention_user_id that differs from the owner changes
+        nothing about the ping — one mention, the owner — and says so."""
         _write_state(_isolate_env)
-        _write_plugin_settings(_isolate_env, {"mention_user_id": _MENTION_UID})
+        _write_plugin_settings(
+            _isolate_env, {"mention_user_id": "999999999999999999"}
+        )
 
         result = _call(
             hermes_starts_module,
-            {"kind": "question", "message": "Did you see the deploy?", "next_move": "Take a look"},
+            {"kind": "question", "message": "Did you see the deploy?"},
         )
 
         assert result["success"] is True
-        assert result["mentioned_user_id"] == _MENTION_UID
-        assert "warning" not in result
+        assert result["mentioned_user_id"] == _OWNER_UID
+        assert result["mentioned_user_ids"] == [_OWNER_UID]
+        assert "no longer supported" in result["warning"]
+        assert _OWNER_UID in result["warning"]
 
         contents = _posted_contents(discord_router)
         assert len(contents) == 1
-        assert contents[0].startswith(f"<@{_MENTION_UID}>\n")
-        assert "Did you see the deploy?" in contents[0]
+        assert contents[0].count("<@") == 1
+        assert contents[0].startswith(f"<@{_OWNER_UID}>\n")
 
-        assert _endpoints(discord_router) == [
-            ("POST", "/channels/channel-existing/messages"),
-            ("POST", "/channels/channel-existing/messages/msg-1/threads"),
-            ("PUT", f"/channels/thread-1/thread-members/{_MENTION_UID}"),
+        member_adds = [c["url"] for c in discord_router.calls if "/thread-members/" in c["url"]]
+        assert member_adds == [
+            f"{_API_BASE}/channels/thread-1/thread-members/{_OWNER_UID}"
         ]
 
-    def test_non_numeric_mention_id_is_ignored(
+    def test_stale_mention_user_id_equal_to_owner_is_silent(
         self, hermes_starts_module, token_env, discord_router, _isolate_env
     ):
+        """A leftover value equal to the owner changed nothing for that
+        install, so the migration warning stays off."""
         _write_state(_isolate_env)
-        _write_plugin_settings(_isolate_env, {"mention_user_id": "not-a-snowflake"})
+        _write_plugin_settings(_isolate_env, {"mention_user_id": _OWNER_UID})
 
         result = _call(
-            hermes_starts_module, {"kind": "personal", "message": "Hello there."}
+            hermes_starts_module, {"kind": "personal", "message": "Dedupe me."}
         )
 
         assert result["success"] is True
-        assert "mentioned_user_id" not in result
-        assert _posted_contents(discord_router) == ["Hello there."]
+        assert result["mentioned_user_ids"] == [_OWNER_UID]
+        assert "warning" not in result
+
+        contents = _posted_contents(discord_router)
+        assert contents == [f"<@{_OWNER_UID}>\nDedupe me."]
+        member_adds = [c for c in discord_router.calls if "/thread-members/" in c["url"]]
+        assert len(member_adds) == 1
+        assert member_adds[0]["url"].endswith(f"/thread-members/{_OWNER_UID}")
+
+    def test_mention_user_id_env_or_settings_never_adds_a_target(
+        self, hermes_starts_module, token_env, discord_router, _isolate_env
+    ):
+        """The removed setting cannot add a target through any path: the
+        decision has no extra-id input and the config reader that fed it is
+        gone."""
+        from plugins.hermes_starts.owner import decide_ping
+
+        assert "extra_id" not in inspect.signature(decide_ping).parameters
+        assert not hasattr(hermes_starts_module, "_configured_extra_mention_id")
+
+        _write_state(_isolate_env)
+        _write_plugin_settings(
+            _isolate_env, {"mention_user_id": "123456789012345678"}
+        )
+
+        result = _call(
+            hermes_starts_module, {"kind": "personal", "message": "Owner only."}
+        )
+
+        assert result["success"] is True
+        assert result["mentioned_user_ids"] == [_OWNER_UID]
+
+    def test_team_owned_app_pings_team_owner_not_pseudo_user(
+        self, hermes_starts_module, token_env, discord_router, _isolate_env
+    ):
+        _write_state(_isolate_env)
+        discord_router.application = {
+            "id": "bot-1",
+            "owner": {"id": _TEAM_PSEUDO_UID, "username": "team-pseudo-user"},
+            "team": {"id": "team-1", "owner_user_id": _TEAM_OWNER_UID},
+        }
+
+        result = _call(
+            hermes_starts_module, {"kind": "idea", "message": "Team bot says hi."}
+        )
+
+        assert result["success"] is True
+        assert result["mentioned_user_id"] == _TEAM_OWNER_UID
+        assert result["mentioned_user_ids"] == [_TEAM_OWNER_UID]
+        contents = _posted_contents(discord_router)
+        assert contents == [f"<@{_TEAM_OWNER_UID}>\nTeam bot says hi."]
+        assert _TEAM_PSEUDO_UID not in contents[0]
+        member_adds = [c["url"] for c in discord_router.calls if "/thread-members/" in c["url"]]
+        assert member_adds == [
+            f"{_API_BASE}/channels/thread-1/thread-members/{_TEAM_OWNER_UID}"
+        ]
+
+    def test_lookup_failure_falls_back_to_persisted_owner_with_warning(
+        self, hermes_starts_module, token_env, discord_router, _isolate_env
+    ):
+        _write_state(_isolate_env, owner=_PERSISTED_UID)
+        discord_router.fail_application = True
+
+        result = _call(
+            hermes_starts_module, {"kind": "idea", "message": "Discord is down."}
+        )
+
+        assert result["success"] is True
+        assert result["mentioned_user_id"] == _PERSISTED_UID
+        assert result["mentioned_user_ids"] == [_PERSISTED_UID]
+        assert "persisted owner" in result["warning"]
+        assert _PERSISTED_UID in result["warning"]
+        contents = _posted_contents(discord_router)
+        assert contents == [f"<@{_PERSISTED_UID}>\nDiscord is down."]
+        assert _endpoints(discord_router) == [
+            ("GET", "/applications/@me"),
+            ("POST", "/channels/channel-existing/messages"),
+            ("POST", "/channels/channel-existing/messages/msg-1/threads"),
+            ("PUT", f"/channels/thread-1/thread-members/{_PERSISTED_UID}"),
+        ]
+
+    def test_lookup_failure_without_persisted_owner_refuses(
+        self, hermes_starts_module, token_env, discord_router, _isolate_env
+    ):
+        """No live owner and no persisted owner: nothing posts, the counter
+        does not move, no reservation is left behind."""
+        state_path = _write_state(_isolate_env, counter=3)
+        discord_router.fail_application = True
+
+        result = _call(
+            hermes_starts_module, {"kind": "idea", "message": "Must not post."}
+        )
+
+        assert result["success"] is False
+        assert "owner" in result["error"]
+        posts = [c for c in discord_router.calls if c["method"] == "POST"]
+        assert posts == []
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        assert saved["counter"] == 3
+        assert "pending_start" not in saved
+
+    def test_lookup_failure_without_persisted_owner_refuses_with_dedup_gate(
+        self, hermes_starts_module, token_env, discord_router, _isolate_env
+    ):
+        """The locked (dedup-enabled) path refuses identically, before the
+        reservation the gate would write."""
+        _write_plugin_settings(_isolate_env, {"dedup_enabled": True})
+        state_path = _write_state(_isolate_env, counter=3)
+        discord_router.fail_application = True
+
+        result = _call(
+            hermes_starts_module, {"kind": "idea", "message": "Must not post."}
+        )
+
+        assert result["success"] is False
+        assert "owner" in result["error"]
+        posts = [c for c in discord_router.calls if c["method"] == "POST"]
+        assert posts == []
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        assert saved["counter"] == 3
+        assert "pending_start" not in saved
+
+    def test_locked_path_persists_owner_after_dedup_allows(
+        self, hermes_starts_module, token_env, discord_router, _isolate_env
+    ):
+        """The locked path persists the live-resolved owner once the dedup
+        gate allows the start — the persist follows the gate, not the lookup,
+        so the gate's own history-bootstrap save can never build a stale
+        state dict that drops ``owner_user_id``."""
+        _write_plugin_settings(_isolate_env, {"dedup_enabled": True})
+        state_path = _write_state(_isolate_env)
+
+        result = _call(
+            hermes_starts_module, {"kind": "idea", "message": "Allowed start."}
+        )
+
+        assert result["success"] is True
+        assert result["mentioned_user_id"] == _OWNER_UID
+        assert result["mentioned_user_ids"] == [_OWNER_UID]
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        assert saved["owner_user_id"] == _OWNER_UID
+
+    def test_locked_path_does_not_persist_owner_on_dedup_rejection(
+        self, hermes_starts_module, token_env, discord_router, _isolate_env
+    ):
+        """A duplicate verdict leaves the persisted owner untouched: the
+        lookup still runs (resolve precedes the gate), but the persist waits
+        for the allow verdict that never comes."""
+        _write_plugin_settings(_isolate_env, {"dedup_enabled": True})
+        message = "Same opening again."
+        state_path = _write_state(
+            _isolate_env,
+            counter=1,
+            history=[
+                {
+                    "id": "msg-prior",
+                    "number": 1,
+                    "kind": "idea",
+                    "text": message,
+                    "thread_id": "thread-prior",
+                    "ts": time.time(),
+                }
+            ],
+        )
+
+        result = _call(
+            hermes_starts_module, {"kind": "idea", "message": message}
+        )
+
+        assert result["success"] is False
+        assert result["duplicate"] is True
+        assert result["duplicate_of"] == "msg-prior"
+        # The owner was resolved but never persisted; no start was posted.
+        assert _endpoints(discord_router) == [("GET", "/applications/@me")]
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        assert "owner_user_id" not in saved
+
+    def test_locked_path_refusal_does_not_persist_owner(
+        self, hermes_starts_module, token_env, discord_router, _isolate_env
+    ):
+        """A failed lookup with no persisted fallback refuses on the locked
+        path and writes nothing: no owner key, no reservation, no counter
+        movement."""
+        _write_plugin_settings(_isolate_env, {"dedup_enabled": True})
+        state_path = _write_state(_isolate_env, counter=3)
+        discord_router.fail_application = True
+
+        result = _call(
+            hermes_starts_module, {"kind": "idea", "message": "Must not post."}
+        )
+
+        assert result["success"] is False
+        assert "owner" in result["error"]
+        posts = [c for c in discord_router.calls if c["method"] == "POST"]
+        assert posts == []
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        assert "owner_user_id" not in saved
+        assert saved["counter"] == 3
+        assert "pending_start" not in saved
+
+    def test_deliver_inbox_opening_resolves_the_owner_itself(
+        self, token_env, discord_router, _isolate_env
+    ):
+        """A caller that passes no resolved targets still cannot skip the
+        owner ping: delivery resolves it on its own."""
+        _write_state(_isolate_env)
+        from plugins.hermes_starts.threads import _deliver_inbox_opening
+
+        delivered = _deliver_inbox_opening(
+            "test-bot-token",
+            "channel-existing",
+            "Start #1 — idea",
+            "Direct call.",
+            require_thread=False,
+        )
+
+        assert delivered["mention_user_id"] == _OWNER_UID
+        assert delivered["mention_user_ids"] == [_OWNER_UID]
+        assert delivered["parts"][0].startswith(f"<@{_OWNER_UID}>\nDirect call.")
+        assert _endpoints(discord_router) == [
+            ("GET", "/applications/@me"),
+            ("POST", "/channels/channel-existing/messages"),
+            ("POST", "/channels/channel-existing/messages/msg-1/threads"),
+            ("PUT", f"/channels/thread-1/thread-members/{_OWNER_UID}"),
+        ]
+
+    def test_deliver_inbox_opening_raises_without_any_owner(
+        self, token_env, discord_router, _isolate_env
+    ):
+        """The delivery path raises rather than post an un-pinged opening."""
+        _write_state(_isolate_env)
+        discord_router.fail_application = True
+        from plugins.hermes_starts.threads import _deliver_inbox_opening
+
+        with pytest.raises(RuntimeError, match="owner"):
+            _deliver_inbox_opening(
+                "test-bot-token",
+                "channel-existing",
+                "Start #1 — idea",
+                "Direct call.",
+                require_thread=False,
+            )
+        posts = [c for c in discord_router.calls if c["method"] == "POST"]
+        assert posts == []
 
 
 class TestLongOpeningSplit:
@@ -675,7 +997,6 @@ class TestLongOpeningSplit:
         self, hermes_starts_module, token_env, discord_router, _isolate_env
     ):
         _write_state(_isolate_env)
-        _write_plugin_settings(_isolate_env, {"mention_user_id": _MENTION_UID})
 
         result = _call(
             hermes_starts_module,
@@ -692,29 +1013,26 @@ class TestLongOpeningSplit:
         assert all(
             len(part) <= hermes_starts_module._MAX_MESSAGE_LEN for part in contents
         )
-        # The whole opening survives, in order, with exactly one mention.
-        assert contents[0] == f"<@{_MENTION_UID}>\n" + "A" * 1200
+        # The whole opening survives, in order, with the owner ping riding
+        # only in the anchor.
+        assert contents[0] == f"<@{_OWNER_UID}>\n" + "A" * 1200
         assert contents[1] == "B" * 1200 + "\n\n*Where I'd take this:* " + "C" * 100
+        assert "<@" not in contents[1]
 
         assert _endpoints(discord_router) == [
+            ("GET", "/applications/@me"),
             ("POST", "/channels/channel-existing/messages"),
             ("POST", "/channels/channel-existing/messages/msg-1/threads"),
-            ("PUT", f"/channels/thread-1/thread-members/{_MENTION_UID}"),
+            ("PUT", f"/channels/thread-1/thread-members/{_OWNER_UID}"),
             ("POST", "/channels/thread-1/messages"),
         ]
 
     def test_near_limit_mention_anchor_keeps_opening_text(
         self, hermes_starts_module, token_env, discord_router, _isolate_env
     ):
-        """A mention plus an almost-limit opening must not strand the ping.
-
-        Prefixing the delivery string before splitting used to let the
-        newline after the mention become the only break point, leaving a
-        bare `<@...>` as the channel anchor and pushing the entire opening
-        into the thread.
-        """
+        """A mention plus an almost-limit opening must not strand the ping:
+        prefixing before splitting used to leave a bare ``<@...>`` anchor."""
         _write_state(_isolate_env)
-        _write_plugin_settings(_isolate_env, {"mention_user_id": _MENTION_UID})
 
         opening = "x" * 1940
         result = _call(
@@ -723,10 +1041,11 @@ class TestLongOpeningSplit:
         )
 
         assert result["success"] is True
-        assert result["mentioned_user_id"] == _MENTION_UID
+        assert result["mentioned_user_id"] == _OWNER_UID
+        assert result["mentioned_user_ids"] == [_OWNER_UID]
 
         contents = _posted_contents(discord_router)
-        prefix = f"<@{_MENTION_UID}>\n"
+        prefix = f"<@{_OWNER_UID}>\n"
         assert len(contents) == 2
         assert result["channel_message_ids"] == ["msg-1"]
         assert result["thread_message_ids"] == ["msg-2"]
@@ -763,11 +1082,13 @@ class TestLongOpeningSplit:
 
         contents = _posted_contents(discord_router)
         assert len(contents) == 2
-        # Anchor kept verbatim, tail delivered, nothing duplicated or lost.
-        assert contents[0] == "A" * 1200
+        # Anchor kept verbatim apart from the owner ping, tail delivered,
+        # nothing duplicated or lost.
+        assert contents[0] == f"<@{_OWNER_UID}>\n" + "A" * 1200
         assert contents[1] == "B" * 1200 + "\n\n*Where I'd take this:* " + "C" * 100
 
         assert _endpoints(discord_router) == [
+            ("GET", "/applications/@me"),
             ("POST", "/channels/channel-existing/messages"),
             ("POST", "/channels/channel-existing/messages/msg-1/threads"),
             ("POST", "/channels/channel-existing/messages"),
@@ -785,7 +1106,7 @@ class TestLongOpeningSplit:
 
         assert result["success"] is True
         assert "thread creation failed" in result["warning"]
-        assert _posted_contents(discord_router) == ["No thread for this one."]
+        assert _posted_contents(discord_router) == [f"<@{_OWNER_UID}>\nNo thread for this one."]
 
     def test_thread_response_without_id_degrades_to_channel_only(
         self, hermes_starts_module, token_env, discord_router, _isolate_env
@@ -811,7 +1132,6 @@ class TestMemberAddFailure:
         self, hermes_starts_module, token_env, discord_router, _isolate_env
     ):
         _write_state(_isolate_env)
-        _write_plugin_settings(_isolate_env, {"mention_user_id": _MENTION_UID})
         discord_router.fail_thread_member = True
 
         result = _call(
@@ -821,8 +1141,10 @@ class TestMemberAddFailure:
 
         assert result["success"] is True
         assert result["thread_id"] == "thread-1"
-        assert result["mentioned_user_id"] == _MENTION_UID
-        assert f"thread member add failed for {_MENTION_UID}: HTTP 403" in result["warning"]
+        assert result["mentioned_user_id"] == _OWNER_UID
+        assert result["mentioned_user_ids"] == [_OWNER_UID]
+        # A member-add failure stays a non-fatal warning.
+        assert f"thread member add failed for {_OWNER_UID}: HTTP 403" in result["warning"]
         assert result["channel_message_ids"] == ["msg-1"]
         assert result["thread_message_ids"] == []
 
@@ -830,12 +1152,13 @@ class TestMemberAddFailure:
         # start did not.
         contents = _posted_contents(discord_router)
         assert len(contents) == 1
-        assert contents[0].startswith(f"<@{_MENTION_UID}>\n")
+        assert contents[0].startswith(f"<@{_OWNER_UID}>\n")
 
         assert _endpoints(discord_router) == [
+            ("GET", "/applications/@me"),
             ("POST", "/channels/channel-existing/messages"),
             ("POST", "/channels/channel-existing/messages/msg-1/threads"),
-            ("PUT", f"/channels/thread-1/thread-members/{_MENTION_UID}"),
+            ("PUT", f"/channels/thread-1/thread-members/{_OWNER_UID}"),
         ]
 
 
@@ -844,7 +1167,6 @@ class TestSessionSeeding:
         self, hermes_starts_module, token_env, discord_router, _isolate_env
     ):
         _write_state(_isolate_env)
-        _write_plugin_settings(_isolate_env, {"mention_user_id": _MENTION_UID})
 
         result = _call(
             hermes_starts_module,

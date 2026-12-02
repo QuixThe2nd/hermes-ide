@@ -467,9 +467,14 @@ def build_session_context_prompt(context: SessionContext) -> str:
     if context.source.platform == Platform.LOCAL:
         lines.append(f"**Source:** {platform_name} (the machine running this agent)")
     else:
-        lines.append(
-            f"**Source:** {platform_name} ({_format_untrusted_prompt_value(context.source.description)})"
-        )
+        source_label = _format_untrusted_prompt_value(context.source.description)
+        # ``description`` omits chat_name for DMs ("DM with user"); the Source
+        # line is the single place the chat name is rendered, so surface it
+        # there only when the description does not already carry it.
+        chat_name = (context.source.chat_name or "").strip()
+        if chat_name and chat_name not in context.source.description:
+            source_label += f" {_format_untrusted_prompt_value(chat_name)}"
+        lines.append(f"**Source:** {platform_name} ({source_label})")
 
     # Bot's own display name on this platform (set by adapters that know
     # their self-identity, e.g. Discord). Rendered untrusted-quoted so the
@@ -662,35 +667,36 @@ def build_session_context_prompt(context: SessionContext) -> str:
             "dispatching thread. You do not have dispatch_agent."
         )
 
-    # Connected platforms
-    platforms_list = ["local (files on this machine)"]
-    for p in context.connected_platforms:
-        if p != Platform.LOCAL:
-            platforms_list.append(f"{p.value}: Connected ✓")
+    # Other reachable platforms. The source platform and local are already
+    # stated by the Source line, so only name the rest; omit the line
+    # entirely (no label, no blank stub) when there are none.
+    other_platforms = [
+        p.value
+        for p in context.connected_platforms
+        if p not in (Platform.LOCAL, context.source.platform)
+    ]
+    if other_platforms:
+        lines.append(f"**Also reachable:** {', '.join(other_platforms)}")
 
-    lines.append(f"**Connected Platforms:** {', '.join(platforms_list)}")
-
-    # Delivery options for scheduled tasks
     lines.append("")
-    lines.append("**Delivery options for scheduled tasks:**")
 
+    # Scheduled task output destinations, one line. The chat name is NOT
+    # repeated here (it is on the Source line); the full `deliver` grammar
+    # (origin / local / platform:chat_id[:thread_id]) lives in the cron tool
+    # schema, so this only names the three shapes. The home path is
+    # profile-aware and must stay inside the pinned block: it is keyed in
+    # _ephemeral_change_key(), and carries no per-turn data.
     from hermes_constants import display_hermes_home
 
-    # Origin delivery
     if context.source.platform == Platform.LOCAL:
-        lines.append("- `\"origin\"` → Local output (saved to files)")
+        origin_target = "local files"
     else:
-        _origin_label = _format_untrusted_prompt_value(context.source.chat_name or context.source.chat_id)
-        lines.append(f"- `\"origin\"` → Back to this chat ({_origin_label})")
-
-    # Local always available
+        origin_target = "this chat"
     lines.append(
-        f"- `\"local\"` → Save to local files only ({display_hermes_home()}/cron/output/)"
+        f"**Scheduled task output:** `\"origin\"` → {origin_target}, "
+        f"`\"local\"` → {display_hermes_home()}/cron/output/, "
+        f"`\"platform:chat_id\"` → an explicit chat"
     )
-
-    # Note about explicit targeting
-    lines.append("")
-    lines.append("*For explicit targeting, use `\"platform:chat_id\"` format if the user provides a specific chat ID.*")
 
     return "\n".join(lines)
 

@@ -199,13 +199,39 @@ const (
 	skillInvocationOpen    = `[IMPORTANT: The user has invoked the "`
 )
 
+// splitSenderWrapper peels ONE leading "[label] " sender wrapper — the
+// shared-session attribution prefix the gateway prepends when no trusted
+// Discord block anchors the strip. It mirrors _SENDER_WRAPPER_RE in
+// gateway/context_injection_labels.py and agent/memory_provider.py
+// (^\[[^\]\n]+\] ): the label is non-empty and holds no ']' or newline,
+// and a single space follows the closing bracket.
+func splitSenderWrapper(text string) (string, bool) {
+	if text == "" || text[0] != '[' {
+		return text, false
+	}
+	end := strings.IndexByte(text, ']')
+	if end < 2 || end+1 >= len(text) || text[end+1] != ' ' || strings.Contains(text[:end], "\n") {
+		return text, false
+	}
+	return text[end+2:], true
+}
+
 // ClassifyUserMessage anchors a clean user message to the subsystem that
 // assembled it. Returns ("goal", ""), ("skill", "<skill name>"), or ("", "")
 // for a message the user typed themselves. Goal beats skill ordering: the
 // goal-continuation templates never embed the skill note, so the prefix
-// check is unambiguous. Mirrors classify_user_message_injection.
+// check is unambiguous. The goal anchor matches at the start of the text,
+// or right after exactly ONE leading "[label] " sender wrapper — the
+// shared-session prefix the goal loop's queued continuation picks up. A
+// second wrapper already fails closed: after one peel the remainder must
+// open with the goal prefix itself, so a user's own bracket tags can
+// never misattribute typed text to the goal loop. Mirrors
+// classify_user_message_injection.
 func ClassifyUserMessage(text string) (kind, detail string) {
 	if strings.HasPrefix(text, goalContinuationPrefix) {
+		return "goal", ""
+	}
+	if rest, ok := splitSenderWrapper(text); ok && strings.HasPrefix(rest, goalContinuationPrefix) {
 		return "goal", ""
 	}
 	if i := strings.Index(text, skillInvocationOpen); i >= 0 {

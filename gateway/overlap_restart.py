@@ -403,19 +403,26 @@ async def claim_authority_when_lock_frees(
 
 
 def _authority_still_held(pid: int) -> bool:
-    """True while pid still owns the runtime lock or the PID file."""
+    """True while pid still owns the runtime lock or the PID file.
+
+    The lock RECORD alone is not authority: ``release_gateway_runtime_lock()``
+    drops the flock but leaves the lock file's JSON naming the releaser, so a
+    released (still-draining) predecessor's stale record would spin the claim
+    loop forever. The record counts only while the flock is actually held.
+    """
     from gateway.status import (
         _pid_from_record, _read_gateway_lock_record, _read_pid_record,
-        get_running_pid,
+        get_running_pid, is_gateway_runtime_lock_active,
     )
 
     if get_running_pid() == pid:
         return True
-    for record in (_read_pid_record(), _read_gateway_lock_record()):
-        holder = _pid_from_record(record)
-        if holder == pid:
-            return True
-    return False
+    if _pid_from_record(_read_pid_record()) == pid:
+        return True
+    return (
+        _pid_from_record(_read_gateway_lock_record()) == pid
+        and is_gateway_runtime_lock_active()
+    )
 
 
 async def _try_claim(runner: Any, ancestors: set,
