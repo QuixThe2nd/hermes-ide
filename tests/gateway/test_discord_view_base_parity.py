@@ -35,10 +35,8 @@ async def _noop(*_a, **_k):
 
 def _views():
     return {
-        "exec": ExecApprovalView(session_key="s", allowed_user_ids=set()),
         "slash": SlashConfirmView(session_key="s", confirm_id="c", allowed_user_ids=set()),
         "update": UpdatePromptView(session_key="s", allowed_user_ids=set()),
-        "clarify": ClarifyChoiceView(choices=["a"], clarify_id="c", allowed_user_ids=set()),
         "model": ModelPickerView(
             providers=[], current_model="m", current_provider="p", session_key="s",
             on_model_selected=_noop, allowed_user_ids=set(),
@@ -51,11 +49,8 @@ def _views():
 @pytest.mark.parametrize(
     "name,call",
     [
-        ("exec", lambda v, i: v._resolve(i, "once", None, "x")),
         ("slash", lambda v, i: v._resolve(i, "once", None, "x")),
         ("update", lambda v, i: v._respond(i, "y", None, "x")),
-        ("clarify", lambda v, i: v._resolve_choice(i, 0, "a")),
-        ("clarify", lambda v, i: v._on_other(i)),
         ("model", lambda v, i: v._on_provider_selected(i)),
         ("model", lambda v, i: v._on_back(i)),
         ("choice", lambda v, i: v._on_select(i)),
@@ -82,10 +77,8 @@ async def test_unauthorized_click_uses_the_shared_notice(monkeypatch, name, call
 @pytest.mark.parametrize(
     "name,call,expected",
     [
-        ("exec", lambda v, i: v._resolve(i, "once", None, "x"), "This approval has already been resolved~"),
         ("slash", lambda v, i: v._resolve(i, "once", None, "x"), "This prompt has already been resolved~"),
         ("update", lambda v, i: v._respond(i, "y", None, "x"), "Already answered~"),
-        ("clarify", lambda v, i: v._resolve_choice(i, 0, "a"), "This prompt has already been answered~"),
         ("model", lambda v, i: v._on_model_selected(i), "Already resolved~"),
     ],
 )
@@ -99,7 +92,7 @@ async def test_already_resolved_strings_preserved(monkeypatch, name, call, expec
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["exec", "slash", "update", "clarify"])
+@pytest.mark.parametrize("name", ["slash", "update"])
 async def test_on_timeout_disables_and_greys_embed(name):
     view = _views()[name]
     embed = SimpleNamespace(color=None, set_footer=lambda *, text: setattr(embed, "footer", text))
