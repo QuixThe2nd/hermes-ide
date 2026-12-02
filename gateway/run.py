@@ -11807,6 +11807,7 @@ if __name__ == "__main__":
 # Internal code MUST NOT use these (scripts/check_compat_pointers.py fails CI if it does).
 # The whole block is removed by reverting the commit that added it.
 _PLUGIN_COMPAT_LAZY = {
+    'GATEWAY_FATAL_CONFIG_EXIT_CODE': ('gateway.restart', 'GATEWAY_FATAL_CONFIG_EXIT_CODE'),
     'TurnRunner': ('gateway.run_turn_runner', 'TurnRunner'),
 }
 
