@@ -104,7 +104,13 @@ def _build_runner(gateway_run, adapter, fake_db):
     runner.session_store.append_to_transcript = MagicMock()
     runner._running_agents = {}
     runner._pending_messages = {}
-    runner._session_db = SimpleNamespace(_db=fake_db)
+    # get_session: the hygiene restore path awaits it to re-seed the persisted
+    # system prompt (sibling idiom: test_session_hygiene.py's async_session_db).
+    # None = "no stored prompt", the same outcome the caught AttributeError
+    # used to produce, minus the fixture-noise warning.
+    runner._session_db = SimpleNamespace(
+        _db=fake_db, get_session=AsyncMock(return_value=None)
+    )
     runner._is_user_authorized = lambda _source: True
     runner._set_session_env = lambda _context: None
     runner._run_agent = AsyncMock(
@@ -147,6 +153,13 @@ def _install_fakes(monkeypatch, gateway_run, tmp_path, agent_cls):
         "agent.model_metadata.get_model_context_length",
         lambda *_args, **_kwargs: 100,
     )
+    # The post-turn retrospective hook classifies through the jev bridge, which
+    # resolves (and on a cold cache BUILDS) a Go binary before classifying.
+    # That build's duration belongs to the host toolchain, not this test: a
+    # contended cold build has held the turn past its 15s wait_for (nondeterministic
+    # TimeoutError). Pin the bridge unavailable — the hook records a
+    # bridge_unavailable verdict and returns fast, deterministically.
+    monkeypatch.setattr("gateway.jev_notice.go_formatter_binary", lambda: None)
 
 
 async def _drain_deferred(runner, timeout=10.0):
