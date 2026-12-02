@@ -33,10 +33,7 @@ class TestBrowserSecretExfil:
         from tools.browser_tool import browser_navigate
 
         url = "https://example.com/callback?token=opaque-oauth-code&signature=abc123"
-        # _is_safe_url does live DNS; the hosted runner has none. Patch it out -
-        # DNS policy is covered by the url_safety tests, not here.
         with (
-            patch("tools.browser_tool._is_safe_url", return_value=True),
             patch("tools.browser_tool._track_activity", return_value="default"),
             patch("tools.browser_tool._camofox.camofox_navigate", return_value='{"success": true}') as navigate,
         ):
@@ -51,7 +48,6 @@ class TestBrowserSecretExfil:
         from tools.browser_tool import browser_navigate
 
         with (
-            patch("tools.browser_tool._is_safe_url", return_value=True),
             patch("tools.browser_tool._track_activity", return_value="default"),
             patch("tools.browser_tool._camofox.camofox_navigate", return_value='{"success": true}') as navigate,
         ):
@@ -75,17 +71,15 @@ class TestWebExtractSecretExfil:
         assert "Blocked" in parsed["error"]
 
     @pytest.mark.asyncio
-    async def test_blocks_credential_named_query_param(self):
-        """``?access_token=`` is credential-NAMED: web extract backends are third-party
-        readers, so name-based blocking fires even for opaque values
-        (tools/url_safety.py::_SENSITIVE_QUERY_PARAM_NAMES). Browser sessions are
-        the sanctioned path for magic links / signed URLs."""
+    async def test_allows_credential_named_query_param(self):
+        """``?access_token=`` is how magic links and signed URLs look; the extract backend may fetch them.
+        Only Hermes-secret-shaped VALUES are blocked (see test_blocks_api_key_in_url)."""
         from tools.web_tools import web_extract_tool
 
         result = await web_extract_tool(urls=["https://example.com/callback?access_token=opaque-oauth-value"])
         parsed = json.loads(result)
-        assert "credential-like query parameter" in parsed.get("error", "")
-        assert "Blocked" in parsed.get("error", "")
+        assert "credential-like query parameter" not in parsed.get("error", "")
+        assert "Blocked" not in parsed.get("error", "")
 
     @pytest.mark.asyncio
     async def test_allows_ambiguous_english_word_query_param(self):
