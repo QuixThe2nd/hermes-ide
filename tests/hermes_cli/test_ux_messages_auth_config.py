@@ -110,12 +110,14 @@ class TestSignInFailureCopy:
     def test_network_failure_names_host_and_retry_command(self):
         from hermes_cli.auth_error_copy import sign_in_failure_lines
 
+        host = "auth.minimax.io"
         lines = sign_in_failure_lines(httpx.ConnectError("[Errno -2] Name or service not known"),
-                                      service_host="auth.minimax.io",
+                                      service_host=host,
                                       retry_command="hermes auth add minimax")
 
         assert lines[0].startswith("Could not sign in")
-        assert "auth.minimax.io" in lines[0] and "`hermes auth add minimax`" in lines[0]
+        assert f"could not reach {host}." in lines[0]
+        assert "`hermes auth add minimax`" in lines[0]
         assert "Errno" not in lines[0]
         assert any(line.strip().startswith("Details:") for line in lines[1:])
 

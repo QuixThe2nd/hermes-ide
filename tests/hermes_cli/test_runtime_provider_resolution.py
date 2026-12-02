@@ -2,6 +2,7 @@ import base64
 import json
 import time
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -874,7 +875,8 @@ class TestPromotedOfficialOpenRouterFallbackCredential:
         resolved = self._resolve(monkeypatch, self._promoted_cfg("key_env"))
 
         assert resolved["provider"] == "openrouter"
-        assert resolved["base_url"].startswith("https://openrouter.ai")
+        parsed = urlsplit(resolved["base_url"])
+        assert parsed.scheme == "https" and parsed.hostname == "openrouter.ai"
         assert resolved["api_key"] == "sk-promoted-from-env"
 
     def test_api_key_env_alias_resolves_named_credential(self, monkeypatch):
@@ -976,7 +978,8 @@ class TestPromotedOfficialOpenRouterFallbackCredential:
         for model_cfg in (inline_cfg, key_env_cfg):
             resolved = self._resolve(monkeypatch, model_cfg)
             assert resolved["provider"] == "openrouter"
-            assert resolved["base_url"].startswith("https://openrouter.ai")
+            parsed = urlsplit(resolved["base_url"])
+            assert parsed.scheme == "https" and parsed.hostname == "openrouter.ai"
             assert resolved["api_key"] == "sk-ambient-openrouter"
 
         # Ambient OpenRouter absent → the ambient OpenAI key is the last candidate, never the
