@@ -4980,6 +4980,14 @@ def resolve_provider_client(
         provider, original_provider, model, async_mode, raw_codex,
         explicit_base_url, explicit_api_key, api_mode, main_runtime, is_vision, task,
     )
+    if _unknown_model_provider(provider):
+        _log_once_debug(
+            _LOGGED_UNKNOWN_PROVIDER_KEYS, provider,
+            "resolve_provider_client: unknown provider %r; failing closed "
+            "(bundled model providers are limited to custom / custom:<name>, including custom:litellm)",
+            provider,
+        )
+        return None, None
     branch = _EXPLICIT_PROVIDER_BRANCHES.get(provider)
     if branch is not None:
         return branch(req)
@@ -4992,17 +5000,6 @@ def resolve_provider_client(
         return result
     if provider == "azure-foundry":
         return _resolve_azure_foundry_branch(req)
-    # Fail closed only on the registry fall-through: explicit branches (openrouter,
-    # openai-codex, xai-oauth) are live built-ins with their own credential checks and
-    # must not be blocked by the plugin-registry gate.
-    if _unknown_model_provider(provider):
-        _log_once_debug(
-            _LOGGED_UNKNOWN_PROVIDER_KEYS, provider,
-            "resolve_provider_client: unknown provider %r; failing closed "
-            "(bundled model providers are limited to custom / custom:<name>, including custom:litellm)",
-            provider,
-        )
-        return None, None
     return _resolve_registry_branch(req)
 
 
