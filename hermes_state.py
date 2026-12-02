@@ -11754,15 +11754,23 @@ class SessionDB(
         iOS Tapback semantics: one reaction per author per message. Re-sending
         the same emoji clears it, a different emoji replaces it. Returns the
         message's full reaction list after the write, or ``None`` when the row
-        doesn't exist or isn't part of *session_id*.
+        doesn't exist or isn't part of *session_id*'s resume lineage.
         """
         if not session_id or message_row_id is None:
             return None
 
+        # A display resume materializes the whole compression lineage under the
+        # CONTINUATION key the client holds, so rows of ended parent segments are
+        # addressed through that key (#80670). The lineage definition is the one
+        # shared with the resume readers and take_unseen_reactions: an explicit
+        # /branch copy owns its own transcript, foreign sessions stay foreign.
+        lineage = self._resume_lineage_ids(session_id)
+
         def _do(conn):
             row = conn.execute(
-                "SELECT display_metadata FROM messages WHERE id = ? AND session_id = ?",
-                (message_row_id, session_id),
+                "SELECT display_metadata FROM messages "
+                f"WHERE id = ? AND session_id IN ({_placeholders(lineage)})",
+                (message_row_id, *lineage),
             ).fetchone()
             if row is None:
                 return None
@@ -11807,14 +11815,20 @@ class SessionDB(
     def get_message_reactions(
         self, session_id: str, message_row_id: int
     ) -> List[Dict[str, Any]]:
-        """Return the reaction list persisted on one message row (never ``None``)."""
+        """Return the reaction list persisted on one message row (never ``None``).
+
+        Same resume-lineage scope as :meth:`set_message_reaction` (#80670): the
+        client holds the CONTINUATION key, so ancestor-segment rows read back
+        through it; branch copies and foreign sessions stay self-scoped."""
         if not session_id or message_row_id is None:
             return []
 
+        lineage = self._resume_lineage_ids(session_id)
         with self._read_ctx() as conn:
             row = conn.execute(
-                "SELECT display_metadata FROM messages WHERE id = ? AND session_id = ?",
-                (message_row_id, session_id),
+                "SELECT display_metadata FROM messages "
+                f"WHERE id = ? AND session_id IN ({_placeholders(lineage)})",
+                (message_row_id, *lineage),
             ).fetchone()
 
         if row is None:
