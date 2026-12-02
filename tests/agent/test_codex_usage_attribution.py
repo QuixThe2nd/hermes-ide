@@ -53,6 +53,31 @@ def _set_legacy_attribution(profile, enabled):
 
 
 @pytest.fixture
+def codex_profile_registered():
+    """Register an openai-codex profile for the aux-path tests and restore the registry.
+
+    db4ffa25327 (#719): only 'custom' ships as a model-provider plugin and unknown names
+    fail closed in ``_unknown_model_provider``; the codex aux branch survives behind the
+    user-plugin registration seam, so these tests register a profile to reach it.
+    """
+    import providers as _providers
+    from providers.base import ProviderProfile
+
+    _providers._discover_providers()
+    snapshot = (dict(_providers._REGISTRY), dict(_providers._ALIASES),
+                _providers._PROVIDER_LIST_CACHE)
+    _providers.register_provider(ProviderProfile(name="openai-codex"))
+    try:
+        yield
+    finally:
+        _providers._REGISTRY.clear()
+        _providers._REGISTRY.update(snapshot[0])
+        _providers._ALIASES.clear()
+        _providers._ALIASES.update(snapshot[1])
+        _providers._PROVIDER_LIST_CACHE = snapshot[2]
+
+
+@pytest.fixture
 def wire(profile, monkeypatch):
     """Replace only HTTP transports; use Hermes routing and the real SDK."""
     from agent import auxiliary_client
@@ -201,7 +226,7 @@ def test_primary_client_and_credential_rebuild_send_expected_headers(
 
 @pytest.mark.parametrize("legacy_enabled", [None, False, True])
 def test_auxiliary_raw_and_async_clients_send_expected_headers(
-    profile, wire, monkeypatch, legacy_enabled,
+    profile, wire, monkeypatch, codex_profile_registered, legacy_enabled,
 ):
     from agent import auxiliary_client
 
@@ -269,7 +294,7 @@ def test_credential_pool_custom_endpoint_keeps_existing_identity(
 
 
 def test_legacy_disabled_setting_cannot_disable_attribution_for_new_clients(
-    profile, wire, monkeypatch,
+    profile, wire, monkeypatch, codex_profile_registered,
 ):
     from agent import auxiliary_client
 

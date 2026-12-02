@@ -1937,13 +1937,23 @@ def _run_conversation_inlined(
     # See agent/transports/codex_app_server_session.py for the adapter
     # and references/codex-app-server-runtime.md for the rationale.
     if agent.api_mode == "codex_app_server":
-        return agent._run_codex_app_server_turn(
+        codex_result = agent._run_codex_app_server_turn(
             user_message=user_message,
             original_user_message=original_user_message,
             messages=messages,
             effective_task_id=effective_task_id,
             should_review_memory=_should_review_memory,
         )
+        # The codex runtime reports billing/rate-limit failures as result["error"] text
+        # instead of raising, so the generic classify -> fallback_providers chain never
+        # saw them (#71633). Activate the configured fallback and re-run this same user
+        # turn on the generic loop below, keeping codex's projected rows and its failed
+        # API call in the turn's accounting.
+        from agent.turn_recovery import activate_codex_app_server_fallback
+        if not activate_codex_app_server_fallback(agent, codex_result):
+            return codex_result
+        api_call_count = int(codex_result.get("api_calls") or 0)
+        active_system_prompt = _sync_failover_system_message(agent, None, active_system_prompt)
 
     while (api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0) or agent._budget_grace_call:
         _redirect_text = agent._drain_pending_redirect()

@@ -133,7 +133,11 @@ from agent.status_output import StatusOutputMixin
 from agent.api_request_hooks import ApiRequestHooksMixin
 from agent.api_error_summary import PROVIDER_STREAM_PARSE_MARKERS, ApiErrorSummaryMixin
 from agent.interrupt_control import InterruptControlMixin
-from agent.turn_explainers import TurnExplainersMixin
+from agent.turn_explainers import (
+    TurnExplainersMixin,
+    _file_mutation_identity,
+    _file_stat_signature,
+)
 from agent.activity_tracking import ActivityTrackingMixin
 from agent.session_persistence import SessionPersistenceMixin
 # Fork-local copies of persistence/flush helpers (kept in this module; they shadow the
@@ -2640,12 +2644,21 @@ class AIAgent(
             tool_reason=tool_reason,
         )
 
-    def clear_interrupt(self, *, preserve_redirect: bool = False) -> bool:
+    def clear_interrupt(self, *, preserve_redirect: bool = False, hard_cancel: bool = False) -> bool:
         """Clear the interrupt request and per-thread tool signal.
 
         ``preserve_redirect`` is used only by the conversation loop after it
         intentionally cancels a model request to rebuild that same logical
         turn. Public hard-stop paths keep the default and clear everything.
+
+        ``hard_cancel`` also drops an unconsumed pending steer: the aborted
+        turn's next tool iteration will no longer happen, and re-injecting
+        the note into the post-stop turn would surprise the user. Every
+        other caller (redirect rebuild, error recovery, turn-boundary
+        hygiene) continues this session, so the already-accepted steer must
+        survive for the existing drains — the pre-API inject, the
+        post-batch append, or the finalizer's leftover handoff — instead of
+        silently vanishing after the surface was told it was delivered.
         """
         _redirect_lock = getattr(self, "_pending_redirect_lock", None)
         if _redirect_lock is not None:
@@ -2687,14 +2700,16 @@ class AIAgent(
                     _set_interrupt(False, _wtid)
                 except Exception:
                     pass
-        # A hard interrupt supersedes any pending /steer — the steer was
-        # meant for the agent's next tool-call iteration, which will no
-        # longer happen. Drop it instead of surprising the user with a
-        # late injection on the post-interrupt turn.
-        _steer_lock = getattr(self, "_pending_steer_lock", None)
-        if _steer_lock is not None:
-            with _steer_lock:
-                self._pending_steer = None
+        if hard_cancel:
+            # Hard stop only (see docstring). A hard interrupt supersedes any
+            # pending /steer — the steer was meant for the agent's next
+            # tool-call iteration, which will no longer happen. Drop it
+            # instead of surprising the user with a late injection on the
+            # post-interrupt turn. Soft clears keep it buffered.
+            _steer_lock = getattr(self, "_pending_steer_lock", None)
+            if _steer_lock is not None:
+                with _steer_lock:
+                    self._pending_steer = None
         return True
 
     def steer(
@@ -2963,14 +2978,19 @@ class AIAgent(
         args: Dict[str, Any],
         result: Any,
         is_error: bool,
+        task_id: str = None,
     ) -> None:
         """Record a ``write_file`` / ``patch`` outcome for the turn-end verifier.
 
-        On failure, store ``{path: {error_preview, tool}}`` entries.  On
-        success, remove any prior failure entries for the same paths (the
-        model recovered within the turn).  Silently no-ops if the per-turn
-        state dict hasn't been initialised yet (e.g. a tool dispatched
-        outside ``run_conversation``).
+        On failure, store ``{path: {error_preview, tool, identity, stat}}``
+        entries: ``identity`` is the task-resolved on-disk target and
+        ``stat`` its ``(mtime_ns, size)`` snapshot, so the turn-end
+        ``_file_mutations_still_failed`` pass can drop entries the user (or a
+        receipt-less write) already fixed.  On success, remove any prior
+        failure entries for the same on-disk target — matching on
+        ``identity``, not the model's path spelling (#111771).  Silently
+        no-ops if the per-turn state dict hasn't been initialised yet (e.g. a
+        tool dispatched outside ``run_conversation``).
         """
         if tool_name not in _FILE_MUTATING_TOOLS:
             return
@@ -3002,13 +3022,21 @@ class AIAgent(
                 # later see success.  A repeated failure with a different
                 # message shouldn't silently overwrite the original.
                 if path not in state:
+                    identity = _file_mutation_identity(path, task_id)
                     state[path] = {
                         "tool": tool_name,
                         "error_preview": preview,
+                        "identity": identity,
+                        "stat": _file_stat_signature(identity),
                     }
         else:
-            for path in targets:
-                state.pop(path, None)
+            cleared_identities = {
+                _file_mutation_identity(path, task_id)
+                for path in (targets + (landed_paths if landed else []))
+            }
+            for key in list(state):
+                if key in targets or state[key].get("identity") in cleared_identities:
+                    del state[key]
 
     def _file_mutation_verifier_enabled(self) -> bool:
         """Check whether the per-turn file-mutation verifier footer is on.
@@ -3077,47 +3105,6 @@ class AIAgent(
         if not text:
             return text
         return cls._FOOTER_PATH_RE.sub(lambda m: f"`{m.group(0)}`", text)
-
-    @classmethod
-    def _format_file_mutation_failure_footer(cls, failed: Dict[str, Dict[str, Any]]) -> str:
-        """Render the per-turn failed-mutation dict as a user-facing footer.
-
-        Displays up to 10 paths with their first error preview, then a
-        count of any additional failures.  Returns an empty string when
-        the dict is empty so callers can concatenate unconditionally.
-
-        Every file path that reaches the user-facing text — both the bullet
-        path and any path echoed inside the tool's error preview — is
-        backtick-wrapped via ``_neutralize_footer_paths`` so the gateway's
-        bare-path media extractor can never auto-attach a protected file
-        (e.g. ``~/.hermes/config.yaml``) to a messaging channel (#35584).
-        """
-        if not failed:
-            return ""
-        lines = [
-            "⚠️ File-mutation verifier: "
-            f"{len(failed)} file(s) were NOT modified this turn despite any "
-            "wording above that may suggest otherwise. Run `git status` or "
-            "`read_file` to confirm."
-        ]
-        shown = 0
-        for path, info in failed.items():
-            if shown >= 10:
-                break
-            preview = (info.get("error_preview") or "").strip()
-            tool = info.get("tool") or "patch"
-            if preview:
-                lines.append(f"  • `{path}` — [{tool}] {preview}")
-            else:
-                lines.append(f"  • `{path}` — [{tool}] failed")
-            shown += 1
-        remaining = len(failed) - shown
-        if remaining > 0:
-            lines.append(f"  • … and {remaining} more")
-        # Neutralize any path the preview text echoed (the bullet path is
-        # already backticked above; the lookbehind keeps it from being
-        # double-wrapped).
-        return cls._neutralize_footer_paths("\n".join(lines))
 
     def _turn_completion_explainer_enabled(self) -> bool:
         """Check whether the end-of-turn completion explainer footer is on.

@@ -1795,6 +1795,12 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
             agent.provider, reason, shared, agent._client_log_context(),
         )
         return provider_client
+    # ACP launch-spec kwargs (``command``/``args``) are consumed only by
+    # ``ProviderProfile.create_client()`` above; with no profile supplying a client they
+    # must not reach the plain OpenAI constructor (TypeError: unexpected keyword argument).
+    client_kwargs.pop("command", None)
+    client_kwargs.pop("args", None)
+
     from agent.auxiliary_client import _GEMINI_NATIVE_PROVIDER_NAMES
     if agent.provider in _GEMINI_NATIVE_PROVIDER_NAMES:
         client = _gemini_native_client(agent, client_kwargs, httpx_verify, reason=reason, shared=shared)
