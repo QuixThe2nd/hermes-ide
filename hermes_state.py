@@ -4048,7 +4048,10 @@ class SessionDB(
             try:
                 self._conn = conn = self._connect_read_only(timeout=1.0)
                 try:
-                    apply_database_pragmas(conn, db_label="state.db")
+                    apply_database_pragmas(
+                        conn, db_label="state.db",
+                        tuning_config=self._tuning_pragmas,
+                    )
                     cursor = conn.cursor()
                     self._fts_enabled = self._fts_table_probe(cursor, "messages_fts") is True
                     if self._fts_enabled:
