@@ -24,10 +24,6 @@ class TurnState:
     started_ts: float = 0.0  # 0.0 = not running
     lease: Any = None  # cross-process active-session slot lease
     busy_ack_ts: float = 0.0  # debounce; 0.0 = never acked
-    # Held turn-lease token + acquiring generation: release/rebind match only when the
-    # generation is current, so a stale unwind can never free a newer turn's lease.
-    lease_token: Any = None
-    lease_generation: Optional[int] = None
     # Held turn-lease tokens keyed by acquiring run generation: release/rebind resolve the
     # token for their own generation, so a displaced turn's unwind frees only its own lease and
     # never a successor's (an evicted turn and its replacement may both hold one briefly).

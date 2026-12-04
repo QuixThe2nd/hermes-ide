@@ -297,14 +297,21 @@ def default_socket_path() -> Path:
     — hashed on the hermes root, so every profile and generation still
     converges on the one shared endpoint, and the hub's 0o700 parent-dir
     chmod lands on a directory this installation owns, never the shared
-    temp root.
+    temp root. Hermes points TMPDIR at ``<root>/cache/scratch``, so a deep
+    root makes the temp-dir candidate just as long; in that case the hashed
+    directory anchors at the literal ``/tmp`` instead (same pattern as
+    ``gateway.control_socket._fallback_socket_path``).
     """
     root = get_default_hermes_root()
     candidate = root / "gateway" / "discord-hub.sock"
     if len(str(candidate).encode("utf-8")) <= _MAX_UNIX_SOCKET_PATH:
         return candidate
     digest = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:16]
-    return Path(tempfile.gettempdir()) / f"hermes-discord-hub-{digest}" / "discord-hub.sock"
+    candidates = [
+        Path(tempfile.gettempdir()) / f"hermes-discord-hub-{digest}" / "discord-hub.sock",
+        Path("/tmp") / f"hermes-discord-hub-{digest}" / "discord-hub.sock",  # no-tmp: ok — AF_UNIX 104-byte path limit needs the short /tmp candidate
+    ]
+    return next((c for c in candidates if len(str(c).encode("utf-8")) <= _MAX_UNIX_SOCKET_PATH), candidates[0])
 
 
 def _token_key(token: str) -> str:

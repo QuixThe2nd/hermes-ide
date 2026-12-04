@@ -426,7 +426,24 @@ class TestExplicitCallableSurvivesCustomResolution:
             ac.resolve_provider_client("dbx", explicit_api_key=key)
         elif shape == "api_key_branch":
             monkeypatch.setattr(hauth, "resolve_api_key_provider_credentials", lambda provider: {})
-            ac.resolve_provider_client("deepseek", explicit_base_url=self.BASE, explicit_api_key=key)
+            # db4ffa25327 (#719): only 'custom' ships as a model-provider plugin and
+            # unknown names fail closed in _unknown_model_provider, so the registry
+            # branch is reachable only behind a registered profile — register one.
+            import providers as _providers
+            from providers.base import ProviderProfile
+
+            _providers._discover_providers()
+            snapshot = (dict(_providers._REGISTRY), dict(_providers._ALIASES),
+                        _providers._PROVIDER_LIST_CACHE)
+            _providers.register_provider(ProviderProfile(name="deepseek"))
+            try:
+                ac.resolve_provider_client("deepseek", explicit_base_url=self.BASE, explicit_api_key=key)
+            finally:
+                _providers._REGISTRY.clear()
+                _providers._REGISTRY.update(snapshot[0])
+                _providers._ALIASES.clear()
+                _providers._ALIASES.update(snapshot[1])
+                _providers._PROVIDER_LIST_CACHE = snapshot[2]
         else:  # pragma: no cover
             raise AssertionError(shape)
         return seen

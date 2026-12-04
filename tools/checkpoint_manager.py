@@ -1373,8 +1373,6 @@ def maybe_auto_prune_checkpoints(retention_days: int = 7, min_interval_hours: in
             marker.write_text(str(now), encoding="utf-8")
         except OSError as exc:
             logger.debug("Could not write checkpoint prune marker: %s", exc)
-        result = out["result"] = prune_checkpoints(retention_days=retention_days, delete_orphans=delete_orphans,
-                                                   checkpoint_base=base, max_total_size_mb=max_total_size_mb)
 
         total = result["deleted_orphan"] + result["deleted_stale"]
         if total > 0:

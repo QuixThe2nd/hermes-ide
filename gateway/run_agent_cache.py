@@ -80,6 +80,14 @@ class GatewayAgentCacheMixin:
             out["tools.registry_generation"] = getattr(registry, "_generation", None)
         except Exception:
             out["tools.registry_generation"] = None
+        # Provider-declared identity mappings (MemoryProvider.identity_signature)
+        # bust the cache under the ``memory.`` prefix: a writer-identity or
+        # alias-table change must rebuild the agent even when config.yaml is
+        # byte-identical.
+        for key, value in cls._memory_provider_identity_signature(
+            cfg_get(cfg, "memory", "provider")
+        ).items():
+            out[f"memory.{key}"] = value
 
         return out
 
@@ -252,7 +260,9 @@ class GatewayAgentCacheMixin:
             # credential-less override — _resolve_session_agent_runtime falls
             # back to env-based resolution and applies model/provider on top.
             try:
-                runtime = _resolve_runtime_agent_kwargs_for_provider(provider)
+                runtime = _resolve_runtime_agent_kwargs_for_provider(
+                    provider, target_model=persisted.get("model") or None
+                )
                 override["api_key"] = runtime.get("api_key")
                 override["api_mode"] = runtime.get("api_mode")
                 override["credential_pool"] = runtime.get("credential_pool")
@@ -262,8 +272,22 @@ class GatewayAgentCacheMixin:
                 override["requested_provider"] = runtime.get("requested_provider")
                 override["capabilities"] = dict(runtime.get("capabilities") or {})
                 override["max_tokens"] = runtime.get("max_tokens")
-                if not override.get("base_url"):
+                if not override.get("base_url") or provider.strip().lower() in LLAMACPP_ALIASES:
+                    # The managed llama.cpp supervisor owns its live port; a persisted loopback URL from a
+                    # boot that fell back to an ephemeral port would strand the session on a dead endpoint.
                     override["base_url"] = runtime.get("base_url")
+                from hermes_cli.models import (
+                    normalize_opencode_base_url,
+                    opencode_provider_family,
+                )
+
+                if opencode_provider_family(provider) is not None and override.get("base_url"):
+                    # api_mode was just re-derived from the target model; a relay URL persisted by
+                    # an older build for another wire (/v1-stripped) or the other family is healed
+                    # to match (#96066).
+                    override["base_url"] = normalize_opencode_base_url(
+                        provider, override.get("api_mode"), override["base_url"]
+                    )
             except Exception:
                 logger.debug(
                     "Credential re-resolution failed for persisted override "
@@ -341,9 +365,15 @@ class GatewayAgentCacheMixin:
         the first temporary model, not the user's standing override. Pass *snapshot* when the
         caller captured the pre-switch state earlier (``/model --once`` applies its override before
         arming); omit it to snapshot now."""
-        conv = self._session_state(session_key).conversation
+        state = self._session_state(session_key)
+        conv = state.conversation
         if not conv.one_turn_restore:
-            conv.one_turn_restore = dict(snapshot) if snapshot is not None else self._snapshot_session_model_override(session_key)
+            snap = dict(snapshot) if snapshot is not None else self._snapshot_session_model_override(session_key)
+            # Stamp the current run generation so a displaced turn's late
+            # finalizer (older generation) recognizes this as a successor's
+            # one-shot and leaves it untouched.
+            snap["run_generation"] = int(state.persistent.run_generation)
+            conv.one_turn_restore = snap
 
     def _restore_session_model_override(self, session_key: str, snapshot: dict) -> None:
         """Restore the session override captured before a one-turn switch."""
@@ -476,12 +506,9 @@ class GatewayAgentCacheMixin:
         state = self._peek_session_state(session_key)
         if state is None or registry is None:
             return False
-        turn = state.turn
-        if turn.lease_token is None or turn.lease_generation != run_generation:
+        token = state.turn.lease_tokens.pop(run_generation, None)
+        if token is None:
             return False
-        token = turn.lease_token
-        turn.lease_token = None
-        turn.lease_generation = None
         try:
             return registry.release(token)
         except Exception:
@@ -508,11 +535,11 @@ class GatewayAgentCacheMixin:
         state = self._peek_session_state(session_key)
         if state is None or registry is None:
             return False
-        turn = state.turn
-        if turn.lease_token is None or turn.lease_generation != run_generation:
+        token = state.turn.lease_tokens.get(run_generation)
+        if token is None:
             return False
         try:
-            return registry.rebind(turn.lease_token, new_session_id)
+            return registry.rebind(token, new_session_id)
         except Exception:
             logger.debug("Failed to rebind turn lease", exc_info=True)
             return False
@@ -632,7 +659,14 @@ class GatewayAgentCacheMixin:
         return persistent.run_generation
 
     def _invalidate_session_run_generation(self, session_key: str, *, reason: str = "") -> int:
-        """Invalidate any in-flight run token for ``session_key``."""
+        """Invalidate any in-flight run token for ``session_key``.
+
+        A stop/new/eviction settles any armed one-shot model override for the
+        displaced turn BEFORE the generation bumps: the displaced turn's late
+        finalizer then finds nothing to restore, and can never clobber a
+        successor's freshly armed ``--once``.
+        """
+        self._restore_pending_one_turn_model_override(session_key)
         generation = self._begin_session_run_generation(session_key)
         if reason:
             logger.info(
@@ -733,6 +767,30 @@ class GatewayAgentCacheMixin:
             _process_baseline = getattr(
                 running_agent, "_gateway_turn_process_baseline", None
             )
+            # Plugins holding a per-turn external resource (an outbound RPC blocked on a tool result
+            # the loop will never consume) learn the turn is gone. Fires for /stop and the /new
+            # running-agent fast path; the pending-sentinel /stop has no in-flight work, so it stays
+            # silent. Dispatch failures are swallowed so a misbehaving plugin cannot break an interrupt.
+            try:
+                from hermes_cli.plugins import invoke_hook as _invoke_hook
+
+                _invoke_hook(
+                    "agent_loop_stopped",
+                    session_key=session_key,
+                    platform=source.platform.value if source.platform else "",
+                    reason=interrupt_reason,
+                    invalidation_reason=invalidation_reason,
+                )
+            except Exception:
+                logger.debug("agent_loop_stopped hook dispatch failed", exc_info=True)
+        # The turn's hard interrupt reaches only its in-turn children; background delegations were
+        # detached at dispatch and would otherwise run to completion and wake the session later.
+        # Each interrupted unit still returns as a completion (status=interrupted, partial output).
+        from tools.async_delegation import interrupt_for_session
+        interrupt_for_session(
+            session_key=session_key, reason=invalidation_reason,
+            parent_session_id=str(getattr(running_agent, "session_id", "") or ""))
+
         # Bump the generation *before* scheduling the reap thread and capture
         # the post-bump value: task_id is session-scoped (task_id ==
         # session_id), so if a replacement turn claims this session and
@@ -777,7 +835,27 @@ class GatewayAgentCacheMixin:
             else:
                 await adapter.interrupt_session_activity(session_key, source.chat_id)
         if adapter and hasattr(adapter, "get_pending_message"):
-            adapter.get_pending_message(session_key)  # consume and discard
+            parked = adapter.get_pending_message(session_key)  # consume
+            # A /stop-class interrupt discards a parked HUMAN follow-up (the user just
+            # canceled the session). A parked INTERNAL wake (delegation completion,
+            # context-card flush) is machine-originated work the gateway owes the
+            # session — the same invariant run_busy.py's overflow rule encodes — so it
+            # survives: restage it for the command drain to restart, or, when the
+            # discarded head was human, pull the oldest internal wake out of the
+            # overflow ahead of the humans queued before it.
+            if parked is not None and getattr(parked, "internal", False) \
+                    and not self._is_goal_continuation_event(parked):
+                adapter._pending_messages[session_key] = parked
+            elif parked is not None or self._overflow_queue(session_key):
+                overflow = self._overflow_queue(session_key) or ()
+                wake_idx = next(
+                    (i for i, queued in enumerate(overflow)
+                     if getattr(queued, "internal", False)
+                     and not self._is_goal_continuation_event(queued)),
+                    None,
+                )
+                if wake_idx is not None:
+                    adapter._pending_messages[session_key] = overflow.pop(wake_idx)
         if _iac_state is not None:
             _iac_state.persistent.pending_command_text = None
         if release_running_state:

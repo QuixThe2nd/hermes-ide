@@ -186,17 +186,40 @@ TOOLSETS = {
         "tools": ["skills_list"],
         "includes": []
     },
-    
+    # web_search belongs to `web`/`search` only. Listing it here too let
+    # `disabled_toolsets: [browser]` (headless/Docker deployments) strip
+    # web_search from every session, because disabled toolsets are a strict
+    # end-of-pipeline subtraction (#17309, #64503).
     "browser": {
-        "description": "Camofox browser automation for web interaction with web search for finding URLs",
+        "description": "Camofox browser automation for web interaction",
         "tools": [
             "browser_navigate", "browser_snapshot", "browser_click",
             "browser_type", "browser_scroll", "browser_back",
             "browser_press", "browser_get_images",
-            "browser_vision", "browser_console", "web_search"
+            "browser_vision", "browser_console"
         ],
         "includes": []
     },
+    # Atomic credential-vault toolset: the five browser_vault_* tools ride
+    # with the browser through _HERMES_CORE_TOOLS on platform bundles, NOT
+    # through the named `browser` toolset — a named `browser` surface (a
+    # deep-research no-file worker, `hermes -t browser`) must stay free of
+    # vault unlock/fill capability (least privilege). Same split pattern as
+    # `skills_list` above. `rides_with` keeps the one coupling the split
+    # needs: the vault family rides the browser's PRESENCE, so the model
+    # tools' disable path strips the rider whenever its parent is disabled
+    # (`disabled_toolsets: [browser]` removes normal browser AND vault
+    # tools), while naming `browser` still never carries the vault in.
+    "browser_vault": {
+        "description": "Credential vault autofill companions for the browser (server-side fill; secrets never enter the conversation)",
+        "tools": [
+            "browser_vault_list", "browser_vault_unlock", "browser_vault_fill",
+            "browser_vault_save_login", "browser_vault_enter_code",
+        ],
+        "includes": [],
+        "rides_with": ("browser",),
+    },
+
     
     "cronjob": {
         "description": "Cronjob management tool - create, list, update, pause, resume, remove, and trigger scheduled tasks",
@@ -632,6 +655,20 @@ def get_toolset(name: str, *, include_registry: bool = True) -> Optional[Dict[st
     }
 
 
+def toolsets_riding_with(name: str) -> List[str]:
+    """Toolsets whose tools ride *name*'s presence but are not members of it.
+
+    A ``rides_with`` toolset (browser_vault → browser) is deliberately absent
+    from the named toolset it rides: naming ``browser`` must never carry the
+    vault unlock/fill capability in (least privilege for ``-t web,browser``).
+    Its tools reach a session only through the core composite, so they must
+    also leave with the parent: the model-tools disable path subtracts the
+    riders' tools together with the disabled toolset's own tools, keeping
+    ``disabled_toolsets: [browser]`` a strip of the whole browser family.
+    """
+    return sorted(k for k, v in TOOLSETS.items() if name in (v.get("rides_with") or ()))
+
+
 def bundle_non_core_tools(toolset_name: str) -> Set[str]:
     """Return a ``hermes-*`` bundle's platform-specific tools, excluding core.
 
@@ -755,19 +792,12 @@ def resolve_toolset(name: str, visited: Set[str] = None, *, include_registry: bo
 
     result = sorted(tools)
     if external_call:
-        try:
-            from tools.registry import registry
-
-            registry_id = id(registry)
-            generation = getattr(registry, "_generation", 0)
-        except Exception:
-            registry_id = 0
-            generation = 0
-        # Entries from previous registry generations are never hit again;
-        # keep the memo bounded across long sessions with many MCP refreshes.
+        # Store under the same key the next call looks up (scope included,
+        # per #106005) — a 4-element store key never matched the 5-element
+        # lookup, so the memo never hit and filled with dead entries.
         if len(_resolve_toolset_memo) >= 256:
             _resolve_toolset_memo.clear()
-        _resolve_toolset_memo[(name, include_registry, registry_id, generation)] = list(result)
+        _resolve_toolset_memo[memo_key] = list(result)
     return result
 
 

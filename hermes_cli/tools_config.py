@@ -632,6 +632,14 @@ def _recover_platform_native_toolsets(enabled_toolsets: Set[str], platform: str,
         ts_tools = set(resolve_toolset(ts_key, include_registry=False))
         if not ts_tools or not ts_tools <= platform_tool_universe or ts_tools <= configurable_tool_universe:
             continue
+        # A rider (browser_vault → browser) reaches a session only through its parent's
+        # presence, so it may be recovered only when the parent's tools are already
+        # claimed. On the fail-closed branch (an explicit list of only unknown names)
+        # nothing is claimed, and recovering the rider as a standalone platform-native
+        # toolset would grant its tools from a list that granted nothing.
+        rides_with = ts_def.get("rides_with") or ()
+        if rides_with and not any(set(resolve_toolset(parent)) <= claimed for parent in rides_with):
+            continue
         if not ts_tools <= claimed:
             enabled_toolsets.add(ts_key)
             claimed.update(ts_tools)

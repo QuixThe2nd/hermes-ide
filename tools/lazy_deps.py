@@ -640,7 +640,8 @@ def refresh_active_features(*, prompt: bool = False) -> dict[str, str]:
 
 
 def restore_features(features: list[str]) -> dict[str, str]:
-    """Restore features captured before a managed-runtime rebuild; opt-out -> "skipped"."""
+    """Restore features captured before a managed-runtime rebuild. A blocked restore reports
+    "failed", not "skipped": a silent skip would drop the user's features after the rebuild."""
     return _refresh_features(features, prompt=False, restoring=True)
 
 

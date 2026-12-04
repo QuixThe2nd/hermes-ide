@@ -893,7 +893,7 @@ class GatewayAdapterLifecycleMixin:
                     claimed[retry_claim] = active
 
         from gateway.run import (
-            MultiplexConfigError, SecondaryPortBindingConfigError, _multiplex_profile_homes,  # late import (cycle)
+            MultiplexConfigError, _multiplex_profile_homes,  # late import (cycle)
         )
         profile_homes = _multiplex_profile_homes(self.config)
         # Boot owns the reconcile baseline: per-home config/.env signatures captured BEFORE
@@ -909,12 +909,6 @@ class GatewayAdapterLifecycleMixin:
             try:
                 connected += await self._start_one_profile_adapters(
                     profile_name, profile_home, claimed
-                )
-            except SecondaryPortBindingConfigError as e:
-                logger.warning(
-                    "Skipping secondary profile '%s' due to port-binding config error: %s",
-                    profile_name,
-                    e,
                 )
             except MultiplexConfigError:
                 raise
@@ -1079,7 +1073,6 @@ class GatewayAdapterLifecycleMixin:
         from hermes_cli.env_loader import hydrate_profile_secret_sources
         from gateway.run import (  # late import (cycle) — keeps patch("gateway.run.X") seams live
             MultiplexConfigError,
-            SecondaryPortBindingConfigError,
             _load_gateway_runtime_config,
             _own_policy_open_startup_violation,
             _platform_has_bot_credential,
@@ -1137,27 +1130,17 @@ class GatewayAdapterLifecycleMixin:
 
         self._collect_profile_gate_warnings(profile_name, profile_cfg)
 
-        port_binding_platforms = sorted(
-            platform.value
-            for platform, platform_config in profile_cfg.platforms.items()
-            if platform_config.enabled
-            and _platform_binds_port(platform.value, platform_config.extra)
-        )
-        if port_binding_platforms:
-            joined = ", ".join(port_binding_platforms)
-            raise SecondaryPortBindingConfigError(
-                f"Profile '{profile_name}' enables port-binding platform(s) "
-                f"{joined}, but gateway.multiplex_profiles is on. The default "
-                f"profile owns the single shared HTTP listener and serves every "
-                f"profile through the /p/{profile_name}/ URL prefix. Remove "
-                f"these platform entries from profile '{profile_name}'s config.yaml "
-                f"or configure them only on the default profile."
-            )
-
         profile_map = self._profile_adapters.setdefault(profile_name, {})
         connected = 0
         for platform, platform_config in profile_cfg.platforms.items():
             if not platform_config.enabled:
+                continue
+            # Runtime re-scan of a served profile (config/.env changed): only platforms that are not
+            # already live or queued for reconnect are built — never a second poller on the same bot
+            # (a15b8982d4; dropped when the wave-2 restore-shadow consolidation picked the pre-fix
+            # facade copy in 2cf94b0c42).
+            if platform in profile_map or platform in (
+                    (getattr(self, "_profile_failed_platforms", None) or {}).get(profile_name) or {}):
                 continue
             # A platform enabled in a secondary profile's config.yaml may
             # have no credential in that profile's secret scope — the shared
@@ -1190,6 +1173,22 @@ class GatewayAdapterLifecycleMixin:
                 getattr(self.config, "multiplex_profiles", False)
                 and platform in (Platform.RELAY, Platform.WHATSAPP)
             ):
+                self._note_unserved_secondary_platform(profile_name, platform)
+                continue
+            # api_server / webhook: the default profile's listener already mirrors them
+            # at /p/<profile>/; a second instance here would fight the default for the
+            # port (#100397).
+            if (
+                getattr(self.config, "multiplex_profiles", False)
+                and platform.value in SHARED_LISTENER_MIRROR_PLATFORMS
+            ):
+                logger.info(
+                    "[MULTIPLEX] Profile '%s': %s is served by the default profile's "
+                    "listener at /p/%s/ -- not starting a second listener",
+                    profile_name,
+                    platform.value,
+                    profile_name,
+                )
                 continue
             try:
                 with _profile_runtime_scope(profile_home, hydrate_secrets=False):

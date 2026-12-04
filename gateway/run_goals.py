@@ -459,9 +459,12 @@ class GatewayGoalsMixin:
         if state is None or not state.awaiting_response:
             return
 
-        # The --until judge is a sync aux-LLM call — keep it off the event loop.
-        decision = await asyncio.get_running_loop().run_in_executor(
-            None, mgr.complete_tick, final_response or ""
+        # The --until judge is a sync aux-LLM call — keep it off the event loop, but keep the
+        # profile contextvars: bare run_in_executor drops them and complete_tick would persist
+        # into the LAUNCH profile's state.db under multiplex (the loop then stays
+        # awaiting_response forever; see test_loop_completion_persists_into_the_served_profiles_store).
+        decision = await self._run_in_executor_with_context(
+            mgr.complete_tick, final_response or ""
         )
         msg = decision.get("message") or ""
         if msg and source is not None:
@@ -533,7 +536,25 @@ class GatewayGoalsMixin:
                 mgr.state.ticks_fired if mgr.state else "?",
                 platform_name, source.chat_id, source.thread_id,
             )
-            await adapter.handle_message(self._synthetic_prompt_event(source, wakeup, internal=True))
+            # Fall back to the session's remembered last real user message id so the wakeup's reply
+            # still carries a reply anchor (and pings) on threaded platforms.
+            _anchor = None
+            if session_key:
+                try:
+                    _stored = await self.async_session_store.get_session_metadata(
+                        session_key, "_last_user_message_id", None
+                    )
+                    if _stored:
+                        _anchor = str(_stored)
+                except Exception:
+                    logger.debug(
+                        "loop wakeup anchor lookup failed for %s", session_key, exc_info=True,
+                    )
+            synth_event = MessageEvent(
+                text=wakeup, message_type=MessageType.TEXT,
+                source=source, internal=True, message_id=_anchor,
+            )
+            await adapter.handle_message(synth_event)
             # Slash-command loops dispatch through the command path and never hit the post-turn
             # completion hook — complete the tick immediately (caps + scheduling).
             if wakeup.lstrip().startswith("/"):
@@ -544,140 +565,46 @@ class GatewayGoalsMixin:
                 mgr.abandon_tick()
 
     async def _loop_wakeup_watcher(self, interval: float = 15.0) -> None:
-        """Fire due /loop wakeups for idle gateway sessions.
+        """Fire due /loop wakeups for idle gateway sessions: a coarse ticker scans persisted loops
+        (SessionDB ``loop:*`` rows) and injects each due prompt via the synthetic-message path.
+        Deferrals: session running a turn (FIFO would race the live turn); active non-parked /goal
+        (goal owns the idle boundary); no routing metadata (one-time warning).
 
-        The gateway has no per-session scheduler thread, so a coarse ticker
-        scans persisted loops (SessionDB ``loop:*`` rows) and injects the
-        wakeup prompt into each due session's chat via the same synthetic-
-        message path used by watch notifications. Deferrals:
-
-        - session currently running an agent turn → skip (stays due; the
-          adapter FIFO would race the live turn otherwise)
-        - active non-parked /goal on the session → skip (goal owns the
-          idle boundary)
-        - no routing metadata on the loop → skip with a one-time warning
-          (CLI/TUI loops carry no route and are driven by their own surfaces)
-        """
+        Multiplex: one gateway-wide task, so ``list_active_loops`` alone reads only the launch home's
+        store — a ``/loop`` set from a secondary profile's chat would never fire. Every served
+        profile's store is scanned under its own runtime scope (same shape as ``_handoff_watcher``),
+        and each hit is fired against that profile's adapters."""
+        from gateway.run import _async_profile_runtime_scope, _handoff_watch_scopes
+        from gateway.run_idle_gates import profile_has_active_loop
         await asyncio.sleep(5)  # let platforms finish connecting
         warned_no_route: set = set()
+
+        def _scope(profile_home):
+            return (_async_profile_runtime_scope(profile_home) if profile_home is not None
+                    else nullcontext())
+
+        async def _scan_one_store(profile_name: Optional[str]) -> None:
+            from hermes_cli.loops import list_active_loops
+
+            # Warm once per scan: the scan reads every persisted loop and a cold cache would
+            # run the state.db init on the loop thread before the first read.
+            await self._warm_goals_session_db("loop wakeup")
+            # Off-loop too: the read is lock-free under WAL but convoys on the writer lock without it.
+            active_loops = await self._run_in_executor_with_context(list_active_loops)
+            now = time.time()
+            for sid, state in active_loops:
+                await self._loop_wakeup_fire_one(sid, state, now, warned_no_route, profile_name)
+
         while self._running:
             try:
-                from hermes_cli.loops import (
-                    LoopManager,
-                    goal_blocks_loop_tick,
-                    list_active_loops,
-                )
-
-                # Warm the cache off-loop once per scan. The scan reads
-                # every persisted loop, so a cold cache runs the state.db
-                # init on the loop thread before the first read.
-                await self._warm_goals_session_db("loop wakeup")
-
-                # Every SessionDB call in this scan runs off the loop thread.
-                # fire_tick()/complete_tick() are writes (BEGIN IMMEDIATE) that
-                # take the writer lock; a slow writer elsewhere (FTS merge, WAL
-                # checkpoint, a long flush) holding it while the watcher blocked
-                # the loop on the same lock froze the gateway for 90+ s until
-                # the liveness watchdog force-exited. list_active_loops() reads
-                # via _read_ctx (lock-free under WAL) but still convoys on the
-                # writer lock when WAL is unavailable, so it goes off-loop too.
-                # _run_in_executor_with_context keeps the profile HERMES_HOME
-                # override alive under multiplex, like the warm-up above.
-                active_loops = await self._run_in_executor_with_context(list_active_loops)
-
-                now = time.time()
-                for sid, state in active_loops:
-                    if state.awaiting_response or now < state.next_due_at:
+                for profile_name, profile_home in _handoff_watch_scopes(self):
+                    # Idle gate (run_idle_gates): skip the scope entry when the profile's store holds
+                    # no active loop. The root scan (None) is unscoped and stays cheap.
+                    if profile_home is not None and not await self._run_in_executor_with_context(
+                            profile_has_active_loop, profile_home):
                         continue
-                    route = state.route or {}
-                    platform_name = route.get("platform", "")
-                    chat_id = route.get("chat_id", "")
-                    if not platform_name or not chat_id:
-                        # CLI / TUI-owned loop — their own schedulers drive it.
-                        continue
-                    adapter = None
-                    for p, a in self.adapters.items():
-                        if p.value == platform_name:
-                            adapter = a
-                            break
-                    if adapter is None:
-                        if sid not in warned_no_route:
-                            warned_no_route.add(sid)
-                            logger.debug(
-                                "loop wakeup: no adapter for platform %r (session %s)",
-                                platform_name, sid,
-                            )
-                        continue
-
-                    # Build the source + session key to check business.
-                    evt_stub = {
-                        "session_key": "",
-                        "platform": platform_name,
-                        "chat_id": chat_id,
-                        "chat_type": route.get("chat_type", ""),
-                        "thread_id": route.get("thread_id", ""),
-                        "user_id": route.get("user_id", ""),
-                        "user_name": route.get("user_name", ""),
-                    }
-                    source = self._build_process_event_source(evt_stub)
-                    if source is None:
-                        continue
-                    try:
-                        session_key = self._session_key_for_source(source)
-                    except Exception:
-                        session_key = None
-                    if session_key and session_key in self._running_agents:
-                        continue  # busy — stays due, next scan retries
-                    if goal_blocks_loop_tick(sid):
-                        continue
-
-                    mgr = LoopManager(session_id=sid)
-                    if not mgr.is_due(now):
-                        continue
-                    wakeup = await self._run_in_executor_with_context(mgr.fire_tick)
-                    if not wakeup:
-                        continue
-                    try:
-                        # Fall back to the session's remembered last real user
-                        # message id so the wakeup's reply still carries a
-                        # reply anchor (and pings) on threaded platforms.
-                        _anchor = None
-                        if session_key:
-                            try:
-                                _stored = await self.async_session_store.get_session_metadata(
-                                    session_key, "_last_user_message_id", None
-                                )
-                                if _stored:
-                                    _anchor = str(_stored)
-                            except Exception:
-                                logger.debug(
-                                    "loop wakeup anchor lookup failed for %s",
-                                    session_key, exc_info=True,
-                                )
-                        synth_event = MessageEvent(
-                            text=wakeup,
-                            message_type=MessageType.TEXT,
-                            source=source,
-                            internal=True,
-                            message_id=_anchor,
-                        )
-                        logger.info(
-                            "loop wakeup #%s — injecting for %s chat=%s thread=%s",
-                            mgr.state.ticks_fired if mgr.state else "?",
-                            platform_name, source.chat_id, source.thread_id,
-                        )
-                        await adapter.handle_message(synth_event)
-                        # Slash-command loops dispatch through the command
-                        # path and never hit the post-turn completion hook —
-                        # complete the tick immediately (caps + scheduling).
-                        if wakeup.lstrip().startswith("/"):
-                            await self._run_in_executor_with_context(mgr.complete_tick, "")
-                    except Exception as exc:
-                        logger.warning("loop wakeup injection failed for %s: %s", sid, exc)
-                        try:
-                            mgr.abandon_tick()
-                        except Exception:
-                            pass
+                    async with _scope(profile_home):
+                        await _scan_one_store(profile_name)
             except Exception as exc:
                 logger.debug("loop wakeup watcher error: %s", exc)
             await asyncio.sleep(interval)
