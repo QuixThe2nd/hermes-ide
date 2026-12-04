@@ -100,8 +100,9 @@ def _use_keyless_ring() -> bool:
 
 
 class _KeylessFirecrawlClient:
-    """Minimal REST client for Firecrawl's keyless cloud mode; duck-types the SDK's
-    ``search`` / ``scrape`` and never sends an Authorization header."""
+    """Minimal REST client for Firecrawl's keyless cloud mode and for self-hosted instances
+    (``FIRECRAWL_API_URL`` with no key). Duck-types the SDK's ``search`` / ``scrape`` and never
+    sends an Authorization header."""
 
     def __init__(self, api_url: str = _FIRECRAWL_CLOUD_API_URL):
         self.api_url = api_url.rstrip("/")
@@ -173,10 +174,22 @@ def _get_firecrawl_client() -> Any:
         logger.error("Firecrawl client initialization failed: %s", log)
         raise ValueError(message())
     client_mode, kwargs, client_config = resolved
+    if client_mode == "sdk" and kwargs.get("api_url") and not kwargs.get("api_key"):
+        # Self-hosted Firecrawl validates /v2/scrape against a strict schema that rejects the
+        # SDK-injected defaults storeInCache/maxAge (firecrawl/firecrawl#6133,
+        # NousResearch/hermes-agent#162509); no released SDK omits them. Use the minimal REST
+        # client ({"url", "formats"} body, no Authorization header) instead of the SDK.
+        client_mode = "self-hosted"
+        # Distinct cache key so a cached SDK client is never reused for self-hosted (or back).
+        client_config = (*client_config, "self-hosted")
     cached = getattr(wt, "_firecrawl_client", None)
     if cached is not None and getattr(wt, "_firecrawl_client_config", None) == client_config:
         return cached
-    wt._firecrawl_client = _KeylessFirecrawlClient(api_url=kwargs["api_url"]) if client_mode == "keyless" else Firecrawl(**kwargs)
+    wt._firecrawl_client = (
+        _KeylessFirecrawlClient(api_url=kwargs["api_url"])
+        if client_mode in ("keyless", "self-hosted")
+        else Firecrawl(**kwargs)
+    )
     wt._firecrawl_client_config = client_config
     return wt._firecrawl_client
 
