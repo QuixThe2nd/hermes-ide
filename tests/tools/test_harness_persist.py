@@ -1,10 +1,12 @@
 """A tool harness launched from a service must outlive that service being stopped."""
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -43,14 +45,38 @@ def test_detached_wrapper_is_not_a_py_file(tmp_path, monkeypatch):
     assert runner_arg == str(wrapper)
     assert not runner_arg.endswith(".py")
 
+
 def _stop(unit: str) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["systemctl", "stop", unit], check=False, capture_output=True, text=True, timeout=30
     )
 
 
+def _can_start_transient_unit() -> tuple[bool, str]:
+    """Probe whether this user may start a transient system unit via systemd-run."""
+    true_binary = shutil.which("true") or "/bin/true"
+    try:
+        probe = subprocess.run(
+            [
+                "systemd-run", "--collect",
+                f"--unit=hermes-harness-probe-{uuid.uuid4().hex}.service",
+                "--property=Type=exec", "--", true_binary,
+            ],
+            check=False, capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, str(exc)
+    if probe.returncode == 0:
+        return True, ""
+    return False, probe.stderr.strip() or probe.stdout.strip()
+
+
 def test_detached_harness_survives_caller_unit_stop():
     from tools.harness_persist import active_service_main_pid, launch_detached_service
+
+    able, detail = _can_start_transient_unit()
+    if not able:
+        pytest.skip(f"systemd-run refused for this user: {detail}")
 
     caller = "probe-harness-persist-test.service"
     work = Path(tempfile.mkdtemp(prefix="harness-persist-test-", dir="/tmp"))
