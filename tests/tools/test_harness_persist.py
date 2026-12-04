@@ -43,8 +43,10 @@ def test_detached_wrapper_is_not_a_py_file(tmp_path, monkeypatch):
     assert runner_arg == str(wrapper)
     assert not runner_arg.endswith(".py")
 
-def _stop(unit: str) -> None:
-    subprocess.run(["systemctl", "stop", unit], check=False, timeout=30)
+def _stop(unit: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["systemctl", "stop", unit], check=False, capture_output=True, text=True, timeout=30
+    )
 
 
 def test_detached_harness_survives_caller_unit_stop():
@@ -88,7 +90,15 @@ def test_detached_harness_survives_caller_unit_stop():
         pid = int(pid)
         sibling_pid = int(sibling_pid)
         assert not cgroup.endswith(f"/{caller}")
-        _stop(caller)
+        stop = _stop(caller)
+        if stop.returncode != 0:
+            # Hosted CI runners refuse systemctl stop for policy reasons
+            # ("Access denied as the requested operation requires interactive
+            # authentication"). That is an environment limit, not a product
+            # failure — the survival assertions below are only meaningful when
+            # the caller unit could actually be stopped.
+            detail = (stop.stderr or stop.stdout or "").strip()
+            pytest.skip(f"systemctl stop {caller} refused (rc={stop.returncode}): {detail}")
         time.sleep(1)
         assert Path(f"/proc/{sibling_pid}").exists() is False
         assert Path(f"/proc/{pid}").exists()
