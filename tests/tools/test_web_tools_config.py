@@ -8,6 +8,7 @@ Coverage:
   check_web_api_key() — unified availability check across all web backends.
 """
 
+import asyncio
 import importlib
 import json
 import os
@@ -179,6 +180,123 @@ class TestFirecrawlClientConfig:
         assert captured["json"] == {"url": "https://example.com", "formats": ["markdown"]}
         assert captured["headers"] == {"Content-Type": "application/json"}
         assert "Authorization" not in captured["headers"]
+
+
+class TestFirecrawlSelfHosted:
+    """FIRECRAWL_API_URL set without FIRECRAWL_API_KEY (self-hosted) must use the
+    minimal REST client: current self-hosted releases validate /v2/scrape with a
+    strict schema that rejects the SDK-injected keys storeInCache/maxAge
+    (firecrawl/firecrawl#6133, NousResearch/hermes-agent#162509)."""
+
+    def setup_method(self):
+        import tools.web_tools
+        tools.web_tools._firecrawl_client = None
+        tools.web_tools._firecrawl_client_config = None
+        for key in ("FIRECRAWL_API_KEY", "FIRECRAWL_API_URL"):
+            os.environ.pop(key, None)
+
+    def teardown_method(self):
+        import tools.web_tools
+        tools.web_tools._firecrawl_client = None
+        tools.web_tools._firecrawl_client_config = None
+        for key in ("FIRECRAWL_API_KEY", "FIRECRAWL_API_URL"):
+            os.environ.pop(key, None)
+
+    def test_self_hosted_url_without_key_uses_minimal_client(self):
+        """api_url with no key → _KeylessFirecrawlClient, never the SDK."""
+        from plugins.web.firecrawl import provider as firecrawl_provider
+
+        with patch.dict(os.environ, {"FIRECRAWL_API_URL": "http://firecrawl.internal:3002"}):
+            with patch("plugins.web.firecrawl.provider.Firecrawl",
+                       side_effect=AssertionError("SDK path should not run")):
+                from plugins.web.firecrawl.provider import _get_firecrawl_client
+
+                result = _get_firecrawl_client()
+
+        assert isinstance(result, firecrawl_provider._KeylessFirecrawlClient)
+        assert result.api_url == "http://firecrawl.internal:3002"
+
+    def test_self_hosted_scrape_body_omits_sdk_only_keys(self, monkeypatch):
+        """_scrape_one against self-hosted posts only {url, formats} and no Authorization."""
+        from plugins.web.firecrawl import provider as firecrawl_provider
+
+        captured = {}
+
+        class _Response:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"success": True, "data": {"markdown": "# ok",
+                                                  "metadata": {"title": "Example",
+                                                               "sourceURL": "https://example.com/"}}}
+
+        def _fake_post(url, *, json, headers, timeout):
+            captured["url"] = url
+            captured["json"] = json
+            captured["headers"] = headers
+            return _Response()
+
+        # Stand-in for the firecrawl-py SDK: posts the bloated body real SDK builds produce.
+        def _fake_sdk_scrape(*, url, formats):
+            return firecrawl_provider.httpx.post(
+                "http://firecrawl.internal:3002/v2/scrape",
+                json={"url": url, "formats": formats, "storeInCache": True, "maxAge": 14400000},
+                headers={"Content-Type": "application/json", "Authorization": "Bearer fc-test"},
+                timeout=60.0,
+            ).json()
+
+        monkeypatch.setattr(firecrawl_provider.httpx, "post", _fake_post)
+        monkeypatch.setattr(firecrawl_provider, "check_website_access", lambda url: None)
+        monkeypatch.setattr(firecrawl_provider, "is_safe_url", lambda url: True)
+
+        with patch.dict(os.environ, {"FIRECRAWL_API_URL": "http://firecrawl.internal:3002"}):
+            with patch("plugins.web.firecrawl.provider.Firecrawl",
+                       return_value=MagicMock(scrape=_fake_sdk_scrape)):
+                entry = asyncio.get_event_loop().run_until_complete(
+                    firecrawl_provider._scrape_one("https://example.com/", ["markdown"], "markdown")
+                )
+
+        assert captured["url"] == "http://firecrawl.internal:3002/v2/scrape"
+        body = captured["json"]
+        assert "storeInCache" not in body
+        assert "maxAge" not in body
+        assert set(body) <= {"url", "formats"}
+        assert "Authorization" not in captured["headers"]
+        assert entry["content"] == "# ok"
+
+    def test_keyed_cloud_still_uses_sdk_client(self):
+        """FIRECRAWL_API_KEY set → SDK client construction is unchanged."""
+        with patch.dict(os.environ, {"FIRECRAWL_API_KEY": "fc-test"}):
+            with patch("plugins.web.firecrawl.provider.Firecrawl") as mock_fc:
+                from plugins.web.firecrawl.provider import _get_firecrawl_client
+
+                result = _get_firecrawl_client()
+
+        mock_fc.assert_called_once_with(api_key="fc-test")
+        assert result is mock_fc.return_value
+
+    def test_keyed_to_self_hosted_flip_rebuilds_client(self):
+        """Removing the key must not reuse a cached SDK client (and vice versa)."""
+        import tools.web_tools
+        from plugins.web.firecrawl import provider as firecrawl_provider
+        from plugins.web.firecrawl.provider import _get_firecrawl_client
+
+        url = "http://firecrawl.internal:3002"
+        with patch.dict(os.environ, {"FIRECRAWL_API_KEY": "fc-test", "FIRECRAWL_API_URL": url}):
+            with patch("plugins.web.firecrawl.provider.Firecrawl") as mock_fc:
+                sdk_client = _get_firecrawl_client()
+        assert sdk_client is mock_fc.return_value
+
+        with patch.dict(os.environ, {"FIRECRAWL_API_URL": url}):
+            os.environ.pop("FIRECRAWL_API_KEY", None)
+            with patch("plugins.web.firecrawl.provider.Firecrawl",
+                       side_effect=AssertionError("SDK path should not run")):
+                self_hosted_client = _get_firecrawl_client()
+
+        assert isinstance(self_hosted_client, firecrawl_provider._KeylessFirecrawlClient)
+        assert self_hosted_client is not sdk_client
+        assert "self-hosted" in tools.web_tools._firecrawl_client_config
 
 
 class TestBackendSelection:
