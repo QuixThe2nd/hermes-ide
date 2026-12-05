@@ -58,6 +58,11 @@
 //	  managed/handover bits mirror the hard_exit request shape; they never
 //	  change the answer — both of their outcomes stay silent.
 //
+//	{"op": "notify_access"}
+//	  → prints {"directive": "all"}: the NotifyAccess value the generated
+//	  systemd unit must set (NotifyAccessDirective), because MAINPID handover
+//	  comes from a non-main process.
+//
 // An unknown op or trigger exits 2 with a message on stderr.
 package main
 
@@ -152,6 +157,10 @@ func main() {
 				request.SuccessorIdentity, request.NewerLiveGeneration,
 				request.SystemdManaged, request.MainpidHandoverDone,
 			))})
+	case "notify_access":
+		emit(struct {
+			Directive string `json:"directive"`
+		}{restartplan.NotifyAccessDirective})
 	default:
 		fmt.Fprintf(os.Stderr, "restartplan: unknown op %q\n", op)
 		os.Exit(2)

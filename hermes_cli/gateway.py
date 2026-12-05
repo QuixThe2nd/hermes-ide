@@ -2666,7 +2666,14 @@ def generate_systemd_unit(system: bool = False, run_as_user: str | None = None) 
 
     watchdog_seconds = _systemd_watchdog_seconds(hermes_home)
     systemd_type = "simple"
-    systemd_watchdog_directives = "NotifyAccess=main\n"
+    # NotifyAccess=all: the overlap restart hands MAINPID over to the spawned
+    # successor via sd_notify MAINPID=, which systemd rejects under
+    # NotifyAccess=main ("reception only permitted for main PID"). The
+    # draining predecessor deliberately stops pinging (systemd_notify.stop(),
+    # NotifyStoppingOnAction); with main-only access no watchdog ping is
+    # accepted for WatchdogSec (30s) and systemd SIGABRTs mid-drain, losing
+    # inbound messages.
+    systemd_watchdog_directives = "NotifyAccess=all\n"
     if watchdog_seconds > 0:
         systemd_type = "notify"
         systemd_watchdog_directives += f"WatchdogSec={watchdog_seconds}s\n"

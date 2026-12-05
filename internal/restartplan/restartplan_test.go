@@ -724,3 +724,9 @@ func TestSharedTableCoversEveryStoppingNotifyOutcome(t *testing.T) {
 			seen[true], seen[false])
 	}
 }
+
+func TestNotifyAccessDirective(t *testing.T) {
+	if NotifyAccessDirective != "all" {
+		t.Fatalf("NotifyAccessDirective = %q, want %q", NotifyAccessDirective, "all")
+	}
+}
