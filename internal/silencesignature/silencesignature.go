@@ -141,6 +141,22 @@ func isSignatureOnlyLine(line string) bool {
 	return true
 }
 
+// markerWithTrailingSignature reports whether line is a marker followed on
+// the SAME line by only a signature suffix ("[SILENT] 🚬"). It walks back
+// over runes that are neither letters, digits, nor the closing bracket, then
+// requires what remains to be an exact marker. A sentence that merely ends in
+// the token ("…goes out silent. [SILENT] 🚬") keeps its words on the left and
+// is NOT a marker line; it is delivered like any other prose.
+func markerWithTrailingSignature(line string) bool {
+	core := []rune(strings.TrimSpace(line))
+	i := len(core)
+	for i > 0 && core[i-1] != ']' && !unicode.IsLetter(core[i-1]) && !unicode.IsDigit(core[i-1]) {
+		i--
+	}
+	trimmed := strings.TrimRightFunc(string(core[:i]), unicode.IsSpace)
+	return trimmed != "" && trimmed != string(core) && IsIntentionalSilence(trimmed)
+}
+
 // IsAutonomousSilence is the loose silence matcher for autonomous lanes
 // (cron, webhook), twinned from the Python is_autonomous_silence_response.
 // Unlike the interactive exact rule it also suppresses when a marker sits on
@@ -168,7 +184,7 @@ func IsAutonomousSilence(response string) bool {
 		}
 	}
 	for _, c := range []string{stripped, lines[0], lines[len(lines)-1]} {
-		if IsIntentionalSilence(c) {
+		if IsIntentionalSilence(c) || markerWithTrailingSignature(c) {
 			return true
 		}
 	}
