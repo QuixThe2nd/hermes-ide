@@ -43,6 +43,26 @@ def test_autonomous_lane_agrees_with_interactive_lane_on_cjk_punctuation_variant
         assert is_autonomous_silence_response(variant) == is_intentional_silence_response(variant), variant
 
 
+def test_autonomous_marker_with_same_line_signature_is_silence():
+    """pc_9e1b08e6bc75: the style rule's 🚬 lands after the token on one line."""
+    for text in (
+        "All quiet.\n\n[SILENT] 🚬", "Nothing new to report\n\n[SILENT] 🚬",
+        "[SILENT]🚬", "[SILENT] 🚬", "ok\n\nNO_REPLY ---", "【静默】🚬",
+    ):
+        assert is_autonomous_silence_response(text), text
+
+
+def test_sentence_ending_in_marker_and_signature_is_delivered():
+    """Prose before the token on the same line is a report, not a marker line."""
+    for text in (
+        "Nothing new since the 04:12 run, so this run goes out silent. [SILENT] 🚬",
+        "The documented token is [SILENT]🚬",
+        "Ran 12 checks, 1 failed: disk\n[SILENT] failed to apply",
+    ):
+        assert not is_autonomous_silence_response(text), text
+    assert not is_intentional_silence_response("[SILENT] 🚬")
+
+
 def test_autonomous_silence_ignores_trailing_signature_lines():
     for text in (
         "Nothing new at 04:46.\n\n[SILENT]\n\n🚬",   # the leaked shape (blank line between)
