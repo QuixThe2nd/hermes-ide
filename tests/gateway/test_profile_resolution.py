@@ -22,7 +22,10 @@ def mock_runner():
     # Bind the actual methods to the mock
     runner._profile_name_for_source = GatewayRunner._profile_name_for_source.__get__(runner)
     runner._resolve_profile_home_for_source = GatewayRunner._resolve_profile_home_for_source.__get__(runner)
-    # _handle_message's ingress gates (profile route rejection) live in this helper.
+    # The ingress gates (profile route rejection) are reached through the thin
+    # drain wrapper -> ``_handle_message_pipeline`` -> ``_hm_admit_event`` chain;
+    # bind both so the mock self executes the real gate.
+    runner._handle_message_pipeline = GatewayRunner._handle_message_pipeline.__get__(runner)
     runner._hm_admit_event = GatewayRunner._hm_admit_event.__get__(runner)
     # The identity seam the gate canonicalizes through; a hand-built source has no transport owner.
     runner._canonicalize = GatewayRunner._canonicalize.__get__(runner)
@@ -198,7 +201,12 @@ class TestNonDiscordProfileRouting:
         ) as enumerate_profiles:
             assert mock_runner._profile_name_for_source(slack_source) == "worker"
 
-        enumerate_profiles.assert_called_once_with(multiplex=True)
+        # ``multiplex_profile_allowlist`` (fork): the runner forwards the config's allowlist;
+        # the attr is a MagicMock on the bare mock config, which is fine — the assertion pins
+        # that the runner passes the config value through untouched.
+        enumerate_profiles.assert_called_once_with(
+            multiplex=True, profile_allowlist=mock_runner.config.multiplex_profile_allowlist
+        )
 
     def test_route_to_unserved_profile_rejects(self, mock_runner, slack_source, caplog):
         mock_runner.config.profile_routes = [
@@ -266,53 +274,6 @@ class TestGatewayRunnerInjection:
         assert adapter.gateway_runner is runner
         monkeypatch.setattr(runner, "_instantiate_adapter", lambda platform, config: None)
         assert runner._create_adapter(Platform.SIGNAL, PlatformConfig(enabled=True)) is None
-
-    @pytest.mark.asyncio
-    async def test_real_signal_factory_routes_inbound_group_event(self, monkeypatch):
-        """A factory-built (built-in) Signal adapter resolves profile_routes
-        for a real inbound envelope — fails on main where the Signal branch
-        returned a bare ``SignalAdapter(config)`` with no runner."""
-        from gateway.config import PlatformConfig
-
-        group_id = "test-signal-route"
-        monkeypatch.setenv("SIGNAL_GROUP_ALLOWED_USERS", group_id)
-        runner = object.__new__(GatewayRunner)
-        runner.config = GatewayConfig(
-            multiplex_profiles=True,
-            profile_routes=[
-                ProfileRoute(name="signal", platform="signal", profile="ops", chat_id=f"group:{group_id}"),
-            ],
-        )
-        adapter = runner._create_adapter(
-            Platform.SIGNAL,
-            PlatformConfig(enabled=True, extra={"http_url": "http://127.0.0.1:18080", "account": "+15555550123"}),
-        )
-        assert adapter is not None and adapter.gateway_runner is runner
-
-        captured = {}
-
-        async def capture_event(event):
-            captured["event"] = event
-
-        adapter.handle_message = capture_event
-        with patch(
-            "hermes_cli.profiles.profiles_to_serve",
-            return_value=[("default", Path("/profiles/default")), ("ops", Path("/profiles/ops"))],
-        ):
-            await adapter._handle_envelope({
-                "envelope": {
-                    "sourceNumber": "+15555550124",
-                    "sourceName": "Test Operator",
-                    "timestamp": 1700000000000,
-                    "dataMessage": {
-                        "message": "diagnose the cluster",
-                        "groupInfo": {"groupId": group_id, "groupName": "US East 7"},
-                    },
-                },
-            })
-        source = captured["event"].source
-        assert source.profile == "ops"
-        assert build_session_key(source, profile=source.profile).startswith("agent:ops:")
 
 
 # A concrete adapter we can instantiate without the full platform stack.

@@ -209,19 +209,20 @@ def _fresh_bot_mode():
 
 
 @pytest.fixture(scope="session")
-def base_system_prompt(tmp_path_factory):
-    """The pre-card scaffold loaded from git: the byte-identity baseline."""
+def base_system_prompt():
+    """The pre-card scaffold: the byte-identity baseline.
+
+    Vendored verbatim from ``git show 6ac6f2c9:agent/system_prompt.py`` (blob
+    99929f40c226e0de57942990aeded6b24526dcb7) because hosted CI checks out
+    depth 1 and the historical commit is not fetchable at test time.
+    """
     import importlib.util
-    import subprocess
     from pathlib import Path
 
-    repo = Path(__file__).resolve().parents[2]
-    src = subprocess.run(
-        ["git", "-C", str(repo), "show", f"{_BASE_COMMIT}:agent/system_prompt.py"],
-        capture_output=True, text=True, check=True,
-    ).stdout
-    path = tmp_path_factory.mktemp("scaffold_base", numbered=True) / "system_prompt_base.py"
-    path.write_text(src, encoding="utf-8")
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "tests" / "fixtures" / f"system_prompt_base_{_BASE_COMMIT}.py"
+    )
     spec = importlib.util.spec_from_file_location("system_prompt_base", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

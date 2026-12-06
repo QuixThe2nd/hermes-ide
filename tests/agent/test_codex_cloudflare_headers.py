@@ -243,13 +243,30 @@ class TestAuxiliaryClientWiring:
             auxiliary_client, "_read_codex_access_token",
             lambda: token,
         )
-        with patch("agent.auxiliary_client.OpenAI") as mock_openai:
-            mock_openai.return_value = MagicMock()
-            client, model = auxiliary_client.resolve_provider_client(
-                "openai-codex", model="gpt-5.4", raw_codex=True,
-            )
-            assert client is not None
-            headers = mock_openai.call_args.kwargs.get("default_headers") or {}
-            assert headers.get("originator") == "hermes-agent"
-            assert headers.get("ChatGPT-Account-ID") == "acct-aux-raw-codex"
-            assert headers.get("User-Agent") == f"HermesAgent/{__version__}"
+        # db4ffa25327 (#719): only 'custom' ships as a model-provider plugin and unknown
+        # names fail closed in _unknown_model_provider; the codex branch survives behind
+        # the user-plugin registration seam, so register a profile to reach it.
+        import providers as _providers
+        from providers.base import ProviderProfile
+
+        _providers._discover_providers()
+        snapshot = (dict(_providers._REGISTRY), dict(_providers._ALIASES),
+                    _providers._PROVIDER_LIST_CACHE)
+        _providers.register_provider(ProviderProfile(name="openai-codex"))
+        try:
+            with patch("agent.auxiliary_client.OpenAI") as mock_openai:
+                mock_openai.return_value = MagicMock()
+                client, model = auxiliary_client.resolve_provider_client(
+                    "openai-codex", model="gpt-5.4", raw_codex=True,
+                )
+                assert client is not None
+                headers = mock_openai.call_args.kwargs.get("default_headers") or {}
+                assert headers.get("originator") == "hermes-agent"
+                assert headers.get("ChatGPT-Account-ID") == "acct-aux-raw-codex"
+                assert headers.get("User-Agent") == f"HermesAgent/{__version__}"
+        finally:
+            _providers._REGISTRY.clear()
+            _providers._REGISTRY.update(snapshot[0])
+            _providers._ALIASES.clear()
+            _providers._ALIASES.update(snapshot[1])
+            _providers._PROVIDER_LIST_CACHE = snapshot[2]

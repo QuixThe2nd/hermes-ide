@@ -143,7 +143,14 @@ verify a fleet.
   `authz_mixin.py::_restored_source`, which re-pins a `RoutingIdentity(transport=None)` via
   `session_identity.restore_identity`; `_delivery_adapter_for` then delivers through that bot's
   adapter or nothing (never the default bot by heuristic). Rows without the column (pre-PR-5)
-  keep the `_is_shared_bot_satellite` fallback. Deferred callbacks capture the identity/home at
+  keep the `_is_shared_bot_satellite` fallback. The durable comeback markers carry the same
+  contract across the process boundary: `.restart_notify.json` and the `.shutdown_notify.json`
+  warn/comeback pair persist the receiving bot as `transport_profile` next to the runtime
+  `profile` (the ⚠️ pass warns and dedupes per `(platform, chat, thread, transport_profile)`),
+  and both comeback paths resolve delivery through the persisted owner with fail-closed
+  semantics — a named-but-disconnected secondary is skipped, never impersonated by the default
+  bot. Markers written before the field existed keep the legacy resolution (requesting profile /
+  shared-bot-satellite for restart, primary adapters for shutdown). Deferred callbacks capture the identity/home at
   command time (deferred picker callbacks); `_run_in_executor_with_context` carries the scope over thread
   hops. Relay: `_with_scope` echoes the routed `profile` on every outbound frame and `follow_up`
   derives it from the key namespace so the connector stamps it on the next `passthrough_forward`.

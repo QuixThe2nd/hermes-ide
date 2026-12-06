@@ -216,20 +216,26 @@ def test_default_fields_have_no_standalone_reasoning_segment():
 
 
 class _FooterEffortHost(GatewayTurnMixin):
-    """Bare mixin host carrying the two session hooks GatewayRunner provides."""
-
-    def _session_key_for_source(self, source):
-        return "footer-test-session"
+    """Bare mixin host; the resident agent is regression bait — a footer build
+    that reads the agent's reasoning_config would render its effort tag."""
 
     def _resident_agent_for(self, session_key):
         return SimpleNamespace(reasoning_config={"enabled": True, "effort": "medium"})
 
 
-def test_footer_ignores_agent_reasoning_config():
+def test_footer_ignores_agent_reasoning_config(monkeypatch):
     """A medium effort configured in Hermes' reasoning_config must never reach
-    the footer — the served effort is the provider proxy's to report."""
-    line = _FooterEffortHost()._hmwa_runtime_footer_line(
-        {"model": "claude-opus-5-5"}, object(), 2.0)
+    the footer — the served effort is the provider proxy's to report.
+
+    Drives the real footer build (``_build_turn_footer_line``, extracted from
+    the live call site in ``_handle_message_with_agent``) with a resident agent
+    whose reasoning_config says medium, so a regression that reads the agent's
+    config surfaces as the effort parenthetical."""
+    monkeypatch.setattr("gateway.run._terminal_scope_cwd", lambda default="": "")
+    line = _FooterEffortHost()._build_turn_footer_line(
+        {"model": "claude-opus-5-5"},
+        turn_seconds=2.0, response_time=None, api_calls=0,
+    )
     assert "opus-5-5" in line
     assert "(med.)" not in line
 

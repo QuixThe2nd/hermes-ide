@@ -10,6 +10,7 @@ Handles:
 
 import asyncio
 import logging
+import math
 import os
 import json
 import threading
@@ -19,6 +20,8 @@ from datetime import datetime, timedelta
 from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Any
 from gateway.session_transcript import SessionTranscriptMixin, TranscriptReadError
+from gateway.session_lifecycle import auto_continue_freshness_window
+from gateway.session_persistence import _DB_UNPINNED
 
 logger = logging.getLogger(__name__)
 
@@ -26,35 +29,6 @@ logger = logging.getLogger(__name__)
 def _now() -> datetime:
     """Return the current local time."""
     return datetime.now()
-
-
-# Default auto-continue freshness window in seconds (1 hour).  A session
-# interrupted by a restart is only auto-resumed — and only returned by
-# ``get_or_create_session`` — while it stays within this window of when
-# ``resume_pending`` was marked.  ``gateway/run.py`` bridges
-# ``config.yaml`` ``agent.gateway_auto_continue_freshness`` into
-# ``HERMES_AUTO_CONTINUE_FRESHNESS`` at startup.
-_AUTO_CONTINUE_FRESHNESS_SECS_DEFAULT = 60 * 60
-
-
-def auto_continue_freshness_window() -> float:
-    """Return the configured auto-continue freshness window in seconds.
-
-    Single source of truth for both the resume scheduler (``gateway/run.py``)
-    and the routing-time zombie gate in ``get_or_create_session``.  Reads
-    ``HERMES_AUTO_CONTINUE_FRESHNESS`` (bridged from ``config.yaml``
-    ``agent.gateway_auto_continue_freshness`` at gateway startup) and falls
-    back to the module default when unset or malformed.  A non-positive value
-    disables the freshness gate (restores the pre-fix "always fresh" behaviour
-    for users who want to opt out).
-    """
-    raw = os.environ.get("HERMES_AUTO_CONTINUE_FRESHNESS")
-    if raw is None or raw == "":
-        return float(_AUTO_CONTINUE_FRESHNESS_SECS_DEFAULT)
-    try:
-        return float(raw)
-    except (TypeError, ValueError):
-        return float(_AUTO_CONTINUE_FRESHNESS_SECS_DEFAULT)
 
 
 from .config import (
@@ -1241,13 +1215,6 @@ class AsyncSessionStore:
         return _offloaded
 
 
-# Sentinel for "no explicit SessionDB has been pinned on this store", so the
-# ``_db`` property can distinguish "resolve from the active profile scope"
-# from a deliberate ``store._db = None`` (which disables the DB and selects
-# the JSONL fallback).  A plain ``None`` cannot express both.
-_DB_UNPINNED = object()
-
-
 class SessionStore(SessionTranscriptMixin):
     """
     Manages session storage and retrieval.
@@ -1565,7 +1532,9 @@ class SessionStore(SessionTranscriptMixin):
         if not isinstance(row, dict) or not row.get("id"):
             return None
         started_at = row.get("started_at")
-        if not_after is not None and started_at is not None and float(started_at) > float(not_after):
+        # ``ts`` is ``int(time.time())`` while ``started_at`` is a REAL, so compare whole seconds:
+        # a row minted in the same second as the flush is still a valid origin.
+        if not_after is not None and started_at is not None and math.floor(float(started_at)) > int(not_after):
             return None
         return str(row["id"]), db
 
@@ -2511,21 +2480,6 @@ class SessionStore(SessionTranscriptMixin):
             source=source,
             now=now,
         )
-        reset_reason = self._should_reset(entry, source)
-        if reset_reason:
-            try:
-                promote = getattr(self._db_for_key(session_key), "promote_to_session_reset", None)
-                if callable(promote):
-                    promote(entry.session_id, reset_reason)
-                else:
-                    self._db_for_key(session_key).end_session(entry.session_id, reset_reason)
-            except Exception as exc:
-                logger.debug(
-                    "Gateway recovered-session reset promotion failed for %s: %s",
-                    session_key,
-                    exc,
-                )
-            return None
         try:
             self._db_for_key(session_key).reopen_session(entry.session_id)
         except Exception as exc:
@@ -2803,53 +2757,6 @@ class SessionStore(SessionTranscriptMixin):
             return False
         return bool(row is not None and row.get("end_reason") is not None)
 
-    def _should_reset(self, entry: SessionEntry, source: SessionSource) -> Optional[str]:
-        """
-        Check if a session should be reset based on policy.
-        
-        Returns the reset reason ("idle" or "daily") if a reset is needed,
-        or None if the session is still valid.
-        
-        Sessions with active background processes are never reset.
-        """
-        session_key = self._generate_session_key(source)
-        if self._has_active_processes_safe(session_key, context="reset"):
-            logger.debug(
-                "Session reset skipped for %s — active background processes",
-                session_key,
-            )
-            return None
-
-        policy = self.config.get_reset_policy(
-            platform=source.platform,
-            session_type=source.chat_type
-        )
-        
-        if policy.mode == "none":
-            return None
-        
-        now = _now()
-        
-        if policy.mode in {"idle", "both"}:
-            idle_deadline = entry.updated_at + timedelta(minutes=policy.idle_minutes)
-            if now > idle_deadline:
-                return "idle"
-        
-        if policy.mode in {"daily", "both"}:
-            today_reset = now.replace(
-                hour=policy.at_hour, 
-                minute=0, 
-                second=0, 
-                microsecond=0
-            )
-            if now.hour < policy.at_hour:
-                today_reset -= timedelta(days=1)
-            
-            if entry.updated_at < today_reset:
-                return "daily"
-        
-        return None
-    
     def has_any_sessions(self) -> bool:
         """Check if any sessions have ever been created (across all platforms).
 
@@ -3024,31 +2931,14 @@ class SessionStore(SessionTranscriptMixin):
         _reset_reason = None
         if _entry_for_checks is not None and _stale_session_id is not None:
             _is_stale = self._is_session_ended_in_db(_stale_session_id)
+            # Only explicit suspension replaces a routed conversation; time
+            # never does.  A resume_pending marker preserves the existing
+            # session on next access (the user stays on the same transcript);
+            # a stale marker also never discards the transcript — the
+            # freshness window only bounds the resume SCHEDULER
+            # (``gateway/run.py``), not routing.
             if _entry_for_checks.suspended:
                 _reset_reason = "suspended"
-            elif _entry_for_checks.resume_pending:
-                _reset_reason = self._should_reset(_entry_for_checks, source)
-                if not _reset_reason:
-                    # Freshness-gate stale resume_pending zombies (#46934) —
-                    # but honor an explicit ``session_reset.mode: none``: the
-                    # user opted out of ALL automatic resets, so an expired
-                    # resume marker must fall through to a normal resume of
-                    # the preserved transcript, never a silent fresh session
-                    # (#61052).
-                    _policy = self.config.get_reset_policy(
-                        platform=source.platform,
-                        session_type=source.chat_type,
-                    )
-                    if _policy.mode != "none":
-                        _fw = auto_continue_freshness_window()
-                        _ref_time = (
-                            _entry_for_checks.last_resume_marked_at
-                            or _entry_for_checks.updated_at
-                        )
-                        if _fw > 0 and (now - _ref_time).total_seconds() > _fw:
-                            _reset_reason = "resume_pending_expired"
-            else:
-                _reset_reason = self._should_reset(_entry_for_checks, source)
 
         # ---- Phase 2: lock write -- apply decisions to _entries ----
         _needs_save = False
@@ -3141,29 +3031,21 @@ class SessionStore(SessionTranscriptMixin):
                 session_key=session_key, source=source, now=now,
             )
             if recovered is not None:
-                recovered_reset_reason = self._should_reset(recovered, source)
-                if recovered_reset_reason:
-                    was_auto_reset = True
-                    auto_reset_reason = recovered_reset_reason
-                    reset_had_activity = recovered.reset_had_activity
-                    db_end_session_id = recovered.session_id
-                    prev_session_id = recovered.session_id
-                else:
-                    try:
-                        self._db_for_key(session_key).reopen_session(recovered.session_id)
-                    except Exception as exc:
-                        logger.debug(
-                            "Gateway session DB reopen failed for %s: %s",
-                            session_key,
-                            exc,
-                        )
-                    with self._lock:
-                        published = self._entries.get(session_key)
-                        if published is None:
-                            self._entries[session_key] = recovered
-                            published = recovered
-                    entry = published
-                    _needs_save = True
+                try:
+                    self._db_for_key(session_key).reopen_session(recovered.session_id)
+                except Exception as exc:
+                    logger.debug(
+                        "Gateway session DB reopen failed for %s: %s",
+                        session_key,
+                        exc,
+                    )
+                with self._lock:
+                    published = self._entries.get(session_key)
+                    if published is None:
+                        self._entries[session_key] = recovered
+                        published = recovered
+                entry = published
+                _needs_save = True
 
         if entry is None:
             # Create a candidate outside the lock, then publish only if another
@@ -3233,9 +3115,8 @@ class SessionStore(SessionTranscriptMixin):
 
         # SQLite operations outside the lock (unchanged).
         if self._db_for_key(session_key) and db_end_session_id:
-            # Use the specific reset reason so state.db is auditable (e.g.
-            # "resume_pending_expired" is distinguishable from a normal
-            # "session_reset" caused by idle/daily expiry).
+            # Use the specific reset reason ("suspended") so state.db is
+            # auditable instead of the generic "session_reset".
             _db_end_reason = auto_reset_reason if auto_reset_reason else "session_reset"
             try:
                 # promote_to_session_reset, not end_session: the row may
@@ -4187,3 +4068,23 @@ def build_session_context(
         context.updated_at = session_entry.updated_at
     
     return context
+
+
+# ---- BEGIN PLUGIN-COMPAT (revert-scheduled; see COMPAT_MANIFEST.md) ----
+# Names external plugins imported from this module before the Sep 2026 decomposition.
+# Internal code MUST NOT use these (scripts/check_compat_pointers.py fails CI if it does).
+# The whole block is removed by reverting the commit that added it.
+_PLUGIN_COMPAT_LAZY = {
+    'extract_api_content_sidecar': ('agent.turn_context', 'extract_api_content_sidecar'),
+}
+
+
+def __getattr__(name):  # PEP 562 — lazy so no import cycles
+    target = _PLUGIN_COMPAT_LAZY.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+    from hermes_cli.plugin_compat import warn_once
+    warn_once(__name__, name, *target)
+    return getattr(importlib.import_module(target[0]), target[1])
+# ---- END PLUGIN-COMPAT ----

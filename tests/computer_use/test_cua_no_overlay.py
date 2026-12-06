@@ -227,8 +227,10 @@ class TestMcpArgsOverlayFlag:
 
 
 class TestEmbeddedDaemonOverlayFlag:
-    def test_serve_process_disables_overlay_when_policy_requires_it(self):
-        daemon = cua_backend._EmbeddedCuaDaemon("/usr/bin/cua-driver", "unrestricted")
+    def test_serve_process_disables_overlay_when_policy_requires_it(self, tmp_path):
+        manifest = tmp_path / "capability-manifest.json"
+        manifest.write_text("{}")
+        daemon = cua_backend._EmbeddedCuaDaemon("/usr/bin/cua-driver", "bounded", capability_manifest=str(manifest))
         process = MagicMock()
         process.poll.return_value = None
         status = MagicMock(returncode=0)

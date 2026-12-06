@@ -92,7 +92,7 @@ def test_caption_rides_media_non_forum():
                     _pconfig(),
                     chat_id,
                     "",
-                    media_files=[(img, False)],
+                    media_files=[img],
                     caption="2-bedroom floor plan",
                 )
             )
@@ -121,7 +121,7 @@ def test_no_caption_non_forum_keeps_separate_text():
                     _pconfig(),
                     chat_id,
                     "hello",
-                    media_files=[(img, False)],
+                    media_files=[img],
                 )
             )
         assert res["success"] is True

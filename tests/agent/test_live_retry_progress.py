@@ -314,3 +314,105 @@ def test_gateway_retry_progress_empty_message_returns_none():
     from gateway.run import _prepare_gateway_status_message
 
     assert _prepare_gateway_status_message("discord", "retry_progress", "   ") is None
+
+# ── Gateway cached-agent opt-in wiring ─────────────────────────────────────
+
+def _wire_cached_agent(user_config, *, platform_key="discord", agent=None):
+    """Run the live per-message wiring (``TurnRunner._wire_turn_agent_callbacks``)
+    over minimal fakes; return the agent the callbacks were wired onto."""
+    import types
+
+    from gateway.run_turn_runner import TurnRunner
+
+    if agent is None:
+        agent = types.SimpleNamespace()
+    ctx = types.SimpleNamespace(
+        progress_callback=None,
+        native_tool_start_callback=None,
+        _native_slack_task_cards=False,
+        native_tool_complete_callback=None,
+        _step_callback_sync=None,
+        _hooks_ref=types.SimpleNamespace(loaded_hooks=[]),
+        _status_callback_sync=None,
+        _event_callback_sync=None,
+        _status_adapter=None,
+        session_key="",
+        user_config=user_config,
+        source=types.SimpleNamespace(platform="discord"),
+        mute_notification_reply=False,
+        _thinking_enabled=False,
+        agent_holder=[None],
+        tools_holder=[None],
+        process_task_id=None,
+        process_baseline=None,
+        run_generation=0,
+    )
+    holder = types.SimpleNamespace(
+        _ctx=ctx,
+        _runner=types.SimpleNamespace(
+            _service_tier=None,
+            _consume_pending_turn_sidecar_notes=lambda key: [],
+        ),
+        _make_bg_review_callbacks=lambda: (lambda message: None, lambda: None),
+        _merge_turn_request_overrides=TurnRunner._merge_turn_request_overrides,
+        _clarify_callback_sync=lambda *a, **k: None,
+        _notice_callback_sync=lambda *a, **k: None,
+        _attach_session_title_callback=lambda agent, ctx: None,
+    )
+    TurnRunner._wire_turn_agent_callbacks(
+        holder, agent, {}, None, None, None, False, platform_key
+    )
+    return agent
+
+
+def test_gateway_wiring_arms_live_retry_when_config_on():
+    agent = _wire_cached_agent({"display": {"retry_progress": True}})
+
+    assert agent._live_retry_status is True
+    # Throttle bookkeeping starts clean for the new turn.
+    assert agent._last_live_retry_emit_ts == 0.0
+    assert agent._last_live_retry_text is None
+
+
+def test_gateway_wiring_defaults_live_retry_off():
+    agent = _wire_cached_agent({})
+
+    assert agent._live_retry_status is False
+
+
+def test_gateway_wiring_per_platform_opt_in_only():
+    cfg = {"display": {"platforms": {"discord": {"retry_progress": True}}}}
+
+    assert _wire_cached_agent(cfg, platform_key="discord")._live_retry_status is True
+    assert _wire_cached_agent(cfg, platform_key="slack")._live_retry_status is False
+
+
+def test_gateway_wiring_resets_stale_flag_on_cached_agent():
+    """A cached agent reused across turns must not inherit the previous turn's
+    flag or throttle state — the wiring re-assigns both every message."""
+    agent = _wire_cached_agent({"display": {"retry_progress": True}})
+    assert agent._live_retry_status is True
+    agent._last_live_retry_emit_ts = 123.0
+    agent._last_live_retry_text = "stale line"
+
+    # Next turn on the same cached agent, config now off.
+    _wire_cached_agent({}, agent=agent)
+
+    assert agent._live_retry_status is False
+    assert agent._last_live_retry_emit_ts == 0.0
+    assert agent._last_live_retry_text is None
+
+
+def test_gateway_wiring_end_to_end_emits_live_on_buffer():
+    """The real opt-in chain: config → display resolution → per-message wiring →
+    the producer in _buffer_status — not a hand-set private flag."""
+    calls = []
+    agent = _make_bare_agent()
+    _wire_cached_agent({"display": {"retry_progress": True}}, agent=agent)
+    # The wiring binds the gateway's status callback; the recorder stands in for it.
+    agent.status_callback = lambda event, msg: calls.append((event, msg))
+
+    agent._buffer_status("⏳ Retrying in 4.2s (attempt 1/3)...")
+
+    assert calls == [("retry_progress", "⏳ Retrying in 4.2s (attempt 1/3)...")]
+    assert agent._retry_status_buffer == [("status", "⏳ Retrying in 4.2s (attempt 1/3)...")]

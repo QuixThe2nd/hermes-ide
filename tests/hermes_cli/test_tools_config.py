@@ -260,6 +260,29 @@ def test_explicit_unknown_platform_toolsets_fail_closed_not_composite(monkeypatc
     assert resolved == set()
 
 
+def test_rider_toolset_not_recovered_without_parent(monkeypatch):
+    """A rides_with toolset must not be recovered unless its parent's tools are claimed.
+
+    browser_vault rides the browser's presence through the core composite; an explicit
+    list whose valid entries do not bring the browser in must not gain the vault family
+    via platform-native recovery — least privilege survives an explicit save.
+    """
+    import hermes_cli.tools_config as _tc
+
+    monkeypatch.setattr(_tc, "_get_plugin_toolset_keys", lambda: set())
+
+    config = {"platform_toolsets": {"cli": ["memory", "bogus_retired_entry"]}}
+    resolved = _get_platform_tools(config, "cli", include_default_mcp_servers=False)
+
+    assert "memory" in resolved
+    assert "browser_vault" not in resolved
+
+    config = {"platform_toolsets": {"cli": ["hermes-cli", "bogus_retired_entry"]}}
+    resolved = _get_platform_tools(config, "cli", include_default_mcp_servers=False)
+
+    assert "browser_vault" in resolved
+
+
 def test_resolvable_mcp_passthrough_name_survives_unknown_filter(caplog):
     """An MCP server name saved in platform_toolsets is not a toolset but DOES
     resolve to tools — the #38798 unknown-name filter must keep it flowing and

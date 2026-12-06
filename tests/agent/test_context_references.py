@@ -182,6 +182,36 @@ def test_multiple_individually_safe_files_still_obey_aggregate_limit(tmp_path: P
     assert "context injection refused" in "\n".join(result.warnings)
 
 
+def _docker_container_backend(monkeypatch):
+    """Register ``docker`` as a plugin terminal backend with the historical
+    in-container cache base; returns the registry for finally-cleanup.
+
+    The built-in docker backend left the tree in #708; sandbox backends now
+    arrive through the plugin registry and declare ``cache_path_base``
+    (pattern: tests/tools/test_credential_files.py TestToAgentVisiblePathPerBackend).
+    """
+    from agent import terminal_env_registry as reg
+    from agent.terminal_env_provider import TerminalEnvironmentProvider
+
+    class _DockerProvider(TerminalEnvironmentProvider):
+        name = "docker"
+
+        @property
+        def cache_path_base(self):
+            return "/root/.hermes"
+
+        def is_available(self):
+            return True
+
+        def create_environment(self, *, cwd, timeout, task_id="default", **kwargs):
+            raise AssertionError("classification-only provider")
+
+    reg._reset_for_tests()
+    reg.register_provider(_DockerProvider())
+    monkeypatch.setenv("TERMINAL_ENV", "docker")
+    return reg
+
+
 def test_binary_reference_block_maps_host_attachment_to_container_path(tmp_path: Path, monkeypatch):
     """Docker backend: a staged binary attachment's host path is rendered as the
     bind-mounted in-container path so the agent's tools can read it.
@@ -198,16 +228,19 @@ def test_binary_reference_block_maps_host_attachment_to_container_path(tmp_path:
     payload.write_bytes(b"PK\x03\x04binary-zip-bytes")
 
     monkeypatch.setenv("HERMES_HOME", str(hermes_home))
-    monkeypatch.setenv("TERMINAL_ENV", "docker")
+    reg = _docker_container_backend(monkeypatch)
 
-    result = preprocess_context_references(
-        f"Read the attachment @file:{payload}",
-        cwd=tmp_path,
-        context_length=100_000,
-    )
+    try:
+        result = preprocess_context_references(
+            f"Read the attachment @file:{payload}",
+            cwd=tmp_path,
+            context_length=100_000,
+        )
+    finally:
+        reg._reset_for_tests()
 
     assert result.expanded
-    # Default container base for the docker backend is /root/.hermes.
+    # The docker backend's declared container base is /root/.hermes.
     assert "/root/.hermes/attachments/archive.zip" in result.message
     assert "binary file, not inlined" in result.message
 
@@ -224,14 +257,16 @@ def test_oversized_text_reference_maps_host_attachment_to_container_path(
     payload.write_text("x" * 8_000, encoding="utf-8")
 
     monkeypatch.setenv("HERMES_HOME", str(hermes_home))
-    monkeypatch.setenv("TERMINAL_ENV", "docker")
+    reg = _docker_container_backend(monkeypatch)
 
-    result = preprocess_context_references(
-        f"Read the attachment @file:{payload}",
-        cwd=tmp_path,
-        context_length=1_000,
-    )
-
+    try:
+        result = preprocess_context_references(
+            f"Read the attachment @file:{payload}",
+            cwd=tmp_path,
+            context_length=1_000,
+        )
+    finally:
+        reg._reset_for_tests()
     assert result.expanded
     assert not result.blocked
     attached_context = result.message.split("--- Attached Context ---", 1)[1]
