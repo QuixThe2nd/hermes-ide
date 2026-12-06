@@ -57,6 +57,31 @@ def test_source_refresh_does_not_need_metadata_change_and_refuses_live_root(tmp_
         workspace.build_root([], root=core)
     assert (core / "code.py").read_bytes() == before
 
+def test_workspace_carries_bundled_skills_tree(tmp_path, monkeypatch):
+    """The bundled skills tree is build data, not a package: runtime code
+    (lane souls, dev-lanes conventions) resolves it relative to the staged
+    root, so the workspace must carry it with the same ignore rules as the
+    package roots."""
+    core = tmp_path / "core"
+    core.mkdir()
+    (core / "pyproject.toml").write_text(
+        '[project]\nname="x"\nversion="1"\n'
+        '[tool.setuptools.packages.find]\ninclude=["agent", "tools"]\n'
+    )
+    skills = core / "skills"
+    (skills / "dev-lanes" / "souls").mkdir(parents=True)
+    (skills / "dev-lanes" / "SOUL.md").write_bytes(b"# conventions\n")
+    (skills / "dev-lanes" / "souls" / "ui.md").write_bytes(b"# ui lane\n")
+    (skills / ".drafts").write_bytes(b"must not copy\n")
+    (skills / "__pycache__").mkdir()
+    monkeypatch.setattr(workspace.paths, "repo_root", lambda: core)
+    staged = tmp_path / "staged"
+    workspace.build_root([], root=staged)
+    assert (staged / "skills" / "dev-lanes" / "SOUL.md").read_bytes() == b"# conventions\n"
+    assert (staged / "skills" / "dev-lanes" / "souls" / "ui.md").read_bytes() == b"# ui lane\n"
+    assert not (staged / "skills" / ".drafts").exists()
+    assert not (staged / "skills" / "__pycache__").exists()
+
 
 def test_legacy_member_is_generated_only_inside_workspace(tmp_path, monkeypatch):
     import tomllib

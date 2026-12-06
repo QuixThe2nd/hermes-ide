@@ -674,6 +674,20 @@ def test_check_reports_venv_drift_and_missing_tools(venv_env):
     assert "faketool: not installed or outdated" in problems
 
 
+def test_check_ignores_unstamped_venv_fact(venv_env):
+    """A venv fact with no "stamp" key records nothing comparable — pm never
+    recorded a stamp for this venv, so there is nothing to drift from. Only
+    a RECORDED stamp that no longer matches uv.lock is drift."""
+    from pm.ensure import check, ensure
+
+    ensure("faketool", base_env={})
+    facts_path = paths.facts_path()
+    data = json.loads(facts_path.read_text(encoding="utf-8"))
+    data["packages"]["venv"] = {}
+    facts_path.write_text(json.dumps(data), encoding="utf-8")
+    assert check() == []
+
+
 def test_bundle_package_names_include_browsers(monkeypatch, tmp_path):
     from pm.cli import _bundle_package_names
     from pm.lock import Lockfile
