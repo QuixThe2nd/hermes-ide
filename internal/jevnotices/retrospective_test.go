@@ -91,8 +91,8 @@ func TestRetrospectiveClassificationSendsExchangeAndInitialDecision(t *testing.T
 	if result.Label != "task" || result.Confidence != 0.93 || result.Error != "" {
 		t.Fatalf("result = %+v", result)
 	}
-	if !result.Recover {
-		t.Fatal("high-confidence task after chat did not recover")
+	if result.Recover {
+		t.Fatal("a high-confidence task after chat must never request recovery")
 	}
 	if result.Comparison != "changed" {
 		t.Fatalf("comparison = %q", result.Comparison)
@@ -129,29 +129,81 @@ func TestRetrospectiveLabelsAreVisible(t *testing.T) {
 	}
 }
 
-func TestRetrospectiveRecoveryPolicy(t *testing.T) {
+// TestRetrospectiveRecoverIsNeverRequested pins the JSON contract after the
+// recovery arm was removed: every input that the retired policy mapped to
+// recover=true — an unhandled chat/unknown arrival followed by a task verdict
+// at or above the old 0.6 floor, up to 1.0 — must now report recover=false,
+// while the verdict itself (label, confidence, comparison) is still delivered
+// so the audit row and the visible notice stay exactly as they were.
+func TestRetrospectiveRecoverIsNeverRequested(t *testing.T) {
 	tests := []struct {
 		name       string
 		initial    string
 		label      string
 		confidence float64
-		want       bool
 	}{
-		{"chat task at floor", "chat", "task", 0.6, true},
-		{"unknown task", "unknown", "task", 0.95, true},
-		{"chat task below floor", "chat", "task", 0.59, false},
-		{"chat chat", "chat", "chat", 0.99, false},
-		{"chat approval", "chat", "approval", 0.99, false},
-		{"chat chase", "chat", "chase", 0.99, false},
-		{"handled task", "task", "task", 0.99, false},
-		{"handled approval", "approval", "task", 0.99, false},
-		{"handled chase", "chase", "task", 0.99, false},
-		{"failed verdict", "chat", "unknown", 0, false},
+		{"chat task at old floor", "chat", "task", 0.6},
+		{"unknown task at old floor", "unknown", "task", 0.6},
+		{"chat task high confidence", "chat", "task", 0.93},
+		{"unknown task high confidence", "unknown", "task", 0.95},
+		{"chat task at max", "chat", "task", 1},
+		{"unknown task at max", "unknown", "task", 1},
+		{"chat task below old floor", "chat", "task", 0.59},
+		{"handled task", "task", "task", 0.99},
+		{"handled approval", "approval", "task", 0.99},
+		{"handled chase", "chase", "task", 0.99},
+		{"chat chat", "chat", "chat", 0.99},
+		{"chat approval", "chat", "approval", 0.99},
+		{"chat chase", "chat", "chase", 0.99},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if got := retrospectiveRecovery(test.initial, test.label, test.confidence); got != test.want {
-				t.Fatalf("retrospectiveRecovery(%q, %q, %v) = %v, want %v", test.initial, test.label, test.confidence, got, test.want)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprintf(w, `{"answers":{"intent":{"choice":%q,"confidence":%v}}}`, test.label, test.confidence)
+			}))
+			defer server.Close()
+			request := retrospectiveRequest()
+			request.InitialLabel = test.initial
+			result := ClassifyRetrospective(context.Background(), server.Client(), server.URL, request)
+			if result.Label != test.label || result.Confidence != test.confidence || result.Error != "" {
+				t.Fatalf("verdict = %+v, want %s/%v", result, test.label, test.confidence)
+			}
+			if result.Recover {
+				t.Fatalf("recover = true for %s -> %s (%v); recovery was removed", test.initial, test.label, test.confidence)
+			}
+		})
+	}
+}
+
+// TestRetrospectiveFailuresNeverRequestRecover covers the failure shape: a
+// failed verdict is recover=false on every error class, and the field is
+// present in the serialized JSON so the Python boundary can keep validating it.
+func TestRetrospectiveFailuresNeverRequestRecover(t *testing.T) {
+	for _, errorClass := range []string{"empty_message", "missing_credential", "invalid_initial_label", "invalid_transport"} {
+		t.Run(errorClass, func(t *testing.T) {
+			request := retrospectiveRequest()
+			var client *http.Client
+			endpoint := "http://decisions.invalid/jev/decisions"
+			switch errorClass {
+			case "empty_message":
+				request.Message = " "
+			case "missing_credential":
+				request.Credential = ""
+			case "invalid_initial_label":
+				request.InitialLabel = "bogus"
+			case "invalid_transport":
+				client, endpoint = nil, ""
+			}
+			result := ClassifyRetrospective(context.Background(), client, endpoint, request)
+			if result.Error != errorClass {
+				t.Fatalf("error = %q, want %q", result.Error, errorClass)
+			}
+			encoded, err := json.Marshal(result)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			if !strings.Contains(string(encoded), `"recover":false`) {
+				t.Fatalf("serialized result omits recover=false: %s", encoded)
 			}
 		})
 	}

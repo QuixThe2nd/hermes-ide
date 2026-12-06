@@ -196,8 +196,8 @@ func TestRetrospectiveChoiceIsNormalized(t *testing.T) {
 	if result.Comparison != "changed" {
 		t.Fatalf("comparison = %q", result.Comparison)
 	}
-	if !result.Recover {
-		t.Fatal("normalized task after unknown did not recover")
+	if result.Recover {
+		t.Fatal("a normalized task after unknown must never request recovery")
 	}
 }
 
@@ -271,6 +271,8 @@ func TestRetrospectiveConsistentComparisonThroughFullPath(t *testing.T) {
 	}
 }
 
+// The retired policy's confidence floor no longer exists: the boundary is
+// gone, so every confidence from 0 to 1 yields recover=false on the full path.
 func TestRetrospectiveRecoveryBoundaryThroughFullPath(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -278,10 +280,12 @@ func TestRetrospectiveRecoveryBoundaryThroughFullPath(t *testing.T) {
 		confidence float64
 		want       bool
 	}{
-		{"chat task at 0.6 floor", "chat", 0.6, true},
-		{"unknown task at 0.6 floor", "unknown", 0.6, true},
-		{"chat task just below floor", "chat", 0.5999, false},
-		{"chat task at max", "chat", 1, true},
+		{"chat task at 0.6", "chat", 0.6, false},
+		{"unknown task at 0.6", "unknown", 0.6, false},
+		{"chat task just below 0.6", "chat", 0.5999, false},
+		{"chat task at 0", "chat", 0, false},
+		{"chat task at max", "chat", 1, false},
+		{"unknown task at max", "unknown", 1, false},
 		{"task task at max stays handled", "task", 1, false},
 	}
 	for _, test := range tests {
