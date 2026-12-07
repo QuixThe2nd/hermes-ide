@@ -66,6 +66,30 @@ def _canonical_silence_candidates(text: Any) -> tuple[str, ...]:
     return tuple(_canonical_silence_candidate(f) for f in forms)
 
 
+def _is_signature_only_line(line: str) -> bool:
+    """A non-empty line with no letter or digit (Unicode ``L*``/``N*``) — e.g. the 🚬 canary,
+    a ``---`` rule. Real prose after the token contains alphanumerics and never qualifies."""
+    return bool(line.strip()) and not any(
+        unicodedata.category(ch)[0] in "LN" for ch in line
+    )
+
+
+def _marker_with_trailing_signature(line: str) -> bool:
+    """A marker followed on the SAME line by only a signature suffix (``[SILENT] 🚬``).
+
+    Walks back over characters that are neither letters, digits, nor the closing
+    bracket, then requires what remains to be an exact marker. A sentence that
+    merely ends in the token (``…goes out silent. [SILENT] 🚬``) keeps its words
+    on the left and is NOT a marker line; it is delivered like any other prose.
+    """
+    core = line.strip()
+    i = len(core)
+    while i > 0 and core[i - 1] != "]" and unicodedata.category(core[i - 1])[0] not in "LN":
+        i -= 1
+    trimmed = core[:i].rstrip()
+    return bool(trimmed) and trimmed != core and is_intentional_silence_response(trimmed)
+
+
 def is_intentional_silence_response(response: Any) -> bool:
     """True only when ``response`` is exactly a silence marker.
 
@@ -88,11 +112,18 @@ def is_autonomous_silence_response(response: Any) -> bool:
     if not stripped:
         return False
     lines = [ln for ln in stripped.splitlines() if ln.strip()]
+    # Drop trailing signature-only lines (canary emoji, rule lines) so the
+    # ``[SILENT]`` control line above them still counts as the last line.
+    # Only the tail is trimmed and only while more than one line remains, so
+    # the first-line rule and a bare 🚬 response are unaffected.
+    while len(lines) > 1 and _is_signature_only_line(lines[-1]):
+        lines.pop()
     # Bracketed form only for the prefix rule, so a bare "Silent retry succeeded" is NOT swallowed.
     # Same de-punctuating forms as the interactive rule, so ``【静默】`` / ``静默。`` cannot
     # be suppressed in chat yet delivered by cron.
     return stripped.upper().startswith(_BRACKETED_SILENCE_MARKERS) or any(
-        is_intentional_silence_response(c) for c in (stripped, lines[0], lines[-1])
+        is_intentional_silence_response(c) or _marker_with_trailing_signature(c)
+        for c in (stripped, lines[0], lines[-1])
     )
 
 
