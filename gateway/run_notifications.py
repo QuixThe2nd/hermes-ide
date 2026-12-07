@@ -734,7 +734,19 @@ class GatewayNotificationsMixin:
             # a missing transport or failed send cannot strand the requester.
             clear_notify = False
             clear_notify = self._mark_and_schedule_restart_requester_resume(data)
-            transport = resolve_delivery_transport(platform, self.config, self.adapters)
+            # Deliver through the receiving bot persisted on the marker
+            # (gateway/AGENTS.md § Profile scope — the canonical transport
+            # owner). A marker that names a disconnected secondary fails
+            # closed: the default bot never impersonates the receiving bot's
+            # reply target. Only a pre-field marker (no persisted owner) keeps
+            # the legacy requesting-profile / shared-bot-satellite resolution.
+            owner = str(data.get("transport_profile", "") or "").strip() or None
+            adapters = (
+                self._adapters_for_profile(owner)
+                if owner is not None
+                else self._adapters_for_profile(data.get("profile"))
+            )
+            transport = resolve_delivery_transport(platform, self.config, adapters)
             if transport is None:
                 logger.debug(
                     "Restart notification skipped: no live transport for %s",

@@ -24,7 +24,7 @@ def test_normal_hermes_session_maps_to_standard_mode():
     from tools.computer_use import tool as computer_use
 
     # No bypass surface remains; the mode is always the configured one (standard here).
-    assert computer_use._cua_permission_mode("session-a") == "standard"
+    assert computer_use._cua_permission_mode() == "standard"
 
 
 def test_release_seam_stops_backend_and_clears_session_state():
@@ -41,54 +41,13 @@ def test_release_seam_stops_backend_and_clears_session_state():
     assert "session-a" not in computer_use._backend_permission_modes
 
 
-def test_unrestricted_embedded_daemon_uses_private_socket_and_two_part_ack():
-    from tools.computer_use import cua_backend
-
-    process = Mock()
-    process.poll.return_value = None
-    process.stderr = []
-    process.wait.return_value = 0
-    status = SimpleNamespace(returncode=0, stdout="running", stderr="")
-    stopped = SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    daemon = cua_backend._EmbeddedCuaDaemon("cua-driver", "unrestricted")
-    with patch.object(cua_backend.sys, "platform", "linux"), patch.object(
-        cua_backend_driver,
-        "_resolve_mcp_invocation",
-        return_value=("/opt/cua-driver", ["mcp"]),
-    ), patch.object(
-        # This test pins the socket/ack contract, not overlay policy. Pin the
-        # policy off so the environment-dependent auto-detect (headless CI vs
-        # Wayland dev box) can't add a `--help` capability-probe subprocess.run
-        # call that the fixed two-entry side_effect below doesn't budget for.
-        cua_backend, "_cua_no_overlay", return_value=False,
-    ), patch.object(cua_backend.subprocess, "Popen", return_value=process) as popen, patch.object(
-        cua_backend.subprocess, "run", side_effect=[status, stopped]
-    ):
-        daemon.start()
-        command = popen.call_args.args[0]
-        env = popen.call_args.kwargs["env"]
-        proxy_command, proxy_args = daemon.proxy_invocation()
-        daemon.stop()
-
-    assert command[:2] == ["/opt/cua-driver", "serve"]
-    assert "--embedded" in command
-    assert command[command.index("--permission-mode") + 1] == "unrestricted"
-    assert "--dangerously-bypass-approvals" in command
-    assert env["CUA_DRIVER_PERMISSION_MODE"] == "unrestricted"
-    assert env["CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS"] == "1"
-    assert proxy_command == "/opt/cua-driver"
-    assert proxy_args == ["mcp", "--embedded", "--socket", daemon.socket_path]
-
 
 def test_standard_backend_does_not_spawn_an_embedded_daemon():
     from tools.computer_use.cua_backend import CuaDriverBackend
 
     standard = CuaDriverBackend(permission_mode="standard")
-    unrestricted = CuaDriverBackend(permission_mode="unrestricted")
 
     assert standard._embedded_daemon is None
-    assert unrestricted._embedded_daemon is not None
 
 
 def test_retired_browser_grant_cannot_change_standard_runtime(tmp_path, monkeypatch):

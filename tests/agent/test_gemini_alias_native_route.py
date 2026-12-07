@@ -5,12 +5,13 @@ from openai import OpenAI
 
 from agent.agent_runtime_helpers import create_openai_client
 from agent.gemini_native_adapter import GeminiNativeClient
-from providers import get_provider_profile
 
 
 def test_gemini_aliases_preserve_native_endpoint_selection():
-    profile = get_provider_profile("gemini")
-    for provider in (profile.name, *profile.aliases):
+    # The native-vs-compatible boundary is URL-driven
+    # (agent_runtime_helpers._gemini_native_client); the provider names are the
+    # historical gemini profile and its alias (profile removed in #719).
+    for provider in ("gemini", "google"):
         for base_url, expected in (
             ("https://generativelanguage.googleapis.com/v1beta", GeminiNativeClient),
             ("https://example.invalid/v1", OpenAI),

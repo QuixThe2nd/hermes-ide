@@ -794,18 +794,40 @@ class TestEnvironmentHints:
     def test_build_environment_hints_suppresses_host_on_docker_backend(self, monkeypatch):
         """Docker/remote backends must hide host info — the agent can only touch the backend.
 
-        Host-independent: suppression is a property of the remote-backend
-        branch, so instead of faking a Windows host we assert no host line of
-        any kind is emitted.
+        The built-in docker backend was removed in #708; a ``docker`` backend
+        today arrives through the terminal-environment plugin registry with
+        ``is_remote = True``. Host-independent: suppression is a property of
+        the remote-backend branch, so instead of faking a Windows host we
+        assert no host line of any kind is emitted.
         """
         import agent.prompt_builder as _pb
-        monkeypatch.setattr(_pb, "is_wsl", lambda: False)
-        monkeypatch.setenv("TERMINAL_ENV", "docker")
-        # Force the probe to fail so we exercise the static fallback path
-        # deterministically (the live probe would try to spin up docker).
-        monkeypatch.setattr(_pb, "_probe_remote_backend", lambda _t: None)
-        _pb._BACKEND_PROBE_CACHE.clear()
-        result = _pb.build_environment_hints()
+        from agent import terminal_env_registry as _reg
+        from agent.terminal_env_provider import TerminalEnvironmentProvider
+
+        class _DockerProvider(TerminalEnvironmentProvider):
+            name = "docker"
+            display_name = "Docker"
+            is_remote = True
+
+            def is_available(self):
+                return True
+
+            def create_environment(self, *, cwd, timeout, task_id="default",
+                                   image=None, container_config=None, **kwargs):
+                raise AssertionError("prompt build must not spin up a backend")
+
+        _reg._reset_for_tests()
+        _reg.register_provider(_DockerProvider())
+        try:
+            monkeypatch.setattr(_pb, "is_wsl", lambda: False)
+            monkeypatch.setenv("TERMINAL_ENV", "docker")
+            # Force the probe to fail so we exercise the static fallback path
+            # deterministically (the live probe would try to spin up docker).
+            monkeypatch.setattr(_pb, "_probe_remote_backend", lambda _t: None)
+            _pb._BACKEND_PROBE_CACHE.clear()
+            result = _pb.build_environment_hints()
+        finally:
+            _reg._reset_for_tests()
         # Host suppression: none of the local-backend lines should appear.
         assert "Host:" not in result
         assert "User home directory:" not in result
@@ -1021,14 +1043,41 @@ class TestEnvironmentHints:
 
 
     def test_remote_backend_list_covers_known_sandboxes(self):
-        """Regression guard: if someone adds a remote backend, they must list it here."""
+        """Regression guard: every built-in remote backend must be listed so its
+        host info is suppressed in the system prompt, and plugin-registered
+        remote backends must take the same branch. (docker/modal/daytona/
+        singularity/vercel_sandbox left the tree in #708; sandbox backends now
+        arrive as plugins classified by ``is_remote``.)"""
         import agent.prompt_builder as _pb
-        for backend in ("docker", "singularity", "modal", "daytona", "ssh", "vercel_sandbox"):
-            assert backend in _pb._REMOTE_TERMINAL_BACKENDS, (
-                f"{backend!r} must be in _REMOTE_TERMINAL_BACKENDS so its host "
-                f"info is suppressed in the system prompt"
-            )
+        from agent import terminal_env_registry as _reg
+        from agent.terminal_env_provider import TerminalEnvironmentProvider
 
+        builtin_remote = set(_reg.BUILTIN_BACKEND_NAMES) - {"local"}
+        assert builtin_remote, "expected at least one built-in remote backend"
+        missing = builtin_remote - set(_pb._REMOTE_TERMINAL_BACKENDS)
+        assert not missing, (
+            f"{sorted(missing)} must be in _REMOTE_TERMINAL_BACKENDS so their "
+            f"host info is suppressed in the system prompt"
+        )
+
+        class _SandboxProvider(TerminalEnvironmentProvider):
+            name = "sandboxbox"
+            display_name = "SandboxBox"
+            is_remote = True
+
+            def is_available(self):
+                return True
+
+            def create_environment(self, *, cwd, timeout, task_id="default",
+                                   image=None, container_config=None, **kwargs):
+                raise AssertionError("classification must not build an env")
+
+        _reg._reset_for_tests()
+        _reg.register_provider(_SandboxProvider())
+        try:
+            assert _pb._plugin_backend_is_remote("sandboxbox") is True
+        finally:
+            _reg._reset_for_tests()
 
 # =========================================================================
 # Conditional skill activation

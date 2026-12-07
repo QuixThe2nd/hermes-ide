@@ -51,7 +51,10 @@ async def test_config_saved_during_connect_is_rescanned(tmp_path, monkeypatch, s
             # Configuration was already read; a second setup operation finishes while
             # the first adapter is awaiting its transport handshake.
             secrets.write_text(
-                "DISCORD_BOT_TOKEN=discord-test\nWHATSAPP_ENABLED=true\n",
+                # Slack: token-gated and per-profile (socket mode). WhatsApp would be
+                # wrong here — it is shared process-level ingress, skipped for
+                # secondary profiles in multiplex mode (run_adapters.py).
+                "DISCORD_BOT_TOKEN=discord-test\nSLACK_BOT_TOKEN=slack-test\n",
                 encoding="utf-8",
             )
         return True
@@ -65,8 +68,15 @@ async def test_config_saved_during_connect_is_rescanned(tmp_path, monkeypatch, s
         await runner._start_secondary_profile_adapters()
     else:
         await runner.reconcile_served_profiles()
-    assert connected == [Platform.DISCORD]
+    # The scan acknowledges only the config observed BEFORE connecting: the
+    # .env write that lands mid-handshake must stay pending. (Not an exact
+    # list: browser_sidebar is default-enabled and credential-less, so it
+    # legitimately connects for every profile — asserting the exact set would
+    # change-detect the default-enabled platform list, not this invariant.)
+    assert Platform.DISCORD in connected
+    assert Platform.SLACK not in connected
     await runner.reconcile_served_profiles()
-    assert connected == [Platform.DISCORD, Platform.WHATSAPP]
+    assert Platform.SLACK in connected
+    settled = list(connected)
     await runner.reconcile_served_profiles()
-    assert connected == [Platform.DISCORD, Platform.WHATSAPP]
+    assert connected == settled

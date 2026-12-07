@@ -181,7 +181,11 @@ def test_omp_run_loads_secret_and_stages_only_declared_mcp(monkeypatch, tmp_path
         encoding="utf-8"
     )
     assert not (plain_workdir / ".omp" / "mcp.json").exists()
-    argv, kwargs = invocations[0]
+    # subprocess.run is patched globally here, so ancillary calls (e.g. the
+    # tailscale viewer-URL probe) are recorded too - pick the omp invocation.
+    omp_calls = [(a, k) for a, k in invocations if a and a[0] == "omp"]
+    assert omp_calls, invocations
+    argv, kwargs = omp_calls[0]
     assert "--append-system-prompt" in argv
     assert kwargs["cwd"] == str(workdir)
     assert kwargs["env"]["LITELLM_API_KEY"] == "test-key"
@@ -1070,6 +1074,10 @@ def test_omp_lane_restores_session_when_log_reports_connection_closed(monkeypatc
     calls = []
 
     def _run(argv, **kwargs):
+        if not argv or argv[0] != config["binary"]:
+            # Ancillary probes (e.g. the tailscale viewer-URL lookup) share the
+            # patched subprocess.run; they are not lane invocations.
+            return _completed(argv, 0)
         calls.append(list(argv))
         live = json.loads((workdir / ".hermes-lane" / "live.json").read_text(encoding="utf-8"))
         session_dir = Path(live["session_dir"])
@@ -1122,6 +1130,10 @@ def test_omp_cooldown_log_does_not_restore_and_still_advances_model_chain(monkey
     calls = []
 
     def _run(argv, **kwargs):
+        if not argv or argv[0] != config["binary"]:
+            # Ancillary probes (e.g. the tailscale viewer-URL lookup) share the
+            # patched subprocess.run; they are not lane invocations.
+            return _completed(argv, 0)
         calls.append(list(argv))
         model = argv[argv.index("--model") + 1]
         if not model.endswith("limited"):

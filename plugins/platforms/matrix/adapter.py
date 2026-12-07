@@ -68,6 +68,35 @@ from plugins.platforms.matrix.adapter_inbox import MatrixInboxRouter, parse_inbo
 
 logger = logging.getLogger(__name__)
 
+_MATRIX_BANG_COMMAND_RE = re.compile(r"^!([A-Za-z][A-Za-z0-9_-]*)(?=$|\s)(.*)$", re.DOTALL)
+
+
+def _resolve_matrix_bang_command(name: str) -> str | None:
+    """Resolve a ``!command`` token (Matrix clients reserve ``/``) to a dispatchable token.
+    Only known gateway/skill commands resolve, so ordinary exclamations stay chat text. Returns
+    whichever candidate resolved — raw lowercased first, then ``_``→``-`` — never a forced
+    canonical form: aliases pass through for the dispatcher."""
+    if not name:
+        return None
+    candidates = list(dict.fromkeys((name.lower(), name.lower().replace("_", "-"))))
+    try:
+        from hermes_cli.commands import is_gateway_known_command
+        for candidate in candidates:
+            if is_gateway_known_command(candidate):
+                return candidate
+    except Exception:
+        logger.debug("Matrix: is_gateway_known_command failed for %r", name, exc_info=True)
+    try:
+        from agent.skill_commands import get_skill_commands
+        skill_commands = get_skill_commands() or {}  # keys are slash-prefixed ("/arxiv")
+        for candidate in candidates:
+            if f"/{candidate}" in skill_commands:
+                return candidate
+    except Exception:
+        logger.debug("Matrix: get_skill_commands failed for %r", name, exc_info=True)
+    return None
+
+
 def _normalize_matrix_bang_command(text: str) -> str:
     """Convert Matrix ``!command`` aliases to normal Hermes ``/command`` text."""
     if not text or not text.startswith("!"):

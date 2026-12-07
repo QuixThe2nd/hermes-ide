@@ -123,7 +123,7 @@ if not _loaded_env_paths:
 
 from model_tools import get_toolset_for_tool
 from tools.terminal_tool_lifecycle import cleanup_vm, get_active_env
-from tools.interrupt import set_interrupt as _set_interrupt
+from tools.interrupt import set_interrupt as _set_interrupt, request_yield as _request_yield
 from tools.browser_tool_lifecycle import cleanup_browser
 
 from agent.memory_provider import is_trivial_prompt
@@ -133,15 +133,21 @@ from agent.status_output import StatusOutputMixin
 from agent.api_request_hooks import ApiRequestHooksMixin
 from agent.api_error_summary import PROVIDER_STREAM_PARSE_MARKERS, ApiErrorSummaryMixin
 from agent.interrupt_control import InterruptControlMixin
-from agent.turn_explainers import TurnExplainersMixin
+from agent.turn_explainers import (
+    TurnExplainersMixin,
+    _file_mutation_identity,
+    _file_stat_signature,
+)
 from agent.activity_tracking import ActivityTrackingMixin
 from agent.session_persistence import SessionPersistenceMixin
 # Fork-local copies of persistence/flush helpers (kept in this module; they shadow the
 # compact SessionPersistenceMixin bodies in the MRO) reference these decomposed
 # siblings' helpers — import them here so the names resolve.
 from agent.session_persistence import _safe_session_filename_component  # noqa: F401
+from agent.session_persistence import _PERSIST_AFTER_ADMISSION_INTERRUPT  # noqa: F401
 from agent.context_compressor import (  # noqa: F401
     COMPRESSED_SUMMARY_METADATA_KEY, ContextCompressor, _DB_PERSISTED_MARKER, user_originated_turn_view)
+from agent.context_compressor import drop_shadowed_checkpoints, _newest_checkpoint_carrier
 from agent.memory_manager import sanitize_context  # noqa: F401
 from agent.redact import redact_sensitive_text  # noqa: F401
 from agent.usage_pricing import normalize_usage  # noqa: F401
@@ -1258,7 +1264,9 @@ class AIAgent(
                 # Already-durable messages: either carried over from the loaded
                 # history copy, or seeded by a caller. Stamp them so future
                 # flushes skip them without consulting any id() set again.
-                if id(msg) in history_ids or id(msg) in seed_ids:
+                if (
+                    id(msg) in history_ids or id(msg) in seed_ids
+                ) and not msg.get(_PERSIST_AFTER_ADMISSION_INTERRUPT):
                     msg[_DB_PERSISTED_MARKER] = True
                     continue
                 role = msg.get("role", "unknown")
@@ -1432,6 +1440,13 @@ class AIAgent(
                 from agent.transcript_repair import sync_flushed_message_markers
 
                 sync_flushed_message_markers(_batch_msgs, _batch_rows)
+                if _newest_checkpoint_carrier(_batch_msgs, "codex_reasoning_items") >= 0:
+                    # The insert already rewrote the older rows
+                    # (SessionDB._drop_shadowed_checkpoint_rows); mirror it on the
+                    # live transcript so forks/compaction built from memory carry
+                    # one checkpoint too. Markers stay: the rows are durable
+                    # exactly as the dicts now read (#102374).
+                    drop_shadowed_checkpoints(messages)
             # The intrinsic markers are now the sole source of truth. Reset the
             # one-shot seed so no id() outlives this flush to alias a message
             # allocated next turn at a recycled address.
@@ -2530,6 +2545,12 @@ class AIAgent(
                 _cancel_pending_compression_commit()
             self._pending_redirect = None
 
+        if hard_cancel:
+            # Audit trail for #112647: ONE line naming the system producer at
+            # the point the interrupt state is published (the print below is
+            # user-facing chrome gated by quiet_mode; this is not).
+            logger.info("Interrupt requested (hard): %s", tool_interrupt_reason)
+
         # Codex app-server owns its model/tool loop and watches a private
         # interrupt event rather than Hermes' per-thread flag.
         if getattr(self, "api_mode", None) == "codex_app_server":
@@ -2629,12 +2650,21 @@ class AIAgent(
             tool_reason=tool_reason,
         )
 
-    def clear_interrupt(self, *, preserve_redirect: bool = False) -> bool:
+    def clear_interrupt(self, *, preserve_redirect: bool = False, hard_cancel: bool = False) -> bool:
         """Clear the interrupt request and per-thread tool signal.
 
         ``preserve_redirect`` is used only by the conversation loop after it
         intentionally cancels a model request to rebuild that same logical
         turn. Public hard-stop paths keep the default and clear everything.
+
+        ``hard_cancel`` also drops an unconsumed pending steer: the aborted
+        turn's next tool iteration will no longer happen, and re-injecting
+        the note into the post-stop turn would surprise the user. Every
+        other caller (redirect rebuild, error recovery, turn-boundary
+        hygiene) continues this session, so the already-accepted steer must
+        survive for the existing drains — the pre-API inject, the
+        post-batch append, or the finalizer's leftover handoff — instead of
+        silently vanishing after the surface was told it was delivered.
         """
         _redirect_lock = getattr(self, "_pending_redirect_lock", None)
         if _redirect_lock is not None:
@@ -2676,14 +2706,16 @@ class AIAgent(
                     _set_interrupt(False, _wtid)
                 except Exception:
                     pass
-        # A hard interrupt supersedes any pending /steer — the steer was
-        # meant for the agent's next tool-call iteration, which will no
-        # longer happen. Drop it instead of surprising the user with a
-        # late injection on the post-interrupt turn.
-        _steer_lock = getattr(self, "_pending_steer_lock", None)
-        if _steer_lock is not None:
-            with _steer_lock:
-                self._pending_steer = None
+        if hard_cancel:
+            # Hard stop only (see docstring). A hard interrupt supersedes any
+            # pending /steer — the steer was meant for the agent's next
+            # tool-call iteration, which will no longer happen. Drop it
+            # instead of surprising the user with a late injection on the
+            # post-interrupt turn. Soft clears keep it buffered.
+            _steer_lock = getattr(self, "_pending_steer_lock", None)
+            if _steer_lock is not None:
+                with _steer_lock:
+                    self._pending_steer = None
         return True
 
     def steer(
@@ -2777,11 +2809,25 @@ class AIAgent(
 
         # Never kill a tool merely to deliver conversational guidance. The
         # existing steer drain puts it on the final tool result before the next
-        # model decision, including delegate_agent children.
+        # model decision, including delegate_agent children. A foreground
+        # terminal command would park that delivery until it exits (a 5-minute
+        # `sleep` poller, a build), so ask the tool workers to YIELD: the local
+        # backend hands the live process to the background registry and
+        # returns; tools that don't yield are unaffected.
         if getattr(self, "_executing_tools", False):
             if on_accept is None:
-                return self.steer(cleaned)
-            return self.steer(cleaned, on_accept=on_accept)
+                accepted = self.steer(cleaned)
+            else:
+                accepted = self.steer(cleaned, on_accept=on_accept)
+            if accepted:
+                tracker = getattr(self, "_tool_worker_threads", None)
+                tracker_lock = getattr(self, "_tool_worker_threads_lock", None)
+                if tracker is not None and tracker_lock is not None:
+                    with tracker_lock:
+                        worker_tids = list(tracker)
+                    for tid in worker_tids:
+                        _request_yield(tid)
+            return accepted
 
         _model_active = getattr(self, "_model_request_active", None)
         _redirect_lock = getattr(self, "_pending_redirect_lock", None)
@@ -2952,14 +2998,19 @@ class AIAgent(
         args: Dict[str, Any],
         result: Any,
         is_error: bool,
+        task_id: str = None,
     ) -> None:
         """Record a ``write_file`` / ``patch`` outcome for the turn-end verifier.
 
-        On failure, store ``{path: {error_preview, tool}}`` entries.  On
-        success, remove any prior failure entries for the same paths (the
-        model recovered within the turn).  Silently no-ops if the per-turn
-        state dict hasn't been initialised yet (e.g. a tool dispatched
-        outside ``run_conversation``).
+        On failure, store ``{path: {error_preview, tool, identity, stat}}``
+        entries: ``identity`` is the task-resolved on-disk target and
+        ``stat`` its ``(mtime_ns, size)`` snapshot, so the turn-end
+        ``_file_mutations_still_failed`` pass can drop entries the user (or a
+        receipt-less write) already fixed.  On success, remove any prior
+        failure entries for the same on-disk target — matching on
+        ``identity``, not the model's path spelling (#111771).  Silently
+        no-ops if the per-turn state dict hasn't been initialised yet (e.g. a
+        tool dispatched outside ``run_conversation``).
         """
         if tool_name not in _FILE_MUTATING_TOOLS:
             return
@@ -2991,13 +3042,21 @@ class AIAgent(
                 # later see success.  A repeated failure with a different
                 # message shouldn't silently overwrite the original.
                 if path not in state:
+                    identity = _file_mutation_identity(path, task_id)
                     state[path] = {
                         "tool": tool_name,
                         "error_preview": preview,
+                        "identity": identity,
+                        "stat": _file_stat_signature(identity),
                     }
         else:
-            for path in targets:
-                state.pop(path, None)
+            cleared_identities = {
+                _file_mutation_identity(path, task_id)
+                for path in (targets + (landed_paths if landed else []))
+            }
+            for key in list(state):
+                if key in targets or state[key].get("identity") in cleared_identities:
+                    del state[key]
 
     def _file_mutation_verifier_enabled(self) -> bool:
         """Check whether the per-turn file-mutation verifier footer is on.
@@ -3066,47 +3125,6 @@ class AIAgent(
         if not text:
             return text
         return cls._FOOTER_PATH_RE.sub(lambda m: f"`{m.group(0)}`", text)
-
-    @classmethod
-    def _format_file_mutation_failure_footer(cls, failed: Dict[str, Dict[str, Any]]) -> str:
-        """Render the per-turn failed-mutation dict as a user-facing footer.
-
-        Displays up to 10 paths with their first error preview, then a
-        count of any additional failures.  Returns an empty string when
-        the dict is empty so callers can concatenate unconditionally.
-
-        Every file path that reaches the user-facing text — both the bullet
-        path and any path echoed inside the tool's error preview — is
-        backtick-wrapped via ``_neutralize_footer_paths`` so the gateway's
-        bare-path media extractor can never auto-attach a protected file
-        (e.g. ``~/.hermes/config.yaml``) to a messaging channel (#35584).
-        """
-        if not failed:
-            return ""
-        lines = [
-            "⚠️ File-mutation verifier: "
-            f"{len(failed)} file(s) were NOT modified this turn despite any "
-            "wording above that may suggest otherwise. Run `git status` or "
-            "`read_file` to confirm."
-        ]
-        shown = 0
-        for path, info in failed.items():
-            if shown >= 10:
-                break
-            preview = (info.get("error_preview") or "").strip()
-            tool = info.get("tool") or "patch"
-            if preview:
-                lines.append(f"  • `{path}` — [{tool}] {preview}")
-            else:
-                lines.append(f"  • `{path}` — [{tool}] failed")
-            shown += 1
-        remaining = len(failed) - shown
-        if remaining > 0:
-            lines.append(f"  • … and {remaining} more")
-        # Neutralize any path the preview text echoed (the bullet path is
-        # already backticked above; the lookbehind keeps it from being
-        # double-wrapped).
-        return cls._neutralize_footer_paths("\n".join(lines))
 
     def _turn_completion_explainer_enabled(self) -> bool:
         """Check whether the end-of-turn completion explainer footer is on.
@@ -4149,6 +4167,16 @@ class AIAgent(
                             "completed": False,
                             "interrupted": True,
                         }
+                        # A hard stop (/stop) cancels the accepted input; a follow-up
+                        # interrupt must not consume it (see carry_unadmitted_user_message).
+                        _hard_event = getattr(
+                            self, "_hard_interrupt_requested", None
+                        )
+                        if (
+                            callable(getattr(_hard_event, "is_set", None))
+                            and _hard_event.is_set()
+                        ):
+                            interrupt_result["_hard_interrupted"] = True
                         interrupt_message = getattr(
                             self, "_interrupt_message", None
                         )
@@ -4164,6 +4192,19 @@ class AIAgent(
                         except Exception:
                             self._interrupt_requested = False
                             self._interrupt_message = None
+                        from agent.turn_facade_lease import (
+                            carry_unadmitted_user_message,
+                        )
+
+                        carry_unadmitted_user_message(
+                            interrupt_result,
+                            user_message,
+                            persist_user_message,
+                            timestamp=persist_user_timestamp,
+                            display_kind=persist_user_display_kind,
+                            display_metadata=persist_user_display_metadata,
+                            platform_id=persist_user_platform_id,
+                        )
                         return interrupt_result
                     # Fail closed like gateway TurnLeaseTimeoutError: do not
                     # enter load/run/flush, and surface a resend notice instead
@@ -4213,15 +4254,28 @@ class AIAgent(
                 # the lease, so the in-memory history is current and reloading
                 # would only cause an unnecessary prompt cache miss.
                 if _lease_waited:
+                    _carried_history = conversation_history
                     latest_session_id = _turn_db.resolve_resume_session_id(session_id)
                     if latest_session_id:
                         self.session_id = latest_session_id
                         task_context["session_id"] = latest_session_id
-                    conversation_history = _turn_db.get_messages_as_conversation(
+                    reloaded = _turn_db.get_messages_as_conversation(
                         self.session_id,
                         repair_alternation=True,
                         include_row_ids=True,
                     )
+                    # A follow-up that aborted an earlier wait carries that turn's
+                    # never-persisted input only in memory (see
+                    # carry_unadmitted_user_message); the reload would drop it. Re-append
+                    # the tagged rows that have no durable row id so the follow-up turn
+                    # sees and flushes them.
+                    reloaded.extend(
+                        m for m in (_carried_history or [])
+                        if isinstance(m, dict)
+                        and m.get(_PERSIST_AFTER_ADMISSION_INTERRUPT)
+                        and "_row_id" not in m
+                    )
+                    conversation_history = reloaded
 
                 # Long model/tool/compression turns outlive a fixed TTL. Refresh
                 # on the shared periodic scheduler; holder-qualified UPDATE and DELETE fence a

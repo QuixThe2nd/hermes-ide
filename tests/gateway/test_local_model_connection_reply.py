@@ -55,19 +55,24 @@ class TestGatewayConnectionErrorReply:
         assert not _GATEWAY_CONNECTION_ERROR_RE.search("Provider authentication failed")
 
     def test_auth_and_rate_limit_preserved(self):
+        # Auth failures are operator-directed (``hermes auth``/``hermes doctor`` on the
+        # host); the chat user has no re-login command since /login was removed (#763).
         auth_reply = _gateway_provider_error_reply("provider authentication failed")
-        assert "sign-in" in auth_reply.lower() and "/login" in auth_reply
+        assert "sign-in" in auth_reply.lower() and "hermes auth" in auth_reply
         assert "rate-limiting" in _gateway_provider_error_reply(
             "rate limited after 3 retries"
         ).lower()
 
-    def test_every_reply_names_a_slash_command_and_no_jargon(self):
-        """Each shaped reply must give the chat user something they can run; 'provider' and
-        'gateway logs' are operator words (the log pointer is the `hermes logs` command)."""
+    def test_every_reply_is_actionable_and_jargon_free(self):
+        """Each shaped reply must be actionable: either a slash command the chat user can
+        run (/retry, /model), or an explicit operator instruction (auth failures point at
+        ``hermes auth`` since /login was removed, #763). 'provider' and 'gateway logs' are
+        operator jargon (the log pointer is the `hermes logs` command)."""
         from gateway.run import _PROVIDER_ERROR_REPLIES
         replies = [reply for _, reply in _PROVIDER_ERROR_REPLIES] + [_gateway_provider_error_reply("zzz")]
         for reply in replies:
-            assert any(cmd in reply for cmd in ("/login", "/retry", "/model")), reply
+            assert (any(cmd in reply for cmd in ("/retry", "/model"))
+                    or "hermes auth" in reply), reply
             assert "provider" not in reply.lower(), reply
 
 
@@ -90,7 +95,7 @@ class TestQuotaExhaustedIsNotAnAuthFailure:
         assert "rate-limiting" in _gateway_provider_error_reply("API call failed at 05:14:15,401 status 429")
         assert "/login" not in _gateway_provider_error_reply("request 05:14:15,401 failed")
         for text in ("HTTP 401: Unauthorized", "returned 401.", "HTTP 401, re-authenticate", "Error code: 401 - token rejected"):
-            assert "/login" in _gateway_provider_error_reply(text), text
+            assert "hermes auth" in _gateway_provider_error_reply(text), text
 
     def test_turn_runner_resolution_quota_failure_names_reset_window_not_login(self, monkeypatch):
         """Production entry: TurnRunner.run_sync with credential resolution raising the quota

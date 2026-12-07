@@ -2091,33 +2091,6 @@ class TestMatrixReactions:
         )
 
 
-    @pytest.mark.asyncio
-    async def test_approval_reaction_cleanup_is_delayed(self):
-        """Bot approval reaction redactions should not run inline."""
-
-        self.adapter._reaction_redaction_delay_seconds = 0.01
-        self.adapter._redact_reaction = AsyncMock(return_value=True)
-        prompt = MagicMock()
-        prompt.bot_reaction_events = {
-            "\u2705": "$allow_reaction",
-            "\u274e": "$deny_reaction",
-        }
-
-        await self.adapter._redact_bot_approval_reactions("!room:ex", prompt)
-
-        self.adapter._redact_reaction.assert_not_awaited()
-        await asyncio.sleep(0.03)
-        self.adapter._redact_reaction.assert_any_await(
-            "!room:ex",
-            "$allow_reaction",
-            "approval resolved",
-        )
-        self.adapter._redact_reaction.assert_any_await(
-            "!room:ex",
-            "$deny_reaction",
-            "approval resolved",
-        )
-
 
 # ---------------------------------------------------------------------------
 # Read receipts

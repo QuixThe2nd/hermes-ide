@@ -400,6 +400,10 @@ def test_coding_prompt_orders_shared_context_before_workspace(monkeypatch):
         valid_tool_names=["read_file"],
         _parallel_tool_call_guidance=False,
         _tool_call_narration_guidance=False,
+        # Freeze the plugin-section band: bundled plugins (hermes_starts)
+        # contribute a real section, but this exact-bytes comparison owns the
+        # core tier ordering, not the plugin surface.
+        _plugin_system_prompt_sections_snapshot=(),
     )
     monkeypatch.setattr(system_prompt, "DEFAULT_AGENT_IDENTITY", "IDENTITY")
     monkeypatch.setattr(system_prompt, "HERMES_AGENT_HELP_GUIDANCE", "HELP")

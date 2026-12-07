@@ -1817,7 +1817,8 @@ class TurnRunner(_TurnRunnerCore):
         agent._gateway_turn_request_overrides = turn_overrides
 
     def _wire_turn_agent_callbacks(self, agent, turn_route, reasoning_config,
-                                   stream_delta_cb, interim_assistant_cb, want_interim_messages):
+                                   stream_delta_cb, interim_assistant_cb, want_interim_messages,
+                                   platform_key=None):
         """Per-message state — callbacks and reasoning config change every turn, so they aren't
         baked into the cached agent."""
         ctx = self._ctx
@@ -1835,6 +1836,22 @@ class TurnRunner(_TurnRunnerCore):
         agent.stream_delta_callback = stream_delta_cb
         agent.interim_assistant_callback = interim_assistant_cb if want_interim_messages else None
         agent.status_callback, agent.notice_callback = ctx._status_callback_sync, self._notice_callback_sync
+        # Live retry/fallback progress — mirrors the buffered retry chatter on
+        # the "retry_progress" rail during a stall (display.retry_progress /
+        # display.platforms.<platform>.retry_progress, default off). Assigned
+        # per-message alongside the callbacks above so a cached agent reused
+        # across turns never inherits a stale flag. The throttle bookkeeping
+        # resets with it, so a reused agent doesn't carry the previous turn's
+        # last-emitted line into this one.
+        if platform_key is None:
+            _p = getattr(ctx.source, "platform", None)
+            platform_key = getattr(_p, "value", _p) or "cli"
+        from gateway.display_config import resolve_display_setting
+        agent._live_retry_status = bool(
+            resolve_display_setting(ctx.user_config or {}, platform_key, "retry_progress")
+        )
+        agent._last_live_retry_emit_ts = 0.0
+        agent._last_live_retry_text = None
         agent.notice_clear_callback = None  # sends can't be retracted
         agent.event_callback = ctx._event_callback_sync
         agent.reasoning_config, agent.service_tier = reasoning_config, runner._service_tier
@@ -2448,7 +2465,7 @@ class TurnRunner(_TurnRunnerCore):
         if pending_fallback_notice:
             # Reuse the in-agent one-shot notice so the pre-agent provider switch is user-visible too.
             agent._pending_fallback_notice = pending_fallback_notice
-        self._wire_turn_agent_callbacks(agent, turn_route, reasoning_config, stream_delta_cb, interim_cb, want_interim)
+        self._wire_turn_agent_callbacks(agent, turn_route, reasoning_config, stream_delta_cb, interim_cb, want_interim, platform_key)
         agent_history, observed_group_context, history_media_paths = self._load_turn_history(agent, reused_cached_agent)
         preparation = self._prepare_turn_message(agent_history, observed_group_context)
         agent_history = preparation.agent_history
