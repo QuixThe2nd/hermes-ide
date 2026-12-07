@@ -16,10 +16,7 @@ const (
 	// JEVDecisionsURL is the fixed Decisions endpoint used by goal intent.
 	JEVDecisionsURL = "http://192.168.30.21:4000/jev/decisions"
 	// JEVModel is the fixed Jev model used by goal intent.
-	JEVModel = "jev-1.14.0"
-	// RetrospectiveConfidenceMin is the existing auto-goal action floor.
-	RetrospectiveConfidenceMin = 0.6
-
+	JEVModel                   = "jev-1.14.0"
 	retrospectiveAttempts      = 2
 	retrospectiveBodyLimit     = 1 << 20
 	retrospectiveMessageLimit  = 3000
@@ -27,8 +24,8 @@ const (
 )
 
 // RetrospectiveRequest carries one completed human exchange. InitialLabel and
-// InitialConfidence are evidence and prevent a second pass from replacing an
-// already-handled task, approval, or chase.
+// InitialConfidence are evidence for the comparison field; the verdict is
+// audit-only and never replaces the arrival-time decision.
 type RetrospectiveRequest struct {
 	Message           string  `json:"message"`
 	FinalResponse     string  `json:"final_response"`
@@ -37,8 +34,11 @@ type RetrospectiveRequest struct {
 	Credential        string  `json:"credential"`
 }
 
-// RetrospectiveResult is a fail-closed post-turn verdict. Recover is true only
-// when a high-confidence task follows an initially unhandled chat/unknown.
+// RetrospectiveResult is a fail-closed post-turn verdict. Recover is kept in
+// the JSON contract for compatibility and is always false: a post-turn task
+// verdict is a recorded judgement, never a goal start. The recovery arm never
+// produced a correct goal on real traffic and its drafted contracts could
+// instruct credential extraction, so no verdict may request recovery.
 type RetrospectiveResult struct {
 	Label      string  `json:"label"`
 	Confidence float64 `json:"confidence"`
@@ -200,13 +200,9 @@ func classifyRetrospectiveAttempt(ctx context.Context, client *http.Client, endp
 		Label:      label,
 		Confidence: confidence,
 		Comparison: comparison,
-		Recover:    retrospectiveRecovery(request.InitialLabel, label, confidence),
+		Recover:    false,
 		Notice:     successfulRetrospectiveNotice(label, confidence),
 	}, ""
-}
-
-func retrospectiveRecovery(initialLabel, label string, confidence float64) bool {
-	return (initialLabel == "chat" || initialLabel == "unknown") && label == "task" && confidence >= RetrospectiveConfidenceMin
 }
 
 func successfulRetrospectiveNotice(label string, confidence float64) string {
