@@ -4,10 +4,15 @@ appended to final gateway replies."""
 from __future__ import annotations
 
 import os
+from datetime import datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+import gateway.run as gateway_run
+from gateway.config import GatewayConfig, Platform
+from gateway.platforms.event import MessageEvent
 from gateway.run_turn import GatewayTurnMixin
 from gateway.runtime_footer import (
     _home_relative_cwd,
@@ -15,6 +20,7 @@ from gateway.runtime_footer import (
     build_footer_line,
     format_runtime_footer,
 )
+from gateway.session import SessionEntry, SessionSource
 
 
 # ---------------------------------------------------------------------------
@@ -211,33 +217,142 @@ def test_default_fields_have_no_standalone_reasoning_segment():
 
 
 # ---------------------------------------------------------------------------
-# reasoning effort is the provider proxy's to report, never Hermes config
+# reasoning effort tag — the footer shows the effort the agent resolved for
+# the turn; the proxy does not report the served effort back on the response
 # ---------------------------------------------------------------------------
 
 
 class _FooterEffortHost(GatewayTurnMixin):
-    """Bare mixin host; the resident agent is regression bait — a footer build
-    that reads the agent's reasoning_config would render its effort tag."""
+    """Bare mixin host whose resident agent carries a configurable
+    ``reasoning_config``, so the real footer build can be driven with each
+    effort level the live call site might resolve."""
+
+    def __init__(self, reasoning_config=None):
+        self._reasoning_config = reasoning_config
 
     def _resident_agent_for(self, session_key):
-        return SimpleNamespace(reasoning_config={"enabled": True, "effort": "medium"})
+        return SimpleNamespace(reasoning_config=self._reasoning_config)
 
 
-def test_footer_ignores_agent_reasoning_config(monkeypatch):
-    """A medium effort configured in Hermes' reasoning_config must never reach
-    the footer — the served effort is the provider proxy's to report.
+@pytest.mark.parametrize("reasoning_config,expected", [
+    ({"enabled": True, "effort": "medium"}, "opus-5-5 (med.)"),
+    ({"enabled": True, "effort": "minimal"}, "opus-5-5 (min.)"),
+    ({"enabled": True, "effort": "low"}, "opus-5-5 (low)"),
+    ({"enabled": True, "effort": "high"}, "opus-5-5 (high)"),
+    ({"enabled": True, "effort": "xhigh"}, "opus-5-5 (xhigh)"),
+    ({"enabled": True, "effort": "max"}, "opus-5-5 (max)"),
+    ({"enabled": False, "effort": "high"}, "opus-5-5 (off)"),
+    (None, "opus-5-5"),
+    ({"enabled": True, "effort": None}, "opus-5-5"),
+    ({"enabled": True, "effort": ""}, "opus-5-5"),
+])
+def test_footer_renders_agent_resolved_effort_tag(monkeypatch, reasoning_config, expected):
+    """The model field carries the effort the agent resolved for the turn:
+    medium/minimal shorten to med./min., off and any other level render
+    verbatim, and a missing/empty effort leaves the bare model name.
 
-    Drives the real footer build (``_build_turn_footer_line``, extracted from
-    the live call site in ``_handle_message_with_agent``) with a resident agent
-    whose reasoning_config says medium, so a regression that reads the agent's
-    config surfaces as the effort parenthetical."""
+    Drives the real ``_build_turn_footer_line`` (extracted from the live call
+    site in ``_handle_message_with_agent``) with the effort derived from the
+    host's resident agent exactly the way the call site derives it."""
     monkeypatch.setattr("gateway.run._terminal_scope_cwd", lambda default="": "")
-    line = _FooterEffortHost()._build_turn_footer_line(
+    host = _FooterEffortHost(reasoning_config)
+    cfg = getattr(host._resident_agent_for("k"), "reasoning_config", None) or {}
+    effort = "off" if cfg.get("enabled") is False else cfg.get("effort")
+    line = host._build_turn_footer_line(
         {"model": "claude-opus-5-5"},
         turn_seconds=2.0, response_time=None, api_calls=0,
+        reasoning_effort=effort if isinstance(effort, str) and effort else None,
     )
-    assert "opus-5-5" in line
-    assert "(med.)" not in line
+    assert line == expected
+
+
+# ---------------------------------------------------------------------------
+# live call site — the footer built inside _handle_message_with_agent carries
+# the resident agent's resolved effort (guards against an unbound name there)
+# ---------------------------------------------------------------------------
+
+
+def _effort_source():
+    return SessionSource(
+        platform=Platform.DISCORD,
+        chat_id="-1001",
+        chat_type="group",
+        user_id="12345",
+    )
+
+
+def _effort_runner(monkeypatch, tmp_path):
+    """Real GatewayRunner wired the way tests/gateway/test_gateway_silence_tokens.py
+    wires it: only the agent run and the resident-agent lookup are stubbed."""
+    runner = gateway_run.GatewayRunner(GatewayConfig())
+    runner.adapters = {}
+    runner._running_agents = {}
+    runner._running_agents_ts = {}
+    runner._pending_messages = {}
+    runner._is_user_authorized = lambda _source: True
+    runner._set_session_env = lambda _context: None
+    runner._handle_active_session_busy_message = AsyncMock(return_value=False)
+    runner._session_db = MagicMock()
+    runner._cache_session_source = lambda _key, _source: None
+    runner._is_session_run_current = lambda _key, _gen: True
+    runner._reply_anchor_for_event = lambda _event: None
+    runner._get_guild_id = lambda _event: None
+    runner._should_send_voice_reply = lambda *_a, **_kw: False
+    runner.hooks = MagicMock()
+    runner.hooks.emit = AsyncMock()
+
+    runner.session_store = MagicMock()
+    runner.session_store.get_or_create_session.return_value = SessionEntry(
+        session_key="agent:main:discord:group:-1001:12345",
+        session_id="sess-effort",
+        created_at=datetime.now(),
+        updated_at=datetime.now(),
+        platform=Platform.DISCORD,
+        chat_type="group",
+    )
+    runner.session_store.load_transcript.return_value = []
+    runner.session_store.append_to_transcript = MagicMock()
+    runner.session_store.update_session = MagicMock()
+
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(
+        gateway_run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "fake"}
+    )
+    monkeypatch.setattr(
+        "agent.model_metadata.get_model_context_length",
+        lambda *_args, **_kwargs: 100_000,
+    )
+    return runner
+
+
+@pytest.mark.asyncio
+async def test_live_call_site_footer_carries_resolved_effort(monkeypatch, tmp_path):
+    """The real ``_handle_message_with_agent`` resolves the resident agent's
+    reasoning effort and the footer it appends renders ``model (effort)``."""
+    runner = _effort_runner(monkeypatch, tmp_path)
+    runner._resident_agent_for = lambda _key: SimpleNamespace(
+        reasoning_config={"enabled": True, "effort": "max"}
+    )
+    runner._run_agent = AsyncMock(return_value={
+        "final_response": "done",
+        "messages": [
+            {"role": "user", "content": "question"},
+            {"role": "assistant", "content": "done"},
+        ],
+        "tools": [],
+        "history_offset": 0,
+        "last_prompt_tokens": 0,
+        "api_calls": 1,
+        "failed": False,
+        "model": "opus-5-5",
+    })
+
+    response = await runner._handle_message_with_agent(
+        MessageEvent(text="question", source=_effort_source(), message_id="msg-7"),
+        _effort_source(), "agent:main:discord:group:-1001:12345", 1,
+    )
+
+    assert "opus-5-5 (max)" in response
 
 
 def test_enabled_without_fields_gives_timing():

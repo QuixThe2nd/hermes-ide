@@ -2152,15 +2152,17 @@ class GatewayTurnMixin:
         ), _session_env_tokens
 
     def _build_turn_footer_line(self, agent_result, *, turn_seconds, response_time,
-                                api_calls, turn_ended_at=None) -> str:
+                                api_calls, turn_ended_at=None, reasoning_effort=None) -> str:
         """Runtime-metadata footer for the FINAL message of the turn; always on.
 
         Extracted from the inline build in ``_handle_message_with_agent`` so the
-        #936 invariant is testable on live code: the served effort is the
-        provider proxy's to report, so nothing here reads the resident agent's
-        reasoning_config. ``turn_ended_at`` is the ``time.perf_counter()`` stamp
-        taken when the response text was finalized (it bounds the footer's
-        ``save`` phase span); ``None`` drops that span (tests)."""
+        footer build is testable on live code. ``reasoning_effort`` is supplied
+        by the caller: the resident agent's resolved effort for the turn (from
+        its ``reasoning_config``), rendered as a parenthetical after the model
+        name — the proxy does not report the served effort back. ``turn_ended_at``
+        is the ``time.perf_counter()`` stamp taken when the response text was
+        finalized (it bounds the footer's ``save`` phase span); ``None`` drops
+        that span (tests)."""
         _footer_line = ""
         try:
             from gateway.run import _terminal_scope_cwd
@@ -2180,6 +2182,7 @@ class GatewayTurnMixin:
                 phase_times=_ftp(agent_result, turn_ended_at=turn_ended_at),
                 requested_model=agent_result.get("requested_model"),
                 served_model=agent_result.get("served_model"),
+                reasoning_effort=reasoning_effort,
             )
         except Exception as _footer_err:
             logger.debug("runtime_footer build failed: %s", _footer_err)
@@ -4191,12 +4194,22 @@ class GatewayTurnMixin:
                 # Runtime-metadata footer — only on the FINAL message of the turn.
                 # When streaming already delivered the body, we can't mutate the sent
                 # text, so we fire a separate trailing send below.
+                # The footer carries the effort the resident agent resolved for
+                # this turn; the proxy does not report the served effort back.
+                try:
+                    _effort_key = self._session_key_for_source(source)
+                except Exception:
+                    _effort_key = None
+                _effort_agent = self._resident_agent_for(_effort_key) if _effort_key else None
+                _effort_cfg = getattr(_effort_agent, "reasoning_config", None) or {}
+                _effort = "off" if _effort_cfg.get("enabled") is False else _effort_cfg.get("effort")
                 _footer_line = self._build_turn_footer_line(
                     agent_result,
                     turn_seconds=_turn_seconds,
                     response_time=_response_time,
                     api_calls=_api_calls,
                     turn_ended_at=_response_ended_at,
+                    reasoning_effort=_effort if isinstance(_effort, str) and _effort else None,
                 )
                 if _footer_line and response and not agent_result.get("already_sent") and not _intentional_silence:
                     response = f"{response}\n\n{_footer_line}"
