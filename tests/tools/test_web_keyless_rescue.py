@@ -156,12 +156,17 @@ class TestSearchRescue:
         assert "connection reset" in out["data"]["backend_error"]
 
     def test_gateway_selected_firecrawl_failure_is_rescued(self, monkeypatch):
-        monkeypatch.setattr(web_tools, "_load_web_config", lambda: {"backend": "firecrawl"})
+        # Never-configured install with a ready managed tool gateway: the
+        # firecrawl call rides the gateway, not the anonymous keyless ring,
+        # so its failure is rescued (a keyless-ring failure would not be —
+        # the ring was already walked).
+        monkeypatch.setattr(web_tools, "_load_web_config", lambda: {})
         monkeypatch.setattr(
             "agent.web_search_provider.get_provider_env", lambda name: ""
         )
+        monkeypatch.setattr("plugins.web.firecrawl.provider._env", lambda name: "")
         monkeypatch.setattr(
-            "tools.tool_backend_helpers.read_selection", lambda kind: "nous"
+            "plugins.web.firecrawl.provider._is_tool_gateway_ready", lambda: True
         )
         with patch.object(
             keyless_mcp, "search_with_failover", return_value=_ring_ok()

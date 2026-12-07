@@ -619,11 +619,21 @@ class GatewayBusySessionMixin:
                 for key in security_metadata_keys
             )
         )
-        if same_security_context and (
-            getattr(existing, "message_type", None) == MessageType.PHOTO
-            or event.message_type == MessageType.PHOTO
-            or bool(getattr(existing, "media_urls", None))
-            or bool(getattr(event, "media_urls", None))
+        # Only a photo burst (PHOTO on either side, the other side TEXT or PHOTO) merges into the
+        # head slot. Every other media follow-up — voice, audio, video, document — is an
+        # independent message and takes its own FIFO turn like text does; merging on *any*
+        # ``media_urls`` collapsed three voice notes into one turn (#114363). Telegram albums
+        # (``media_group_id``, photos and videos) are already coalesced by the adapter upstream.
+        # (Predicate from ed1b34128b; the wave-2 restore-shadow consolidation 2cf94b0c42
+        # resurrected the pre-fix facade copy.)
+        merge_types = {
+            getattr(existing, "message_type", None),
+            getattr(event, "message_type", None),
+        }
+        if (
+            same_security_context
+            and MessageType.PHOTO in merge_types
+            and merge_types <= {MessageType.TEXT, MessageType.PHOTO}
         ):
             # Preserve photo-burst / media-merge semantics for the head slot.
             return merge_pending_message_event(
@@ -1033,6 +1043,16 @@ class GatewayBusySessionMixin:
 
     async def _handle_active_session_busy_message(self, event: MessageEvent, session_key: str) -> bool:
         from gateway.run import _AGENT_PENDING_SENTINEL, _build_media_placeholder
+
+        # Gateway wakes (delegation/background completions) have no external user
+        # identity. Admit them before the auth gate — they are not user messages
+        # and a reconstructed source without user_id must not drop them.
+        if getattr(event, "internal", False) and event.allow_gateway_control:
+            adapter = self._adapter_for_source(event.source)
+            if adapter and session_key in getattr(adapter, "_pending_messages", {}):
+                self._queue_or_replace_pending_event(session_key, event)
+                return True
+            return False  # base adapter queues silently behind the active turn
 
         # --- Authorization gate (#17775) ---
         # The cold path (_handle_message) checks _is_user_authorized before

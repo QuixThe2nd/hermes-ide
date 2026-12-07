@@ -98,6 +98,7 @@ def format_runtime_footer(*, model: Optional[str], context_tokens: int,
                           tool_calls: Optional[int] = None,
                           requested_model: Optional[str] = None, served_model: Optional[str] = None,
                           phase_times: Optional[dict] = None,
+                          reasoning_effort: Optional[str] = None,
                           fields: Iterable[str] = _DEFAULT_FIELDS) -> str:
     """Render the footer line, or "" if no fields have data. Fields whose data is missing (and
     unknown field names) are skipped silently — a partial footer beats ``?%`` or empty slots."""
@@ -172,8 +173,10 @@ def format_runtime_footer(*, model: Optional[str], context_tokens: int,
                 name = _model_short(served_model)
         if not name:
             return ""
-        # No effort tag: a provider-reported effort belongs in agent/served_model.py's capture, never config.
-        return name
+        # Effort tag: the agent's resolved effort for the turn (the proxy does not
+        # report the served effort back); medium/minimal shorten, the rest verbatim.
+        tag = {"medium": "med.", "minimal": "min."}.get(reasoning_effort or "", reasoning_effort)
+        return f"{name} ({tag})" if tag else name
 
     def tool_time_field() -> str:
         # Zero tool activity renders without a unit; unmeasured/negative stays skipped.
@@ -206,7 +209,8 @@ def build_footer_line(*, model: Optional[str], context_tokens: int, context_leng
                       tool_time: Optional[float] = None, api_calls: Optional[int] = None,
                       tool_calls: Optional[int] = None,
                       requested_model: Optional[str] = None, served_model: Optional[str] = None,
-                      phase_times: Optional[dict] = None) -> str:
+                      phase_times: Optional[dict] = None,
+                      reasoning_effort: Optional[str] = None) -> str:
     """Entry point for gateway/run.py: footer text, or "" when no field has data. Callers append it
     to the final response themselves, preserving a single blank line of separation.
     ``turn_seconds`` is the caller-measured (``time.monotonic()``) run duration; ``None`` skips the
@@ -217,7 +221,7 @@ def build_footer_line(*, model: Optional[str], context_tokens: int, context_leng
                                  context_length=context_length, cwd=cwd, turn_seconds=turn_seconds,
                                  turn_time=turn_time, api_time=api_time, tool_time=tool_time,
                                  api_calls=api_calls, tool_calls=tool_calls,
-                                 phase_times=phase_times,
+                                 phase_times=phase_times, reasoning_effort=reasoning_effort,
                                  requested_model=requested_model, served_model=served_model)
 
 

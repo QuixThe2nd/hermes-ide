@@ -239,11 +239,22 @@ class GatewaySessionWatchersMixin:
                     if source is not None and hasattr(self, "_thread_metadata_for_source")
                     else None
                 )
-                # Round-2 #2: bound the send. A wedged adapter transport
-                # (network hang, dead websocket) must not block the whole
-                # watcher pass — sibling candidates in this loop would never
-                # be evaluated and the watcher itself would stop ticking.
-                try:
+                # Suppression honors the OWNER profile's config (the session's own
+                # profile, resolved from its source), never the launch profile's:
+                # under multiplex the launch home's display settings belong to a
+                # different user. Detection and the latch are unaffected — only
+                # delivery is muted, so a suppressed stall still latches and
+                # never re-notifies while latched.
+                from gateway.run import _async_profile_runtime_scope
+                from gateway.warning_notifications import present_notification
+                result = None
+
+                async def _send_notice():
+                    nonlocal result
+                    # Round-2 #2: bound the send. A wedged adapter transport
+                    # (network hang, dead websocket) must not block the whole
+                    # watcher pass — sibling candidates in this loop would never
+                    # be evaluated and the watcher itself would stop ticking.
                     result = await asyncio.wait_for(
                         adapter.send(
                             str(chat_id),
@@ -252,6 +263,11 @@ class GatewaySessionWatchersMixin:
                         ),
                         timeout=_STALL_NOTIFY_SEND_TIMEOUT_SECONDS,
                     )
+                try:
+                    async with _async_profile_runtime_scope(
+                        self._resolve_profile_home_for_source(source)
+                    ):
+                        presented = await present_notification(_send_notice, platform=source.platform)
                 except asyncio.TimeoutError:
                     logger.warning(
                         "Session stall notify send timed out after %.0fs "
@@ -260,6 +276,11 @@ class GatewaySessionWatchersMixin:
                         session_key,
                     )
                     continue  # do not latch; retry next tick
+                if not presented:
+                    # Suppressed by the owner profile's config: latch so the
+                    # episode is not re-evaluated every tick.
+                    notified_map[session_key] = True
+                    continue
                 # Adapters often return SendResult(success=False) instead of raising.
                 if result is not None and getattr(result, "success", True) is False:
                     logger.warning(

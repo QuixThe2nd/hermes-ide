@@ -144,7 +144,14 @@ class TestWorkspaceSnapshotPinnedAcrossCompaction(unittest.TestCase):
 
             with patch("agent.prompt_builder.load_soul_md", return_value=""), \
                  patch("agent.prompt_builder.build_environment_hints", return_value="ENV HINTS"), \
-                 patch("agent.system_prompt.resolve_context_cwd", return_value=repo):
+                 patch("agent.system_prompt.resolve_context_cwd", return_value=repo), \
+                 patch("hermes_cli.plugins.render_system_prompt_sections", return_value=[]):
+                # render_system_prompt_sections pinned: invalidate_system_prompt
+                # re-renders plugin sections by design (#95681) and the bundled
+                # hermes_starts plugin contributes one, so the unframed
+                # "OLD PROMPT" restore (no sections) and the post-invalidate
+                # rebuild would otherwise differ for reasons orthogonal to the
+                # workspace-snapshot pinning under test (#103326).
 
                 # First build: pins the snapshot
                 p1 = build_system_prompt(agent)

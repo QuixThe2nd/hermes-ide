@@ -281,7 +281,7 @@ def _tool_defs_cache_key(
 
 def _apply_toolset_selection(tools: set, names: List[str], quiet_mode: bool, *, disable: bool) -> None:
     """Add (or subtract) every toolset in *names* to/from *tools*, printing the selection unless quiet."""
-    from toolsets import bundle_non_core_tools, get_toolset
+    from toolsets import bundle_non_core_tools, get_toolset, toolsets_riding_with
     verb, icon = ("Disabled", "🚫") if disable else ("Enabled", "✅")
     for name in names:
         if validate_toolset(name):
@@ -300,6 +300,17 @@ def _apply_toolset_selection(tools: set, names: List[str], quiet_mode: bool, *, 
                     )
             else:
                 resolved = resolve_toolset(name)
+                if disable:
+                    # Riders ride the parent's PRESENCE through the core
+                    # composite (browser_vault rides the browser) without
+                    # being members of a named resolution; the subtraction is
+                    # strict, so the rider goes with the parent — otherwise
+                    # `disabled_toolsets: [browser]` would leave the five
+                    # browser_vault_* tools riding _HERMES_CORE_TOOLS behind.
+                    resolved = sorted(
+                        set(resolved)
+                        | {tool for rider in toolsets_riding_with(name) for tool in resolve_toolset(rider)}
+                    )
         elif name in _LEGACY_TOOLSET_MAP:
             label = f"{verb} legacy toolset"
             resolved = _LEGACY_TOOLSET_MAP[name]

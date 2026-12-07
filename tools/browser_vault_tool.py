@@ -665,7 +665,7 @@ _check_vault_available = no_cache_check_fn(_check_vault_available)
 
 registry.register(
     name="browser_vault_list",
-    toolset="browser",
+    toolset="browser_vault",
     schema=BROWSER_VAULT_LIST_SCHEMA,
     handler=_handle_vault_list,
     check_fn=_check_vault_available,
@@ -674,7 +674,7 @@ registry.register(
 
 registry.register(
     name="browser_vault_unlock",
-    toolset="browser",
+    toolset="browser_vault",
     schema=BROWSER_VAULT_UNLOCK_SCHEMA,
     handler=_handle_vault_unlock,
     check_fn=_check_vault_available,
@@ -683,7 +683,7 @@ registry.register(
 
 registry.register(
     name="browser_vault_save_login",
-    toolset="browser",
+    toolset="browser_vault",
     schema=BROWSER_VAULT_SAVE_LOGIN_SCHEMA,
     handler=_handle_vault_save_login,
     check_fn=_check_vault_available,
@@ -692,7 +692,7 @@ registry.register(
 
 registry.register(
     name="browser_vault_enter_code",
-    toolset="browser",
+    toolset="browser_vault",
     schema=BROWSER_VAULT_ENTER_CODE_SCHEMA,
     handler=_handle_vault_enter_code,
     check_fn=_check_vault_available,
@@ -701,7 +701,7 @@ registry.register(
 
 registry.register(
     name="browser_vault_fill",
-    toolset="browser",
+    toolset="browser_vault",
     schema=BROWSER_VAULT_FILL_SCHEMA,
     handler=_handle_vault_fill,
     check_fn=_check_vault_available,

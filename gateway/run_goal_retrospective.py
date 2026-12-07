@@ -1,4 +1,4 @@
-"""Post-turn retrospective intent classification and conservative recovery."""
+"""Post-turn retrospective intent classification (audit-only verdicts)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ logger = logging.getLogger("gateway.run")
 
 
 class GatewayGoalRetrospectiveMixin:
-    """Reclassify completed exchanges without replacing handled decisions."""
+    """Reclassify completed exchanges for the audit row and visible status only."""
 
     def _retrospective_goals_enabled(self: "GatewayRunner", source) -> bool:
         """Read both gates from the profile owning this source."""
@@ -44,12 +44,13 @@ class GatewayGoalRetrospectiveMixin:
         initial_decision: Optional[Dict[str, Any]],
         is_internal: bool,
     ) -> Optional[Dict[str, Any]]:
-        """Return a recovered task decision, or the original decision unchanged.
+        """Record a verdict for the completed exchange and return ``initial_decision`` unchanged.
 
         Every eligible completed exchange gets a verdict, audit row, and visible
-        status. Recovery is limited to a high-confidence task after chat/unknown
-        with no pre-existing goal; the normal continuation path still owns goal
-        creation, judging, notices, and enqueueing.
+        status. The verdict is never applied: recovery was removed because the
+        recovery arm never produced a correct goal on real traffic and its
+        drafted contracts could instruct credential extraction. Goal creation,
+        judging, notices, and enqueueing stay with the arrival-time decision.
         """
         if event is None or source is None or not final_response.strip():
             return initial_decision
@@ -109,48 +110,9 @@ class GatewayGoalRetrospectiveMixin:
                 )
         except Exception as exc:
             logger.debug("retrospective goal intent failed: %s", type(exc).__name__)
-            return initial_decision
-
-        # Do not trust a bridge result to replace an arrival-time decision that
-        # was already handled, even if the process boundary is corrupted.
-        if (
-            result.get("recover") is not True
-            or initial_label not in {"chat", "unknown"}
-            or result.get("label") != "task"
-        ):
-            return initial_decision
-
-        try:
-            from hermes_cli.goals import GoalManager
-
-            existing = await self._run_in_executor_with_context(
-                lambda: GoalManager(session_id=sid).state
-            )
-            if existing is not None:
-                logger.info(
-                    "retrospective goal recovery suppressed: session %s already has a goal",
-                    sid,
-                )
-                return initial_decision
-        except Exception as exc:
-            logger.debug(
-                "retrospective goal state check failed: %s", type(exc).__name__
-            )
-            return initial_decision
-
-        logger.info(
-            "retrospective goal intent recovered a missed task for session %s", sid
-        )
-        return {
-            "label": "task",
-            "confidence": float(result.get("confidence") or 0.0),
-            "reason": "jev retrospective recovery",
-            "contract_draft": None,
-            "message": message,
-            "session_id": sid,
-            "last_assistant": final_response,
-            "user_previous_message": str(initial.get("user_previous_message") or ""),
-        }
+        # The verdict is audit-only; the arrival-time decision is returned as-is
+        # whatever the bridge said.
+        return initial_decision
 
     async def _record_retrospective_verdict(
         self: "GatewayRunner",

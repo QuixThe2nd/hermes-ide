@@ -261,10 +261,17 @@ async def test_late_arrival_drain_still_fires_when_no_in_band_drain():
 
     results: list[str] = []
     original_stop_typing = getattr(adapter, "stop_typing", None)
+    injected = False
 
     async def injecting_stop_typing(chat_id):
-        # Simulate a message landing during the cleanup awaits.
-        adapter._pending_messages[sk] = _make_event(text="late")
+        # Simulate ONE message landing during the cleanup awaits. The drain
+        # task's own cleanup also stops typing, so re-injecting on every call
+        # would re-queue "late" forever — an infinite drain chain that never
+        # lets the event loop's _cancel_all_tasks converge at teardown.
+        nonlocal injected
+        if not injected:
+            injected = True
+            adapter._pending_messages[sk] = _make_event(text="late")
         if original_stop_typing:
             await original_stop_typing(chat_id)
 
@@ -278,11 +285,17 @@ async def test_late_arrival_drain_still_fires_when_no_in_band_drain():
 
     await adapter.handle_message(_make_event(text="first"))
 
-    # Wait for the late-arrival drain task to finish the second event.
+    # Wait for the late-arrival drain task to finish the second event and
+    # fully unwind — both the session guard and the task registry must be
+    # clean before teardown, or the loop closes on a live drain task.
     # 2000 * 0.01s = 20s budget: the old 4s budget flaked on loaded CI
     # runners (11/12 turns completed; main run 33455779041).
     for _ in range(2000):
-        if "late" in results and sk not in adapter._active_sessions:
+        if (
+            "late" in results
+            and sk not in adapter._active_sessions
+            and sk not in adapter._session_tasks
+        ):
             break
         await asyncio.sleep(0.01)
 

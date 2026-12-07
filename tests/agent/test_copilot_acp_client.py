@@ -228,7 +228,10 @@ def test_run_prompt_preserves_real_home_when_profile_home_available(monkeypatch,
 
 def test_run_prompt_passes_home_when_parent_env_is_clean(monkeypatch, tmp_path):
     monkeypatch.delenv("HOME", raising=False)
-    monkeypatch.delenv("HERMES_HOME", raising=False)
+    # Keep HERMES_HOME redirected: only HOME is under test, and with HERMES_HOME deleted
+    # apply_scratch_tmp_env() would mkdir cache/scratch under the REAL user home, which
+    # the hermetic suite guard forbids.
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes-home"))
 
     captured = {}
     client = _make_home_client(tmp_path)
