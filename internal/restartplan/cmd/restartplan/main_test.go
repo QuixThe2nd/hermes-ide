@@ -421,3 +421,90 @@ func TestBinaryStoppingNotifyWireContract(t *testing.T) {
 		})
 	}
 }
+
+// TestBinarySuccessorFeedWireContract pins the successor_feed op added for
+// the 2026-12-08 incident: which boot milestone feeds the unit watchdog.
+// The rows are the failure modes the decision exists for — an adopted,
+// still-pending successor must feed BEFORE its authority claim (the claim
+// poll, MCP discovery and adapter starts can outlast what remains of
+// WatchdogSec), a normal boot keeps the running-gated start, and a
+// disabled watchdog fabricates nothing.
+func TestBinarySuccessorFeedWireContract(t *testing.T) {
+	bin := buildBinary(t)
+	requests := []struct {
+		name    string
+		stdin   string
+		wantOut string
+	}{
+		{
+			name: "pending_successor_feeds_before_authority",
+			stdin: `{"op":"successor_feed","successor_pending":true,` +
+				`"watchdog_enabled":true,"authoritative":false}`,
+			wantOut: `{"stage":"before_authority"}`,
+		},
+		{
+			name: "claimed_successor_keeps_the_running_gated_start",
+			stdin: `{"op":"successor_feed","successor_pending":false,` +
+				`"watchdog_enabled":true,"authoritative":true}`,
+			wantOut: `{"stage":"at_authority"}`,
+		},
+		{
+			name: "normal_boot_never_feeds_early",
+			stdin: `{"op":"successor_feed","successor_pending":false,` +
+				`"watchdog_enabled":true,"authoritative":false}`,
+			wantOut: `{"stage":"at_authority"}`,
+		},
+		{
+			name: "disabled_watchdog_feeds_never",
+			stdin: `{"op":"successor_feed","successor_pending":true,` +
+				`"watchdog_enabled":false,"authoritative":false}`,
+			wantOut: `{"stage":"never"}`,
+		},
+		{
+			name: "authority_overrides_pending",
+			stdin: `{"op":"successor_feed","successor_pending":true,` +
+				`"watchdog_enabled":true,"authoritative":true}`,
+			wantOut: `{"stage":"at_authority"}`,
+		},
+	}
+	for _, tc := range requests {
+		t.Run(tc.name, func(t *testing.T) {
+			assertJSONOutput(t, bin, tc.stdin, tc.wantOut)
+		})
+	}
+}
+
+// TestBinaryPingCadenceWireContract pins the ping_cadence op: the feed loop
+// runs at half the WatchdogSec budget, floored so a degenerate interval
+// still yields a real sleep. The floor row is the one a regression to
+// "cadence = interval" would break — pinging at the full budget leaves zero
+// slack for an event-loop stall before systemd fires.
+func TestBinaryPingCadenceWireContract(t *testing.T) {
+	bin := buildBinary(t)
+	requests := []struct {
+		name    string
+		stdin   string
+		wantOut string
+	}{
+		{
+			name:    "incident_unit_pings_halfway",
+			stdin:   `{"op":"ping_cadence","interval_seconds":90}`,
+			wantOut: `{"cadence":45}`,
+		},
+		{
+			name:    "small_unit_pings_halfway",
+			stdin:   `{"op":"ping_cadence","interval_seconds":10}`,
+			wantOut: `{"cadence":5}`,
+		},
+		{
+			name:    "floor_applies",
+			stdin:   `{"op":"ping_cadence","interval_seconds":0.02}`,
+			wantOut: `{"cadence":0.01}`,
+		},
+	}
+	for _, tc := range requests {
+		t.Run(tc.name, func(t *testing.T) {
+			assertJSONOutput(t, bin, tc.stdin, tc.wantOut)
+		})
+	}
+}

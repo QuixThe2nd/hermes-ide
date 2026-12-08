@@ -41,6 +41,14 @@ def watchdog_interval_seconds() -> float | None:
     return interval if math.isfinite(interval) and interval > 0 else None
 
 
+def watchdog_ping_cadence_seconds(interval_seconds: float) -> float:
+    """Ping cadence for a watchdog interval: half the WatchdogSec budget,
+    floored so a degenerate interval still yields a real sleep.
+    (Go twin: restartplan.PingCadenceSeconds; pinned through the shared
+    contract table by tests/gateway/test_restart_plan_contract.py.)"""
+    return max(0.01, float(interval_seconds) / 2.0)
+
+
 class SystemdWatchdog:
     """Feed systemd while the asyncio event loop continues to make progress."""
 
@@ -97,9 +105,19 @@ class SystemdWatchdog:
     async def _run(self) -> None:
         if self.interval_seconds is None:
             return
-        cadence = max(0.01, self.interval_seconds / 2.0)
+        cadence = watchdog_ping_cadence_seconds(self.interval_seconds)
         loop = asyncio.get_running_loop()
-        scheduled_at = loop.time() + cadence
+        # First ping NOW, before any sleep: this process may already be the
+        # unit's MainPID (an overlap successor is adopted the moment it
+        # enters the cgroup, long before it finishes booting), and systemd's
+        # WatchdogSec clock has been running since the predecessor's last
+        # accepted ping — sleeping a full cadence first is a watchdog kill
+        # mid-boot. The lag is 0 by construction: both stamps are taken at
+        # execution time, not at start() time, so the tick stays truthful.
+        now = loop.time()
+        if not self.record_tick(scheduled_at=now, now=now):
+            return
+        scheduled_at = now + cadence
         with contextlib.suppress(asyncio.CancelledError):
             while not self._stopping and not self._unhealthy:
                 await asyncio.sleep(max(0.0, scheduled_at - loop.time()))
