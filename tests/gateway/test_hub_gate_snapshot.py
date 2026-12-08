@@ -154,20 +154,48 @@ def test_extra_allowed_bots_list_shape_round_trips(adapter_mod, bridge):
 
 
 class _StubAdapter:
-    """Discord transport stand-in; records what the hub pins on it."""
+    """Discord transport stand-in; records what the hub pins and re-runs on it."""
 
     def __init__(self, config):
+        self.config = config
         self._owner_profile = None
         self._hub_gate_credential = None
+        self.connect_calls = 0
+        self.gate_env_snapshots = 0
+        self.credential_captures = 0
+        self.gate_inits = 0
 
     async def connect(self):
+        self.connect_calls += 1
+        self._snapshot_gate_env()
+        self._capture_response_gate_credential()
+        self._response_gate_init()
+        self._allowed_user_ids = self._get_allowed_users()
+        self._allowed_role_ids = self._get_allowed_roles()
         return True
 
     async def disconnect(self):
         return True
 
+    def _snapshot_gate_env(self):
+        self.gate_env_snapshots += 1
+        hub_env = getattr(self, "_hub_gate_env", None)
+        self._gate_env_snapshot = dict(hub_env) if hub_env is not None else None
+
     def _capture_response_gate_credential(self):
-        pass
+        self.credential_captures += 1
+
+    def _response_gate_init(self):
+        self.gate_inits += 1
+        gate = getattr(self.config, "response_gate", None)
+        self._gate_channels = set(getattr(gate, "channels", None) or ())
+
+    def _get_allowed_users(self):
+        raw = str((getattr(self.config, "extra", None) or {}).get("allow_from", ""))
+        return {entry.strip() for entry in raw.split(",") if entry.strip()}
+
+    def _get_allowed_roles(self):
+        return set()
 
     def _reaction_gate_start_reload_watcher(self):
         pass
@@ -181,8 +209,9 @@ def stub_adapter_class(monkeypatch):
     return _StubAdapter
 
 
-def _attach(server, generation, profile, **kwargs):
-    return server._attach_adapter(generation, {"token": "fake-token"}, profile, [], None, **kwargs)
+def _attach(server, generation, profile, config_data=None, **kwargs):
+    payload = {"token": "fake-token", **(config_data or {})}
+    return server._attach_adapter(generation, payload, profile, [], None, **kwargs)
 
 
 def test_attach_seeds_gate_env_from_payload(stub_adapter_class):
@@ -261,3 +290,176 @@ def test_scoped_gate_env_crosses_the_wire_to_the_hub_adapter(
         run(scenario())
     finally:
         set_multiplex_active(False)
+
+
+# ── hub re-attach: a same-profile gateway restart refreshes config-derived state ──
+
+
+_CONFIG_A = {
+    "response_gate": {"enabled": True, "channels": ["old-channel"]},
+    "extra": {"allow_from": "111"},
+}
+_CONFIG_B = {
+    "response_gate": {"enabled": True, "channels": ["old-channel", "new-channel"]},
+    "extra": {"allow_from": "222"},
+}
+
+
+def test_same_profile_reattach_refreshes_config_and_gate_state(stub_adapter_class):
+    """T1: a same-profile gateway restart re-attach swaps the adapter's config,
+    re-pins and re-snapshots the gate env, and recomputes the allowlists — all
+    without reconnecting the shared transport."""
+    from plugins.platforms.discord.hub import DiscordHubServer, _token_key
+
+    server = DiscordHubServer(None)
+    run(_attach(server, "gen-1", "alpha", _CONFIG_A,
+                gate_env={"DISCORD_ALLOWED_GUILDS": "1"},
+                reaction_gate_reload={"config_path": "/tmp/alpha.yaml"}))
+    key = _token_key("fake-token")
+    adapter = server._adapters[key]
+    run(_attach(server, "gen-2", "alpha", _CONFIG_B,
+                gate_env={"DISCORD_ALLOWED_GUILDS": "1,2"}))
+    assert server._adapters[key] is adapter
+    assert adapter.connect_calls == 1  # transport kept: no reconnect
+    assert set(adapter.config.response_gate.channels) == {"old-channel", "new-channel"}
+    assert adapter._hub_gate_env["DISCORD_ALLOWED_GUILDS"] == "1,2"
+    assert adapter._gate_env_snapshot["DISCORD_ALLOWED_GUILDS"] == "1,2"
+    assert adapter._allowed_user_ids == {"222"}
+    assert adapter._gate_channels == {"old-channel", "new-channel"}
+
+
+def test_same_profile_reattach_without_gate_env_keeps_legacy_snapshot(stub_adapter_class):
+    """T2: legacy attaches carry no gate env — a re-attach must not invent one."""
+    from plugins.platforms.discord.hub import DiscordHubServer, _token_key
+
+    server = DiscordHubServer(None)
+    run(_attach(server, "gen-1", "default"))
+    run(_attach(server, "gen-2", "default"))
+    adapter = server._adapters[_token_key("fake-token")]
+    assert getattr(adapter, "_hub_gate_env", None) is None
+    assert adapter._gate_env_snapshot is None
+
+
+def test_non_adopting_profile_reattach_changes_nothing(stub_adapter_class):
+    """T3: an overlap restart from a DIFFERENT named profile must not adopt — the
+    live adapter keeps its config, gate env, allowlists and speaking gate."""
+    from plugins.platforms.discord.hub import DiscordHubServer, _token_key
+
+    server = DiscordHubServer(None)
+    run(_attach(server, "gen-1", "alpha", _CONFIG_A,
+                gate_env={"DISCORD_ALLOWED_GUILDS": "1"},
+                reaction_gate_reload={"config_path": "/tmp/alpha.yaml"}))
+    adapter = server._adapters[_token_key("fake-token")]
+    run(_attach(server, "gen-2", "beta", _CONFIG_B,
+                gate_env={"DISCORD_ALLOWED_GUILDS": "9"}))
+    assert set(adapter.config.response_gate.channels) == {"old-channel"}
+    assert adapter._hub_gate_env["DISCORD_ALLOWED_GUILDS"] == "1"
+    assert adapter._gate_env_snapshot["DISCORD_ALLOWED_GUILDS"] == "1"
+    assert adapter._allowed_user_ids == {"111"}
+    assert adapter.gate_inits == 1
+    assert adapter.credential_captures == 1
+
+
+def test_reattach_rebuilds_speaking_gate_without_reconnect(stub_adapter_class):
+    """T4: the speaking gate is rebuilt from the new config on re-attach — it must
+    not wait for a reconnect (on_ready) to pick up the change."""
+    from plugins.platforms.discord.hub import DiscordHubServer, _token_key
+
+    server = DiscordHubServer(None)
+    run(_attach(server, "gen-1", "alpha", _CONFIG_A))
+    adapter = server._adapters[_token_key("fake-token")]
+    assert adapter.gate_inits == 1  # connect()-time build only
+    run(_attach(server, "gen-2", "alpha", _CONFIG_B))
+    assert adapter.connect_calls == 1
+    assert adapter.gate_inits == 2  # rebuilt by the refresh
+    assert adapter.credential_captures == 2
+
+
+def test_refresh_method_names_exist_on_the_real_adapter():
+    """The re-attach refresh calls adapter methods by NAME through a callable guard,
+    so a name that only the test stub answers would be skipped silently on the real
+    adapter (the guard is there for pre-refresh adapters, not to hide typos). Pin
+    every name the hub may call to a real attribute of the real adapter class."""
+    import inspect
+
+    import plugins.platforms.discord.adapter as adapter_module
+    from plugins.platforms.discord import hub as hub_module
+
+    real = adapter_module.DiscordAdapter
+    for name in ("_snapshot_gate_env", "_capture_response_gate_credential",
+                 "_response_gate_init", "_get_allowed_users", "_get_allowed_roles"):
+        assert callable(getattr(real, name, None)), name
+    # The refresh lives in the hub's own source: every adapter method it names must
+    # be one the real adapter defines. Reading the function's own code is not a
+    # source-shape test of the product; it is the contract between the two modules.
+    refresh = inspect.getsource(hub_module.DiscordHubServer._attach_adapter)
+    called = {n for n in (
+        "_snapshot_gate_env", "_capture_response_gate_credential", "_response_gate_init",
+        "_get_allowed_users", "_get_allowed_roles",
+    ) if f'"{n}"' in refresh}
+    assert "_response_gate_init" in called, called
+    assert called == {n for n in called if callable(getattr(real, n, None))}, called
+
+
+def test_reattach_refresh_on_a_real_adapter_rebuilds_gate_and_allowlists():
+    """Integration: the refresh the hub performs on a same-profile re-attach,
+    applied to a REAL DiscordAdapter (only the websocket is never opened), ends
+    with the speaking gate, the gate-env snapshot and the allowlists all derived
+    from the SECOND attach's config. This is the path a gateway-only restart takes
+    when the hub keeps running; a test double cannot stand in for the real
+    `_response_gate_init` / `GateRuntime.build` wiring."""
+    from gateway.config import PlatformConfig
+    from plugins.platforms.discord.adapter import DiscordAdapter
+    from plugins.platforms.discord.hub import DiscordHubServer
+
+    config_a = PlatformConfig.from_dict({
+        "enabled": True, "token": "fake-token",
+        "response_gate": {"enabled": True, "channels": ["old-channel"], "mode": "enforce"},
+        "extra": {"allow_from": "111", "allowed_guilds": "10"},
+    })
+    config_b = PlatformConfig.from_dict({
+        "enabled": True, "token": "fake-token",
+        "response_gate": {"enabled": True, "channels": ["old-channel", "new-channel"],
+                          "mode": "enforce"},
+        "extra": {"allow_from": "222", "allowed_guilds": "10,20"},
+    })
+    server = DiscordHubServer(None)
+    adapter = DiscordAdapter(config_a)
+    adapter._client = SimpleNamespace(user=SimpleNamespace(display_name="TestBot"))
+    # First attach's pinned state, exactly as the fresh-adapter path leaves it.
+    server._pin_gate_state(adapter, None, {"DISCORD_ALLOWED_GUILDS": "10"})
+    adapter._snapshot_gate_env()
+    adapter._capture_response_gate_credential()
+    adapter._response_gate_init()
+    adapter._allowed_user_ids = adapter._get_allowed_users()
+    assert adapter._response_gate.channel_keys == {"old-channel"}
+    assert adapter._discord_allowed_guild_ids() == {"10"}
+    assert adapter._allowed_user_ids == {"111"}
+
+    # The hub keys adapters by token and imports DiscordAdapter lazily from the
+    # adapter module, so seed the registry with the real adapter: every attach below
+    # takes the reuse branch, exactly like a gateway restart against a running hub.
+    from plugins.platforms.discord.hub import _token_key as token_key
+    server._adapters[token_key("fake-token")] = adapter
+    server._adapter_tokens[token_key("fake-token")] = "fake-token"
+    server._adapter_profiles[token_key("fake-token")] = {"alpha"}
+    server._adapter_routes[token_key("fake-token")] = []
+    connect_calls = []
+    adapter.connect = lambda **kw: connect_calls.append(kw) or asyncio.sleep(0, result=True)
+
+    run(server._attach_adapter(
+        "gen-2", {
+            "enabled": True, "token": "fake-token",
+            "response_gate": {"enabled": True, "channels": ["old-channel", "new-channel"],
+                              "mode": "enforce"},
+            "extra": {"allow_from": "222", "allowed_guilds": "10,20"},
+        }, "alpha", [], None,
+        gate_env={"DISCORD_ALLOWED_GUILDS": "10,20"},
+        reaction_gate_reload={"config_path": "/nonexistent/config.yaml"},
+    ))
+    assert connect_calls == []  # transport kept: the websocket is never reopened
+    assert server._adapters[token_key("fake-token")] is adapter
+    assert adapter.config is not config_a
+    assert adapter._response_gate.channel_keys == {"old-channel", "new-channel"}
+    assert adapter._discord_allowed_guild_ids() == {"10", "20"}
+    assert adapter._allowed_user_ids == {"222"}
