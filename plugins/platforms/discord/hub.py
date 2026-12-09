@@ -941,7 +941,8 @@ class DiscordHubServer:
         if not client.processing_reactions:
             return
         adapter = self._adapters.get(client.token_key)
-        hub_user = getattr(getattr(adapter, "_client", None), "user", None) if adapter else None
+        live_client = getattr(adapter, "_client", None) if adapter else None
+        hub_user = getattr(live_client, "user", None)
         raw_keys = list(client.processing_reactions)
         client.processing_reactions.clear()
         for raw_key in raw_keys:
@@ -949,7 +950,21 @@ class DiscordHubServer:
             if message is None or hub_user is None:
                 continue
             with contextlib.suppress(Exception):
-                await message.remove_reaction(_PROCESSING_REACTION_EMOJI, hub_user)
+                # Same live-session rule as the reaction RPC branch of
+                # _adapter_rpc: the cached message binds the session of the
+                # client that RECEIVED it, which a reconnect has since closed,
+                # so message.remove_reaction would die with
+                # RuntimeError('Session is closed') inside this suppress and
+                # the 👀 would stay. Issue the removal on the adapter's
+                # CURRENT session with the library's own route. When the
+                # adapter (and with it hub_user) is gone there is no live
+                # session to use — skip, the same best-effort outcome the
+                # cached-message path produced in that case.
+                state = live_client._connection
+                route, args = _reaction_http_route(
+                    state.self_id, "remove_reaction", _PROCESSING_REACTION_EMOJI,
+                    message.channel.id, message.id, member_id=hub_user.id)
+                await getattr(state.http, route)(*args)
 
     async def _adapter_rpc(self, client: _Client, params: Dict[str, Any]) -> Any:
         token_key = str(params.get("token_key") or "")

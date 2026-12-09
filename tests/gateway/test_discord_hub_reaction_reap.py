@@ -2,6 +2,7 @@
 
 import asyncio
 import sys
+from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -23,7 +24,12 @@ if _cached_discord is not None and not hasattr(_cached_discord, "__file__"):
         sys.modules.pop(_cached_name)
 
 from gateway.config import Platform, PlatformConfig
-from plugins.platforms.discord.hub import DiscordHubServer, _MAX_TRACKED_PROCESSING_REACTIONS, _token_key
+from plugins.platforms.discord.hub import (
+    DiscordHubServer,
+    _MAX_TRACKED_PROCESSING_REACTIONS,
+    _PROCESSING_REACTION_EMOJI,
+    _token_key,
+)
 from plugins.platforms.discord.hub_client import DiscordHubClientAdapter
 
 
@@ -104,7 +110,12 @@ def test_detach_reaps_processing_reaction_via_hub_rpc(tmp_path, short_af_unix_pa
                     break
                 await asyncio.sleep(0.01)
 
-            raw.remove_reaction.assert_awaited_once_with("👀", hub_user)
+            # Contract changed (live-session reap): the removal is issued on
+            # the adapter's CURRENT session via the own-reaction route, never
+            # on the cached message's (possibly closed) session.
+            http = connection._client._connection.http
+            http.remove_own_reaction.assert_awaited_once_with(raw.channel.id, raw.id, "👀")
+            raw.remove_reaction.assert_not_awaited()
             assert client._generation_id not in server._clients
         finally:
             await server.stop()
@@ -238,8 +249,10 @@ def test_detach_reap_only_removes_processing_emoji_not_completion(tmp_path, shor
                 if call.args and call.args[0] in {"✅", "❌"}
             ]
             assert not completion_calls
-            assert raw.remove_reaction.await_count == 1
-            assert raw.remove_reaction.await_args.args[0] == "👀"
+            http = connection._client._connection.http
+            assert http.remove_own_reaction.await_count == 1
+            assert http.remove_own_reaction.await_args.args[2] == "👀"
+            raw.remove_reaction.assert_not_awaited()
         finally:
             await server.stop()
 
@@ -312,3 +325,46 @@ def test_successful_remove_reaction_clears_tracking_without_detach_reap(tmp_path
             await server.stop()
 
     run(scenario())
+
+
+def test_reap_removes_processing_reaction_on_live_session_not_cached_message(tmp_path):
+    """Regression: the detach reap must issue the removal on the adapter's
+    CURRENT client session, not the cached message's (closed) one.
+
+    The cached ``discord.Message`` binds the session of the client that
+    received it; after a hub reconnect that session is closed and
+    ``message.remove_reaction`` dies with ``RuntimeError('Session is
+    closed')`` inside the reap's ``contextlib.suppress`` — the 👀 stays.
+    The reap must resolve the same live-session route as the reaction RPC
+    branch (``_reaction_http_route``) instead. No socket is bound here, so
+    this test is host-independent (no ``platforms`` marker)."""
+    token = "tk-live"
+    message_id = 8822
+    raw_key = f"{token}:{message_id}"
+
+    server = DiscordHubServer(tmp_path / "hub.sock")
+    cached = FakeRawMessage()
+    cached.id = message_id
+    server._raw_messages[raw_key] = cached
+
+    live_http = SimpleNamespace(
+        remove_own_reaction=AsyncMock(return_value=None),
+        remove_reaction=AsyncMock(return_value=None),
+    )
+    server._adapters[token] = SimpleNamespace(_client=SimpleNamespace(
+        user=SimpleNamespace(id=FakeHubUser.id),
+        _connection=SimpleNamespace(self_id=FakeHubUser.id, http=live_http),
+    ))
+    client = SimpleNamespace(
+        token_key=token, processing_reactions=OrderedDict([(raw_key, None)]))
+
+    run(server._reap_client_processing_reactions(client))
+
+    # hub_user.id == self_id → the library's own-reaction route on the LIVE session.
+    live_http.remove_own_reaction.assert_awaited_once_with(
+        cached.channel.id, message_id, _PROCESSING_REACTION_EMOJI)
+    live_http.remove_reaction.assert_not_awaited()
+    # The cached message's dead-session path must not be touched.
+    cached.remove_reaction.assert_not_awaited()
+    # Tracking still clears even though the removal went through the live session.
+    assert client.processing_reactions == OrderedDict()
