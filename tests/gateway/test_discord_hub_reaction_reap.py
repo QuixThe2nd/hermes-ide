@@ -10,11 +10,17 @@ import pytest
 # tests/gateway/conftest.py installs a permissive discord MOCK at collection
 # time; hub.py's reaction route selection imports the REAL
 # discord.message.convert_emoji_reaction lazily, so this file evicts the mock
-# and binds the real package. Each test file runs in its own subprocess under
-# scripts/run_tests_parallel.py, so the swap cannot leak into other files.
-for _cached_name in [name for name in sys.modules
-                     if name == "discord" or name.startswith("discord.")]:
-    sys.modules.pop(_cached_name)
+# and binds the real package. The eviction must fire ONLY when the registered
+# module is the mock (MagicMock has no __file__, the same check
+# conftest._ensure_discord_mock uses): in a shared pytest process a sibling
+# file may already have performed the swap, and evicting the real package
+# would import a SECOND copy whose Emoji/Reaction/PartialEmoji classes fail
+# the first copy's isinstance checks in convert_emoji_reaction.
+_cached_discord = sys.modules.get("discord")
+if _cached_discord is not None and not hasattr(_cached_discord, "__file__"):
+    for _cached_name in [name for name in sys.modules
+                         if name == "discord" or name.startswith("discord.")]:
+        sys.modules.pop(_cached_name)
 
 from gateway.config import Platform, PlatformConfig
 from plugins.platforms.discord.hub import DiscordHubServer, _MAX_TRACKED_PROCESSING_REACTIONS, _token_key
