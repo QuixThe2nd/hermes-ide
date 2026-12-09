@@ -1,4 +1,4 @@
-"""Four delegation lane tools, thinly routed over existing backends."""
+"""Delegation lane tools, thinly routed over existing backends."""
 
 from __future__ import annotations
 
@@ -78,6 +78,18 @@ def _run_external(spec, task, workdir, model, timeout_seconds, context):
     return _delegate_agent_handler(args, **forwarded)
 
 
+def _run_opencode(spec, task, workdir, model, timeout_seconds, context):
+    from tools.opencode_agent_tool import delegate_opencode_agent
+
+    forwarded = context if isinstance(context, dict) else {}
+    prompt = str(forwarded.get("_lane_prompt") or task)
+    return delegate_opencode_agent(
+        task=prompt, workdir=workdir, model=model, timeout_seconds=timeout_seconds,
+        background=False, session_id=forwarded.get("session_id"),
+        tool_call_id=forwarded.get("tool_call_id"),
+    )
+
+
 def _run_subagent(spec, task, workdir, model, _timeout_seconds, context):
     from tools.delegate_tool import delegate_agent
 
@@ -101,6 +113,7 @@ _RUNNERS = {
     "omp": _run_omp,
     "claude": _run_external,
     "subagent": _run_subagent,
+    "opencode": _run_opencode,
 }
 
 
@@ -220,7 +233,7 @@ def delegate_lane(
         )
     try:
         soul_material = _soul_material(spec)
-        if spec["harness"] == "omp":
+        if spec["harness"] in ("omp", "opencode"):
             prompt = _prompt(spec, task, context, with_soul=True)
         else:
             prompt = _task_prompt(task, context)
@@ -235,6 +248,8 @@ def delegate_lane(
         dispatch_context = {**dispatch_context, "_claude_soul_file": soul_path}
     if spec["harness"] == "subagent" and soul_material:
         dispatch_context = {**dispatch_context, "_ephemeral_soul": soul_material}
+    if spec["harness"] == "opencode":
+        dispatch_context = {**dispatch_context, "_lane_prompt": prompt}
     attempts = []
     payload: Dict[str, Any] = {"success": False, "error": "no model attempted"}
     selected = "none"
@@ -310,6 +325,12 @@ _DESCRIPTIONS = {
         "the lane's fallback order; soul, skills, and an independent reviewer are baked in and the "
         "call returns a receipt with lane|model|reviewer verdict. "
         "Preferred over delegate_agent(backend=...) for this work class."
+    ),
+    "opencode": (
+        "Delegate any coding task through the OpenCode CLI. Runs headless in `workdir` on "
+        "OpenCode's own free model lane, so the run costs nothing; the lane's tool allowlist "
+        "and an independent reviewer are baked in and the call returns a receipt with "
+        "lane|harness|model|reviewer|verdict. Use this lane for code changes."
     ),
 }
 

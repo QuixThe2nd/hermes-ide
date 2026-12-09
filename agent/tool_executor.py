@@ -152,6 +152,7 @@ _DEFAULT_UNBOUNDED_TOOLS = frozenset(
         "delegate_client_dev",
         "delegate_backend_dev",
         "delegate_reverse_engineer",
+        "delegate_opencode",
         # Hidden registry aliases (advertise=False) — dispatchable forever.
         "delegate_task",
         "restart",
@@ -180,6 +181,7 @@ _LANE_TOOL_NAMES = frozenset({
     "delegate_client_dev",
     "delegate_backend_dev",
     "delegate_reverse_engineer",
+    "delegate_opencode",
 })
 
 

@@ -1,6 +1,6 @@
 """Shared lane specifications and ``delegation.lanes`` resolution.
 
-The four bundled specs are generic capability defaults and always register;
+The bundled specs are generic capability defaults and always register;
 ``delegation.lanes`` is a per-lane override overlay merged onto them field by
 field, never an opt-in switch.
 """
@@ -14,9 +14,9 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional
 from hermes_constants import get_hermes_home
 from tools.delegate_tool_config import _cfg
 
-HARNESSES = frozenset({"omp", "claude", "subagent"})
+HARNESSES = frozenset({"omp", "claude", "subagent", "opencode"})
 RECEIPT_FIELDS = ["lane", "harness", "model", "reviewer", "verdict"]
-LANE_NAMES = ["ui_dev", "client_dev", "backend_dev", "reverse_engineer"]
+LANE_NAMES = ["ui_dev", "client_dev", "backend_dev", "reverse_engineer", "opencode"]
 LANE_TOOL_NAMES = [f"delegate_{name}" for name in LANE_NAMES]
 
 _DEFAULT_MODELS = ["openai/gpt-5.2", "anthropic/claude-sonnet-5-5"]
@@ -46,6 +46,14 @@ DEFAULT_LANE_SPECS: Dict[str, Dict[str, Any]] = {
     "reverse_engineer": _lane(
         "reverse_engineer", ["read", "glob", "grep"], goal=True
     ),
+    # The OpenCode lane: the bundled coding lane that runs headless on OpenCode's
+    # own free model lane, so a delegated code change costs nothing. Harness and
+    # model are the lane's identity here, not an operator override.
+    "opencode": {
+        **_lane("backend", _CODING_TOOLS),
+        "harness": "opencode",
+        "models": ["opencode/deepseek-v4.1-flash-free"],
+    },
 }
 
 
@@ -152,8 +160,14 @@ def _claude_reachable(_omp_config: Optional[Mapping[str, Any]] = None) -> bool:
     return resolve_claude_binary() is not None
 
 
+def _opencode_reachable(_omp_config: Optional[Mapping[str, Any]] = None) -> bool:
+    from tools.opencode_agent_tool import check_opencode_requirements
+
+    return check_opencode_requirements()
+
+
 _HARNESS_PROBES = {
-    "omp": _omp_reachable, "claude": _claude_reachable,
+    "omp": _omp_reachable, "claude": _claude_reachable, "opencode": _opencode_reachable,
 }
 
 
