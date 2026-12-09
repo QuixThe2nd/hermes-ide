@@ -340,6 +340,28 @@ _MAX_TRACKED_PROCESSING_REACTIONS = 4096
 _ADAPTER_DISCONNECT_TIMEOUT_SECONDS = 5.0
 
 
+def _reaction_http_route(self_id: Optional[int], method: str, emoji: Any,
+                         channel_id: int, message_id: int,
+                         member_id: Optional[int] = None) -> tuple:
+    """Select the discord.HTTPClient route and ordered arguments for a reaction RPC.
+
+    Mirrors discord.Message.add_reaction / remove_reaction (discord.py 2.7.1) —
+    including convert_emoji_reaction and the member.id == state.self_id
+    own-reaction comparison — so the hub can issue the call on the adapter's
+    CURRENT client session instead of the cached message's ``_state.http``,
+    which is the closed session of the pre-reconnect client.
+    """
+    from discord.message import convert_emoji_reaction
+
+    converted = convert_emoji_reaction(emoji)
+    if method == "add_reaction":
+        return ("add_reaction", (channel_id, message_id, converted))
+    if member_id == self_id:
+        return ("remove_own_reaction", (channel_id, message_id, converted))
+    return ("remove_reaction", (channel_id, message_id, converted, member_id))
+
+
+
 def _send_result_dict(result: Any) -> Dict[str, Any]:
     if isinstance(result, dict):
         return result
@@ -942,13 +964,25 @@ class DiscordHubServer:
             if message is None:
                 return False
             emoji = params.get("emoji")
-            fn = getattr(message, method)
+            # The cached message binds the session of the client that received
+            # it (message._state.http); after the hub reconnects a fresh client
+            # that session is closed and the call dies with
+            # RuntimeError('Session is closed'). Issue the HTTP call on the
+            # adapter's CURRENT client session instead, with the same route and
+            # arguments discord.Message.add_reaction/remove_reaction would use.
+            state = adapter._client._connection
             if method == "remove_reaction":
-                result = await fn(emoji, adapter._client.user)
+                member = adapter._client.user
+                route, args = _reaction_http_route(
+                    state.self_id, method, emoji, message.channel.id, message.id,
+                    member_id=member.id)
+                result = await getattr(state.http, route)(*args)
                 if emoji == _PROCESSING_REACTION_EMOJI and result is not False:
                     client.processing_reactions.pop(raw_key, None)
             else:
-                result = await fn(emoji)
+                route, args = _reaction_http_route(
+                    state.self_id, method, emoji, message.channel.id, message.id)
+                result = await getattr(state.http, route)(*args)
                 if emoji == _PROCESSING_REACTION_EMOJI and result is not False:
                     client.processing_reactions.pop(raw_key, None)
                     client.processing_reactions[raw_key] = None

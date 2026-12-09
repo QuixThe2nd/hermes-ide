@@ -1,9 +1,20 @@
 """Hub-side cleanup of processing 👀 reactions when a gateway generation detaches."""
 
 import asyncio
-from unittest.mock import AsyncMock, MagicMock
+import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
+
+# tests/gateway/conftest.py installs a permissive discord MOCK at collection
+# time; hub.py's reaction route selection imports the REAL
+# discord.message.convert_emoji_reaction lazily, so this file evicts the mock
+# and binds the real package. Each test file runs in its own subprocess under
+# scripts/run_tests_parallel.py, so the swap cannot leak into other files.
+for _cached_name in [name for name in sys.modules
+                     if name == "discord" or name.startswith("discord.")]:
+    sys.modules.pop(_cached_name)
 
 from gateway.config import Platform, PlatformConfig
 from plugins.platforms.discord.hub import DiscordHubServer, _MAX_TRACKED_PROCESSING_REACTIONS, _token_key
@@ -22,12 +33,14 @@ def run(coro):
 
 class FakeRawMessage:
     def __init__(self):
+        self.id = 1
+        self.channel = SimpleNamespace(id=2)
         self.add_reaction = AsyncMock(return_value=None)
         self.remove_reaction = AsyncMock(return_value=None)
 
 
 class FakeHubUser:
-    pass
+    id = 9001
 
 
 @pytest.mark.platforms("posix")
@@ -38,7 +51,15 @@ def test_detach_reaps_processing_reaction_via_hub_rpc(tmp_path, short_af_unix_pa
 
         class FakeDiscordConnection:
             def __init__(self):
-                self._client = MagicMock(user=hub_user)
+                http = SimpleNamespace(
+                    add_reaction=AsyncMock(return_value=None),
+                    remove_own_reaction=AsyncMock(return_value=None),
+                    remove_reaction=AsyncMock(return_value=None),
+                )
+                self._client = SimpleNamespace(
+                    user=hub_user,
+                    _connection=SimpleNamespace(http=http, self_id=hub_user.id),
+                )
 
             async def disconnect(self):
                 pass
@@ -92,7 +113,15 @@ def test_processing_reaction_tracking_is_bounded_and_dropped_on_detach(tmp_path,
 
         class FakeDiscordConnection:
             def __init__(self):
-                self._client = MagicMock(user=FakeHubUser())
+                http = SimpleNamespace(
+                    add_reaction=AsyncMock(return_value=None),
+                    remove_own_reaction=AsyncMock(return_value=None),
+                    remove_reaction=AsyncMock(return_value=None),
+                )
+                self._client = SimpleNamespace(
+                    user=FakeHubUser(),
+                    _connection=SimpleNamespace(http=http, self_id=FakeHubUser.id),
+                )
 
             async def disconnect(self):
                 pass
@@ -153,7 +182,15 @@ def test_detach_reap_only_removes_processing_emoji_not_completion(tmp_path, shor
 
         class FakeDiscordConnection:
             def __init__(self):
-                self._client = MagicMock(user=hub_user)
+                http = SimpleNamespace(
+                    add_reaction=AsyncMock(return_value=None),
+                    remove_own_reaction=AsyncMock(return_value=None),
+                    remove_reaction=AsyncMock(return_value=None),
+                )
+                self._client = SimpleNamespace(
+                    user=hub_user,
+                    _connection=SimpleNamespace(http=http, self_id=hub_user.id),
+                )
 
             async def disconnect(self):
                 pass
@@ -211,7 +248,15 @@ def test_successful_remove_reaction_clears_tracking_without_detach_reap(tmp_path
 
         class FakeDiscordConnection:
             def __init__(self):
-                self._client = MagicMock(user=hub_user)
+                http = SimpleNamespace(
+                    add_reaction=AsyncMock(return_value=None),
+                    remove_own_reaction=AsyncMock(return_value=None),
+                    remove_reaction=AsyncMock(return_value=None),
+                )
+                self._client = SimpleNamespace(
+                    user=hub_user,
+                    _connection=SimpleNamespace(http=http, self_id=hub_user.id),
+                )
 
             async def disconnect(self):
                 pass
