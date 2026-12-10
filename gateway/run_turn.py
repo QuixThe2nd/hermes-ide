@@ -6254,10 +6254,20 @@ class GatewayTurnMixin:
                 if pending:
                     logger.debug("Processing queued message after agent completion: '%s...'", pending[:40])
 
-        # Leftover /steer (arrived after the last tool batch): deliver as the next user turn.
-        if result and not pending and not pending_event and result.get("pending_steer"):
-            pending = result.get("pending_steer")
-            logger.debug("Delivering leftover /steer as next turn: '%s...'", pending[:40])
+        # Leftover /steer (arrived after the last tool batch): deliver it as the next
+        # user turn. Never drop it when a queued/interrupt follow-up is also pending —
+        # the steer arrived first, so it leads the combined turn text.
+        if result:
+            _leftover_steer = result.get("pending_steer")
+            if _leftover_steer and pending:
+                pending = f"{_leftover_steer}\n\n{pending}"
+                logger.debug(
+                    "Delivering leftover /steer ahead of queued follow-up as next turn: '%s...'",
+                    _leftover_steer[:40],
+                )
+            elif _leftover_steer and not pending_event:
+                pending = _leftover_steer
+                logger.debug("Delivering leftover /steer as next turn: '%s...'", pending[:40])
 
         # Safety net: a pending slash command is never passed to the agent as user input.
         if pending and pending.strip().startswith("/"):
@@ -7952,12 +7962,18 @@ class GatewayTurnMixin:
             # Leftover /steer: if a steer arrived after the last tool batch
             # (e.g. during the final API call), the agent couldn't inject it
             # and returned it in result["pending_steer"]. Deliver it as the
-            # next user turn so it isn't silently dropped.
-            if result and not pending and not pending_event:
-                _leftover_steer = result.get("pending_steer")
-                if _leftover_steer:
-                    pending = _leftover_steer
-                    logger.debug("Delivering leftover /steer as next turn: '%s...'", pending[:40])
+            # next user turn so it isn't silently dropped — ahead of a
+            # queued/interrupt follow-up when one is also pending.
+            _leftover_steer = result.get("pending_steer") if result else None
+            if _leftover_steer and pending:
+                pending = f"{_leftover_steer}\n\n{pending}"
+                logger.debug(
+                    "Delivering leftover /steer ahead of queued follow-up as next turn: '%s...'",
+                    _leftover_steer[:40],
+                )
+            elif _leftover_steer and not pending_event:
+                pending = _leftover_steer
+                logger.debug("Delivering leftover /steer as next turn: '%s...'", pending[:40])
 
             # Safety net: if the pending text is a slash command (e.g. "/stop",
             # "/new"), discard it — commands should never be passed to the agent
@@ -8159,6 +8175,10 @@ class GatewayTurnMixin:
                     )
                     if next_message is None:
                         return result
+                    # A leftover steer rides ahead of the prepared follow-up text so
+                    # the recursive turn sees both, in arrival order.
+                    if _leftover_steer:
+                        next_message = f"{_leftover_steer}\n\n{next_message}"
                     next_message_id = self._reply_anchor_for_event(pending_event)
                     next_channel_prompt = getattr(pending_event, "channel_prompt", None)
                     next_message_type = getattr(pending_event, "message_type", None)
