@@ -1,0 +1,143 @@
+{
+ "parse_slot": [
+  {
+   "name": "dict_with_harness",
+   "raw": {
+    "harness": "claude",
+    "model": "claude-sonnet-5-5"
+   },
+   "want": {
+    "provider": "",
+    "model": "claude-sonnet-5-5",
+    "harness": "claude"
+   }
+  },
+  {
+   "name": "dict_without_harness",
+   "raw": {
+    "provider": "custom:litellm",
+    "model": "grok-4.6",
+    "reasoning_effort": "Medium"
+   },
+   "want": {
+    "provider": "custom:litellm",
+    "model": "grok-4.6",
+    "reasoning_effort": "medium"
+   }
+  },
+  {
+   "name": "provider_prefixed_string",
+   "raw": "openrouter:grok-4.6",
+   "want": {
+    "provider": "openrouter",
+    "model": "grok-4.6"
+   }
+  },
+  {
+   "name": "bare_model_string",
+   "raw": "grok-4.6",
+   "want": {
+    "provider": "",
+    "model": "grok-4.6"
+   }
+  },
+  {
+   "name": "effort_suffix",
+   "raw": "gpt-5.2-low",
+   "want": {
+    "provider": "",
+    "model": "gpt-5.2",
+    "reasoning_effort": "low"
+   }
+  },
+  {
+   "name": "last_colon_wins",
+   "raw": "custom:litellm:grok-4.6",
+   "want": {
+    "provider": "custom:litellm",
+    "model": "grok-4.6"
+   }
+  },
+  {
+   "name": "annotation_suffix",
+   "raw": "grok-4.6-medium (moa)",
+   "want": {
+    "provider": "",
+    "model": "grok-4.6",
+    "reasoning_effort": "medium"
+   }
+  },
+  {
+   "name": "empty_string",
+   "raw": "",
+   "want": null
+  },
+  {
+   "name": "invalid_prose",
+   "raw": "requesting agent",
+   "want": null
+  },
+  {
+   "name": "effort_only_digits",
+   "raw": "reasoning-high",
+   "want": null
+  },
+  {
+   "name": "dict_missing_model",
+   "raw": {
+    "provider": "openrouter"
+   },
+   "want": null
+  }
+ ],
+ "parse_verdict": [
+  {
+   "name": "verdict_after_prose",
+   "text": "I read the diff and ran the tests.\nEverything checks out.\nAPPROVED",
+   "want": {
+    "status": "approved",
+    "detail": ""
+   }
+  },
+  {
+   "name": "verdict_with_trailing_blank_lines",
+   "text": "APPROVED\n\n",
+   "want": {
+    "status": "approved",
+    "detail": ""
+   }
+  },
+  {
+   "name": "single_line_lowercase",
+   "text": "approved",
+   "want": {
+    "status": "approved",
+    "detail": ""
+   }
+  },
+  {
+   "name": "blocked_with_reason",
+   "text": "The migration was not run.\nBLOCKED: tests fail in the data layer",
+   "want": {
+    "status": "blocked",
+    "detail": "BLOCKED: tests fail in the data layer"
+   }
+  },
+  {
+   "name": "no_verdict",
+   "text": "I looked around but could not decide.",
+   "want": {
+    "status": "failed",
+    "detail": "I looked around but could not decide."
+   }
+  },
+  {
+   "name": "empty_text",
+   "text": "",
+   "want": {
+    "status": "failed",
+    "detail": ""
+   }
+  }
+ ]
+}

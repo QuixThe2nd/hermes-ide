@@ -880,6 +880,91 @@ def test_failed_attempt_is_not_reviewed(monkeypatch, workdir):
     assert "review" not in result["backend_result"]
 
 
+def _harness_review_lane(monkeypatch, workdir, reviewer, reply=None, error=None):
+    """Drive one ui_dev lane attempt with a stubbed harness reviewer runner."""
+    _configure(monkeypatch, {"ui_dev": {"models": ["provider/model"], "reviewer": reviewer}})
+    calls = []
+
+    monkeypatch.setitem(lane_tool._RUNNERS, "omp", lambda *args: (
+        {"success": True, "final_report": "done: checks pass"}
+    ))
+
+    def _harness(spec, task, directory, model, timeout, context):
+        calls.append({
+            "spec": spec, "task": task, "workdir": directory,
+            "model": model, "timeout": timeout, "context": context,
+        })
+        if error is not None:
+            raise error
+        return {"success": True, "final_report": reply, "summary": reply}
+
+    monkeypatch.setitem(lane_tool._RUNNERS, "claude", _harness)
+    result = json.loads(registry.dispatch(
+        "delegate_ui_dev", {"task": "Align the panel", "workdir": str(workdir)}
+    ))
+    return result, calls
+
+
+def test_harness_reviewer_runs_in_the_lane_workdir_and_approves(monkeypatch, workdir):
+    result, calls = _harness_review_lane(
+        monkeypatch, workdir,
+        {"harness": "claude", "model": "claude-sonnet-5-5"},
+        reply="I read the diff and ran the tests.\nAPPROVED",
+    )
+    assert result["success"] is True
+    assert result["review"]["status"] == "approved"
+    assert result["review"]["model"] == "claude-sonnet-5-5"
+    assert len(calls) == 1
+    assert calls[0]["workdir"] == str(workdir)
+    assert calls[0]["model"] == "claude-sonnet-5-5"
+    assert calls[0]["timeout"] == 300
+    assert calls[0]["spec"]["harness"] == "claude"
+    assert calls[0]["spec"]["tools_allowlist"] == ["read", "glob", "grep", "bash"]
+    assert "read files and run tests in the working directory" in calls[0]["task"]
+    assert "Task brief:\nAlign the panel" in calls[0]["task"]
+    assert "Agent report:\ndone: checks pass" in calls[0]["task"]
+
+
+def test_harness_reviewer_blocked_verdict_fails_the_lane(monkeypatch, workdir):
+    result, _ = _harness_review_lane(
+        monkeypatch, workdir,
+        {"harness": "claude", "model": "claude-sonnet-5-5"},
+        reply="The migration was not run.\nBLOCKED: data layer tests fail",
+    )
+    assert result["success"] is False
+    assert result["review"]["status"] == "blocked"
+    assert result["receipt_data"]["review_detail"] == "BLOCKED: data layer tests fail"
+    assert "reviewer blocked" in result["error"]
+
+
+def test_harness_reviewer_transport_error_leaves_lane_success_untouched(monkeypatch, workdir):
+    result, _ = _harness_review_lane(
+        monkeypatch, workdir,
+        {"harness": "claude", "model": "claude-sonnet-5-5"},
+        error=RuntimeError("harness crashed"),
+    )
+    assert result["success"] is True
+    assert result["review"]["status"] == "failed"
+    assert "harness crashed" in result["review"]["detail"]
+    assert "(review: failed)" in result["receipt"]
+
+
+def test_unknown_harness_reviewer_fails_without_touching_the_lane(monkeypatch, workdir):
+    _configure(monkeypatch, {"ui_dev": {
+        "models": ["provider/model"],
+        "reviewer": {"harness": "mystery", "model": "grok-4.6"},
+    }})
+    monkeypatch.setitem(lane_tool._RUNNERS, "omp", lambda *args: (
+        {"success": True, "final_report": "done"}
+    ))
+    result = json.loads(registry.dispatch(
+        "delegate_ui_dev", {"task": "Align the panel", "workdir": str(workdir)}
+    ))
+    assert result["success"] is True
+    assert result["review"]["status"] == "failed"
+    assert "unknown reviewer harness: mystery" in result["review"]["detail"]
+
+
 # Routing hint: delegate_agent's schema points lane-shaped work at the lane
 # tools, but only when a lane tool is actually present in the session.
 
