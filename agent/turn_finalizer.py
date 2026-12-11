@@ -18,7 +18,7 @@ from agent.context_compressor import _DB_PERSISTED_MARKER
 from agent.message_content import flatten_message_text
 from agent.message_metadata import append_message, stamp_message_timestamp
 from agent.message_sanitization import _sanitize_surrogates
-from agent.served_model import result_model_fields
+from agent.served_model import result_model_fields, served_reasoning_effort
 from agent.turn_control import is_gateway_restart_armed
 from agent.turn_timing import PHASE_KEYS, add_phase_time, timed_phase
 
@@ -555,6 +555,11 @@ def finalize_turn(
         "model": agent.model,
         # requested_model / served_model: proxy-reported deployment or Hermes' own fallback route.
         **result_model_fields(agent),
+        # Router-owned reasoning routes: the route flag plus the effort the router
+        # reported back (None when unknown). Both ride the result so the gateway
+        # footer does not need the resident agent to decide what is honest to show.
+        "router_reasoning": bool(getattr(agent, "_router_reasoning", False)),
+        "served_reasoning_effort": served_reasoning_effort(agent),
         "provider": agent.provider,
         "base_url": agent.base_url,
         **{key: getattr(agent, f"session_{key}") for key in _SESSION_TOKEN_KEYS},

@@ -355,6 +355,104 @@ async def test_live_call_site_footer_carries_resolved_effort(monkeypatch, tmp_pa
     assert "opus-5-5 (max)" in response
 
 
+
+@pytest.mark.asyncio
+async def test_live_call_site_router_owned_footer_shows_served_effort(monkeypatch, tmp_path):
+    """Router-owned route: the configured effort (``max``) never reaches the wire,
+    so the footer shows only the effort the router returned on the response. The
+    route flag rides the turn result — the resident agent's configured effort
+    must never leak through."""
+    runner = _effort_runner(monkeypatch, tmp_path)
+    runner._resident_agent_for = lambda _key: SimpleNamespace(
+        reasoning_config={"enabled": True, "effort": "max"}
+    )
+    runner._run_agent = AsyncMock(return_value={
+        "final_response": "done",
+        "messages": [
+            {"role": "user", "content": "question"},
+            {"role": "assistant", "content": "done"},
+        ],
+        "tools": [],
+        "history_offset": 0,
+        "last_prompt_tokens": 0,
+        "api_calls": 1,
+        "failed": False,
+        "model": "opus-5-5",
+        "router_reasoning": True,
+        "served_reasoning_effort": "high",
+    })
+
+    response = await runner._handle_message_with_agent(
+        MessageEvent(text="question", source=_effort_source(), message_id="msg-8"),
+        _effort_source(), "agent:main:discord:group:-1001:12345", 1,
+    )
+
+    assert "opus-5-5 (high)" in response
+    assert "max" not in response
+
+
+@pytest.mark.asyncio
+async def test_live_call_site_router_owned_footer_omits_effort_when_unknown(monkeypatch, tmp_path):
+    """Router-owned route whose response carried no reasoning.effort: bare model,
+    never the configured client effort the router ignored."""
+    runner = _effort_runner(monkeypatch, tmp_path)
+    runner._resident_agent_for = lambda _key: SimpleNamespace(
+        reasoning_config={"enabled": True, "effort": "max"}
+    )
+    runner._run_agent = AsyncMock(return_value={
+        "final_response": "done",
+        "messages": [
+            {"role": "user", "content": "question"},
+            {"role": "assistant", "content": "done"},
+        ],
+        "tools": [],
+        "history_offset": 0,
+        "last_prompt_tokens": 0,
+        "api_calls": 1,
+        "failed": False,
+        "model": "opus-5-5",
+        "router_reasoning": True,
+    })
+
+    response = await runner._handle_message_with_agent(
+        MessageEvent(text="question", source=_effort_source(), message_id="msg-9"),
+        _effort_source(), "agent:main:discord:group:-1001:12345", 1,
+    )
+
+    assert "opus-5-5" in response
+    assert "(max)" not in response
+
+
+@pytest.mark.asyncio
+async def test_live_call_site_router_owned_footer_without_resident_agent(monkeypatch, tmp_path):
+    """Missing resident agent (cache eviction): the route flag rides the turn
+    result, so the footer still shows the served effort instead of demoting to
+    the configured fallback config that never existed."""
+    runner = _effort_runner(monkeypatch, tmp_path)
+    runner._resident_agent_for = lambda _key: None
+    runner._run_agent = AsyncMock(return_value={
+        "final_response": "done",
+        "messages": [
+            {"role": "user", "content": "question"},
+            {"role": "assistant", "content": "done"},
+        ],
+        "tools": [],
+        "history_offset": 0,
+        "last_prompt_tokens": 0,
+        "api_calls": 1,
+        "failed": False,
+        "model": "opus-5-5",
+        "router_reasoning": True,
+        "served_reasoning_effort": "high",
+    })
+
+    response = await runner._handle_message_with_agent(
+        MessageEvent(text="question", source=_effort_source(), message_id="msg-10"),
+        _effort_source(), "agent:main:discord:group:-1001:12345", 1,
+    )
+
+    assert "opus-5-5 (high)" in response
+
 def test_enabled_without_fields_gives_timing():
     out = build_footer_line(
         model="openai/gpt-5.4",

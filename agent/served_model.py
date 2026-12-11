@@ -111,3 +111,55 @@ def result_model_fields(agent: Any) -> dict[str, Optional[str]]:
         if primary and primary != agent.model:
             requested, served = primary, agent.model
     return {"requested_model": requested, "served_model": served or None}
+
+
+# ---------------------------------------------------------------------------
+# Router-reported reasoning effort (``router_reasoning`` routes)
+# ---------------------------------------------------------------------------
+
+# Router vocabularies are open (a proxy may invent levels beyond
+# low/medium/high), so validation is shape-only: short lowercase token.
+_EFFORT_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}\Z")
+
+
+def store_served_reasoning_effort(agent: Any, value: Any) -> None:
+    """Store a router-reported reasoning effort; junk never clobbers a prior value."""
+    if not isinstance(value, str):
+        return
+    effort = value.strip().lower()
+    if not _EFFORT_RE.fullmatch(effort):
+        return
+    agent.last_served_reasoning_effort = effort
+
+
+def served_reasoning_effort(agent: Any) -> Optional[str]:
+    """Return the last router-reported reasoning effort, or None when unknown."""
+    value = getattr(agent, "last_served_reasoning_effort", None)
+    return value if isinstance(value, str) and value else None
+
+
+def reset_served_reasoning_effort(agent: Any) -> None:
+    """Clear the captured effort at the start of a new Responses stream.
+
+    The value is per-response, not per-agent: without the reset a prior turn's
+    ``"high"`` would leak into the footer of a following response whose router
+    reported no effort at all."""
+    agent.last_served_reasoning_effort = None
+
+
+def _event_field(obj: Any, name: str) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(name)
+    return getattr(obj, name, None)
+
+
+def capture_served_reasoning_effort_from_event(agent: Any, event: Any) -> None:
+    """Capture ``response.reasoning.effort`` from a terminal Responses stream event."""
+    try:
+        if _event_field(event, "type") != "response.completed":
+            return
+        response = _event_field(event, "response")
+        reasoning = _event_field(response, "reasoning")
+        store_served_reasoning_effort(agent, _event_field(reasoning, "effort"))
+    except Exception:
+        logger.debug("served-effort stream capture skipped", exc_info=True)
