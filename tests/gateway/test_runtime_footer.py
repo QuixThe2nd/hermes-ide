@@ -453,6 +453,114 @@ async def test_live_call_site_router_owned_footer_without_resident_agent(monkeyp
 
     assert "opus-5-5 (high)" in response
 
+
+def _codex_capture_agent(router_reasoning):
+    """Minimal stand-in for ``run_codex_stream`` (same shape as
+    tests/agent/test_served_model.py's), so the live footer test drives the
+    real stream-capture path instead of hand-setting the turn result."""
+    return SimpleNamespace(
+        session_id="",
+        provider="custom:litellm",
+        model="hermes",
+        last_served_reasoning_effort=None,
+        _router_reasoning=router_reasoning,
+        _interrupt_requested=False,
+        _last_api_first_chunk_at=None,
+        _touch_activity=lambda *_: None,
+        _fire_stream_delta=lambda *_: None,
+        _fire_reasoning_delta=lambda *_: None,
+        _client_log_context=lambda: "",
+    )
+
+
+def _footer_result_from_stream(model, agent):
+    from agent.served_model import served_reasoning_effort
+
+    return {
+        "final_response": "done",
+        "messages": [
+            {"role": "user", "content": "question"},
+            {"role": "assistant", "content": "done"},
+        ],
+        "tools": [],
+        "history_offset": 0,
+        "last_prompt_tokens": 0,
+        "api_calls": 1,
+        "failed": False,
+        "model": model,
+        "router_reasoning": True,
+        "served_reasoning_effort": served_reasoning_effort(agent),
+    }
+
+
+@pytest.mark.asyncio
+async def test_live_call_site_router_owned_footer_no_tag_when_stream_reports_no_applied_effort(monkeypatch, tmp_path):
+    """Observed defect, end to end: router-owned route whose config effort is
+    ``max``; the upstream echoes ``max`` as its own default on the terminal
+    frame while the router reports no applied effort (no ``six_effort``). The
+    footer must render the bare model name with no parenthetical."""
+    from agent.codex_runtime import run_codex_stream
+
+    def events():
+        yield {"type": "response.output_text.delta", "delta": "Yes."}
+        yield {"type": "response.completed",
+               "response": {"id": "fixture", "status": "completed",
+                            "reasoning": {"effort": "max"}}}
+
+    agent = _codex_capture_agent(router_reasoning=True)
+    client = SimpleNamespace(
+        responses=SimpleNamespace(create=lambda **_: events()))
+    run_codex_stream(agent, {"model": "hermes", "input": "Say Yes."}, client=client)
+
+    runner = _effort_runner(monkeypatch, tmp_path)
+    runner._resident_agent_for = lambda _key: SimpleNamespace(
+        reasoning_config={"enabled": True, "effort": "max"}
+    )
+    runner._run_agent = AsyncMock(return_value=_footer_result_from_stream("k3.1-pro", agent))
+
+    response = await runner._handle_message_with_agent(
+        MessageEvent(text="question", source=_effort_source(), message_id="msg-11"),
+        _effort_source(), "agent:main:discord:group:-1001:12345", 1,
+    )
+
+    assert "k3.1-pro" in response
+    assert "k3.1-pro (" not in response
+    assert "(max)" not in response
+
+
+@pytest.mark.asyncio
+async def test_live_call_site_router_owned_footer_shows_router_applied_effort(monkeypatch, tmp_path):
+    """The router's ``six_effort`` stamp (the effort actually sent upstream)
+    renders verbatim; the configured client effort ``max`` never leaks in."""
+    from agent.codex_runtime import run_codex_stream
+
+    def events():
+        yield {"type": "response.created", "six_effort": "high",
+               "response": {"id": "fixture", "status": "in_progress"}}
+        yield {"type": "response.output_text.delta", "delta": "Yes."}
+        yield {"type": "response.completed", "six_effort": "high",
+               "response": {"id": "fixture", "status": "completed"}}
+
+    agent = _codex_capture_agent(router_reasoning=True)
+    client = SimpleNamespace(
+        responses=SimpleNamespace(create=lambda **_: events()))
+    run_codex_stream(agent, {"model": "hermes", "input": "Say Yes."}, client=client)
+
+    runner = _effort_runner(monkeypatch, tmp_path)
+    runner._resident_agent_for = lambda _key: SimpleNamespace(
+        reasoning_config={"enabled": True, "effort": "max"}
+    )
+    runner._run_agent = AsyncMock(return_value=_footer_result_from_stream("k3.1-pro", agent))
+
+    response = await runner._handle_message_with_agent(
+        MessageEvent(text="question", source=_effort_source(), message_id="msg-12"),
+        _effort_source(), "agent:main:discord:group:-1001:12345", 1,
+    )
+
+    assert "k3.1-pro (high)" in response
+    assert "max" not in response
+
+
 def test_enabled_without_fields_gives_timing():
     out = build_footer_line(
         model="openai/gpt-5.4",
