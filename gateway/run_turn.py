@@ -2159,7 +2159,9 @@ class GatewayTurnMixin:
         footer build is testable on live code. ``reasoning_effort`` is supplied
         by the caller: the resident agent's resolved effort for the turn (from
         its ``reasoning_config``), rendered as a parenthetical after the model
-        name — the proxy does not report the served effort back. ``turn_ended_at``
+        name — or, on ``router_reasoning`` routes, the effort the router
+        reported back on the response (``None`` when it reported none).
+        ``turn_ended_at``
         is the ``time.perf_counter()`` stamp taken when the response text was
         finalized (it bounds the footer's ``save`` phase span); ``None`` drops
         that span (tests)."""
@@ -4195,14 +4197,23 @@ class GatewayTurnMixin:
                 # When streaming already delivered the body, we can't mutate the sent
                 # text, so we fire a separate trailing send below.
                 # The footer carries the effort the resident agent resolved for
-                # this turn; the proxy does not report the served effort back.
-                try:
-                    _effort_key = self._session_key_for_source(source)
-                except Exception:
-                    _effort_key = None
-                _effort_agent = self._resident_agent_for(_effort_key) if _effort_key else None
-                _effort_cfg = getattr(_effort_agent, "reasoning_config", None) or {}
-                _effort = "off" if _effort_cfg.get("enabled") is False else _effort_cfg.get("effort")
+                # this turn. Router-owned routes (``router_reasoning``) are the
+                # exception: the client sent no effort, so only the effort the
+                # router reported back on the response is honest to show. The route
+                # flag rides the turn result, so a missing resident agent (cache
+                # eviction) cannot silently demote the footer to the configured
+                # effort the router ignored — or to nothing.
+                if agent_result.get("router_reasoning") is True:
+                    _served_effort = agent_result.get("served_reasoning_effort")
+                    _effort = _served_effort if isinstance(_served_effort, str) and _served_effort else None
+                else:
+                    try:
+                        _effort_key = self._session_key_for_source(source)
+                    except Exception:
+                        _effort_key = None
+                    _effort_agent = self._resident_agent_for(_effort_key) if _effort_key else None
+                    _effort_cfg = getattr(_effort_agent, "reasoning_config", None) or {}
+                    _effort = "off" if _effort_cfg.get("enabled") is False else _effort_cfg.get("effort")
                 _footer_line = self._build_turn_footer_line(
                     agent_result,
                     turn_seconds=_turn_seconds,

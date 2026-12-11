@@ -543,7 +543,7 @@ def _coerce_timeout(timeout: Any) -> Optional[float]:
 
 def _reasoning_fields(
     model: str, params: dict[str, Any], *, effort: Any, enabled: bool, replay_encrypted_reasoning: bool,
-    is_xai_responses: bool, is_github_responses: bool,
+    is_xai_responses: bool, is_github_responses: bool, router_owned: bool = False,
 ) -> dict[str, Any]:
     """``reasoning`` / ``include`` request fields for the endpoint family.
 
@@ -551,8 +551,16 @@ def _reasoning_fields(
     verbatim ``github_reasoning_extra`` and never ``include``. A disabled ask resolved to
     ``effort="none"`` is sent as ``{"effort": "none"}`` — the wire has no other way to switch
     a reasoning model's default effort off (#75227).
+
+    ``router_owned`` (custom-provider ``router_reasoning`` routes): the router owns the
+    effort, so the client sends no ``reasoning`` key at all — not the configured effort,
+    not the "medium" default, not an explicit "none". ``include`` stays (encrypted-reasoning
+    replay is plumbing, not an effort ask); ``request_overrides`` applied by the caller
+    remains the deliberate escape hatch.
     """
     include = ["reasoning.encrypted_content"] if replay_encrypted_reasoning else []
+    if router_owned and not is_xai_responses and not is_github_responses:
+        return {"include": include} if include else {}
     fields: dict[str, Any] = {}
     if enabled and is_xai_responses:
         from agent.model_metadata import grok_supports_reasoning_effort
@@ -784,6 +792,7 @@ class ResponsesApiTransport(ProviderTransport):
             model, params, effort=reasoning_effort, enabled=reasoning_enabled,
             replay_encrypted_reasoning=replay_encrypted_reasoning,
             is_xai_responses=is_xai_responses, is_github_responses=is_github_responses,
+            router_owned=params.get("router_reasoning") is True,
         ))
         # agent.text_verbosity -> top-level ``text.verbosity`` (#20203). Unset sends nothing;
         # xAI's /responses rejects unknown top-level fields, same as service_tier below.

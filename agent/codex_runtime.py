@@ -933,6 +933,11 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
     transport_errors = (_httpx.RemoteProtocolError, _httpx.ReadTimeout, _httpx.ReadError, _httpx.ConnectError, ConnectionError)
     active_client = client or agent._ensure_primary_openai_client(reason="codex_stream_direct")
     max_stream_retries, model = 1, api_kwargs.get("model")
+    from agent.served_model import reset_served_reasoning_effort
+    # The router-reported effort is per-response: a fresh stream starts clean so a
+    # response whose terminal frame carries no reasoning.effort can never inherit
+    # the previous response's value into the footer.
+    reset_served_reasoning_effort(agent)
     # Accumulate streamed text so callers / compat shims can read it.
     agent._codex_streamed_text_parts: list = []
     # Retirement token for THIS request (installed by ``interruptible_api_call``). A watchdog that kills the
@@ -961,11 +966,14 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
     def _on_event(event: Any) -> None:  # TTFB/activity touch — once per SSE event.
         now = time.time()
         try:
-            from agent.served_model import store_served_model
+            from agent.served_model import capture_served_reasoning_effort_from_event, store_served_model
             served_model = _event_field(event, "model")
             if not isinstance(served_model, str):
                 served_model = _event_field(_event_field(event, "response"), "model")
             store_served_model(agent, served_model)
+            # Router-owned reasoning routes (``router_reasoning``): the terminal frame's
+            # response.reasoning.effort is the only honest effort the footer can show.
+            capture_served_reasoning_effort_from_event(agent, event)
         except Exception:
             logger.debug("Codex stream served-model capture skipped", exc_info=True)
         # Lifecycle frames can precede text, so the first accepted parsed event is the Responses

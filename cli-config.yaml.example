@@ -240,6 +240,24 @@ model:
 #         claude_code_plan_identity: true
 #     model: databricks-gpt-5-5
 #     key_cmd: "databricks auth token -p MY-PROFILE"
+
+# A LiteLLM-style model group that also owns reasoning effort per served model
+# (e.g. the ``hermes`` alias routing across families) must receive no client
+# ``reasoning`` directive at all — the router decides. Opt in per model (or for
+# every model on the provider entry) with ``router_reasoning: true``; the
+# configured ``agent.reasoning_effort`` is then kept off the wire and the
+# gateway footer shows the effort the router reports back on the response
+# (omitted when the router reports none). Only applies when
+# ``transport``/``api_mode`` is ``codex_responses``:
+#
+# providers:
+#   litellm:
+#     api: http://litellm.internal:4000/v1
+#     transport: codex_responses
+#     key_env: LITELLM_API_KEY
+#     models:
+#       hermes:
+#         router_reasoning: true
 #   dbx-claude:                      # Anthropic Messages route
 #     base_url: "https://<workspace>.cloud.databricks.com/ai-gateway/anthropic"
 #     api_mode: anthropic_messages

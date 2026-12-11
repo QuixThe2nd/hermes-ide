@@ -1712,8 +1712,10 @@ def _resolve_context_length(agent, _agent_cfg, base_url):
     agent._custom_providers = _custom_providers
     _merge_custom_provider_extra_body(agent, _custom_providers)
     from agent.claude_code_plan_identity import apply_claude_code_plan_identity_flag
+    from agent.router_reasoning import apply_router_reasoning_flag
 
     apply_claude_code_plan_identity_flag(agent, _custom_providers)
+    apply_router_reasoning_flag(agent, _custom_providers)
 
     if _config_context_length is None and _custom_providers:
         with suppress(Exception):

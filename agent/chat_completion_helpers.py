@@ -1285,6 +1285,7 @@ def _build_codex_kwargs(agent, api_messages, tools_for_api, reasoning_config, re
         replay_encrypted_reasoning=bool(getattr(agent, "_codex_reasoning_replay_enabled", True)),
         context_management=context_management, text_verbosity=getattr(agent, "text_verbosity", None),
         claude_code_plan_identity=bool(getattr(agent, "_claude_code_plan_identity", False)),
+        router_reasoning=bool(getattr(agent, "_router_reasoning", False)),
     )
 
 

@@ -10,11 +10,15 @@ import pytest
 
 from agent.served_model import (
     capture_served_model_from_stream,
+    capture_served_reasoning_effort_from_event,
     is_displayable_served_model,
     install_served_model_capture,
     result_model_fields,
+    reset_served_reasoning_effort,
     served_model_from_headers,
+    served_reasoning_effort,
     store_served_model,
+    store_served_reasoning_effort,
 )
 
 
@@ -165,3 +169,118 @@ def test_undisplayable_only_headers_do_not_capture_or_overwrite(headers):
 
     client.chat.completions.create(model="hermes-router", messages=[{"role": "user", "content": "hi"}])
     assert agent.last_served_model == "xai/grok-4.6"
+
+
+# ---------------------------------------------------------------------------
+# Router-reported reasoning effort (router_reasoning routes)
+# ---------------------------------------------------------------------------
+
+def test_store_served_reasoning_effort_validates_and_preserves():
+    agent = _Agent()
+
+    store_served_reasoning_effort(agent, " HIGH ")
+    assert agent.last_served_reasoning_effort == "high"
+    assert served_reasoning_effort(agent) == "high"
+
+    # Junk never clobbers a previously captured effort.
+    for junk in (None, "", "   ", "not an effort", 7, {"effort": "low"}):
+        store_served_reasoning_effort(agent, junk)
+        assert agent.last_served_reasoning_effort == "high"
+
+
+def test_served_reasoning_effort_absent_by_default():
+    assert served_reasoning_effort(_Agent()) is None
+
+
+@pytest.mark.parametrize("event", [
+    {"type": "response.completed",
+     "response": {"model": "zai/glm-5.3-flash", "reasoning": {"effort": "high"}}},
+    SimpleNamespace(type="response.completed",
+                    response=SimpleNamespace(model="zai/glm-5.3-flash",
+                                             reasoning=SimpleNamespace(effort="high"))),
+], ids=["dict-event", "namespace-event"])
+def test_capture_served_reasoning_effort_from_event(event):
+    agent = _Agent()
+    capture_served_reasoning_effort_from_event(agent, event)
+    assert agent.last_served_reasoning_effort == "high"
+
+
+@pytest.mark.parametrize("event", [
+    {"type": "response.completed", "response": {"model": "zai/glm-5.3-flash"}},
+    {"type": "response.completed", "response": {"reasoning": {}}},
+    {"type": "response.output_item.done", "response": {"reasoning": {"effort": "high"}}},
+    SimpleNamespace(type="response.completed", response=None),
+], ids=["no-reasoning", "empty-reasoning", "non-terminal-event", "no-response"])
+def test_capture_served_reasoning_effort_ignores_missing_or_wrong_event(event):
+    agent = _Agent()
+    agent.last_served_reasoning_effort = "medium"
+    capture_served_reasoning_effort_from_event(agent, event)
+    assert agent.last_served_reasoning_effort == "medium"
+
+
+# ---------------------------------------------------------------------------
+# Per-response reset — a following response missing effort must not inherit
+# the previous response's value (stale-footer regression).
+# ---------------------------------------------------------------------------
+
+def test_reset_served_reasoning_effort_clears_prior_value():
+    agent = _Agent()
+    agent.last_served_reasoning_effort = "high"
+    reset_served_reasoning_effort(agent)
+    assert served_reasoning_effort(agent) is None
+
+
+def _stream_agent():
+    """Minimal stand-in for ``run_codex_stream`` (same shape as
+    tests/agent/test_codex_first_event_timing.py)."""
+    return SimpleNamespace(
+        session_id="",
+        provider="custom:litellm",
+        model="hermes",
+        last_served_reasoning_effort="high",
+        _interrupt_requested=False,
+        _last_api_first_chunk_at=None,
+        _touch_activity=lambda *_: None,
+        _fire_stream_delta=lambda *_: None,
+        _fire_reasoning_delta=lambda *_: None,
+        _client_log_context=lambda: "",
+    )
+
+
+def test_codex_stream_drops_prior_effort_when_response_reports_none():
+    """Turn 1's ``high`` must not leak into turn 2's footer when turn 2's
+    terminal frame carries no ``reasoning.effort``."""
+    from agent.codex_runtime import run_codex_stream
+
+    def events_without_effort():
+        yield {"type": "response.created",
+               "response": {"id": "fixture", "status": "in_progress"}}
+        yield {"type": "response.output_text.delta", "delta": "Yes."}
+        yield {"type": "response.completed",
+               "response": {"id": "fixture", "status": "completed"}}
+
+    agent = _stream_agent()
+    client = SimpleNamespace(
+        responses=SimpleNamespace(create=lambda **_: events_without_effort()))
+
+    result = run_codex_stream(agent, {"model": "hermes", "input": "Say Yes."}, client=client)
+
+    assert result.output_text == "Yes."
+    assert served_reasoning_effort(agent) is None
+
+
+def test_codex_stream_captures_fresh_effort_over_prior_value():
+    from agent.codex_runtime import run_codex_stream
+
+    def events_with_effort():
+        yield {"type": "response.completed",
+               "response": {"id": "fixture", "status": "completed",
+                            "reasoning": {"effort": "low"}}}
+
+    agent = _stream_agent()
+    client = SimpleNamespace(
+        responses=SimpleNamespace(create=lambda **_: events_with_effort()))
+
+    run_codex_stream(agent, {"model": "hermes", "input": "Say Yes."}, client=client)
+
+    assert served_reasoning_effort(agent) == "low"
