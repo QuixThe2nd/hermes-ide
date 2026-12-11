@@ -528,7 +528,7 @@ def test_reachable_omp_stays_omp(monkeypatch, workdir):
 
 
 def test_unreachable_pinned_harness_hides_only_that_lane(monkeypatch):
-    _reachability(monkeypatch, "omp", "subagent")
+    _reachability(monkeypatch, "omp", "subagent", "opencode")
     _configure(monkeypatch, {"client_dev": {"harness": "claude", "models": ["p/m"]}})
     definitions = registry.get_definitions(set(LANE_TOOL_NAMES), quiet=True)
     visible = {item["function"]["name"] for item in definitions}
@@ -755,6 +755,27 @@ def test_subagent_lane_prepends_soul_to_child_system_prompt(monkeypatch, workdir
     assert child_prompt.index("RE soul rules") < child_prompt.index("You are a focused subagent")
 
 
+def test_opencode_lane_passes_composed_prompt_with_soul(monkeypatch, workdir):
+    _configure(monkeypatch, {})
+    from tools import opencode_agent_tool
+
+    recorded = {}
+
+    def _recorder(**kwargs):
+        recorded.update(kwargs)
+        return json.dumps({"success": True, "final_report": "done"})
+
+    monkeypatch.setattr(opencode_agent_tool, "delegate_opencode_agent", _recorder)
+    result = json.loads(lane_tool.delegate_lane(
+        "opencode", "Implement the retry gate", str(workdir),
+    ))
+    assert result["success"] is True
+    recorded_task = recorded["task"]
+    assert "Implement the retry gate" in recorded_task
+    assert recorded_task != "Implement the retry gate"
+    assert "# Lane instructions" in recorded_task
+
+
 # --- Reviewer pass -----------------------------------------------------------
 
 @pytest.mark.parametrize("raw,expected", [
@@ -915,11 +936,17 @@ def test_delegate_agent_routing_hint_silent_without_lanes():
 
 
 def test_lane_tool_descriptions_carry_routing_clause():
-    for lane_name in LANE_NAMES:
+    for lane_name in ("ui_dev", "client_dev", "backend_dev", "reverse_engineer"):
         description = lane_tool._DESCRIPTIONS[lane_name]
         assert "Preferred over delegate_agent(backend=...) for this work class." in description
         assert "LiteLLM gateway" in description
         assert "reviewer verdict" in description
+    # The OpenCode lane names its harness and free model lane instead of the
+    # gateway/fallback wording the OMP-backed lanes use.
+    opencode = lane_tool._DESCRIPTIONS["opencode"]
+    assert "OpenCode CLI" in opencode
+    assert "free model lane" in opencode
+    assert "lane|harness|model|reviewer|verdict" in opencode
     # And the registered schemas render those descriptions.
     assert "Preferred over delegate_agent(backend=...)" in lane_tool._schema("ui_dev")["description"]
 

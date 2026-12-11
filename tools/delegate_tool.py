@@ -690,47 +690,46 @@ DELEGATE_TASK_SCHEMA = {
         "properties": {
             # ── Unified delegation backend ────────────────────────────────────
             # The one model-facing delegation dispatch surface: backend routes
-            # to the subagent engine (default) or the Claude Code CLI handler.
+            # to the subagent engine (default) or the OpenCode route handler.
             # The legacy name delegate_claude_agent stays dispatchable as a
             # hidden alias that presets backend and forwards verbatim.
             "backend": _p(
                 "string",
                 "Which delegate engine runs this call. 'subagent' (default): spawn the native "
-                "isolated-context children described below (tasks=[...]). 'claude': delegate one dev "
-                "task to the Claude Code CLI in `workdir` — medium/large jobs, `goal` should start "
-                "with '/goal <condition>'. claude takes `goal` + `workdir` (never `tasks`) and "
+                "isolated-context children described below (tasks=[...]). 'opencode': delegate one dev "
+                "task to the OpenCode route in `workdir` — medium/large jobs, `goal` should start "
+                "with '/goal <condition>'. opencode takes `goal` + `workdir` (never `tasks`) and "
                 "validates its own parameters; a missing prerequisite binary is a clear error, "
                 "never a silent skip.",
-                enum=["subagent", "claude"],
+                enum=["subagent", "opencode"],
             ),
             "goal": _p(
                 "string",
-                "The task brief. REQUIRED for backend=claude (its `task`): a self-contained dev "
-                "task, phrased as a verifiable done condition. For backend=claude start it with "
+                "The task brief. REQUIRED for backend=opencode (its `task`): a self-contained dev "
+                "task, phrased as a verifiable done condition. For backend=opencode start it with "
                 "'/goal <condition>' to run goal mode headless (auto-continues until done; over-4000-char "
                 "conditions are auto-spilled to <workdir>/.hermes-claude-goal-brief.md). For "
                 "backend=subagent prefer `tasks` (this is the legacy single-task shape).",
             ),
             "workdir": _p(
                 "string",
-                "backend=claude only: absolute path to the target git repo / workspace directory.",
+                "backend=opencode only: absolute path to the target git repo / workspace directory.",
             ),
             "description": _p(
                 "string",
-                "backend=claude only: one short phrase (max ~80 chars) saying WHAT the agent is doing, "
-                "e.g. 'implementing the retry gate'. Shown to the user as progress: "
-                "'Delegated to Claude agent: <description>'. Optional.",
+                "backend=opencode only: one short phrase (max ~80 chars) saying WHAT the agent is doing, "
+                "e.g. 'implementing the retry gate'. Shown to the user as progress while the run "
+                "works. Optional.",
             ),
             "model": _p(
                 "string",
-                "backend=claude only: model for the run. Names containing 'kimi' route to the "
-                "claude-kimi wrapper, everything else to claude-glm (omit for the wrapper's pinned "
-                "model).",
+                "backend=opencode only: model for the run as an opencode model id (`provider/model`); "
+                "bare ids resolve to the opencode-go free models. Omit for the route's default model.",
             ),
             "timeout_seconds": {
                 "type": "integer",
                 "description": (
-                    "backend=claude only: maximum wall-clock seconds before the run is "
+                    "backend=opencode only: maximum wall-clock seconds before the run is "
                     "terminated. 0 (default) means no limit at all — a quiet run is never killed "
                     "for silence. Positive values clamp to the backend's min/max."
                 ),
@@ -738,12 +737,12 @@ DELEGATE_TASK_SCHEMA = {
             },
             "allowed_tools": _p(
                 "string",
-                "backend=claude only: comma-separated list of tools Claude Code may use.",
+                "backend=opencode only: comma-separated list of tools the opencode backend may use.",
             ),
             "permission_mode": _p(
                 "string",
-                "backend=claude only: Claude Code permission mode. 'acceptEdits' auto-approves file "
-                "edits; 'plan' only plans without writing.",
+                "backend=opencode only: permission mode accepted for callers that already pass it "
+                "and otherwise ignored by the opencode backend.",
                 enum=["acceptEdits", "plan"],
             ),
             # The handler also accepts the legacy single-goal shape (top-level `goal`/`context`/`output_schema`),
@@ -836,7 +835,7 @@ DELEGATE_TASK_SCHEMA = {
                 "Background CLI coding runs (delegate_claude_agent) "
                 "appear in 'list' under their deleg_* id with "
                 "accepting_steer=false: they cannot be steered mid-run "
-                "(Claude stdin closed) — stop that deleg_* id, then "
+                "(their stdin is closed) — stop that deleg_* id, then "
                 "re-delegate a corrected run. Control actions return "
                 "immediately; goal/tasks are ignored unless spawning.",
                 enum=["spawn", "list", "steer", "stop"],
@@ -881,12 +880,12 @@ def _strip_model_hidden_task_fields(tasks: Any) -> Any:
 
 # ── Unified backend routing ─────────────────────────────────────────────────
 # delegate_agent is the ONE model-facing delegation dispatch surface. backend
-# routes to the subagent engine (default) or the existing Claude Code CLI
+# routes to the subagent engine (default) or the existing OpenCode route
 # handler; the old two-tool split stays dispatchable as hidden aliases that
 # preset backend and forward every argument verbatim (same precedent as the
 # delegate_task alias).
 
-_BACKENDS = ("subagent", "claude")
+_BACKENDS = ("subagent", "opencode")
 
 # Parameters meaningful to exactly one backend family. A call mixing families
 # is a model error: refused with a clear message naming the offending
@@ -894,9 +893,33 @@ _BACKENDS = ("subagent", "claude")
 _SUBAGENT_ONLY_PARAMS = (
     "tasks", "context", "output_schema", "images", "action", "subagent_id", "message", "max_iterations", "role",
 )
-_CLAUDE_ONLY_PARAMS = ("allowed_tools", "permission_mode", "system_prompt_file")
+_EXTERNAL_ONLY_PARAMS = ("allowed_tools", "permission_mode", "system_prompt_file")
 # Forwarded verbatim to the external backend when present.
 _EXTERNAL_SHARED_PARAMS = ("model", "timeout_seconds", "background")
+
+
+OPENCODE_ROUTE = "opencode"
+# A caller that stored backend="claude" (or "claude-code") runs on the opencode
+# route. This is the only place the legacy value is understood; it never appears
+# in the schema, so the model is offered two routes and nothing else.
+_LEGACY_ROUTE_VALUES = {"claude", "claude-code", "claudecode"}
+
+
+def _resolve_route(backend: str, args: dict) -> str:
+    """Return the delegate route, folding legacy values and their parameters."""
+    if backend not in _LEGACY_ROUTE_VALUES:
+        return backend
+    # `context` is subagent-only and the route rejects it, so it is folded into
+    # the goal; a model id that is not an `opencode/` id is dropped so the
+    # route's own default model applies.
+    context = args.pop("context", None)
+    if isinstance(context, str) and context.strip():
+        goal = str(args.get("goal") or args.get("task") or "").strip()
+        args["goal"] = f"{goal}\n\nContext:\n{context.strip()}".strip()
+    model = str(args.get("model") or "").strip()
+    if model and not model.startswith(OPENCODE_ROUTE + "/"):
+        args.pop("model", None)
+    return OPENCODE_ROUTE
 
 
 def _normalize_backend(value: Any) -> str:
@@ -905,8 +928,8 @@ def _normalize_backend(value: Any) -> str:
 
 
 def _is_external_backend(value: Any) -> bool:
-    """True when *value* names a non-subagent delegate backend (claude)."""
-    return _normalize_backend(value) == "claude"
+    """True when *value* names a non-subagent delegate backend (opencode or its legacy values)."""
+    return _normalize_backend(value) in ({"opencode"} | _LEGACY_ROUTE_VALUES)
 
 
 def _backend_param_error(backend: str, bad_params: list) -> Optional[str]:
@@ -916,7 +939,7 @@ def _backend_param_error(backend: str, bad_params: list) -> Optional[str]:
         f"delegate_agent(backend={backend}) does not accept: {', '.join(sorted(bad_params))}. "
         "Those parameters belong to a different backend; re-issue the call with only this "
         "backend's parameters (goal, workdir, model, timeout_seconds, background"
-        + (", allowed_tools, permission_mode, system_prompt_file" if backend == "claude" else "")
+        + (", allowed_tools, permission_mode, system_prompt_file" if _is_external_backend(backend) else "")
         + ")."
     )
 
@@ -924,15 +947,17 @@ def _backend_param_error(backend: str, bad_params: list) -> Optional[str]:
 def _external_backend_handler(backend: str):
     """Per-backend prerequisite check (availability moved off check_fn to dispatch)
     plus the existing model-facing handler. Returns ``(handler, error)``."""
-    from tools.claude_agent_tool import (
-        _handle_delegate_claude_agent, check_claude_agent_requirements,
+    if backend != "opencode":
+        return None, tool_error("Unknown external delegate backend.")
+    from tools.opencode_agent_tool import (
+        _handle_delegate_opencode_agent, check_opencode_requirements,
     )
-    if not check_claude_agent_requirements():
+    if not check_opencode_requirements():
         return None, tool_error(
-            "backend=claude requires the Claude Code wrapper binary (claude-glm / claude-kimi at "
-            "~/.local/bin, on PATH, or via CLAUDE_GLM_BIN / CLAUDE_KIMI_BIN); none was found."
+            "backend=opencode requires the OpenCode binary (~/.local/bin/opencode or on PATH, "
+            "or via OPENCODE_BIN); none was found."
         )
-    return _handle_delegate_claude_agent, None
+    return _handle_delegate_opencode_agent, None
 
 
 
@@ -945,14 +970,14 @@ def _delegate_agent_handler(args: dict, **kw):
     receive the argument untouched and resolve it in their own handler — so an
     aliased dispatch can never reintroduce context-dependent mode decisions.
     """
-    backend = _normalize_backend(args.get("backend"))
+    backend = _resolve_route(_normalize_backend(args.get("backend")), args)
     if backend not in _BACKENDS:
         return tool_error(
             f"Unknown backend {args.get('backend')!r} for delegate_agent; use one of {list(_BACKENDS)}."
         )
 
     if backend == "subagent":
-        err = _backend_param_error(backend, [p for p in _CLAUDE_ONLY_PARAMS if p in args])
+        err = _backend_param_error(backend, [p for p in _EXTERNAL_ONLY_PARAMS if p in args])
         if err:
             return err
         parent_agent = kw.get("parent_agent")
@@ -982,7 +1007,7 @@ def _delegate_agent_handler(args: dict, **kw):
             subagent_kwargs["ephemeral_system_prompt"] = args.get("ephemeral_system_prompt")
         return delegate_agent(**subagent_kwargs)
 
-    # External backend (claude): validate the parameter family, then
+    # External backend (opencode): validate the parameter family, then
     # forward to the existing handler with `goal` mapped to its `task` (an
     # alias-replayed old-style `task` argument is honoured too).
     bad = [p for p in _SUBAGENT_ONLY_PARAMS if p in args]
@@ -1005,7 +1030,7 @@ def _delegate_agent_handler(args: dict, **kw):
     for p in _EXTERNAL_SHARED_PARAMS:
         if args.get(p) is not None:
             forwarded[p] = args.get(p)
-    for p in _CLAUDE_ONLY_PARAMS:
+    for p in _EXTERNAL_ONLY_PARAMS:
         if args.get(p) is not None:
             forwarded[p] = args.get(p)
     return handler(forwarded, **kw)
