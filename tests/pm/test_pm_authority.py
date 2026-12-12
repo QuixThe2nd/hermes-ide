@@ -490,6 +490,39 @@ def test_adopt_refuses_when_fact_lacks_identity(pm_env):
     assert adopt() is False
     assert not (paths.store_root().parent / ".adopted").is_file()
 
+def test_adopt_skips_optional_lock_package_without_fact(pm_env):
+    """A lock package pm never installed (optional; no fact) is not part of
+    the installed payload: it must not block the marker, and every package
+    pm DID install still verifies before the marker is written."""
+    from pm.ensure import adopt
+
+    class OptionalTool(FakeTool):
+        name = "optionaltool"
+        optional = True
+
+    registry._packages[OptionalTool.name] = OptionalTool()
+    _pin(pm_env, "optionaltool", "1.0", "0" * 64)  # never installed: no fact
+    _bundle_payload(pm_env)
+    marker = paths.runtime_facts_path().parent / ".adopted"
+    assert adopt() is True
+    assert marker.is_file()
+
+
+def test_adopt_refuses_when_required_lock_package_lacks_fact(pm_env):
+    """A REQUIRED payload package with no fact at all still refuses: the
+    skip covers only packages pm does not install by default (optional,
+    internal, missing-on-target) — never a missing record for a shipped one."""
+    from pm.ensure import adopt
+
+    class RequiredTool(FakeTool):
+        name = "requiredtool"
+
+    registry._packages[RequiredTool.name] = RequiredTool()
+    _pin(pm_env, "requiredtool", "1.0", "0" * 64)  # no fact, but required
+    _bundle_payload(pm_env)
+    assert adopt() is False
+    assert not (paths.runtime_facts_path().parent / ".adopted").is_file()
+
 
 # ── item 6: repair logging ────────────────────────────────────────────
 
