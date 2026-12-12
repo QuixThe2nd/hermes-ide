@@ -453,6 +453,191 @@ async def test_live_call_site_router_owned_footer_without_resident_agent(monkeyp
 
     assert "opus-5-5 (high)" in response
 
+
+def _shape_agent_result_via_run_sync(agent_result):
+    """Drive the real ``TurnRunner.run_sync`` — the executor body that rebuilds
+    the agent result into the gateway result dict — with only the turn
+    collaborator seams stubbed (same recipe as
+    tests/gateway/test_turn_runner_phase_timing.py::_drive_run_sync)."""
+    from gateway.run_turn_runner import TurnRunner
+    from gateway.turn_context import TurnContext
+
+    runner = MagicMock()
+    runner._resolve_session_agent_runtime.return_value = ("m", {})
+    agent = SimpleNamespace(context_compressor=None, model=agent_result.get("model", "m"))
+    ctx = TurnContext(
+        source=SessionSource(platform=Platform.DISCORD, chat_id="c", user_id="u"),
+        message="question", history=[], session_id="sid", session_key="key",
+        user_config={}, _run_still_current=lambda: True,
+    )
+    turn = TurnRunner(runner, ctx)
+
+    def _resolve_turn_agent(*_a, **_kw):
+        ctx.agent_holder[0] = agent  # mirrors the real collaborator (interrupt support + usage read)
+        return agent, False
+
+    none = lambda *a, **kw: None  # noqa: E731
+    stubs = {
+        "_wire_turn_agent_callbacks": none, "_finish_stream_consumer": none,
+        "_setup_stream_consumer": lambda *a, **kw: (None, None, None, False),
+        "_resolve_turn_agent": _resolve_turn_agent,
+        "_load_turn_history": lambda *a, **kw: ([], None, []),
+        "_prepare_turn_message": lambda *a, **kw: MagicMock(blocked_error=None, agent_history=[]),
+        "_run_conversation_with_session": lambda *a, **kw: agent_result,
+        "_sync_session_after_run": lambda *a, **kw: (False, "sid", 0),
+    }
+    for name, stub in stubs.items():
+        setattr(turn, name, stub)
+    return turn.run_sync()
+
+
+@pytest.mark.asyncio
+async def test_live_footer_shows_served_effort_after_run_sync_shapes_the_result(monkeypatch, tmp_path):
+    """Observed defect: ``run_sync`` rebuilds the agent result into the gateway
+    result and dropped the router-effort keys, so the footer fell back to the
+    resident agent's configured effort (``max``) instead of the effort the
+    router reported back (``medium``) on a router-owned route.
+
+    Shapes the result through the real ``run_sync`` (the rebuild under test),
+    then feeds that exact gateway result into the live footer path."""
+    agent_result = {
+        "final_response": "done",
+        "messages": [
+            {"role": "user", "content": "question"},
+            {"role": "assistant", "content": "done"},
+        ],
+        "api_calls": 1,
+        "failed": False,
+        "model": "opus-5-5",
+        "router_reasoning": True,
+        "served_reasoning_effort": "medium",
+    }
+    shaped = _shape_agent_result_via_run_sync(agent_result)
+    assert shaped.get("router_reasoning") is True
+    assert shaped.get("served_reasoning_effort") == "medium"
+
+    runner = _effort_runner(monkeypatch, tmp_path)
+    runner._resident_agent_for = lambda _key: SimpleNamespace(
+        reasoning_config={"enabled": True, "effort": "max"}
+    )
+    runner._run_agent = AsyncMock(return_value=shaped)
+
+    response = await runner._handle_message_with_agent(
+        MessageEvent(text="question", source=_effort_source(), message_id="msg-11"),
+        _effort_source(), "agent:main:discord:group:-1001:12345", 1,
+    )
+
+    assert "opus-5-5 (med.)" in response
+    assert "(max)" not in response
+
+
+def _codex_capture_agent(router_reasoning):
+    """Minimal stand-in for ``run_codex_stream`` (same shape as
+    tests/agent/test_served_model.py's), so the live footer test drives the
+    real stream-capture path instead of hand-setting the turn result."""
+    return SimpleNamespace(
+        session_id="",
+        provider="custom:litellm",
+        model="hermes",
+        last_served_reasoning_effort=None,
+        _router_reasoning=router_reasoning,
+        _interrupt_requested=False,
+        _last_api_first_chunk_at=None,
+        _touch_activity=lambda *_: None,
+        _fire_stream_delta=lambda *_: None,
+        _fire_reasoning_delta=lambda *_: None,
+        _client_log_context=lambda: "",
+    )
+
+
+def _footer_result_from_stream(model, agent):
+    from agent.served_model import served_reasoning_effort
+
+    return {
+        "final_response": "done",
+        "messages": [
+            {"role": "user", "content": "question"},
+            {"role": "assistant", "content": "done"},
+        ],
+        "tools": [],
+        "history_offset": 0,
+        "last_prompt_tokens": 0,
+        "api_calls": 1,
+        "failed": False,
+        "model": model,
+        "router_reasoning": True,
+        "served_reasoning_effort": served_reasoning_effort(agent),
+    }
+
+
+@pytest.mark.asyncio
+async def test_live_call_site_router_owned_footer_no_tag_when_stream_reports_no_applied_effort(monkeypatch, tmp_path):
+    """Observed defect, end to end: router-owned route whose config effort is
+    ``max``; the upstream echoes ``max`` as its own default on the terminal
+    frame while the router reports no applied effort (no ``six_effort``). The
+    footer must render the bare model name with no parenthetical."""
+    from agent.codex_runtime import run_codex_stream
+
+    def events():
+        yield {"type": "response.output_text.delta", "delta": "Yes."}
+        yield {"type": "response.completed",
+               "response": {"id": "fixture", "status": "completed",
+                            "reasoning": {"effort": "max"}}}
+
+    agent = _codex_capture_agent(router_reasoning=True)
+    client = SimpleNamespace(
+        responses=SimpleNamespace(create=lambda **_: events()))
+    run_codex_stream(agent, {"model": "hermes", "input": "Say Yes."}, client=client)
+
+    runner = _effort_runner(monkeypatch, tmp_path)
+    runner._resident_agent_for = lambda _key: SimpleNamespace(
+        reasoning_config={"enabled": True, "effort": "max"}
+    )
+    runner._run_agent = AsyncMock(return_value=_footer_result_from_stream("k3.1-pro", agent))
+
+    response = await runner._handle_message_with_agent(
+        MessageEvent(text="question", source=_effort_source(), message_id="msg-11"),
+        _effort_source(), "agent:main:discord:group:-1001:12345", 1,
+    )
+
+    assert "k3.1-pro" in response
+    assert "k3.1-pro (" not in response
+    assert "(max)" not in response
+
+
+@pytest.mark.asyncio
+async def test_live_call_site_router_owned_footer_shows_router_applied_effort(monkeypatch, tmp_path):
+    """The router's ``six_effort`` stamp (the effort actually sent upstream)
+    renders verbatim; the configured client effort ``max`` never leaks in."""
+    from agent.codex_runtime import run_codex_stream
+
+    def events():
+        yield {"type": "response.created", "six_effort": "high",
+               "response": {"id": "fixture", "status": "in_progress"}}
+        yield {"type": "response.output_text.delta", "delta": "Yes."}
+        yield {"type": "response.completed", "six_effort": "high",
+               "response": {"id": "fixture", "status": "completed"}}
+
+    agent = _codex_capture_agent(router_reasoning=True)
+    client = SimpleNamespace(
+        responses=SimpleNamespace(create=lambda **_: events()))
+    run_codex_stream(agent, {"model": "hermes", "input": "Say Yes."}, client=client)
+
+    runner = _effort_runner(monkeypatch, tmp_path)
+    runner._resident_agent_for = lambda _key: SimpleNamespace(
+        reasoning_config={"enabled": True, "effort": "max"}
+    )
+    runner._run_agent = AsyncMock(return_value=_footer_result_from_stream("k3.1-pro", agent))
+
+    response = await runner._handle_message_with_agent(
+        MessageEvent(text="question", source=_effort_source(), message_id="msg-12"),
+        _effort_source(), "agent:main:discord:group:-1001:12345", 1,
+    )
+
+    assert "k3.1-pro (high)" in response
+    assert "max" not in response
+
+
 def test_enabled_without_fields_gives_timing():
     out = build_footer_line(
         model="openai/gpt-5.4",
@@ -502,12 +687,18 @@ def test_turn_metrics_keeps_timing_tool_calls_and_phase_times():
     assert turn_metrics(result) == {
         "api_time": 1.5, "tool_time": 2.5, "tool_calls": 4,
         "mem_time": None, "setup_time": None, "compress_time": None, "save_time": None,
+        "router_reasoning": None, "served_reasoning_effort": None,
     }
     result["mem_time"] = 3.2
+    result["router_reasoning"] = True
+    result["served_reasoning_effort"] = "medium"
     assert turn_metrics(result)["mem_time"] == 3.2
+    assert turn_metrics(result)["router_reasoning"] is True
+    assert turn_metrics(result)["served_reasoning_effort"] == "medium"
     assert turn_metrics(None) == {
         "api_time": None, "tool_time": None, "tool_calls": None,
         "mem_time": None, "setup_time": None, "compress_time": None, "save_time": None,
+        "router_reasoning": None, "served_reasoning_effort": None,
     }
 
 

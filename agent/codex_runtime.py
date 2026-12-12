@@ -934,10 +934,6 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
     active_client = client or agent._ensure_primary_openai_client(reason="codex_stream_direct")
     max_stream_retries, model = 1, api_kwargs.get("model")
     from agent.served_model import reset_served_reasoning_effort
-    # The router-reported effort is per-response: a fresh stream starts clean so a
-    # response whose terminal frame carries no reasoning.effort can never inherit
-    # the previous response's value into the footer.
-    reset_served_reasoning_effort(agent)
     # Accumulate streamed text so callers / compat shims can read it.
     agent._codex_streamed_text_parts: list = []
     # Retirement token for THIS request (installed by ``interruptible_api_call``). A watchdog that kills the
@@ -971,8 +967,9 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
             if not isinstance(served_model, str):
                 served_model = _event_field(_event_field(event, "response"), "model")
             store_served_model(agent, served_model)
-            # Router-owned reasoning routes (``router_reasoning``): the terminal frame's
-            # response.reasoning.effort is the only honest effort the footer can show.
+            # Router-owned reasoning routes (``router_reasoning``): the router's
+            # top-level ``six_effort`` stamp (any reframed frame) is the only
+            # honest effort the footer can show.
             capture_served_reasoning_effort_from_event(agent, event)
         except Exception:
             logger.debug("Codex stream served-model capture skipped", exc_info=True)
@@ -1092,6 +1089,12 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
     call_role = ("delegated" if getattr(agent, "is_subagent", False)
                  else "fallback" if int(getattr(agent, "_fallback_index", 0) or 0) > 0 else "primary")
     for attempt in range(max_stream_retries + 1):
+        # The router-reported effort is per-response: each physical attempt is a
+        # fresh stream (a retry may even be served by a different upstream
+        # deployment after failover), so it starts clean and a response that
+        # reports no applied effort can never inherit the previous
+        # attempt/response's value into the footer.
+        reset_served_reasoning_effort(agent)
         if not _request_is_current():
             raise TimeoutError("Codex Responses stream request retired before retry")
         if agent._interrupt_requested:

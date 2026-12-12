@@ -230,14 +230,15 @@ def test_reset_served_reasoning_effort_clears_prior_value():
     assert served_reasoning_effort(agent) is None
 
 
-def _stream_agent():
+def _stream_agent(prior_effort="high", router_reasoning=False):
     """Minimal stand-in for ``run_codex_stream`` (same shape as
     tests/agent/test_codex_first_event_timing.py)."""
     return SimpleNamespace(
         session_id="",
         provider="custom:litellm",
         model="hermes",
-        last_served_reasoning_effort="high",
+        last_served_reasoning_effort=prior_effort,
+        _router_reasoning=router_reasoning,
         _interrupt_requested=False,
         _last_api_first_chunk_at=None,
         _touch_activity=lambda *_: None,
@@ -284,3 +285,150 @@ def test_codex_stream_captures_fresh_effort_over_prior_value():
     run_codex_stream(agent, {"model": "hermes", "input": "Say Yes."}, client=client)
 
     assert served_reasoning_effort(agent) == "low"
+
+# ---------------------------------------------------------------------------
+# Router ``six_effort`` stamp (router_reasoning routes): the router reports the
+# effort it ACTUALLY sent upstream (after its own mapping) as a top-level
+# ``six_effort`` key on every frame it reframes, terminal or not. On
+# router-owned routes that stamp is the only honest effort: Hermes sent no
+# reasoning directive, so a provider-echoed ``response.reasoning.effort`` is a
+# provider default and must never reach the footer.
+# ---------------------------------------------------------------------------
+
+def _router_agent():
+    agent = _Agent()
+    agent._router_reasoning = True
+    return agent
+
+
+@pytest.mark.parametrize("event", [
+    {"type": "response.completed", "six_effort": "high",
+     "response": {"model": "k3.1-pro"}},
+    {"type": "response.output_item.done", "six_effort": "high"},
+    SimpleNamespace(type="response.completed", six_effort="high",
+                    response=SimpleNamespace(model="k3.1-pro")),
+], ids=["dict-terminal", "dict-non-terminal", "namespace-terminal"])
+def test_capture_six_effort_on_router_owned_route(event):
+    agent = _router_agent()
+    capture_served_reasoning_effort_from_event(agent, event)
+    assert agent.last_served_reasoning_effort == "high"
+
+
+def test_capture_six_effort_preferred_over_provider_echo():
+    """Both stamps present on a router-owned route: the router's applied
+    ``six_effort`` wins over the provider-echoed default."""
+    agent = _router_agent()
+    capture_served_reasoning_effort_from_event(agent, {
+        "type": "response.completed",
+        "six_effort": "low",
+        "response": {"model": "k3.1-pro", "reasoning": {"effort": "max"}},
+    })
+    assert agent.last_served_reasoning_effort == "low"
+
+
+def test_capture_ignores_provider_echo_on_router_route_without_six_effort():
+    """Observed defect: the upstream echoes its own default ``reasoning.effort``
+    (``max``) on the terminal frame while the router reported no applied effort
+    (no ``six_effort``). The echo is NOT the applied effort — nothing stored."""
+    agent = _router_agent()
+    capture_served_reasoning_effort_from_event(agent, {
+        "type": "response.completed",
+        "response": {"model": "k3.1-pro", "reasoning": {"effort": "max"}},
+    })
+    assert served_reasoning_effort(agent) is None
+
+
+def test_codex_stream_router_route_ignores_provider_echo():
+    """Defect end to end through ``run_codex_stream``: router-owned route whose
+    terminal frame echoes the provider default ``max`` and no frame carries
+    ``six_effort`` -> no applied effort captured."""
+    from agent.codex_runtime import run_codex_stream
+
+    def events():
+        yield {"type": "response.output_text.delta", "delta": "Yes."}
+        yield {"type": "response.completed",
+               "response": {"id": "fixture", "status": "completed",
+                            "reasoning": {"effort": "max"}}}
+
+    agent = _stream_agent(prior_effort=None, router_reasoning=True)
+    client = SimpleNamespace(
+        responses=SimpleNamespace(create=lambda **_: events()))
+
+    result = run_codex_stream(agent, {"model": "hermes", "input": "Say Yes."}, client=client)
+
+    assert result.output_text == "Yes."
+    assert served_reasoning_effort(agent) is None
+
+
+def test_codex_stream_router_route_captures_six_effort_verbatim():
+    """The router's applied effort rides non-terminal and terminal frames alike
+    and renders verbatim, including open-vocabulary tokens."""
+    from agent.codex_runtime import run_codex_stream
+
+    def events():
+        yield {"type": "response.created", "six_effort": "xhigh",
+               "response": {"id": "fixture", "status": "in_progress"}}
+        yield {"type": "response.output_text.delta", "delta": "Yes."}
+        yield {"type": "response.completed", "six_effort": "xhigh",
+               "response": {"id": "fixture", "status": "completed"}}
+
+    agent = _stream_agent(prior_effort=None, router_reasoning=True)
+    client = SimpleNamespace(
+        responses=SimpleNamespace(create=lambda **_: events()))
+
+    run_codex_stream(agent, {"model": "hermes", "input": "Say Yes."}, client=client)
+
+    assert served_reasoning_effort(agent) == "xhigh"
+
+
+def test_codex_stream_router_route_reported_effort_then_none():
+    """A response reporting an applied effort followed by a response reporting
+    none -> no tag: the per-response reset must drop the prior value."""
+    from agent.codex_runtime import run_codex_stream
+
+    def with_effort():
+        yield {"type": "response.completed", "six_effort": "high",
+               "response": {"id": "fixture", "status": "completed"}}
+
+    def without_effort():
+        yield {"type": "response.completed",
+               "response": {"id": "fixture", "status": "completed"}}
+
+    agent = _stream_agent(prior_effort=None, router_reasoning=True)
+    client = SimpleNamespace(
+        responses=SimpleNamespace(create=lambda **_: with_effort()))
+
+    run_codex_stream(agent, {"model": "hermes", "input": "Say Yes."}, client=client)
+    assert served_reasoning_effort(agent) == "high"
+
+    client.responses.create = lambda **_: without_effort()
+    run_codex_stream(agent, {"model": "hermes", "input": "Again."}, client=client)
+    assert served_reasoning_effort(agent) is None
+
+
+def test_codex_stream_retry_resets_failed_attempt_effort():
+    """A mid-stream reconnect is a NEW response: an effort captured from the
+    failed attempt's frames must not leak into the retry's footer when the
+    retry reports none (e.g. the router failed over to a deployment whose
+    policy enforces nothing)."""
+    from agent.codex_runtime import run_codex_stream
+
+    def dying_stream():
+        yield {"type": "response.created", "six_effort": "high",
+               "response": {"id": "fixture", "status": "in_progress"}}
+        raise httpx.RemoteProtocolError("peer closed connection")
+
+    def clean_stream():
+        yield {"type": "response.output_text.delta", "delta": "Yes."}
+        yield {"type": "response.completed",
+               "response": {"id": "fixture", "status": "completed"}}
+
+    streams = iter([dying_stream(), clean_stream()])
+    agent = _stream_agent(prior_effort=None, router_reasoning=True)
+    client = SimpleNamespace(
+        responses=SimpleNamespace(create=lambda **_: next(streams)))
+
+    result = run_codex_stream(agent, {"model": "hermes", "input": "Say Yes."}, client=client)
+
+    assert result.output_text == "Yes."
+    assert served_reasoning_effort(agent) is None
