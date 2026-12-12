@@ -494,6 +494,118 @@
       "systemd_managed": false,
       "mainpid_handover_done": false,
       "expect_notify": false
+    },
+    {
+      "name": "successor_feed_pending_watchdog_enabled",
+      "op": "successor_feed",
+      "successor_pending": true,
+      "watchdog_enabled": true,
+      "authoritative": false,
+      "expect_stage": "before_authority"
+    },
+    {
+      "name": "successor_feed_pending_watchdog_disabled",
+      "op": "successor_feed",
+      "successor_pending": true,
+      "watchdog_enabled": false,
+      "authoritative": false,
+      "expect_stage": "never"
+    },
+    {
+      "name": "successor_feed_claimed_watchdog_enabled",
+      "op": "successor_feed",
+      "successor_pending": false,
+      "watchdog_enabled": true,
+      "authoritative": true,
+      "expect_stage": "at_authority"
+    },
+    {
+      "name": "successor_feed_claimed_watchdog_disabled",
+      "op": "successor_feed",
+      "successor_pending": false,
+      "watchdog_enabled": false,
+      "authoritative": true,
+      "expect_stage": "never"
+    },
+    {
+      "name": "successor_feed_normal_boot_watchdog_enabled",
+      "op": "successor_feed",
+      "successor_pending": false,
+      "watchdog_enabled": true,
+      "authoritative": false,
+      "expect_stage": "at_authority"
+    },
+    {
+      "name": "successor_feed_normal_boot_watchdog_disabled",
+      "op": "successor_feed",
+      "successor_pending": false,
+      "watchdog_enabled": false,
+      "authoritative": false,
+      "expect_stage": "never"
+    },
+    {
+      "name": "successor_feed_claimed_overrides_pending_watchdog_enabled",
+      "op": "successor_feed",
+      "successor_pending": true,
+      "watchdog_enabled": true,
+      "authoritative": true,
+      "expect_stage": "at_authority"
+    },
+    {
+      "name": "successor_feed_claimed_overrides_pending_watchdog_disabled",
+      "op": "successor_feed",
+      "successor_pending": true,
+      "watchdog_enabled": false,
+      "authoritative": true,
+      "expect_stage": "never"
+    },
+    {
+      "name": "ping_cadence_incident_unit_90s",
+      "op": "ping_cadence",
+      "interval_seconds": 90.0,
+      "expect_cadence": 45.0
+    },
+    {
+      "name": "ping_cadence_small_unit_10s",
+      "op": "ping_cadence",
+      "interval_seconds": 10.0,
+      "expect_cadence": 5.0
+    },
+    {
+      "name": "ping_cadence_large_unit_300s",
+      "op": "ping_cadence",
+      "interval_seconds": 300.0,
+      "expect_cadence": 150.0
+    },
+    {
+      "name": "ping_cadence_two_minutes",
+      "op": "ping_cadence",
+      "interval_seconds": 120.0,
+      "expect_cadence": 60.0
+    },
+    {
+      "name": "ping_cadence_two_seconds",
+      "op": "ping_cadence",
+      "interval_seconds": 2.0,
+      "expect_cadence": 1.0
+    },
+    {
+      "name": "ping_cadence_floor_applies",
+      "op": "ping_cadence",
+      "interval_seconds": 0.02,
+      "expect_cadence": 0.01
+    },
+    {
+      "name": "ping_cadence_floor_at_degenerate_interval",
+      "op": "ping_cadence",
+      "interval_seconds": 0.01,
+      "expect_cadence": 0.01
+    },
+    {
+      "name": "ping_cadence_floor_below_degenerate_interval",
+      "op": "ping_cadence",
+      "interval_seconds": 0.004,
+      "expect_cadence": 0.01
     }
   ]
 }

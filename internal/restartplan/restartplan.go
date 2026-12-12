@@ -54,6 +54,7 @@ package restartplan
 import (
 	"errors"
 	"fmt"
+	"math"
 )
 
 // Trigger names the door a restart request arrived through.
@@ -349,6 +350,51 @@ func HardExitCode(action HardExitAction, armedExitCode int) (code int, ok bool) 
 //     cannot order the unit torn down, STOPPING=1 can.
 func NotifyStoppingOnAction(action HardExitAction) bool {
 	return action == HardExitRequested
+}
+
+// SuccessorFeedStage is which boot milestone feeds the unit watchdog
+// (Python twin: gateway/overlap_restart.py::successor_feed_stage).
+type SuccessorFeedStage string
+
+const (
+	// FeedNever — the watchdog is disabled, there is nothing to feed.
+	FeedNever SuccessorFeedStage = "never"
+	// FeedBeforeAuthority — this process was adopted as MainPID while its
+	// authority claim is still pending: feed NOW, before the long boot work.
+	FeedBeforeAuthority SuccessorFeedStage = "before_authority"
+	// FeedAtAuthority — no adoption gap: the running-gated start owns both
+	// feed and readiness.
+	FeedAtAuthority SuccessorFeedStage = "at_authority"
+)
+
+// ResolveSuccessorFeedStage decides when an overlap successor may feed the
+// unit watchdog. The 2026-12-08 incident: a successor adopted as MainPID
+// stayed silent until its authority claim resolved, and its first ping then
+// waited a full cadence — while systemd's WatchdogSec clock had been
+// running since the predecessor's last accepted ping, so the successor was
+// SIGKILLed mid-boot (KillMode=mixed took the whole cgroup). A pending
+// successor therefore feeds immediately: the ping asserts only that this
+// event loop is alive, true from the first tick, and readiness stays with
+// the running-gated start. Once authoritative — or on a normal boot, where
+// no adoption gap exists — that gate owns the feed.
+func ResolveSuccessorFeedStage(successorPending, watchdogEnabled, authoritative bool) SuccessorFeedStage {
+	if !watchdogEnabled {
+		return FeedNever
+	}
+	if authoritative || !successorPending {
+		return FeedAtAuthority
+	}
+	return FeedBeforeAuthority
+}
+
+// PingCadenceSeconds maps a WatchdogSec interval onto the ping cadence the
+// feed loop runs at (Python twin:
+// gateway/systemd_notify.py::watchdog_ping_cadence_seconds). Half the
+// budget, floored at 10ms so a degenerate interval still yields a real
+// sleep: pinging every tick would busy-loop, pinging at the full interval
+// leaves zero slack for event-loop stalls before systemd fires.
+func PingCadenceSeconds(intervalSeconds float64) float64 {
+	return math.Max(0.01, intervalSeconds/2)
 }
 
 // ResolveRunnerNotifyStopping is the evidence-selection twin of the Python

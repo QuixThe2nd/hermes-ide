@@ -6123,6 +6123,7 @@ class GatewayRunner(
         self._draining = False
         self._profile_failed_platforms: Dict[str, Dict[Platform, asyncio.Task]] = {}
         self._systemd_watchdog = None
+        self._systemd_watchdog_ready = False
         # External (NAS-driven) drain state — distinct from the shutdown
         # ``_draining`` flag above. Set by ``_drain_control_watcher`` when the
         # ``.drain_request.json`` marker is present: the gateway flips
@@ -11501,6 +11502,21 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         # The runner and claim task now own this one-shot launch state; do not leak it into tool children.
         os.environ.pop(OVERLAP_SUCCESSOR_ENV, None)
         os.environ.pop(OVERLAP_PREDECESSOR_PID_ENV, None)
+        # systemd may already have adopted this process as MainPID (the
+        # handover landed when the successor entered the cgroup), and the
+        # unit's WatchdogSec clock has been running since the predecessor's
+        # last accepted ping. Feed the watchdog from HERE, before the long
+        # boot work below — not from the authority claim — without reporting
+        # readiness the boot has not earned. A normal boot (pending=False)
+        # keeps the running-gated start below. (Go twin: ResolveSuccessorFeedStage.)
+        from gateway.overlap_restart import SUCCESSOR_FEED_BEFORE_AUTHORITY, successor_feed_stage
+        if successor_feed_stage(
+            successor_pending=runner._overlap_successor_pending,
+            watchdog_enabled=runner.config.systemd_watchdog_seconds > 0,
+            authoritative=False,
+        ) == SUCCESSOR_FEED_BEFORE_AUTHORITY:
+            _best_effort(runner._start_watchdog_feed,
+                         "Overlap successor watchdog feed failed to start: %s")
 
     # A pending successor is not a truthful control-plane authority yet; its socket starts after the claim.
     _control_server = None
