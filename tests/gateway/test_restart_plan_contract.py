@@ -208,3 +208,31 @@ def test_go_binary_rejects_unknown_trigger(go_restartplan):
     )
     assert run.returncode == 2
     assert "unknown trigger" in run.stderr
+
+
+def test_systemd_unit_notify_access_matches_go_twin(go_restartplan, monkeypatch):
+    if go_restartplan is None:
+        pytest.skip("no Go toolchain available")
+    run = subprocess.run(
+        [go_restartplan],
+        input=json.dumps({"op": "notify_access"}),
+        capture_output=True, text=True, timeout=30,
+    )
+    assert run.returncode == 0, run.stderr
+    directive = json.loads(run.stdout)["directive"]
+
+    from gateway.config import GatewayConfig
+    import hermes_cli.gateway as gateway_cli
+
+    monkeypatch.setattr(
+        gateway_cli,
+        "load_gateway_config",
+        lambda: GatewayConfig.from_dict({"systemd_watchdog_seconds": 120}),
+        raising=False,
+    )
+    unit = gateway_cli.generate_systemd_unit(system=False)
+
+    import re
+    match = re.search(r"^NotifyAccess=(.+)$", unit, re.MULTILINE)
+    assert match is not None
+    assert match.group(1) == directive
