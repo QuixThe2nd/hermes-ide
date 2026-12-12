@@ -162,7 +162,7 @@ class GatewayInboundMixin:
         except Exception:
             logger.warning("Failed to deliver unauthorized-DM decline on %s", platform_name, exc_info=True)
 
-    async def _hm_report_ignored_dm(self, source: SessionSource) -> None:
+    async def _hm_report_ignored_dm(self, source: SessionSource, text: str = "") -> None:
         """Unauthorized DM under behaviour ``ignore``: nothing goes to the sender. The owner gets the
         sender's ID and the allowlist fix in the WARNING log and, once per sender, in the notification channel."""
         from gateway.run import logger
@@ -178,6 +178,23 @@ class GatewayInboundMixin:
             notifier = self._unauthorized_owner_notifier = UnauthorizedOwnerNotifier()
         if notifier.first_time(platform_name, source.user_id) and getattr(self, "config", None) is not None:
             await notifier.notify(self, source, hint)
+
+        # Recovery capture: a code-shaped drop (someone gave a service the bot's number) keeps
+        # one private copy for the owner. The Python port gates on the loop (ordinary chat never
+        # spawns); the helper runs off it, and a capture failure never alters the drop.
+        if text:
+            from gateway import otp_capture
+            if otp_capture.is_verification_code(text):
+                try:
+                    await asyncio.to_thread(
+                        otp_capture.capture_unauthorized_code,
+                        platform=platform_name,
+                        sender_id=source.user_id,
+                        sender_name=source.user_name or "",
+                        text=text,
+                    )
+                except Exception:
+                    logger.warning("OTP capture failed", exc_info=True)
 
     async def _hm_admit_event(
         self, event: "MessageEvent"
@@ -278,7 +295,7 @@ class GatewayInboundMixin:
                 logger.warning("Unauthorized user: %s (%s) on %s", source.user_id, source.user_name, source.platform.value)
                 await self._hm_send_unauthorized_decline(source)
             elif pairable_dm:
-                await self._hm_report_ignored_dm(source)
+                await self._hm_report_ignored_dm(source, event.text or "")
             else:
                 logger.warning("Unauthorized user: %s (%s) on %s", source.user_id, source.user_name, source.platform.value)
             return None
