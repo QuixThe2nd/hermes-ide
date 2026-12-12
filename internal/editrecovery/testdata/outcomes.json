@@ -1,0 +1,12 @@
+{"contract": {"outcomes": ["none", "retry", "repost", "give_up"], "not_found_kind": "not_found"},
+ "cases": [
+  {"name": "landed_edit", "success": true, "error_kind": "", "retryable": false, "chat_level_not_found": false, "repost_attempted": false, "outcome": "none"},
+  {"name": "transient_connection_error", "success": false, "error_kind": "transient", "retryable": true, "chat_level_not_found": false, "repost_attempted": false, "outcome": "retry"},
+  {"name": "retryable_wins_over_not_found_kind", "success": false, "error_kind": "not_found", "retryable": true, "chat_level_not_found": false, "repost_attempted": false, "outcome": "retry"},
+  {"name": "bubble_deleted_between_ticks", "success": false, "error_kind": "not_found", "retryable": false, "chat_level_not_found": false, "repost_attempted": false, "outcome": "repost"},
+  {"name": "repost_also_failed", "success": false, "error_kind": "not_found", "retryable": false, "chat_level_not_found": false, "repost_attempted": true, "outcome": "give_up"},
+  {"name": "chat_itself_is_gone", "success": false, "error_kind": "not_found", "retryable": false, "chat_level_not_found": true, "repost_attempted": false, "outcome": "give_up"},
+  {"name": "permission_denied", "success": false, "error_kind": "forbidden", "retryable": false, "chat_level_not_found": false, "repost_attempted": false, "outcome": "give_up"},
+  {"name": "oversized_payload", "success": false, "error_kind": "too_long", "retryable": false, "chat_level_not_found": false, "repost_attempted": false, "outcome": "give_up"},
+  {"name": "unclassified_failure", "success": false, "error_kind": "unknown", "retryable": false, "chat_level_not_found": false, "repost_attempted": false, "outcome": "give_up"}
+ ]}

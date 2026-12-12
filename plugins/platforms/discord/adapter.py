@@ -4768,6 +4768,17 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                         return SendResult(success=True, message_id=message_id)
                     await msg.edit(content=truncated)
                     self._last_overflow_preview[_preview_key] = truncated
+                elif self._is_already_deleted_error(edit_err):
+                    # The target message is gone (deleted between ticks): 404 / code 10008.
+                    # Nothing to retry and nothing broken on our side, so this is an INFO line,
+                    # not an ERROR with a traceback. The typed kind lets the caller repost the
+                    # bubble text and adopt the new message id instead of freezing the bar at
+                    # its last state and stacking one message per tool row.
+                    logger.info(
+                        "[%s] Edit target %s is gone (deleted); reporting not_found for repost",
+                        self.name, message_id,
+                    )
+                    return SendResult(success=False, error=str(edit_err), error_kind="not_found")
                 else:
                     raise
             result = SendResult(success=True, message_id=message_id)

@@ -25,7 +25,7 @@ from agent.replay_cleanup import canonicalize_replay_history
 from gateway.config import Platform
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.runtime_footer import turn_metrics
-from gateway.platforms.base import BasePlatformAdapter
+from gateway.platforms.base import BasePlatformAdapter, classify_send_error, is_chat_level_not_found
 from gateway.turn_context import TurnContext
 from hermes_cli.config import cfg_get
 from utils import is_truthy_value
@@ -718,6 +718,32 @@ class TurnRunner(_TurnRunnerCore):
             _edit_accepts_metadata=bool(ctx._progress_metadata) and _accepts_keyword(adapter.edit_message, "metadata"),
         )
 
+    @staticmethod
+    def _edit_failure_outcome(
+        *, success: bool, error_kind: str, retryable: bool,
+        chat_level_not_found: bool, repost_attempted: bool,
+    ) -> str:
+        """What the lane does with a failed progress-bubble edit. Go twin:
+        internal/editrecovery (its testdata/outcomes.json is asserted from both sides,
+        like every internal/* twin).
+
+        ``none`` — the edit landed. ``retry`` — connection-shaped: the id is still valid,
+        edit the same message again next tick. ``repost`` — the message itself is gone
+        (Discord 404 / 10008), so the bubble text is posted again and the new id becomes
+        the edit target. ``give_up`` — permanent and not recoverable by reposting: a dead
+        chat, a repost that already failed, or any other failure the caller's per-row
+        fallback owns.
+        """
+        if success:
+            return "none"
+        if retryable:
+            return "retry"
+        if error_kind == "not_found":
+            if chat_level_not_found or repost_attempted:
+                return "give_up"
+            return "repost"
+        return "give_up"
+
     async def _edit_progress_message(self, st, message_id: str, content: str):
         ctx = self._ctx
         kwargs = {"chat_id": ctx.source.chat_id, "message_id": message_id, "content": content}
@@ -727,7 +753,26 @@ class TurnRunner(_TurnRunnerCore):
             kwargs["metadata"] = ctx._progress_metadata
         # deliver_visible holds the turn's delivery lock across the edit and
         # marks only a landed edit as user-visible progress.
-        return await ctx.deliver_visible(lambda: st.adapter.edit_message(**kwargs))
+        result = await ctx.deliver_visible(lambda: st.adapter.edit_message(**kwargs))
+        error_text = (getattr(result, "error", "") or "")
+        outcome = self._edit_failure_outcome(
+            success=bool(getattr(result, "success", False)),
+            error_kind=getattr(result, "error_kind", None) or classify_send_error(None, error_text),
+            retryable=bool(getattr(result, "retryable", False)),
+            chat_level_not_found=is_chat_level_not_found(error_text=error_text),
+            repost_attempted=False,
+        )
+        if outcome != "repost":
+            return result
+        # The bubble was deleted between ticks. Posting its text again keeps ONE live bar
+        # the next tick can edit; adopting the new id is the point of the exercise, since
+        # the dead one would fail identically forever.
+        repost = await self._send_progress_text(st, content)
+        if not getattr(repost, "success", False) or not getattr(repost, "message_id", None):
+            return repost
+        st.progress_msg_id = str(repost.message_id)
+        self._track_progress_result(repost)
+        return repost
 
     def _progress_text(self, st, lines: list) -> str:
         # Code-box presentation (always on): the whole accumulated group becomes
