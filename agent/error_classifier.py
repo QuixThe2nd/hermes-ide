@@ -514,6 +514,15 @@ _REASONING_REQUIRED_MARKERS = (
     "always enabled", "cannot be turned off",
 )
 
+# The nested ``reasoning`` object has no encoding on a Responses destination
+# ("reasoning: cannot be represented by openai-responses; use scoped provider_options ...").
+# Top-level ``reasoning_effort`` does, so re-encode rather than step up or drop.
+_REASONING_WIRE_UNREPRESENTABLE_MARKERS = (
+    "cannot be represented by openai-responses",
+    "cannot be represented by the openai-responses",
+    "cannot be represented by responses",
+)
+
 
 def is_reasoning_required_rejection(error_msg: str) -> bool:
     """Provider 400 saying the model's reasoning cannot be switched OFF ("Reasoning is mandatory for
@@ -527,6 +536,17 @@ def is_reasoning_required_rejection(error_msg: str) -> bool:
         return False
     near = msg[max(0, token.start() - 48):token.end() + 96]
     return any(m in near for m in _REASONING_REQUIRED_MARKERS)
+
+
+def is_reasoning_wire_unrepresentable(error_msg: str) -> bool:
+    """Provider 400 saying the nested ``reasoning`` object has no encoding on a Responses destination
+    ("reasoning: cannot be represented by openai-responses; use scoped provider_options when the
+    destination has an equivalent option"). The nested shape cannot ride that wire at all, while
+    top-level ``reasoning_effort`` can, so the reaction is to re-encode it top-level rather than step
+    the effort up or drop the field. Distinct from ``is_reasoning_required_rejection`` (the disable is
+    refused) and ``is_reasoning_field_rejection`` (the field is unknown)."""
+    msg = (error_msg or "").lower()
+    return any(m in msg for m in _REASONING_WIRE_UNREPRESENTABLE_MARKERS)
 
 
 def is_reasoning_field_rejection(error_msg: str) -> bool:
