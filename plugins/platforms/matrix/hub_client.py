@@ -297,6 +297,9 @@ class MatrixHubClientAdapter(MatrixAdapter):
             if session_key and version is not None:
                 self._session_versions[session_key] = int(version)
             _session_key, event = deserialize_drain_event(record)
+            # The version stamped on THIS event's delivery: the handoff fence
+            # keys on it so a stale session-version cache cannot wedge routing.
+            event._hub_version = int(version) if version is not None else None
             event._hub_delivered = True
             event._hub_handoffs = list(record.get("_matrix_hub_version_handoffs") or [])
             # Restart-resume (router-set, owner-change turn only): the gateway
@@ -417,6 +420,7 @@ class MatrixHubClientAdapter(MatrixAdapter):
             accepted = await self._call("handoff", {
                 "session_key": session_key,
                 "version": self._session_versions.get(session_key, 0),
+                "event_version": getattr(event, "_hub_version", None),
                 "record": record,
                 "target_pid": target_pid,
             })

@@ -347,6 +347,152 @@ async def test_targeted_handoff_refuses_a_detached_target_without_retaining():
     assert len(received["B"]) == 1
 
 
+def _delivery(received, generation):
+    async def deliver(_session_key, record):
+        received[generation].append(record)
+    return deliver
+
+
+async def _drain_window_setup(router, received):
+    """Predecessor A owns ``busy``; two follow-ups arrive while it drains.
+
+    Mirrors the 2026-12-14 incident: A is mid-drain with a live successor B
+    attached; the hub stamps the queued follow-ups versions 2 and 3, so A's
+    cached version (3) falls behind the moment its first handoff moves
+    ownership to B (version 4).
+    """
+    router.attach("A", _delivery(received, "A"))
+    assert await router.route("busy", {
+        "session_key": "busy", "event": {"text": "first"},
+    }) == "A"
+    router.attach("B", _delivery(received, "B"))
+    assert await router.route("busy", {
+        "session_key": "busy", "event": {"text": "second"},
+    }) == "A"
+    assert await router.route("busy", {
+        "session_key": "busy", "event": {"text": "third"},
+    }) == "A"
+    return received["A"][1], received["A"][2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "version_field", ["_discord_hub_version", "_matrix_hub_version"]
+)
+async def test_stale_predecessor_handoff_routes_to_successor_exactly_once(version_field):
+    """A stale predecessor version must not wedge the handoff: fenced on the
+    event's own delivery version, the hub routes each unserved event to the
+    successor exactly once, and a retried handoff of the SAME event (its ack
+    was lost) is acknowledged without a duplicate delivery. Parametrized over
+    both transports because the Matrix hub shares this router class."""
+    router = DiscordSessionRouter(version_field=version_field)
+    received = {"A": [], "B": []}
+    second_copy, third_copy = await _drain_window_setup(router, received)
+
+    # First handoff re-admits "second"; B takes ownership at version 4.
+    assert await router.handoff(
+        "busy", "A", 3, second_copy, event_version=second_copy[version_field],
+    ) is True
+    assert router.owner_for("busy") == "B"
+    assert [r["event"]["text"] for r in received["B"]] == ["second"]
+
+    # A's cached version (3) is now stale against the hub's 4: the handoff of
+    # "third" must still route instead of refusing forever.
+    assert await router.handoff(
+        "busy", "A", 3, third_copy, event_version=third_copy[version_field],
+    ) is True
+    assert [r["event"]["text"] for r in received["B"]] == ["second", "third"]
+
+    # A retried handoff of the SAME event (its ack was lost) is acknowledged
+    # without a second delivery.
+    assert await router.handoff(
+        "busy", "A", 3, third_copy, event_version=third_copy[version_field],
+    ) is True
+    assert len(received["A"]) == 3
+    assert len(received["B"]) == 2
+    assert router.undelivered == []
+
+
+@pytest.mark.asyncio
+async def test_legacy_stale_handoff_keeps_the_version_fence_without_event_version():
+    """Old-protocol clients send no per-event version: the equality fence on
+    the cached version is unchanged for them — a stale handoff still refuses
+    rather than risking a duplicate delivery."""
+    router = DiscordSessionRouter()
+    received = {"A": [], "B": []}
+    second_copy, third_copy = await _drain_window_setup(router, received)
+
+    assert await router.handoff("busy", "A", 3, second_copy) is True
+    assert [r["event"]["text"] for r in received["B"]] == ["second"]
+
+    # Stale cache, no event_version: legacy refusal, no duplicate, no retain.
+    assert await router.handoff("busy", "A", 3, third_copy) is False
+    assert [r["event"]["text"] for r in received["B"]] == ["second"]
+    assert router.undelivered == []
+
+
+@pytest.mark.asyncio
+async def test_conflicting_newer_event_version_is_refused_without_overwriting():
+    """An event_version the hub never issued is a genuine conflict (hub state
+    regressed), not staleness: refuse rather than let an old delivery
+    overwrite the newer session."""
+    router = DiscordSessionRouter()
+    received = {"A": [], "B": []}
+    await _drain_window_setup(router, received)
+
+    assert await router.handoff(
+        "busy", "A", 3, received["A"][2], event_version=9,
+    ) is False
+    assert received["B"] == []
+    assert router.undelivered == []
+    assert router.owner_for("busy") == "A"
+
+    # A session the hub never saw refuses too (hub restart state loss).
+    assert await router.handoff(
+        "unseen", "A", 0, {"session_key": "unseen"}, event_version=2,
+    ) is False
+    assert router.undelivered == []
+
+
+@pytest.mark.asyncio
+async def test_stale_handoff_parks_when_no_eligible_successor():
+    """Pre-attach retention through the stale path: with no eligible
+    generation the hub holds the handed-off record and replays it when the
+    successor attaches."""
+    router = DiscordSessionRouter()
+    received = {"A": [], "B": []}
+
+    def delivery(generation):
+        async def deliver(_session_key, record):
+            received[generation].append(record)
+        return deliver
+
+    router.attach("A", delivery("A"))
+    assert await router.route("busy", {
+        "session_key": "busy", "event": {"text": "first"},
+    }) == "A"
+    assert await router.route("busy", {
+        "session_key": "busy", "event": {"text": "second"},
+    }) == "A"
+    assert await router.route("busy", {
+        "session_key": "busy", "event": {"text": "third"},
+    }) == "A"
+    second_copy = received["A"][1]
+
+    # Stale against the hub's version 3, and A is the only attached
+    # generation (excluded by its own handoff trail): park, don't drop.
+    assert await router.handoff(
+        "busy", "A", 3, second_copy,
+        event_version=second_copy["_discord_hub_version"],
+    ) is True
+    assert len(received["A"]) == 3  # never re-delivered to the predecessor
+    assert len(router.undelivered) == 1
+
+    router.attach("B", delivery("B"))
+    assert await router.replay_undelivered() == 1
+    assert [r["event"]["text"] for r in received["B"]] == ["second"]
+    assert router.undelivered == []
+
 @pytest.mark.asyncio
 async def test_client_preserves_handoff_history_across_deserialization():
     adapter = DiscordHubClientAdapter(PlatformConfig(token="fake-token"))
@@ -633,6 +779,7 @@ def _router_rpc(router, adapter):
                 params["session_key"], adapter._generation_id,
                 int(params["version"]), params["record"],
                 target_pid=params.get("target_pid"),
+                event_version=params.get("event_version"),
             )
         if method == "route":
             return await router.route(params["session_key"], params["record"])

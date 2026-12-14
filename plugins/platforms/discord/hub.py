@@ -72,6 +72,7 @@ class DiscordSessionRouter:
         self._owners: Dict[str, str] = {}
         self._versions: Dict[str, int] = {}
         self._current: Optional[str] = None
+        self._handoff_consumed: Dict[str, set] = {}
         self._undelivered: list[Dict[str, Any]] = []
         self._store_path: Optional[Path] = None
         self._lock = asyncio.Lock()
@@ -153,6 +154,7 @@ class DiscordSessionRouter:
             return False
         del self._owners[session_key]
         self._versions.pop(session_key, None)
+        self._handoff_consumed.pop(session_key, None)
         return True
 
     async def register(self, session_key: str, generation_id: str) -> Dict[str, Any]:
@@ -240,8 +242,24 @@ class DiscordSessionRouter:
 
     async def handoff(self, session_key: str, generation_id: str,
                       version: int, record: Dict[str, Any], *,
-                      target_pid: Optional[int] = None) -> bool:
-        """Return an admitted event to the hub without revisiting a generation."""
+                      target_pid: Optional[int] = None,
+                      event_version: Optional[int] = None) -> bool:
+        """Return an admitted event to the hub without revisiting a generation.
+
+        ``event_version`` is the hub version stamped on THIS event's original
+        delivery; clients from before the stale-version fix omit it and keep
+        the plain equality fence on ``version`` (their latest cached session
+        version), which refuses a stale predecessor forever. Fenced on the
+        per-event version instead, a predecessor whose cache fell behind —
+        the successor owns and advanced the session, including via the
+        predecessor's own earlier handoffs — re-admits its unserved event:
+        it is routed once under the lock, and the (generation, event_version)
+        token is remembered so a retried handoff of the SAME event (its ack
+        was lost) is acknowledged without a duplicate delivery. An
+        ``event_version`` the hub never issued (ahead of the hub's version,
+        or for an unknown session) is a genuine conflict, not staleness, and
+        still refuses rather than overwriting the newer session.
+        """
         if not session_key:
             raise ValueError("session_key is required")
         visited = list(dict.fromkeys([
@@ -251,12 +269,22 @@ class DiscordSessionRouter:
         handed_record = dict(record)
         handed_record[self._handoff_field] = visited
         async with self._lock:
-            if self._versions.get(session_key) != version:
+            current = self._versions.get(session_key)
+            if event_version is not None:
+                event_version = int(event_version)
+                token = (generation_id, event_version)
+                if token in self._handoff_consumed.get(session_key, ()):
+                    return True  # routed already; the ack never reached the client
+                if current is None or current < event_version:
+                    return False
+            elif current != version:
                 return False
             if target_pid is not None and not handoff_eligible(
                 self._routing_state(), visited=visited, target_pid=target_pid,
             ):
                 return False
+            if event_version is not None:
+                self._handoff_consumed.setdefault(session_key, set()).add(token)
             # None means the hub retained the record after a delivery failure or
             # with no eligible generation; either way the caller must not queue it.
             await self._route_locked(
@@ -885,10 +913,12 @@ class DiscordHubServer:
             )
         if method == "handoff":
             target_pid = params.get("target_pid")
+            event_version = params.get("event_version")
             return await (client.router or self.router).handoff(
                 str(params["session_key"]), client.generation_id,
                 int(params["version"]), params["record"],
                 target_pid=int(target_pid) if target_pid is not None else None,
+                event_version=int(event_version) if event_version is not None else None,
             )
         if method == "ping":
             return {
