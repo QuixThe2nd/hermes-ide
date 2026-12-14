@@ -197,6 +197,41 @@ def test_json_terminal_result_cuts_only_output_and_keeps_every_other_key(plugin,
     assert len(trimmed) < len(_real_terminal_result(_big()))
 
 
+def _truncated_terminal_window() -> str:
+    """Terminal's head+tail window: the collector already dropped the middle.
+
+    Mirrors the live payload — 182,983 chars produced, a 49,934-char window
+    handed over with the omitted count named between the halves.
+    """
+    head = _big("line of early output\n", 900)
+    tail = _big("line of late output\n", 900)
+    marker = "\n\n... [OUTPUT TRUNCATED - 133,058 chars omitted out of 182,983 total] ...\n\n"
+    return _real_terminal_result(head + marker + tail)
+
+
+def test_truncated_terminal_window_is_never_stored_as_the_full_result(plugin, monkeypatch):
+    """A window terminal already cut must not be stored as if it were whole.
+
+    Cutting this payload dropped the marker's neighbourhood — where the only
+    FATAL line sat — and claimed the remainder was the full result, while the
+    spill file named by ``full_output_path`` still held it. The hook leaves the
+    payload alone: the spill mechanism captured more than the helper could.
+    """
+    _no_helper_runs(plugin, monkeypatch)
+    result = _truncated_terminal_window()
+    payload = json.loads(result)
+
+    assert payload["full_output_path"]
+    assert "... [OUTPUT TRUNCATED - " in payload["output"]
+    assert len(result) > plugin._budget()
+    assert (
+        plugin._on_transform_tool_result(
+            tool_name="terminal", args={"command": "make test"}, result=result
+        )
+        is None
+    )
+
+
 def test_json_read_file_result_cuts_only_content(plugin, recorder):
     rec = recorder("line one\n⋯ ctx-mode: read_file result 40 KB → 9 KB, 3000 lines cut · source s-def456 ⋯\n")
     payload = {"content": _big("line\n", 4000), "total_lines": 4000, "truncated": True, "file_size": 40960}

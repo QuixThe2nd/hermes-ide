@@ -44,6 +44,10 @@ _CUT_MARKER = "ctx-mode: source "
 # Fields that hold a tool's bulk text; a JSON result with one over budget is
 # cut field-by-field so its machine keys survive.
 _JSON_TEXT_FIELDS = ("output", "content")
+# Terminal's bounded collector hands the hook a head+tail window, never the
+# full stream, and splices this notice line between the halves
+# (tools/tool_output_truncate.py::truncation_notice, tools/terminal_tool.py).
+_TRUNCATION_MARKER = "[OUTPUT TRUNCATED - "
 
 _HELPER = HelperBinary(
     module="ctxmode",
@@ -202,6 +206,28 @@ def _oversized_text_field(parsed: Dict[str, Any], budget: int) -> Optional[str]:
     return None
 
 
+def _already_truncated_window(parsed: Dict[str, Any]) -> bool:
+    """Whether this JSON result is a head+tail window the tool already cut.
+
+    The signal is the truncation marker inside the text field, not
+    ``full_output_path``: the spill handle only says a complete copy exists on
+    disk, while it is the marker line that proves the middle is gone. A payload
+    can carry ``full_output_path`` with a whole output (that is the middletail
+    test fixture), and skipping it would lose the cut the plugin is there for.
+    The live failure carried both: terminal's 49,934-char window (a 182,983-char
+    stream, 133,058 omitted) was cut again and stored as if it were the full
+    text, swallowing the marker's own neighbourhood — where the only FATAL line
+    sat — while the spill file still held it. Cutting a window can only replace
+    a complete capture with a partial one, so leave it alone and let the model
+    read the spill file.
+    """
+    for field in _JSON_TEXT_FIELDS:
+        value = parsed.get(field)
+        if isinstance(value, str) and _TRUNCATION_MARKER in value:
+            return True
+    return False
+
+
 def _invoke(arguments: Sequence[str], payload: Optional[bytes] = None) -> Optional[subprocess.CompletedProcess]:
     binary = _HELPER.get()
     if not binary:
@@ -260,6 +286,10 @@ def _on_transform_tool_result(
     parsed = _json_object(result)
     if parsed is not None:
         if _is_error_payload(parsed):
+            return None
+        # A truncated window is already less than the spill file; storing its
+        # cut would claim the window was the full result.
+        if _already_truncated_window(parsed):
             return None
         field = _oversized_text_field(parsed, budget)
         if field is not None:
