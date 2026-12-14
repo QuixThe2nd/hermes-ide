@@ -1,18 +1,19 @@
 """Shared-contract parity for delegate_* work-start delivery-mode resolution.
 
-``internal/workstart`` (Go, canonical contract statement) and the Python
-runtime implementation — ``tools/async_delegation.py``
+``internal/workstart`` (Go) owns the decisions and the user/model-visible
+strings; the Python runtime — ``tools/async_delegation.py``
 (``resolve_background_arg`` / ``resolve_work_start_background`` /
 ``background_delivery_supported`` / the dispatch capacity refusal),
 ``tools/delegate_lane_tool._dispatch_lane_background``,
 ``tools/claude_agent_tool._dispatch_claude_background`` and
-``plugins/missions._register_background_mission`` — must decide identically
-and must produce identical user/model-visible strings. Every case in the
+``plugins/missions._register_background_mission`` — routes every one of them
+through ``tools/workstart_bridge`` into the Go engine. Every case in the
 shared table (``internal/workstart/testdata/workstart_cases.json``) is
-replayed through the Python functions here and against the table's ``want``;
-when a Go toolchain is available the real ``cmd/workstart`` binary replays
-the same cases and both transcripts must match. Production Python never
-shells out to the binary.
+replayed three ways and all transcripts must be identical: through the
+production Python call paths, through the bridge surface directly, and
+through the Go twin's shared-table replay. The whole file is gated on a
+reachable engine (Go toolchain or cached binary) — without one the runtime
+runs on its documented degraded postures, not on the table.
 """
 
 from __future__ import annotations
@@ -32,6 +33,16 @@ _MODULE = _REPO / "internal" / "workstart"
 _TABLE = _MODULE / "testdata" / "workstart_cases.json"
 
 _CASES = json.loads(_TABLE.read_text(encoding="utf-8"))["cases"]
+
+
+@pytest.fixture(autouse=True)
+def _require_workstart_engine():
+    """The runtime decisions route through the Go engine; without a way to
+    build it the table replay is meaningless, not failing."""
+    from tools import workstart_bridge
+
+    if not workstart_bridge.helper_reachable():
+        pytest.skip("Go toolchain unavailable — the workstart engine cannot be built")
 
 
 # ---------------------------------------------------------------------------
@@ -228,6 +239,62 @@ def _replay_python(monkeypatch, tmp_path, case) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Bridge-surface replay (the runtime's own path into the engine)
+# ---------------------------------------------------------------------------
+
+def _replay_bridge(case) -> dict:
+    """Replay one case through the bridge surface directly — the production
+    runtime's path into the decision engine, minus the call-site wrappers."""
+    from tools import workstart_bridge
+
+    kind = case["kind"]
+    session = case.get("session") or {"context_available": False}
+    if kind == "resolve":
+        kwargs = {"explicit": case.get("explicit")} if case.get("has_explicit") else {}
+        verdict = workstart_bridge.decide(facts=session, **kwargs)
+        return _transcript(background=verdict["background"])
+    if kind == "work_start":
+        verdict = workstart_bridge.decide(facts=session)
+        return _transcript(background=verdict["background"])
+    if kind == "delivery_gate":
+        verdict = workstart_bridge.decide(facts=session)
+        return _transcript(
+            supported=verdict["delivery_supported"],
+            reason=verdict.get("unsupported_reason") or "",
+        )
+    if kind == "capacity_message":
+        return _transcript(
+            error=workstart_bridge.format_string(
+                "capacity_error", running=case["running"]
+            )
+        )
+    if kind == "lane_outcome":
+        dispatch = case.get("dispatch") or {}
+        reply = workstart_bridge.lane_outcome(
+            str(dispatch.get("status") or ""),
+            str(dispatch.get("error") or ""),
+            facts=session,
+        )
+        return _transcript(
+            mode=reply["mode"],
+            work_started=reply["work_started"],
+            error=reply.get("error") or "",
+        )
+    if kind == "claude_rejection":
+        return _transcript(
+            error=workstart_bridge.format_string(
+                "claude_rejection", reason=case.get("reason") or ""
+            )
+        )
+    if kind == "mission_rejection":
+        return _transcript(
+            error=workstart_bridge.format_string(
+                "mission_rejection", reason=case.get("reason") or ""
+            )
+        )
+    raise AssertionError(f"unknown case kind: {kind}")
+
+# ---------------------------------------------------------------------------
 # Go binary replay (when a toolchain is available)
 # ---------------------------------------------------------------------------
 
@@ -266,6 +333,13 @@ def _case_ids():
 def test_python_matches_shared_table(monkeypatch, tmp_path, case):
     """The Python runtime replays each case to the table's transcript."""
     transcript = _replay_python(monkeypatch, tmp_path, case)
+    assert transcript == case["want"]
+
+
+@pytest.mark.parametrize("case", _CASES, ids=_case_ids())
+def test_bridge_matches_shared_table(case):
+    """The bridge surface replays the table — owner decisions verbatim."""
+    transcript = _replay_bridge(case)
     assert transcript == case["want"]
 
 

@@ -13,21 +13,22 @@
 // work runs inline and the result returns in the same call. Internal Python
 // callers keep an explicit background kwarg that is never second-guessed.
 //
-// The Python runtime implementation is tools/async_delegation.py
-// (resolve_work_start_background, resolve_background_arg,
-// background_delivery_supported, dispatch_async_delegation's capacity
-// refusal) plus the per-tool rejection wrappers in
-// tools/delegate_lane_tool.py, tools/claude_agent_tool.py and
-// plugins/missions/__init__.py. This twin is pinned against them by
-// tests/tools/test_workstart_go_contract.py, which replays the shared table
-// (testdata/workstart_cases.json) through BOTH implementations and requires
-// identical transcripts. Production Python never shells out to this module —
-// the twin exists so the fork's Go-native statement of the contract is
-// executable and tested, per the Go-only feature policy (go-line-balance
-// gate).
+// This module OWNS the decisions and the user/model-visible strings: the
+// Python runtime (tools/async_delegation.py, tools/delegate_lane_tool.py,
+// tools/claude_agent_tool.py, plugins/missions/__init__.py) routes every one
+// of them through tools/workstart_bridge.py into the cmd/workstart binary
+// (see bridge.go for the production surface). The absent-helper posture is
+// documented on the bridge: the strict work-start gate fails closed to
+// inline, the wide explicit gate fails open, strings degrade to short
+// generic refusals.
 //
-// Invariants mirrored from the Python implementation (each has a test in
-// workstart_test.go and at least one case in the shared table):
+// tests/tools/test_workstart_go_contract.py pins the parity three ways —
+// production Python call paths, the bridge surface, and the Go twin's
+// shared-table replay (testdata/workstart_cases.json) must produce
+// identical transcripts.
+//
+// Invariants of the contract (each has a test in workstart_test.go and at
+// least one case in the shared table):
 //
 //   - An explicit internal background value wins exactly as written, coerced
 //     through the shared truthy set; omitted takes the session-derived mode.
@@ -252,6 +253,31 @@ func MissionRejectionError(registrationError string) string {
 const LaneAcceptanceNote = "The lane run is underway in the background. " +
 	"The receipt re-enters the conversation as a new message when the run " +
 	"finishes. Do not wait or poll — just continue."
+
+// ClaudeAcceptanceNote is the `note` field the Claude Code acceptance
+// envelope carries (tools/claude_agent_tool._dispatch_claude_background).
+const ClaudeAcceptanceNote = "The Claude Code run is underway in the " +
+	"background. You and the user can keep working; its result re-enters " +
+	"the conversation as a new message when the run finishes. Do not wait " +
+	"or poll — just continue."
+
+// MissionAcceptanceNote is the `note` field the mission acceptance envelope
+// carries (plugins/missions.handle_delegate_assistant).
+const MissionAcceptanceNote = "The assistant mission is underway in the " +
+	"background. You and the user can keep working; the outcome re-enters " +
+	"the conversation as a new message when the mission completes or is " +
+	"cancelled. Do not wait or poll — just continue."
+
+// BatchCapacityError mirrors
+// tools/async_delegation.dispatch_async_delegation_batch's refusal — same
+// capacity condition, units wording.
+func BatchCapacityError(running int) string {
+	return fmt.Sprintf(
+		"Async delegation capacity reached (%d running). Wait for one to "+
+			"finish (its result will re-enter the chat), or raise "+
+			"delegation.max_concurrent_children in config.yaml to allow more "+
+			"concurrent background units.", running)
+}
 
 // ---------------------------------------------------------------------------
 // Lane dispatch outcome.

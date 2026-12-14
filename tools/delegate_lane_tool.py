@@ -386,6 +386,7 @@ def _dispatch_lane_background(
             "lane_receipt": receipt,
         }
 
+    from tools import workstart_bridge
     from tools.delegate_tool import _get_max_async_children
 
     dispatch = _ad.dispatch_background_delegation(
@@ -399,11 +400,7 @@ def _dispatch_lane_background(
         origin_ui_session_id=routing["origin_ui_session_id"],
         origin_session_id=routing["origin_session_id"],
         max_async_children=_get_max_async_children(),
-        note=(
-            "The lane run is underway in the background. The receipt re-enters "
-            "the conversation as a new message when the run finishes. Do not "
-            "wait or poll — just continue."
-        ),
+        note=workstart_bridge.lane_acceptance_note(),
     )
     if dispatch.get("status") == "dispatched":
         return json.dumps(dispatch, ensure_ascii=False)
@@ -417,17 +414,20 @@ def _dispatch_lane_background(
             os.unlink(claude_soul_file)
         except OSError:
             pass
+    # The outcome mapping and its refusal text are owned by
+    # internal/workstart.DecideLaneOutcome; a missing helper degrades to the
+    # bridge's generic-but-actionable fallback, never to a silent inline run.
+    outcome = workstart_bridge.lane_outcome(
+        str(dispatch.get("status") or ""), str(dispatch.get("error") or "")
+    )
+    error_text = (outcome or {}).get("error") or workstart_bridge.lane_rejection_error(
+        str(dispatch.get("error") or "")
+    )
     return json.dumps({
         "success": False,
         "status": "dispatch_rejected",
         "lane": spec["name"],
-        "error": (
-            "The background dispatch was rejected and NO WORK WAS STARTED: "
-            + str(dispatch.get("error") or "the background delegation pool is at capacity")
-            + " Wait for a running delegation to finish (its result re-enters "
-            "the chat), then retry the lane call — do not poll or re-run "
-            "immediately."
-        ),
+        "error": error_text,
     }, ensure_ascii=False)
 
 

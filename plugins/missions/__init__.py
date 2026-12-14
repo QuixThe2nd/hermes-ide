@@ -2148,6 +2148,7 @@ def _register_background_mission(mission_id: str, goal: str) -> str:
         build_background_acceptance_envelope,
         register_background_delegation,
     )
+    from tools import workstart_bridge
 
     mission = _load_mission(mission_id) or {}
     delegation_id = f"mission-{mission_id}"
@@ -2164,12 +2165,8 @@ def _register_background_mission(mission_id: str, goal: str) -> str:
         _rollback_mission(mission)
         return _error(
             "background_rejected",
-            (
-                "The background registration was rejected and the mission "
-                "was rolled back — nothing is running and the chat is "
-                "untouched. "
-                f"Reason: {registered.get('error') or 'registration refused'}. "
-                "Wait for a running delegation to finish, then retry."
+            workstart_bridge.mission_rejection_error(
+                str(registered.get("error") or "registration refused")
             ),
         )
     logger.info(
@@ -2184,12 +2181,7 @@ def _register_background_mission(mission_id: str, goal: str) -> str:
             delegation_id=delegation_id,
             count=1,
             goals=[goal] if goal else None,
-            note=(
-                "The assistant mission is underway in the background. You "
-                "and the user can keep working; the outcome re-enters the "
-                "conversation as a new message when the mission completes "
-                "or is cancelled. Do not wait or poll — just continue."
-            ),
+            note=workstart_bridge.mission_acceptance_note(),
             control_hint=_mission_control_hint(mission_id),
         ),
         indent=2,

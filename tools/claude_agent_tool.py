@@ -959,6 +959,7 @@ def _dispatch_claude_background(
         dispatch_background_delegation,
         record_spawn_log_path,
     )
+    from tools import workstart_bridge
 
     # Pre-minted handle: the spawn hook below can merge the run's log path
     # into THIS delegation's durable row the moment the CLI's log file is
@@ -1076,12 +1077,7 @@ def _dispatch_claude_background(
         max_async_children=max_children,
         startup_evidence=evidence,
         model=model_name or None,
-        note=(
-            "The Claude Code run is underway in the background. You and the "
-            "user can keep working; its result re-enters the conversation as "
-            "a new message when the run finishes. Do not wait or poll — just "
-            "continue."
-        ),
+        note=workstart_bridge.claude_acceptance_note(),
         control_hint=(
             "The run streams to a JSONL log under the Hermes home directory; "
             "its path is delivered with the result."
@@ -1098,14 +1094,8 @@ def _dispatch_claude_background(
         )
         return _make_result(
             success=False,
-            error=(
-                "The background dispatch was rejected and NO WORK WAS "
-                "STARTED: "
-                + str(
-                    dispatch.get("error")
-                    or "the background delegation pool is at capacity"
-                )
-                + " Wait for a running delegation to finish, then retry."
+            error=workstart_bridge.claude_rejection_error(
+                str(dispatch.get("error") or "")
             ),
         )
 

@@ -837,7 +837,7 @@ def _dispatch_admitted(
     toolsets: Optional[List[str]], role: str, model: Optional[str], session_key: str,
     parent_session_id: Optional[str], runner: Callable[[], Dict[str, Any]], origin_ui_session_id: str,
     origin_session_id: str, interrupt_fn: Optional[Callable[[], None]], max_async_children: int,
-    progress_fn: Optional[Callable[[], tuple]], capacity_error: str, slot_key: Optional[str] = None,
+    progress_fn: Optional[Callable[[], tuple]], capacity_error: Callable[[], str], slot_key: Optional[str] = None,
     task_indexes: Optional[List[int]] = None, tool: str = "", result_kind: str = "",
     startup_evidence: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
@@ -904,7 +904,9 @@ def _dispatch_admitted(
             return {"status": "duplicate", "delegation_id": delegation_id}
         active_slots = {r.get("slot_key") or r["delegation_id"] for r in _records.values() if r.get("status") in _ACTIVE_STATES}
         if record["slot_key"] not in active_slots and len(active_slots) >= max_async_children:
-            return {"status": "rejected", "error": capacity_error}
+            # Lazily rendered: the owned string is only computed when the
+            # refusal is actually returned (the common path pays nothing).
+            return {"status": "rejected", "error": capacity_error()}
         _records[delegation_id] = record
         live_units = sum(1 for r in _records.values() if r.get("status") in _LIVE_STATES)
     _persist_dispatch(record)
@@ -994,10 +996,7 @@ def dispatch_async_delegation(
         interrupt_fn=interrupt_fn, max_async_children=max_async_children,
         tool=tool, result_kind=result_kind, progress_fn=progress_fn,
         startup_evidence=startup_evidence,
-        capacity_error=(
-            f"Async delegation capacity reached ({max_async_children} running). Wait for one to finish "
-            "(its result will re-enter the chat), then retry. "
-            "Raise delegation.max_concurrent_children in config.yaml to allow more concurrent background subagents."))
+        capacity_error=lambda: _capacity_error_text(max_async_children))
     if handle["status"] == "dispatched":
         logger.info("Dispatched async delegation %s (session_key=%s): %s",
                     delegation_id, session_key or "<cli>", (goal or "")[:80])
@@ -1031,10 +1030,7 @@ def dispatch_async_delegation_batch(
         interrupt_fn=interrupt_fn, max_async_children=max_async_children,
         tool=tool, result_kind=result_kind, progress_fn=progress_fn, slot_key=slot_key,
         task_indexes=task_indexes, startup_evidence=startup_evidence,
-        capacity_error=(
-            f"Async delegation capacity reached ({max_async_children} running). Wait for one to finish "
-            "(its result will re-enter the chat), or raise delegation.max_concurrent_children in "
-            "config.yaml to allow more concurrent background units."))
+        capacity_error=lambda: _batch_capacity_error_text(max_async_children))
     if handle["status"] == "dispatched":
         logger.info("Dispatched async delegation batch %s (%d task(s), session_key=%s)",
                     delegation_id, n, session_key or "<cli>")
@@ -1618,43 +1614,45 @@ def build_background_acceptance_envelope(
     return payload
 
 
+def _capacity_error_text(running: int) -> str:
+    """The at-capacity refusal, owned by internal/workstart via the bridge."""
+    from tools import workstart_bridge
+
+    return workstart_bridge.capacity_error(running)
+
+
+def _batch_capacity_error_text(running: int) -> str:
+    """The batch unit's at-capacity refusal, owned by internal/workstart."""
+    from tools import workstart_bridge
+
+    return workstart_bridge.batch_capacity_error(running)
+
+
 def background_delivery_supported() -> tuple:
     """Whether THIS session can receive a late background completion.
 
-    Wraps ``gateway.session_context.async_delivery_supported`` plus the
-    api-server self-post escape: on a stateless HTTP session the adapter
-    cannot push, but a bound raw session id still lets ``gateway.wake``
-    self-POST a fresh turn, which IS a supported delivery channel. Returns
-    ``(True, "")`` when delivery is possible and ``(False, reason)``
-    otherwise — the reason is user-facing and must say that no work was
-    started.
+    The WIDE capability test an explicit internal ``background=true`` is
+    checked against: on a stateless HTTP session the adapter cannot push,
+    but a bound raw session id still lets ``gateway.wake`` self-POST a fresh
+    turn, which IS a supported delivery channel. Returns ``(True, "")`` when
+    delivery is possible and ``(False, reason)`` otherwise — the reason is
+    user-facing and must say that no work was started.
 
     Callers must run this BEFORE building any child or side effect: an
     unsupported channel is a hard error, never a silent foreground run.
+
+    The decision and its reason text are owned by
+    internal/workstart.DeliverySupported and routed through
+    tools/workstart_bridge; an absent helper keeps the pre-Go
+    context-unavailable fallback — capable, never wedged.
     """
-    try:
-        from gateway.session_context import async_delivery_supported
-    except Exception as exc:  # pragma: no cover — gateway always importable
-        logger.debug("background_delivery_supported: context unavailable: %s", exc)
-        return True, ""
+    from tools import workstart_bridge
 
-    if async_delivery_supported():
+    verdict = workstart_bridge.delivery_supported()
+    if verdict is None:
+        # Absent-helper posture: the context-unavailable fallback.
         return True, ""
-
-    wake_sid = _current_origin_session_id()
-    if wake_sid:
-        # The adapter cannot push, but the bound raw session id can be woken
-        # by a self-post once the delegation completes (gateway.wake).
-        return True, ""
-
-    return (
-        False,
-        "background delivery is not available in this session: it cannot "
-        "receive a detached result after the turn ends (a one-shot runner "
-        "such as `hermes -z`, a cron job, or a stateless HTTP "
-        "endpoint). NO WORK WAS STARTED. Run the task in the foreground "
-        "this turn instead.",
-    )
+    return verdict
 
 
 def _omitted_default_delivery_supported() -> bool:
@@ -1677,30 +1675,18 @@ def _omitted_default_delivery_supported() -> bool:
        detached result when it DECLARED ``session_history_delivery``; an
        omitted declaration is default-deny (#98619) and must not inherit wake
        authority from the id alone.
+
+    The decision is owned by internal/workstart.WorkStartBackground and
+    routed through tools/workstart_bridge. Absent-helper posture: fail
+    CLOSED to inline — the pre-detach behavior, a result always returns
+    within the turn.
     """
-    try:
-        from gateway.session_context import async_delivery_supported, get_session_env
-    except Exception:  # pragma: no cover — mirror background_delivery_supported
-        logger.debug("omitted-default gate: context unavailable", exc_info=True)
-        return True
+    from tools import workstart_bridge
 
-    if not async_delivery_supported():
-        # Stateless channel: only a raw session id WITH a declared
-        # server-history consumer can consume a detached result.
-        if not _current_origin_session_id():
-            return False
-        try:
-            from gateway.session_context import session_history_delivery_supported
-        except Exception:  # pragma: no cover
-            return False
-        return session_history_delivery_supported()
-
-    try:
-        if get_session_env("HERMES_SINGLE_QUERY_SESSION", "") == "1":
-            return False
-    except Exception:  # pragma: no cover
-        pass
-    return True
+    verdict = workstart_bridge.resolve_background()
+    if verdict is None:
+        return False
+    return verdict
 
 
 def resolve_work_start_background() -> bool:
@@ -1735,9 +1721,15 @@ def resolve_background_arg(args: Optional[Dict[str, Any]]) -> bool:
     semantics.
     """
     raw = (args or {}).get("background")
-    if raw is not None:
-        return is_truthy_value(raw)
-    return resolve_work_start_background()
+    if raw is None:
+        return resolve_work_start_background()
+    from tools import workstart_bridge
+
+    verdict = workstart_bridge.resolve_background(explicit=raw)
+    if verdict is not None:
+        return verdict
+    # Absent-helper posture: the pre-Go coercion.
+    return is_truthy_value(raw)
 
 
 def register_inline_wait(
