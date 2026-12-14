@@ -27,6 +27,9 @@ REASONING_FLOOR_EFFORT = "low"
 # (route key, model) pairs that refused a reasoning disable in this process.
 _FLOORED_ROUTES: set[tuple[str, str]] = set()
 
+# (route key, model) pairs whose Responses wire cannot encode the nested ``reasoning`` object.
+_TOP_LEVEL_ROUTES: set[tuple[str, str]] = set()
+
 _DISABLED_EFFORTS = {"none", "off", "disabled", "false", "0"}
 
 
@@ -71,12 +74,68 @@ def with_reasoning_floor(kwargs: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return retry if changed else None
 
 
+def top_level_reasoning_effort(reasoning_config: Any) -> str:
+    """The top-level ``reasoning_effort`` that re-encodes *reasoning_config* on a Responses wire: the
+    floor when it asks for a disable or carries no usable effort, else its own effort."""
+    if _is_disabled(reasoning_config):
+        return REASONING_FLOOR_EFFORT
+    effort = reasoning_config.get("effort") if isinstance(reasoning_config, dict) else None
+    return str(effort or "").strip() or REASONING_FLOOR_EFFORT
+
+
+def with_top_level_reasoning_floor(kwargs: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Copy of *kwargs* whose thinking-off encoding is re-expressed as a top-level
+    ``reasoning_effort``: a nested ``extra_body.reasoning`` object (the OpenRouter shape) moves to
+    top-level (the floor when it asked for a disable or carried no usable effort), and an
+    already-top-level disabled ``reasoning_effort`` is lifted to the floor. ``None`` when nothing is
+    disabled, so the ladder never re-sends an unchanged request."""
+    extra_body = kwargs.get("extra_body")
+    if isinstance(extra_body, dict) and isinstance(extra_body.get("reasoning"), dict):
+        reasoning = extra_body["reasoning"]
+        retry = dict(kwargs)
+        remaining = {k: v for k, v in extra_body.items() if k != "reasoning"}
+        if remaining:
+            retry["extra_body"] = remaining
+        else:
+            retry.pop("extra_body", None)
+        retry["reasoning_effort"] = top_level_reasoning_effort({
+            "enabled": reasoning.get("enabled"),
+            "effort": reasoning.get("effort"),
+        })
+        return retry
+    if str(kwargs.get("reasoning_effort", "")).strip().lower() in _DISABLED_EFFORTS:
+        retry = dict(kwargs)
+        retry["reasoning_effort"] = REASONING_FLOOR_EFFORT
+        return retry
+    return None
+
+
 def remember_reasoning_floor(
     provider: Optional[str], base_url: Optional[str], rejected_kwargs: Dict[str, Any], error: BaseException,
 ) -> None:
     """Record that this route's ``rejected_kwargs["model"]`` refuses to disable reasoning (the ladder
     calls this after the stepped-up retry succeeded)."""
     _FLOORED_ROUTES.add((_route_key(provider, base_url), str(rejected_kwargs.get("model") or "")))
+
+
+def remember_top_level_reasoning(
+    provider: Optional[str], base_url: Optional[str], rejected_kwargs: Dict[str, Any], error: BaseException,
+) -> None:
+    """Record that this route's Responses wire cannot encode the nested ``reasoning`` object (the ladder
+    calls this after the top-level retry succeeded), so later calls go out top-level up front. When the
+    rejected request's top-level ``reasoning_effort`` asked for a disable, also record the floor: a
+    profile that handles reasoning top-level ignores the ``_TOP_LEVEL_ROUTES`` memo (the projection
+    consults it only when the profile does not handle reasoning), while ``_FLOORED_ROUTES`` lifts the
+    disabled config before projection, so the next call starts at the floor up front."""
+    route = (_route_key(provider, base_url), str(rejected_kwargs.get("model") or ""))
+    _TOP_LEVEL_ROUTES.add(route)
+    if str(rejected_kwargs.get("reasoning_effort", "")).strip().lower() in _DISABLED_EFFORTS:
+        _FLOORED_ROUTES.add(route)
+
+
+def known_top_level_reasoning(provider: Optional[str], base_url: Optional[str], model: Optional[str]) -> bool:
+    """True when this route+model already rejected the nested object and must start top-level."""
+    return (_route_key(provider, base_url), str(model or "")) in _TOP_LEVEL_ROUTES
 
 
 def known_reasoning_floor(
