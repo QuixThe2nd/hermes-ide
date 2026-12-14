@@ -34,27 +34,28 @@ logic stays in one place.
 
 Delivery-mode contract (uniform delegation lifecycle)
 -----------------------------------------------------
-Every delegation tool advertises ``background: bool``. An EXPLICIT value is
-never second-guessed; only the OMITTED argument takes a capability-aware
-default (:func:`resolve_background_arg`):
+Model-facing ``delegate_*`` work-start calls advertise NO ``background``
+parameter and no config override exists; the delivery mode is derived from
+the session alone (:func:`resolve_work_start_background`):
 
-* ``background=false`` blocks until a terminal outcome and returns the final
-  result inline. A foreground executor-owned run never touches this
-  registry: no record, no durable row, no completion event. (The one
-  exception is the foreground mission wait — an externally-driven unit —
-  which registers an inline record plus an ``external`` durable row so its
-  cross-process takeover is exactly-once; see ``register_inline_wait`` /
-  ``claim_inline_takeover``.)
-* ``background=true`` returns the shared acceptance envelope (see
+* A session that can receive a late completion (interactive CLI/TUI/gateway
+  turn) DETACHES: the call returns the shared acceptance envelope (see
   :func:`build_background_acceptance_envelope`) immediately and later
   delivers exactly ONE terminal result through the completion rail.
-* OMITTED resolves async-by-default: ``delegation.default_background``
-  (on unless configured off) detaches WHEN :func:`background_delivery_supported`
-  says this session can receive a late completion, and silently falls back
-  to the blocking foreground behavior where it cannot (cron jobs, one-shot
-  runs, stateless HTTP endpoints). An explicit value is
-  never overridden — ``background=true`` still fails loudly, before any
-  work, on an unsupported channel.
+* A finite session with no later result consumer (cron jobs, one-shot runs,
+  stateless HTTP endpoints with no declared server-history consumer) keeps
+  the safe fallback: the work BLOCKS to completion inline and returns the
+  final result in the same call. A foreground executor-owned run never
+  touches this registry: no record, no durable row, no completion event.
+  (The one exception is the foreground mission wait — an externally-driven
+  unit — which registers an inline record plus an ``external`` durable row
+  so its cross-process takeover is exactly-once; see
+  ``register_inline_wait`` / ``claim_inline_takeover``.)
+* Internal Python callers keep an explicit ``background`` kwarg
+  (:func:`resolve_background_arg`): ``True`` detaches and still fails
+  loudly, before any work, on an unsupported channel; ``False`` blocks.
+  A model-supplied ``background`` (replayed transcripts, stale cached
+  schemas) is NOT honored at the model-facing boundary.
 
 Exactly one delivery channel per delegation is enforced structurally at
 :func:`publish_terminal_event`: it is the only producer of
@@ -123,6 +124,7 @@ DELIVERY_MODE_INLINE = "inline"
 RESULT_KIND_SUBAGENT = "subagent_batch"
 RESULT_KIND_CLI_AGENT = "cli_agent"
 RESULT_KIND_MISSION = "mission"
+RESULT_KIND_LANE = "lane_receipt"
 
 # ---------------------------------------------------------------------------
 # Stale-delegation detection (progress-based, on by default)
@@ -994,7 +996,7 @@ def dispatch_async_delegation(
         startup_evidence=startup_evidence,
         capacity_error=(
             f"Async delegation capacity reached ({max_async_children} running). Wait for one to finish "
-            "(its result will re-enter the chat), or run this task synchronously (background=false). "
+            "(its result will re-enter the chat), then retry. "
             "Raise delegation.max_concurrent_children in config.yaml to allow more concurrent background subagents."))
     if handle["status"] == "dispatched":
         logger.info("Dispatched async delegation %s (session_key=%s): %s",
@@ -1647,12 +1649,11 @@ def background_delivery_supported() -> tuple:
 
     return (
         False,
-        "background=true is not available in this session: it cannot receive "
-        "a detached result after the turn ends (a one-shot runner such as "
-        "`hermes -z`, a cron job, or a stateless HTTP "
-        "endpoint). NO WORK WAS STARTED. Omit `background` (or pass "
-        "background=false) to run the task in the foreground this turn "
-        "instead.",
+        "background delivery is not available in this session: it cannot "
+        "receive a detached result after the turn ends (a one-shot runner "
+        "such as `hermes -z`, a cron job, or a stateless HTTP "
+        "endpoint). NO WORK WAS STARTED. Run the task in the foreground "
+        "this turn instead.",
     )
 
 
@@ -1702,51 +1703,41 @@ def _omitted_default_delivery_supported() -> bool:
     return True
 
 
-def _delegation_config() -> dict:
-    """The ``delegation`` config section for the background-mode default.
+def resolve_work_start_background() -> bool:
+    """Delivery mode for a MODEL-facing ``delegate_*`` work-start call.
 
-    Read through ``delegate_tool._load_config`` (the canonical loader every
-    other delegation knob uses, and the seam tests patch) — lazily, because
-    ``delegate_tool`` imports this module lazily and a module-level import
-    would close a cycle.
+    There is no public ``background`` parameter and no
+    ``delegation.default_background`` override: the mode is derived from the
+    session alone. A session that can receive a late completion (interactive
+    CLI/TUI/gateway turn) detaches — the call returns a handle immediately
+    and exactly one completion re-enters later. A finite session with no
+    later result consumer (one-shot `hermes -q` chat, cron job, one-shot
+    run, stateless HTTP endpoint with no declared server-history consumer)
+    keeps the safe fallback: ``False`` here, so the work runs inline and the
+    result returns in the same call.
     """
-    try:
-        from tools.delegate_tool import _load_config
-        return _load_config() or {}
-    except Exception:  # pragma: no cover — loader failure must not wedge mode
-        logger.debug("resolve_background_arg: config load failed", exc_info=True)
-        return {}
+    return _omitted_default_delivery_supported()
 
 
-def resolve_background_arg(args: Optional[Dict[str, Any]], *, config: Optional[dict] = None) -> bool:
-    """The ONE background-mode resolver for every ``delegate_*`` tool.
+def resolve_background_arg(args: Optional[Dict[str, Any]]) -> bool:
+    """Background-mode resolver for INTERNAL callers that still pass an
+    explicit ``background`` kwarg (review engine, lane backends, tests).
 
-    Implements the async-by-default contract:
-
-    1. ``background`` present and truthy (any spelling ``is_truthy_value``
-       accepts) → ``True`` — explicit detach, exactly as the caller wrote it.
-    2. present and falsey → ``False`` — explicit blocking, never second-guessed.
-    3. absent (or ``None``) → the ``delegation.default_background`` config key
-       (default ``True``); when the config default is on, delivery capability
-       is still required — a session that cannot receive a late completion
-       (one-shot `hermes -q` chat, cron job, one-shot run, stateless HTTP
-       endpoint with no declared server-history consumer)
-       silently falls back to ``False`` (today's blocking behavior) instead
-       of erroring.
+    1. ``background`` present (any spelling ``is_truthy_value`` accepts) →
+       exactly as written; an explicit internal value is never second-guessed.
+    2. absent (or ``None``) → :func:`resolve_work_start_background`, the
+       session-derived mode. No config key participates: a stale
+       ``delegation.default_background`` in a user config is ignored.
 
     Presence is read from the raw dict, NOT via ``args.get(...)`` defaults:
     ``is_truthy_value(args.get("background"), default=...)`` collapses
-    omitted and explicit-false, and only this distinction carries the new
-    semantics. An explicit value is NEVER overridden by config or capability.
+    omitted and explicit-false, and only this distinction carries the
+    semantics.
     """
     raw = (args or {}).get("background")
     if raw is not None:
         return is_truthy_value(raw)
-    if config is None:
-        config = _delegation_config()
-    if not is_truthy_value((config or {}).get("default_background"), default=True):
-        return False
-    return _omitted_default_delivery_supported()
+    return resolve_work_start_background()
 
 
 def register_inline_wait(

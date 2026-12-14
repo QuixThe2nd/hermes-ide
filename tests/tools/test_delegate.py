@@ -149,29 +149,18 @@ class TestDelegateRequirements(unittest.TestCase):
         self.assertIn("max_spawn_depth=4", overrides["description"])
         self.assertNotIn("up to 7", overrides["description"])
 
-    def test_background_guidance_prefers_blocking_unless_multitasking(self):
+    def test_schema_has_no_background_parameter(self):
+        """There is no public ``background`` parameter: the delivery mode is
+        derived from the session, so the advertised schema must not carry one."""
         from tools.registry import registry
 
         definition = registry.get_definitions({"delegate_agent"})[0]["function"]
-        guidance = (
-            "Prefer blocking (background=false): avoid running in the background "
-            "unless you are doing multiple things at a time"
-        )
-        descriptions = {
-            "background parameter": definition["parameters"]["properties"][
-                "background"
-            ]["description"],
-            "top-level description": definition["description"],
-        }
-        for surface, description in descriptions.items():
-            with self.subTest(surface=surface):
-                self.assertIn(guidance, description)
+        self.assertNotIn("background", definition["parameters"]["properties"])
 
     def test_old_name_hidden_from_definitions_but_dispatchable(self):
         """``delegate_task`` → ``delegate_agent`` rename (uniform delegation
         lifecycle): advertised definitions carry only the new name, the old
-        name stays dispatchable but hidden, and the advertised ``background``
-        flag carries NO static default (omitted is capability-conditional)."""
+        name stays dispatchable but hidden."""
         from tools.registry import registry
 
         # Advertised definitions carry only the new name.
@@ -181,11 +170,9 @@ class TestDelegateRequirements(unittest.TestCase):
         }
         self.assertEqual(names, {"delegate_agent"})
         definition = registry.get_definitions({"delegate_agent"})[0]["function"]
-        background = definition["parameters"]["properties"]["background"]
-        self.assertIs(background["type"], "boolean")
-        # A plain schema default would lie on the sessions where an omitted
-        # argument silently blocks (no late-delivery channel).
-        self.assertNotIn("default", background)
+        # No public ``background`` parameter: the delivery mode is derived
+        # from the session, so the advertised schema must not carry one.
+        self.assertNotIn("background", definition["parameters"]["properties"])
         # The alias entry exists, is hidden, and shares the handler.
         entry = registry.get_entry("delegate_task")
         self.assertIsNotNone(entry)
@@ -1719,11 +1706,11 @@ class TestDispatchDelegateTask(unittest.TestCase):
         self.assertNotIn("acp_command", captured["tasks"][0])
         self.assertNotIn("acp_args", captured["tasks"][0])
 
-    def test_omitted_background_forwarded_as_none(self):
-        """The live model dispatch path forwards an OMITTED ``background`` as
-        None — NOT defaulted to False — so the handler's shared resolver sees
-        the omission and can apply the capability-aware async default. An
-        explicit value (either spelling) passes through verbatim."""
+    def test_model_background_is_never_forwarded(self):
+        """There is no public ``background`` parameter: the live dispatch path
+        forwards None regardless of what the model supplied (replayed
+        transcript, stale cached schema), so the handler derives the delivery
+        mode from the session alone."""
         import run_agent
 
         captured = {}
@@ -1733,29 +1720,16 @@ class TestDispatchDelegateTask(unittest.TestCase):
             return "{}"
 
         parent = _make_mock_parent(depth=0)
-        with patch("tools.delegate_tool.delegate_agent", fake_delegate_agent):
-            run_agent.AIAgent._dispatch_delegate_agent(
-                parent, {"goal": "test"}
-            )
-        self.assertIsNone(captured["background"])
+        for function_args in (
+            {"goal": "test"},
+            {"goal": "test", "background": True},
+            {"goal": "test", "background": False},
+            {"goal": "test", "background": "false"},
+        ):
+            with patch("tools.delegate_tool.delegate_agent", fake_delegate_agent):
+                run_agent.AIAgent._dispatch_delegate_agent(parent, function_args)
+            self.assertIsNone(captured["background"], function_args)
 
-        with patch("tools.delegate_tool.delegate_agent", fake_delegate_agent):
-            run_agent.AIAgent._dispatch_delegate_agent(
-                parent, {"goal": "test", "background": True}
-            )
-        self.assertIs(captured["background"], True)
-
-        with patch("tools.delegate_tool.delegate_agent", fake_delegate_agent):
-            run_agent.AIAgent._dispatch_delegate_agent(
-                parent, {"goal": "test", "background": False}
-            )
-        self.assertIs(captured["background"], False)
-
-        with patch("tools.delegate_tool.delegate_agent", fake_delegate_agent):
-            run_agent.AIAgent._dispatch_delegate_agent(
-                parent, {"goal": "test", "background": "false"}
-            )
-        self.assertEqual(captured["background"], "false")
 
 class TestDelegateEventEnum(unittest.TestCase):
     """Tests for DelegateEvent enum and back-compat aliases."""

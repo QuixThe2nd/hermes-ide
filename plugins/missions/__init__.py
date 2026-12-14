@@ -72,8 +72,8 @@ DELEGATE_ASSISTANT_TOOL = "delegate_assistant"
 
 # ── Foreground mission wait (uniform delegation lifecycle) ──────────────────
 #
-# ``delegate_assistant`` with ``background`` omitted/false BLOCKS this tool
-# thread until the mission reaches a terminal state — which for a human
+# A ``delegate_assistant`` call in the foreground delivery mode BLOCKS this
+# tool thread until the mission reaches a terminal state — which for a human
 # conversation can legitimately take hours or days. The gateway runs every
 # agent turn on one shared ThreadPoolExecutor (default 10 workers) and the
 # mission's own completion depends on the assistant profile's turns drawing
@@ -564,8 +564,8 @@ def _notify_origin_session(mission: Dict[str, Any]) -> bool:
             # retires the record as it claims the result.
             finalize_external_delegation(delegation_id, status)
         # False means "not on the completion rail": either the outcome was
-        # handed to a live foreground waiter (delegate_assistant
-        # background=false — a delivered outcome, not a failure) or the
+        # handed to a live foreground waiter (an inline-waiting
+        # delegate_assistant call — a delivered outcome, not a failure) or the
         # publish genuinely failed.
         delivered = published or inline_wait_pending(delegation_id)
         if delivered:
@@ -1204,13 +1204,14 @@ DELEGATE_ASSISTANT_SCHEMA = {
         "Delegate a goal to a messaging assistant: the contact's chat (WhatsApp "
         "DM, or a group JID ending @g.us) is answered by the locked-down "
         "assistant profile until the goal is hit, then the outcome comes back "
-        "here. Async by default: the call returns a handle immediately and the "
-        "outcome re-enters the conversation as a new message later — the other "
-        "side is a human, so a mission can take hours or days. Pass "
-        "background=false to wait for the final outcome inline instead; on "
-        "sessions that cannot receive a late completion (cron jobs, one-shot "
-        "runs, workers) the default waits inline. Do not put the contact on "
-        "WHATSAPP_ALLOWED_USERS. One active mission per chat."
+        "here. On interactive sessions (CLI/TUI/gateway chat) it runs in the "
+        "background: the call returns a handle immediately and the outcome "
+        "re-enters the conversation as a new message later — the other side "
+        "is a human, so a mission can take hours or days. On sessions that "
+        "cannot receive a late completion (cron jobs, one-shot runs, workers) "
+        "the mission is created and this call waits inline for the outcome. "
+        "Do not put the contact on WHATSAPP_ALLOWED_USERS. One active "
+        "mission per chat."
     ),
     "parameters": {
         "type": "object",
@@ -1237,33 +1238,6 @@ DELEGATE_ASSISTANT_SCHEMA = {
             "profile": {
                 "type": "string",
                 "description": "Serving profile. Default: HERMES_MISSION_PROFILE or assistant.",
-            },
-            "background": {
-                "type": "boolean",
-                # No static "default": the omitted-arg behavior is
-                # capability-conditional (see resolve_background_arg), so a
-                # plain schema default would lie on half the sessions.
-                "description": (
-                    "Prefer blocking (background=false): avoid running in "
-                    "the background unless you are doing multiple things at "
-                    "a time (other independent work to continue, or several "
-                    "parallel delegations). "
-                    "Delivery mode for the outcome. Omitted: runs in the "
-                    "background — a handle returns immediately and the "
-                    "outcome re-enters the conversation as a new message "
-                    "when the mission finishes (possibly hours or days "
-                    "later); on sessions that cannot receive a late "
-                    "completion (one-shot runs, cron jobs, workers, "
-                    "stateless HTTP endpoints) an omitted argument instead "
-                    "creates the mission and waits inline until it "
-                    "completes or is cancelled. Configuring "
-                    "delegation.default_background=false restores blocking "
-                    "for omitted arguments on every session. false: always "
-                    "create the "
-                    "mission and wait inline this turn. true: detach; fails "
-                    "before creating anything when this session cannot "
-                    "receive a late completion."
-                ),
             },
         },
         "required": ["chat_id", "goal"],
@@ -1932,8 +1906,8 @@ def _abandon_foreground_wait(mission_id: str) -> str:
 def _wait_for_mission_terminal(mission_id: str) -> str:
     """Block the calling tool thread until mission *mission_id* is terminal.
 
-    Uniform delegation lifecycle, foreground half: the caller explicitly
-    declined a background handle, so this turn WAITS — possibly for hours or
+    Uniform delegation lifecycle, foreground half: the session-derived
+    work-start mode is blocking, so this turn WAITS — possibly for hours or
     days — and the terminal outcome is returned INLINE, with exactly ZERO
     completion events emitted for it in this process.
 
@@ -2087,30 +2061,26 @@ def _rollback_mission(mission: Optional[Dict[str, Any]]) -> None:
 def handle_delegate_assistant(args: Dict[str, Any], **kwargs: Any) -> str:
     """Origin-side start under the uniform delegation lifecycle.
 
-    An explicit ``background`` argument decides the mode exactly as written.
-    Only the OMITTED case takes the shared capability-aware default
-    (``resolve_background_arg``):
+    There is no public ``background`` parameter: a model-supplied value
+    (replayed transcript, stale cached schema) is NOT honored. The delivery
+    mode is derived from the session alone
+    (``resolve_work_start_background``):
 
-    - omitted detaches when this session can receive a late completion
+    - detach when this session can receive a late completion
       (async-by-default), returning the shared background acceptance
-      envelope immediately; where it cannot (cron jobs, one-shot runs,
-      workers, stateless endpoints) or when
-      ``delegation.default_background=false`` is configured, omitted
-      silently falls back to the foreground wait;
-    - false creates the mission and then BLOCKS this tool thread until the
-      mission is terminal, returning the outcome inline (see
-      ``_wait_for_mission_terminal``);
-    - true fails clearly BEFORE the mission exists when this session cannot
-      receive a late completion, and otherwise returns the shared background
-      acceptance envelope immediately.
+      envelope immediately;
+    - otherwise (cron jobs, one-shot runs, workers, stateless endpoints)
+      create the mission and then BLOCK this tool thread until the mission
+      is terminal, returning the outcome inline (see
+      ``_wait_for_mission_terminal``).
 
     In every case the mission itself is identical; only the delivery of its
     outcome differs, and exactly one channel is ever used.
     """
-    from tools.async_delegation import resolve_background_arg
+    from tools.async_delegation import resolve_work_start_background
 
     args = dict(args or {})
-    background = resolve_background_arg(args)
+    background = resolve_work_start_background()
 
     if background:
         from tools.async_delegation import background_delivery_supported
@@ -2134,8 +2104,7 @@ def handle_delegate_assistant(args: Dict[str, Any], **kwargs: Any) -> str:
                 "Each foreground wait occupies a gateway worker thread for "
                 "as long as its mission runs, so the count is bounded to "
                 "keep the shared executor from deadlocking. Wait for one of "
-                "them to finish, or pass background=true to get a handle "
-                "immediately and keep working."
+                "them to finish, then retry."
             ),
         )
 
@@ -2196,11 +2165,11 @@ def _register_background_mission(mission_id: str, goal: str) -> str:
         return _error(
             "background_rejected",
             (
-                "background=true was rejected and the mission was rolled "
-                "back — nothing is running and the chat is untouched. "
-                f"Reason: {registered.get('error', 'registration refused')}. "
-                "Omit `background` (or pass background=false) to create the "
-                "mission and wait for it in the foreground this turn instead."
+                "The background registration was rejected and the mission "
+                "was rolled back — nothing is running and the chat is "
+                "untouched. "
+                f"Reason: {registered.get('error') or 'registration refused'}. "
+                "Wait for a running delegation to finish, then retry."
             ),
         )
     logger.info(

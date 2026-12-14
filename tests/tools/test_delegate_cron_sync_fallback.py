@@ -213,7 +213,7 @@ def test_cron_background_is_rejected_before_any_child_is_built(monkeypatch):
     parsed = json.loads(out)
     assert parsed.get("error")
     assert "NO WORK WAS STARTED" in parsed.get("error", "")
-    assert "background=false" in parsed.get("error", "")
+    assert "this turn instead" in parsed.get("error", "")
     # Nothing was built, nothing was registered, nothing is durable.
     assert built == []
     assert ad.active_count() == 0

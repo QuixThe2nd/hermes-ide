@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
 from functools import partial
 from pathlib import Path
-from typing import Any, Dict, Mapping
+from typing import Any, Dict, Mapping, Optional
 
 from tools.delegate_lane_specs import (
     LANE_NAMES, LANE_TOOL_NAMES, RECEIPT_FIELDS,
@@ -18,6 +19,8 @@ from tools.delegate_tool_config import _cfg
 from tools.delegate_tool_omp import is_quota_error, run_omp_lane
 from tools.delegation_ownership import ensure_codebase_ownership
 from tools.registry import no_cache_check_fn, registry
+
+logger = logging.getLogger(__name__)
 
 
 def _soul_material(spec: Mapping[str, Any]) -> str:
@@ -66,7 +69,7 @@ def _run_external(spec, task, workdir, model, timeout_seconds, context):
 
     args = {
         "backend": spec["harness"], "goal": task, "workdir": workdir,
-        "model": model, "timeout_seconds": timeout_seconds, "background": False,
+        "model": model, "timeout_seconds": timeout_seconds,
     }
     if spec["harness"] == "claude" and spec.get("tools_allowlist"):
         args["allowed_tools"] = ",".join(spec["tools_allowlist"])
@@ -75,6 +78,10 @@ def _run_external(spec, task, workdir, model, timeout_seconds, context):
         if soul_file:
             args["system_prompt_file"] = soul_file
     forwarded = {key: context[key] for key in ("task_id", "session_id", "tool_call_id") if key in context}
+    # The lane contract returns the run's receipt inline; pin the foreground
+    # delivery mode through the trusted internal channel (model args would be
+    # ignored — there is no public `background` parameter).
+    forwarded["background"] = False
     return _delegate_agent_handler(args, **forwarded)
 
 
@@ -235,6 +242,29 @@ def delegate_lane(
         dispatch_context = {**dispatch_context, "_claude_soul_file": soul_path}
     if spec["harness"] == "subagent" and soul_material:
         dispatch_context = {**dispatch_context, "_ephemeral_soul": soul_material}
+    from tools import async_delegation as _ad
+
+    if _ad.resolve_work_start_background():
+        return _dispatch_lane_background(
+            spec, task, prompt, workdir, context, timeout_seconds,
+            dispatch_context, claude_soul_file,
+        )
+    return _execute_lane_chain(
+        spec, task, prompt, workdir, timeout_seconds, dispatch_context,
+        claude_soul_file,
+    )
+
+
+def _execute_lane_chain(
+    spec: Mapping[str, Any], task: str, prompt: str, workdir: str,
+    timeout_seconds: int, dispatch_context: Dict[str, Any],
+    claude_soul_file: Optional[str],
+) -> str:
+    """Run the lane's ordered model chain inline; returns the receipt JSON.
+
+    Owns the claude soul temp-file lifecycle so the same code path is safe
+    whether it runs on the caller's thread or on the async-delegation worker.
+    """
     attempts = []
     payload: Dict[str, Any] = {"success": False, "error": "no model attempted"}
     selected = "none"
@@ -267,6 +297,77 @@ def delegate_lane(
 
         payload = apply_review(spec, task, payload, timeout_seconds=timeout_seconds)
     return _format_result(spec, payload, selected, attempts)
+
+
+def _dispatch_lane_background(
+    spec: Mapping[str, Any], task: str, prompt: str, workdir: str,
+    context: str, timeout_seconds: int, dispatch_context: Dict[str, Any],
+    claude_soul_file: Optional[str],
+) -> str:
+    """Detach the lane run on the async-delegation rail.
+
+    The runner result is shaped for the completion rail: ``summary`` carries
+    the final report (receipt line included), ``status`` drives the terminal
+    event classification, and the full receipt rides along as
+    ``lane_receipt``.
+
+    A dispatch rejection (pool exhausted, no slot) fails CLEARLY with no work
+    started: an interactive work-start must neither block the turn on an
+    inline run nor execute the lane at all — the caller's retry would
+    double-run it. (The finite-session inline fallback lives one level up in
+    :func:`delegate_lane`, keyed on the session, never on pool pressure.)
+    """
+    from tools import async_delegation as _ad
+
+    def _runner() -> Dict[str, Any]:
+        receipt = json.loads(_execute_lane_chain(
+            spec, task, prompt, workdir, timeout_seconds, dict(dispatch_context),
+            claude_soul_file,
+        ))
+        return {
+            "status": "completed" if receipt.get("success") else "error",
+            "summary": receipt.get("final_report") or receipt.get("error") or "",
+            "error": receipt.get("error"),
+            "model": receipt.get("model"),
+            "lane_receipt": receipt,
+        }
+
+    dispatch = _ad.dispatch_background_delegation(
+        tool=f"delegate_{spec['name']}",
+        result_kind=_ad.RESULT_KIND_LANE,
+        goal=task,
+        runner=_runner,
+        context=context or None,
+        note=(
+            "The lane run is underway in the background. The receipt re-enters "
+            "the conversation as a new message when the run finishes. Do not "
+            "wait or poll — just continue."
+        ),
+    )
+    if dispatch.get("status") == "dispatched":
+        return json.dumps(dispatch, ensure_ascii=False)
+    logger.info(
+        "delegate_lane %s: background dispatch rejected (%s); no work started",
+        spec["name"], dispatch.get("error"),
+    )
+    if claude_soul_file:
+        # The runner that would own the temp-file lifecycle never started.
+        try:
+            os.unlink(claude_soul_file)
+        except OSError:
+            pass
+    return json.dumps({
+        "success": False,
+        "status": "dispatch_rejected",
+        "lane": spec["name"],
+        "error": (
+            "The background dispatch was rejected and NO WORK WAS STARTED: "
+            + str(dispatch.get("error") or "the background delegation pool is at capacity")
+            + " Wait for a running delegation to finish (its result re-enters "
+            "the chat), then retry the lane call — do not poll or re-run "
+            "immediately."
+        ),
+    }, ensure_ascii=False)
 
 
 def _handle_registered_lane(lane_name, args, **kwargs):
