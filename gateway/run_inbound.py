@@ -792,6 +792,23 @@ class GatewayInboundMixin:
         qc = (cfg.get("quick_commands") if isinstance(cfg, dict) else getattr(cfg, "quick_commands", None)) or {}
         return qc if isinstance(qc, dict) else {}
 
+    def _hm_quick_command_shadows_builtin(
+        self, command: Optional[str], canonical: Optional[str]
+    ) -> bool:
+        """True when the operator's own quick command outranks this builtin.
+
+        ``/reframe``, ``/sharpen`` and ``/s`` only enrich the next turn, and ``s`` is a name
+        operators already claim (``s`` → ``/status``). An entry in ``quick_commands`` under the
+        typed name therefore keeps the name on every dispatch path instead of being shadowed.
+        """
+        from hermes_cli.commands import PROMPT_REWRITE_COMMANDS
+
+        return (
+            bool(command)
+            and canonical in PROMPT_REWRITE_COMMANDS
+            and command in self._hm_quick_commands()
+        )
+
     @staticmethod
     def _hm_expand_alias_quick_command(event: "MessageEvent", qcmd: dict) -> Optional[str]:
         """Rewrite ``event.text`` to an alias quick command's target; returns the new command name."""
@@ -869,8 +886,11 @@ class GatewayInboundMixin:
 
         # Expand alias quick commands before built-in dispatch so targets like /model openai/gpt-5.5
         # --provider openrouter reach the /model handler. Built-ins keep precedence: aliases only
-        # need early handling when the typed command is not already known.
-        if command and _cmd_def is None:
+        # need early handling when the typed command is not already known — or when the typed
+        # command is a prompt-rewrite builtin, which user quick commands outrank.
+        if command and (
+            _cmd_def is None or self._hm_quick_command_shadows_builtin(command, canonical)
+        ):
             qcmd = self._hm_quick_commands().get(command)
             if qcmd is not None and qcmd.get("type") == "alias":
                 new_command = self._hm_expand_alias_quick_command(event, qcmd)
@@ -944,6 +964,10 @@ class GatewayInboundMixin:
         return await self._hm_prompt_rewrite(event, source, "s")
 
     async def _hm_prompt_rewrite(self, event, source, command: str) -> Tuple[bool, Optional[str]]:
+        if self._hm_quick_command_shadows_builtin(event.get_command(), command):
+            # The operator's quick command owns this name: leave the turn untouched so the
+            # quick-command dispatch below runs it instead of the builtin rewrite.
+            return False, None
         args = event.get_command_args().strip()
         return await self._hm_rewrite_turn_to_prompt(
             event, source, command,
@@ -1817,6 +1841,12 @@ class GatewayInboundMixin:
             from hermes_cli.commands import resolve_command as _resolve_cmd_inner
             _evt_cmd = event.get_command()
             _cmd_def_inner = _resolve_cmd_inner(_evt_cmd) if _evt_cmd else None
+            if _cmd_def_inner is not None and self._hm_quick_command_shadows_builtin(
+                _evt_cmd, _cmd_def_inner.name
+            ):
+                # The operator's quick command owns this name mid-run too: treat it like any
+                # other quick command (interrupt/queue below) instead of rejecting the builtin.
+                _cmd_def_inner = None
 
             # /status and /context are intentionally pre-gate so users
             # always see session state.
@@ -1985,9 +2015,12 @@ class GatewayInboundMixin:
 
         # Expand alias quick commands before built-in dispatch so targets like
         # /model openai/gpt-5.5 --provider openrouter reach the /model handler.
-        # Preserve built-in precedence; aliases only need early handling when
-        # the typed command is not already known.
-        if command and _cmd_def is None:
+        # Preserve built-in precedence; aliases only need early handling when the
+        # typed command is not already known — or when it is a prompt-rewrite
+        # builtin, which user quick commands outrank.
+        if command and (
+            _cmd_def is None or self._hm_quick_command_shadows_builtin(command, canonical)
+        ):
             if isinstance(self.config, dict):
                 quick_commands = self.config.get("quick_commands", {}) or {}
             else:
@@ -2202,7 +2235,9 @@ class GatewayInboundMixin:
             except Exception:
                 return "Could not start /plan — please try again."
 
-        if canonical in _HM_PROMPT_REWRITE_COMMANDS:
+        if canonical in _HM_PROMPT_REWRITE_COMMANDS and not self._hm_quick_command_shadows_builtin(
+            command, canonical
+        ):
             # /reframe, /sharpen and /s rewrite the turn to a builder prompt and
             # fall through to normal agent processing (the /plan pattern, so
             # role alternation is preserved). One table-driven block covers all

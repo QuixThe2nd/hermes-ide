@@ -169,3 +169,45 @@ func BuildSPrompt(input string) string {
 		subject("s", "prompt or description", input) +
 		fmt.Sprintf(sOutline, reframeNotes, sharpenNotes)
 }
+
+// Command is one slash command of the family: what a surface registers, and the
+// builder it dispatches the turn to.
+type Command struct {
+	// Name is the canonical command registry name, without the leading slash.
+	Name string
+	// Alias is the extra registry spelling of Name ("" when there is none). The
+	// alias belongs to the command it resolves to; it is not a second command.
+	Alias string
+	// Build turns the operator's input (possibly empty) into the prompt for the
+	// next turn.
+	Build func(string) string
+}
+
+// commands is the family in registry order. Commands and Resolve both read this
+// one table, so a command cannot be registered on a surface and not resolvable
+// here, or the reverse.
+var commands = []Command{
+	{Name: "reframe", Build: BuildReframePrompt},
+	{Name: "sharpen", Build: BuildSharpenPrompt},
+	{Name: "s", Alias: "reframe-sharpen", Build: BuildSPrompt},
+}
+
+// Commands returns the family in registry order. The slice is a copy: a surface
+// may sort or annotate it without corrupting what Resolve answers.
+func Commands() []Command {
+	return append([]Command(nil), commands...)
+}
+
+// Resolve maps a typed slash command to the command that owns it. A leading
+// slash, surrounding space, and letter case are all ignored, and the registered
+// alias resolves to its owner (/reframe-sharpen is the long spelling of /s).
+// ok is false for a command this package does not build prompts for.
+func Resolve(typed string) (cmd Command, ok bool) {
+	name := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(typed), "/"))
+	for _, candidate := range commands {
+		if name == candidate.Name || (candidate.Alias != "" && name == candidate.Alias) {
+			return candidate, true
+		}
+	}
+	return Command{}, false
+}

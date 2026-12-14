@@ -316,6 +316,13 @@ GATEWAY_KNOWN_COMMANDS: frozenset[str] = frozenset(
     for name in (cmd.name, *cmd.aliases))
 
 
+# Prompt-rewriting built-ins (/reframe, /sharpen, /s): they only enrich the next turn (no
+# engine, no tool schema), and ``s`` is a name operators already claim as a quick command
+# (``s`` → ``/status``). A user-defined ``quick_commands`` entry under one of these names
+# therefore outranks the builtin on every surface — CLI and gateway both read this set.
+PROMPT_REWRITE_COMMANDS: frozenset[str] = frozenset({"reframe", "sharpen", "s"})
+
+
 def is_gateway_known_command(name: str | None) -> bool:
     """True if ``name`` is a built-in or plugin gateway slash command (plugins looked
     up lazily); decides whether the gateway emits ``command:<name>`` hooks."""

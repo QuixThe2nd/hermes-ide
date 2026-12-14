@@ -166,3 +166,109 @@ func TestBuildSPromptNestsBothWalks(t *testing.T) {
 		}
 	}
 }
+
+// Commands is the table a Go surface registers from: every entry must carry a
+// builder that labels its prompt with that command's own name, so dispatch by
+// name can never hand back another command's prompt.
+func TestCommandsBuildTheirOwnLabelledPrompt(t *testing.T) {
+	for _, cmd := range Commands() {
+		if cmd.Name == "" || cmd.Build == nil {
+			t.Fatalf("incomplete command entry: %+v", cmd)
+		}
+		if !strings.HasPrefix(cmd.Build("x"), "[/"+cmd.Name+" ") {
+			t.Errorf("%s builds a prompt labelled for another command", cmd.Name)
+		}
+	}
+}
+
+// Resolve is what a dispatch site calls with whatever the operator typed.
+func TestResolveAcceptsTypedSpellings(t *testing.T) {
+	cases := []struct{ typed, want string }{
+		{"reframe", "reframe"},
+		{"/reframe", "reframe"},
+		{"  Reframe  ", "reframe"},
+		{"sharpen", "sharpen"},
+		{"/SHARPEN", "sharpen"},
+		{"s", "s"},
+		{"reframe-sharpen", "s"},
+		{"/reframe-sharpen", "s"},
+	}
+	for _, tc := range cases {
+		cmd, ok := Resolve(tc.typed)
+		if !ok {
+			t.Errorf("Resolve(%q) = not found, want /%s", tc.typed, tc.want)
+			continue
+		}
+		if cmd.Name != tc.want {
+			t.Errorf("Resolve(%q) = /%s, want /%s", tc.typed, cmd.Name, tc.want)
+		}
+	}
+}
+
+// Commands this package does not build prompts for must stay unresolved: the
+// caller keeps dispatching them itself.
+func TestResolveRejectsCommandsOutsideTheFamily(t *testing.T) {
+	for _, typed := range []string{"", "plan", "/learn", "reframe-sharpen-extra", "ss"} {
+		if cmd, ok := Resolve(typed); ok {
+			t.Errorf("Resolve(%q) = /%s, want not found", typed, cmd.Name)
+		}
+	}
+}
+
+// An alias is not a second command: it resolves to the entry that declares it,
+// and no alias may shadow a canonical name.
+func TestAliasesBelongToExactlyOneCommand(t *testing.T) {
+	canonical := map[string]bool{}
+	for _, cmd := range Commands() {
+		if canonical[cmd.Name] {
+			t.Fatalf("duplicate command %q", cmd.Name)
+		}
+		canonical[cmd.Name] = true
+	}
+	for _, cmd := range Commands() {
+		if cmd.Alias == "" {
+			continue
+		}
+		if canonical[cmd.Alias] {
+			t.Errorf("alias %q shadows a canonical command name", cmd.Alias)
+		}
+		owner, ok := Resolve(cmd.Alias)
+		if !ok || owner.Name != cmd.Name {
+			t.Errorf("Resolve(%q) did not reach /%s", cmd.Alias, cmd.Name)
+		}
+	}
+}
+
+// Resolve hands back the registered builder, so every surface produces the same
+// prompt for the same command.
+func TestResolveReturnsTheRegisteredBuilder(t *testing.T) {
+	const input = "a queue in front of a flaky vendor import"
+	builders := map[string]func(string) string{
+		"reframe": BuildReframePrompt,
+		"sharpen": BuildSharpenPrompt,
+		"s":       BuildSPrompt,
+	}
+	for name, want := range builders {
+		cmd, ok := Resolve(name)
+		if !ok {
+			t.Fatalf("Resolve(%q) = not found", name)
+		}
+		if got := cmd.Build(input); got != want(input) {
+			t.Errorf("%s resolved to a different builder", name)
+		}
+	}
+}
+
+// Commands returns a copy so a surface can sort or annotate its own view without
+// changing what Resolve answers.
+func TestCommandsReturnsACopy(t *testing.T) {
+	first := Commands()
+	first[0].Name = "mutated"
+	first[0].Build = nil
+	if got := Commands()[0].Name; got == "mutated" {
+		t.Fatal("mutating Commands() corrupted the package table")
+	}
+	if _, ok := Resolve("mutated"); ok {
+		t.Fatal("mutating Commands() registered a command")
+	}
+}
