@@ -275,6 +275,55 @@ def test_lane_runs_inline_on_finite_session(monkeypatch, lane_harness, finite_se
     assert process_registry.completion_queue.empty()
 
 
+def test_lane_dispatch_captures_owning_session_routing(monkeypatch, lane_harness):
+    """The detached lane stamps the owning session's routing keys at dispatch.
+
+    Regression for the review finding on 09c225c: the lane dispatch omitted
+    session_key/parent_session_id/origin identifiers, so the completion could
+    never route back — the CLI ownership filter fails closed on an empty
+    session_key and the gateway cannot enrich routing without them. The
+    capture must match the existing subagent dispatch: session key (or the
+    durable agent session id), the parent's durable session id, and the bound
+    UI session id.
+    """
+    import tools.delegate_lane_tool as lanes
+    from tools import session_context as tool_sc
+    from tools.agent_dispatch_context import bound_agent_dispatch_context
+
+    monkeypatch.setattr(
+        "tools.delegate_lane_review.apply_review", lambda spec, task, payload, **kw: payload
+    )
+    workdir, control = lane_harness
+
+    parent = MagicMock(session_id="durable-parent-session")
+    key_token = tool_sc.set_current_session_key("agent:main:chat-1")
+    try:
+        with bound_agent_dispatch_context(parent):
+            out = json.loads(
+                lanes.delegate_lane("backend_dev", "implement the retry gate", str(workdir))
+            )
+    finally:
+        tool_sc._tool_session_key.reset(key_token)
+    assert out["status"] == "dispatched"
+
+    record = ad._records[out["delegation_id"]]
+    assert record["session_key"] == "agent:main:chat-1"
+    assert record["parent_session_id"] == "durable-parent-session"
+
+    # The completion event keeps the routing keys, so the real CLI ownership
+    # filter admits it for the owner and fails closed for everyone else.
+    control["release"].set()
+    evt = _drain_one()
+    assert evt is not None, "no completion delivered after the lane finished"
+    assert evt["session_key"] == "agent:main:chat-1"
+    from hermes_cli.cli_process_notifications import CLIProcessNotificationsMixin
+
+    owner = MagicMock(session_id="agent:main:chat-1", _session_db=None)
+    assert CLIProcessNotificationsMixin._owns_process_notification(owner, evt) is True
+    foreign = MagicMock(session_id="agent:main:someone-else", _session_db=None)
+    assert CLIProcessNotificationsMixin._owns_process_notification(foreign, evt) is False
+
+
 def test_lane_at_capacity_rejected_without_execution(monkeypatch, lane_harness):
     """Interactive dispatch rejection NEVER falls back inline: an interactive
     work-start must not block the turn, and the rejected call must not run

@@ -299,6 +299,46 @@ def _execute_lane_chain(
     return _format_result(spec, payload, selected, attempts)
 
 
+def _lane_dispatch_routing() -> Dict[str, Any]:
+    """Capture the owning session's routing identifiers on the CALLER's thread.
+    (The daemon worker carries no contextvars, so this must run before detach.)
+
+    Same capture the subagent dispatch performs
+    (``tools.delegate_tool_dispatch._dispatch_background``): the session key
+    (or the durable agent session id the CLI drains by), the bound UI session
+    id, the parent's durable session id, and the detached-result target for a
+    stateless api_server channel. Without these the completion can never
+    route back — the CLI ownership filter fails closed on an empty
+    ``session_key`` and the gateway cannot enrich platform routing.
+    """
+    from tools.agent_dispatch_context import get_agent_dispatch_context
+    from tools.delegate_tool_dispatch import (
+        _resolve_async_session_key, _resolve_async_wake_sid,
+    )
+
+    parent_agent = get_agent_dispatch_context()
+    session_key, origin_ui_session_id = _resolve_async_session_key(parent_agent, "")
+    origin_wake_sid = ""
+    history_delivery = False
+    try:
+        from gateway.session_context import session_history_delivery_supported
+        from tools.async_delegation import _current_origin_session_id
+
+        origin_wake_sid = _current_origin_session_id()
+        history_delivery = session_history_delivery_supported()
+    except Exception:
+        pass
+    origin_session_id = _resolve_async_wake_sid(origin_wake_sid, history_delivery)
+    return {
+        "session_key": session_key,
+        "parent_session_id": str(getattr(parent_agent, "session_id", "") or "") or None,
+        "origin_ui_session_id": origin_ui_session_id,
+        # None = the wake resolver refused a detached target (single-query /
+        # undeclared stateless channel): the caller falls back to inline.
+        "origin_session_id": origin_session_id,
+    }
+
+
 def _dispatch_lane_background(
     spec: Mapping[str, Any], task: str, prompt: str, workdir: str,
     context: str, timeout_seconds: int, dispatch_context: Dict[str, Any],
@@ -319,6 +359,20 @@ def _dispatch_lane_background(
     """
     from tools import async_delegation as _ad
 
+    routing = _lane_dispatch_routing()
+    if routing["origin_session_id"] is None:
+        # The work-start gate already refused these sessions, so this is
+        # unreachable in practice; if the gate and the wake resolver ever
+        # disagree, the safe side is the finite-session behavior.
+        logger.info(
+            "delegate_lane %s: no detached result target; running inline",
+            spec["name"],
+        )
+        return _execute_lane_chain(
+            spec, task, prompt, workdir, timeout_seconds, dispatch_context,
+            claude_soul_file,
+        )
+
     def _runner() -> Dict[str, Any]:
         receipt = json.loads(_execute_lane_chain(
             spec, task, prompt, workdir, timeout_seconds, dict(dispatch_context),
@@ -332,12 +386,19 @@ def _dispatch_lane_background(
             "lane_receipt": receipt,
         }
 
+    from tools.delegate_tool import _get_max_async_children
+
     dispatch = _ad.dispatch_background_delegation(
         tool=f"delegate_{spec['name']}",
         result_kind=_ad.RESULT_KIND_LANE,
         goal=task,
         runner=_runner,
         context=context or None,
+        session_key=routing["session_key"],
+        parent_session_id=routing["parent_session_id"],
+        origin_ui_session_id=routing["origin_ui_session_id"],
+        origin_session_id=routing["origin_session_id"],
+        max_async_children=_get_max_async_children(),
         note=(
             "The lane run is underway in the background. The receipt re-enters "
             "the conversation as a new message when the run finishes. Do not "
