@@ -38,6 +38,36 @@ if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
 
+# Prompt-rewriting built-ins (/reframe, /sharpen, /s): canonical -> (ack label,
+# empty-argument ack). One table drives both dispatch paths instead of three
+# copy-pasted blocks; the builders live in agent/reframe_sharpen_prompt.py.
+_HM_PROMPT_REWRITE_COMMANDS: Dict[str, Tuple[str, str]] = {
+    "reframe": ("Reframing", "Reframing from this conversation's context…"),
+    "sharpen": ("Sharpening", "Sharpening this conversation's task…"),
+    "s": ("Reframing + sharpening", "Reframing + sharpening this conversation's prompt…"),
+}
+
+
+def _prompt_rewrite_ack(args: str, command: str) -> str:
+    """Ack line for a prompt-rewrite command, truncating the argument like /plan."""
+    label, empty_ack = _HM_PROMPT_REWRITE_COMMANDS[command]
+    return f"{label}: {args[:80]}{'…' if len(args) > 80 else ''}" if args else empty_ack
+
+
+def _prompt_rewrite_builder(command: str):
+    """Resolve the prompt builder late — keeps the gateway import light."""
+    from agent.reframe_sharpen_prompt import (
+        build_reframe_prompt,
+        build_s_prompt,
+        build_sharpen_prompt,
+    )
+
+    return {
+        "reframe": build_reframe_prompt,
+        "sharpen": build_sharpen_prompt,
+        "s": build_s_prompt,
+    }[command]
+
 
 def discord_triggering_note(message_id: Any) -> str:
     """Model-facing routing note for a Discord turn (rides the API-bound user message only)."""
@@ -903,6 +933,24 @@ class GatewayInboundMixin:
         _ack = f"Planning: {task[:80]}{'…' if len(task) > 80 else ''}" if task else "Planning from this conversation's context…"
         return await self._hm_rewrite_turn_to_prompt(event, source, "plan", _ack, lambda: build_plan_prompt(task))
 
+    # /reframe, /sharpen and /s: same ack-then-fall-through shape as /plan.
+    async def _hm_cmd_reframe(self, event, source, _quick_key):
+        return await self._hm_prompt_rewrite(event, source, "reframe")
+
+    async def _hm_cmd_sharpen(self, event, source, _quick_key):
+        return await self._hm_prompt_rewrite(event, source, "sharpen")
+
+    async def _hm_cmd_s(self, event, source, _quick_key):
+        return await self._hm_prompt_rewrite(event, source, "s")
+
+    async def _hm_prompt_rewrite(self, event, source, command: str) -> Tuple[bool, Optional[str]]:
+        args = event.get_command_args().strip()
+        return await self._hm_rewrite_turn_to_prompt(
+            event, source, command,
+            _prompt_rewrite_ack(args, command),
+            lambda: _prompt_rewrite_builder(command)(args),
+        )
+
     async def _hm_cmd_init(self, event, source, _quick_key):
         # /init builds the prompt first: the ack wording depends on whether AGENTS.md exists.
         from hermes_cli.init_command import build_init_prompt_for_cwd
@@ -956,7 +1004,8 @@ class GatewayInboundMixin:
     # Idle-path built-ins with bespoke flow (confirmations, prompt rewrites), each
     # handled by ``_hm_cmd_<name>`` → ``(handled, result)``; ``(False, None)`` falls through to the agent.
     _HM_CANONICAL_COMMANDS = frozenset({
-        "new", "incognito", "start", "learn", "plan", "init", "blueprint", "undo", "queue",
+        "new", "incognito", "start", "learn", "plan", "reframe", "sharpen", "s",
+        "init", "blueprint", "undo", "queue",
     })
 
     async def _hm_dispatch_canonical_command(
@@ -2152,6 +2201,21 @@ class GatewayInboundMixin:
                 # fall through to agent processing
             except Exception:
                 return "Could not start /plan — please try again."
+
+        if canonical in _HM_PROMPT_REWRITE_COMMANDS:
+            # /reframe, /sharpen and /s rewrite the turn to a builder prompt and
+            # fall through to normal agent processing (the /plan pattern, so
+            # role alternation is preserved). One table-driven block covers all
+            # three instead of three copies.
+            _rewrite_args = event.get_command_args().strip()
+            await self._send_command_ack(
+                source, _prompt_rewrite_ack(_rewrite_args, canonical), canonical
+            )
+            try:
+                event.text = _prompt_rewrite_builder(canonical)(_rewrite_args)
+                # fall through to agent processing
+            except Exception:
+                return f"Could not start /{canonical} — please try again."
 
         if canonical == "init":
             # /init: rewrite the turn to a guidance-laden prompt and fall
