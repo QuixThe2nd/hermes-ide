@@ -336,8 +336,11 @@ async def test_stale_release_cannot_steal_successor_ownership(short_af_unix_path
         successor_version = successor.adapter._session_versions.get(
             successor.session_key_for(_chat_frame("successor's turn", "m2")))
         assert successor_version is not None
-        # A clean release resets the fence; the successor's claim is fresh.
-        assert successor_version == 1
+        # A clean release retains the version counter across owners (a
+        # draining predecessor's later handoff must keep routing, so
+        # unregister releases ownership only); the successor's claim is a
+        # new version strictly newer than the predecessor's fence.
+        assert successor_version > old_version
 
         # A stale unregister from the old generation (version fence from the
         # pre-handoff delivery) must not move the session.
