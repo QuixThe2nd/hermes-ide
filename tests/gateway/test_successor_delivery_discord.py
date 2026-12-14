@@ -197,6 +197,127 @@ async def test_pre_attach_message_parks_at_hub_and_reaches_the_successor():
     assert successor_received[0][1]["event"]["text"] == "parked during the pre-attach window"
 
 @pytest.mark.asyncio
+async def test_real_restart_setup_pre_attach_window_keeps_cold_admission_open():
+    """Regression: the REAL restart setup closed cold admission pre-attach.
+
+    ``request_restart()`` latches ``_draining``/``_restart_task_started``
+    synchronously, but the successor only exists after the async spawn
+    completes. With nothing marking the in-flight spawn, the drain window
+    read as successor-less and the cold gate answered 'not accepting new
+    work' instead of parking the event at the hub for the successor that
+    was provably on its way."""
+    import os
+
+    from plugins.platforms.discord.hub import DiscordSessionRouter
+
+    router = DiscordSessionRouter()
+    predecessor_received = []
+    successor_received = []
+
+    adapter, handoffs = _hub_adapter(successor_ready=False, router=router)
+    router.attach(adapter._generation_id, lambda key, record: _record(
+        predecessor_received, key, record))
+    adapter.set_message_handler(AsyncMock())
+    handler = adapter._message_handler
+
+    spawn_entered = asyncio.Event()
+    attach_gate = asyncio.Event()
+
+    async def delayed_spawn(*, via_service=False, predecessor_pid=None):
+        # Controlled delayed attachment: the successor exists only once the
+        # test releases the gate. This process's own pid stays live, so the
+        # successor watcher never respawns underneath the assertions.
+        spawn_entered.set()
+        await attach_gate.wait()
+        return os.getpid()
+
+    adapter.spawn_overlap_successor = delayed_spawn
+    adapter.wait_for_overlap_successor = AsyncMock()
+    adapter._last_overlap_successor_start_time = 1.0
+
+    runner = _make_gate_runner(adapter)
+    runner._busy_input_mode = "queue"
+    runner.stop = AsyncMock()  # final process effects mocked; no live shutdown
+    event = _make_event("probe")
+    session_key = runner._session_key_for_source(event.source)
+    # Establish the hub version as the delivering hub does.
+    assert await router.route(session_key, {
+        "session_key": session_key, "event": {"text": "original delivery"},
+    }) == adapter._generation_id
+    adapter._session_versions[session_key] = predecessor_received[0][1]["_discord_hub_version"]
+
+    assert runner.request_restart() is True
+    # The pending-successor marker is latched synchronously, inside the same
+    # setup transaction that closes admission.
+    assert runner._overlap_successor_spawning is True
+    try:
+        await asyncio.wait_for(spawn_entered.wait(), timeout=5.0)
+        assert runner._draining is True
+        assert runner._restart_task_started is True
+        assert getattr(runner, "_overlap_restart_successor_started", False) is False
+
+        # Actual cold admission inside the pre-attach window.
+        result = await runner._handle_message(event)
+
+        assert result is None  # no refusal: the hub owns the event
+        assert len(handoffs) == 1
+        assert handoffs[0]["session_key"] == session_key
+        handler.assert_not_called()  # the predecessor starts no turn for it
+        assert not drain_queue_path().exists()
+        assert len(predecessor_received) == 1  # no re-delivery to the predecessor
+        assert len(router.undelivered) == 1  # retained at the hub, unacknowledged
+
+        # The delayed successor attaches; the spawn marker clears on completion.
+        attach_gate.set()
+        await asyncio.wait_for(runner._restart_task, timeout=5.0)
+        assert runner._overlap_restart_successor_started is True
+        assert runner._overlap_successor_spawning is False
+        runner.stop.assert_awaited_once()
+
+        # The attached successor claims the parked record exactly once.
+        router.attach("successor-gen", lambda key, record: _record(
+            successor_received, key, record))
+        assert await router.replay_undelivered() == 1
+        assert router.undelivered == []
+        assert len(successor_received) == 1
+        assert successor_received[0][0] == session_key
+        assert successor_received[0][1]["event"]["text"] == "probe"
+        assert await router.replay_undelivered() == 0
+    finally:
+        attach_gate.set()
+        watch = getattr(runner, "_overlap_successor_watch_task", None)
+        if watch is not None:
+            watch.cancel()
+        restart_task = getattr(runner, "_restart_task", None)
+        if restart_task is not None and not restart_task.done():
+            restart_task.cancel()
+
+@pytest.mark.asyncio
+async def test_non_overlap_restart_keeps_the_no_successor_refusal():
+    """A legacy (``overlap=False``) restart spawns nothing: the pending marker
+    stays clear and cold admission keeps the honest no-successor refusal —
+    only the genuine overlap window opens the handoff."""
+    adapter, handoffs = _hub_adapter(successor_ready=False)
+    adapter.set_message_handler(AsyncMock())
+    runner = _make_gate_runner(adapter)
+    runner._busy_input_mode = "queue"
+    runner.stop = AsyncMock()  # final process effects mocked; no live shutdown
+    event = _make_event("probe")
+
+    assert runner.request_restart(overlap=False) is True
+    assert getattr(runner, "_overlap_successor_spawning", False) is False
+    try:
+        result = await runner._handle_message(event)
+
+        assert isinstance(result, str) and "not accepting new work" in result
+        assert handoffs == []
+        assert not drain_queue_path().exists()
+    finally:
+        restart_task = getattr(runner, "_restart_task", None)
+        if restart_task is not None and not restart_task.done():
+            restart_task.cancel()
+
+@pytest.mark.asyncio
 async def test_stale_predecessor_handoff_reaches_successor_without_retry_storm():
     """Regression for the 2026-12-14 21:10 incident: the draining predecessor
     handed off the user's first message, the successor's new ownership

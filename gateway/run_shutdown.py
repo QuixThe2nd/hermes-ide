@@ -2180,6 +2180,15 @@ class GatewayShutdownMixin:
         self._restart_via_service = via_service
         self._restart_from_update = bool(from_update)
         self._restart_task_started = True
+        # Only a GENUINE overlap restart has a successor coming: mark the
+        # in-flight spawn synchronously, BEFORE admission closes below, so
+        # the hub handoff in ``handoff_overlap_event`` keeps retaining new
+        # events for the successor through the whole pre-attach window
+        # instead of reading the drain as successor-less and refusing them.
+        # Cleared once the spawn attempt resolves in ``_run_restart``
+        # (started/failed/cancelled) and on the setup rollback below.
+        if overlap:
+            self._overlap_successor_spawning = True
         # Refuse new turns immediately while in-flight work finishes.
         # Keep ``_running`` True so adapters stay connected and the active
         # turn can still deliver its final response (#77184).
@@ -2201,6 +2210,12 @@ class GatewayShutdownMixin:
                     )
             except Exception:
                 logger.exception("Overlapping restart successor could not start; using the legacy drain path")
+            finally:
+                # The spawn attempt is decided: success latched
+                # ``_overlap_restart_successor_started``; a failure or a
+                # cancellation restores the genuine successor-less drain
+                # refusal for the rest of the window.
+                self._overlap_successor_spawning = False
             if overlap and getattr(self, "_overlap_restart_successor_started", False):
                 from gateway.overlap_restart import release_authority, watch_successor
                 # Authority handover at drain START: the successor owns the
@@ -2318,6 +2333,7 @@ class GatewayShutdownMixin:
             self._restart_detached = False
             self._restart_via_service = False
             self._restart_from_update = False
+            self._overlap_successor_spawning = False
             if not cycle_was_open:
                 # This request opened (or was opening) the restart cycle;
                 # a half-minted generation with no drain task behind it must
