@@ -6,3 +6,5 @@ author: Hermes Agent
 kind: backend
 provides_hooks:
   - pre_turn_end
+  - gateway_failure
+  - gateway_failure_consume

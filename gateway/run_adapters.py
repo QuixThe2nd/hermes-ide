@@ -287,6 +287,39 @@ class GatewayAdapterLifecycleMixin:
         ):
             self._queue_retryable_fatal_platform(adapter)
 
+    async def _emit_gateway_failure_hook(self, adapter: BasePlatformAdapter) -> None:
+        """Publish the bounded, redacted ``gateway_failure`` observation to plugin hooks.
+
+        Observer-only and fire-site-owned: the dispatch is wrapped in
+        ``wait_for`` so a hung or raising consumer cannot stall or change the
+        fatal path's outcome — the hook is deliberately NOT in the
+        invoke_hook timeout-bounded set (it is not an agent-turn hot path),
+        so this guard is what isolates a wedged callback. The payload is the
+        frozen v1 shape — platform / error_code / error_message / retryable —
+        with the message put through the unconditional egress scrub and
+        capped before any plugin sees it.
+        """
+        from hermes_cli import lifecycle
+
+        if not lifecycle.has_hook("gateway_failure"):
+            return
+
+        async def _dispatch() -> None:
+            message = str(adapter.fatal_error_message or "")
+            from agent.redact import redact_registered_vault_values
+            from gateway.run import _redact_gateway_user_facing_secrets
+            message = _redact_gateway_user_facing_secrets(redact_registered_vault_values(message))
+            lifecycle.invoke_hook(
+                "gateway_failure",
+                platform=str(getattr(adapter.platform, "value", adapter.platform) or "")[:64],
+                error_code=str(adapter.fatal_error_code or "")[:128],
+                error_message=message[:500],
+                retryable=bool(adapter.fatal_error_retryable),
+            )
+
+        with suppress(Exception):
+            await asyncio.wait_for(_dispatch(), timeout=2.0)
+
     async def _handle_adapter_fatal_error_impl(self, adapter: BasePlatformAdapter) -> None:
         # Snapshot the slot owner first: a stale notification must not touch a healthy platform.
         existing = self.adapters.get(adapter.platform)
@@ -296,6 +329,7 @@ class GatewayAdapterLifecycleMixin:
                 adapter.platform.value, adapter.fatal_error_code or "unknown",
             )
             return
+        await self._emit_gateway_failure_hook(adapter)
         logger.error(
             "Fatal %s adapter error (%s): %s", adapter.platform.value,
             adapter.fatal_error_code or "unknown", adapter.fatal_error_message or "unknown error",

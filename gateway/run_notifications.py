@@ -39,6 +39,9 @@ def _update_output_tail(output: str, limit: int) -> str:
 
 
 _VIDEO_EXTS = {'.mp4', '.mov', '.avi', '.mkv', '.webm', '.3gp'}
+# Attempt cap for requeued ``gateway_failure`` events; at the cap a "retry"
+# verdict is terminal so a persistently failing consumer cannot requeue forever.
+_GATEWAY_FAILURE_MAX_ATTEMPTS = 3
 # Routing fields copied verbatim from a process watcher onto its synthetic completion event.
 _WATCHER_ROUTE_FIELDS = ("session_key", "platform", "chat_type", "chat_id", "thread_id", "user_id", "user_name")
 _IMAGE_EXTS = {'.jpg', '.jpeg', '.png', '.webp', '.gif'}
@@ -1112,6 +1115,66 @@ class GatewayNotificationsMixin:
             if delivered is False:
                 completion_queue.put(evt)
 
+    async def _drain_gateway_failure_events(self, completion_queue) -> None:
+        """Consume queued ``gateway_failure`` events and hand them to the owning plugin.
+
+        Only ``gateway_failure`` events are lifted out — every other event type
+        (``async_delegation``, watch events) is put back for its sibling drain,
+        in order. The consumer is the plugin callback registered for the
+        ``gateway_failure_consume`` hook (inbox_sparks), resolved through the
+        plugin hook registry — never a hardcoded module import, so the gateway
+        stays plugin-agnostic. Absent or declined, the event is consumed and
+        dropped — a missing consumer must never spin the shared queue. A
+        consumer returning "retry" is requeued with a bumped attempt counter up
+        to the drain's cap; at or past the cap the event is terminal (consumed),
+        so a persistently failing delivery path cannot requeue forever.
+        """
+        events = []
+        # Snapshot the depth FIRST and lift exactly that many events: re-queueing
+        # a foreign event inside a `while not empty()` loop chases its own tail
+        # forever once anything but a gateway_failure is queued.
+        depth = completion_queue.qsize()
+        for _ in range(depth):
+            try:
+                evt = completion_queue.get_nowait()
+            except Exception:
+                break
+            if evt.get("type") == "gateway_failure":
+                events.append(evt)
+            else:
+                completion_queue.put(evt)
+        if not events:
+            return
+        for evt in events:
+            if str(evt.get("incident_origin") or "") == "inbox_sparks":
+                continue  # the wake consumer's own failure never mints another wake
+            try:
+                from hermes_cli import plugins as _plugins
+                callbacks = _plugins.iter_hook_callbacks("gateway_failure_consume")
+            except Exception:
+                callbacks = ()
+            if not callbacks:
+                logger.debug(
+                    "Dropping gateway_failure event for %s: no consumer registered",
+                    evt.get("platform") or "unknown",
+                )
+                continue
+            try:
+                async with self._completion_event_scope(evt):
+                    verdict = await callbacks[0](self, evt)
+            except Exception:
+                logger.exception("gateway_failure consumer raised; dropping the event")
+                continue
+            if verdict == "retry":
+                attempts = int(evt.get("attempts") or 0) + 1
+                if attempts <= _GATEWAY_FAILURE_MAX_ATTEMPTS:
+                    completion_queue.put({**evt, "attempts": attempts})
+                else:
+                    logger.warning(
+                        "gateway_failure event for %s exceeded %d attempts; consumed",
+                        evt.get("platform") or "unknown", _GATEWAY_FAILURE_MAX_ATTEMPTS,
+                    )
+
     def _adapter_by_platform_value(self, platform_name: str):
         """Literal ``p.value == platform_name`` scan over connected adapters (native adapters only)."""
         for p, a in self.adapters.items():
@@ -1814,6 +1877,8 @@ class GatewayNotificationsMixin:
             with _log_suppressed(logging.DEBUG, "Async delegation watcher error: %s"):
                 # Pattern events also need an idle consumer; foreground turns are optional.
                 await self._drain_watch_notifications(_pr.completion_queue)
+                # Gateway-failure incidents ride the same queue; drain them here too.
+                await self._drain_gateway_failure_events(_pr.completion_queue)
                 # Process completions remain owned by their per-process watchers.
                 requeue = []
                 async_events = []

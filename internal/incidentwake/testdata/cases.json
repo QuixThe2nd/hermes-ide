@@ -1,0 +1,107 @@
+[
+  {
+    "name": "first failure wakes",
+    "request": {
+      "platform": "discord",
+      "error_code": "discord_token_lock",
+      "error_message": "Another local Hermes gateway is already using this Discord bot token.",
+      "retryable": false,
+      "cooldown_seconds": 3600,
+      "now": 1750000000,
+      "journal": []
+    },
+    "expect": {"action": "wake"}
+  },
+  {
+    "name": "same failure inside cooldown suppresses",
+    "request": {
+      "platform": "discord",
+      "error_code": "discord_token_lock",
+      "error_message": "Another local Hermes gateway is already using this Discord bot token.",
+      "retryable": false,
+      "cooldown_seconds": 3600,
+      "now": 1750000000,
+      "journal": [{"identity": "discord|discord_token_lock", "woke_at": 1749999000}]
+    },
+    "expect": {"action": "suppress"}
+  },
+  {
+    "name": "same failure after cooldown wakes again",
+    "request": {
+      "platform": "discord",
+      "error_code": "discord_token_lock",
+      "error_message": "token conflict",
+      "retryable": false,
+      "cooldown_seconds": 3600,
+      "now": 1750000000,
+      "journal": [{"identity": "discord|discord_token_lock", "woke_at": 1749900000}]
+    },
+    "expect": {"action": "wake"}
+  },
+  {
+    "name": "different failure on same platform is a new incident",
+    "request": {
+      "platform": "discord",
+      "error_code": "gateway_disconnect",
+      "error_message": "websocket closed",
+      "retryable": true,
+      "cooldown_seconds": 3600,
+      "now": 1750000000,
+      "journal": [{"identity": "discord|discord_token_lock", "woke_at": 1749999900}]
+    },
+    "expect": {"action": "wake"}
+  },
+  {
+    "name": "credential in message is redacted before wake",
+    "request": {
+      "platform": "telegram",
+      "error_code": "auth_failed",
+      "error_message": "401 unauthorized for sk-live-ABC123def456ghi789",
+      "retryable": false,
+      "cooldown_seconds": 3600,
+      "now": 1750000000,
+      "journal": []
+    },
+    "expect": {"action": "wake"}
+  },
+  {
+    "name": "extra secret literal is redacted",
+    "request": {
+      "platform": "slack",
+      "error_code": "rtm_failed",
+      "error_message": "dial pouch-01.internal refused",
+      "retryable": true,
+      "cooldown_seconds": 3600,
+      "now": 1750000000,
+      "journal": [],
+      "extra_secrets": ["pouch-01.internal"]
+    },
+    "expect": {"action": "wake"}
+  },
+  {
+    "name": "empty platform and code drops",
+    "request": {
+      "platform": "",
+      "error_code": "",
+      "error_message": "mystery failure",
+      "retryable": false,
+      "cooldown_seconds": 3600,
+      "now": 1750000000,
+      "journal": []
+    },
+    "expect": {"action": "drop"}
+  },
+  {
+    "name": "missing platform keeps code identity",
+    "request": {
+      "platform": "",
+      "error_code": "relay_disabled",
+      "error_message": "relay opt-out",
+      "retryable": false,
+      "cooldown_seconds": 3600,
+      "now": 1750000000,
+      "journal": []
+    },
+    "expect": {"action": "wake"}
+  }
+]

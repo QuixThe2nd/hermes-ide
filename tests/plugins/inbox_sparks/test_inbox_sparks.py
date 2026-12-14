@@ -167,8 +167,7 @@ class TestRegister:
 
         class _Ctx:
             def register_hook(self, hook_name, callback):
-                captured["hook"] = hook_name
-                captured["callback"] = callback
+                captured[hook_name] = callback
 
             def get_config(self, key, default=None):
                 return default
@@ -178,8 +177,8 @@ class TestRegister:
     def test_subscribes_pre_turn_end(self, inbox_sparks_module):
         ctx, captured = self._capture_ctx()
         inbox_sparks_module.register(ctx)
-        assert captured["hook"] == "pre_turn_end"
-        result = captured["callback"]()
+        assert "pre_turn_end" in captured
+        result = captured["pre_turn_end"]()
         assert result is not None and result["action"] == "continue"
 
     def test_cooldown_read_at_register_time(self, inbox_sparks_module, _isolate_env):
@@ -188,7 +187,7 @@ class TestRegister:
 
         class _Ctx:
             def register_hook(self, hook_name, callback):
-                captured["callback"] = callback
+                captured[hook_name] = callback
 
             def get_config(self, key, default=None):
                 return settings.get(key, default)
@@ -197,7 +196,7 @@ class TestRegister:
         settings["cooldown_minutes"] = 1  # later config changes must not apply
 
         _seed_state(_isolate_env, time.time() - 120)  # outside a 1-minute window
-        assert captured["callback"]() is None  # ...but inside the register-time 240
+        assert captured["pre_turn_end"]() is None  # ...but inside the register-time 240
 
     def test_discover_via_plugin_manager(self, _isolate_env):
         for key in list(sys.modules):

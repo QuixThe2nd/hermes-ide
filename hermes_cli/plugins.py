@@ -166,6 +166,21 @@ VALID_HOOKS: Set[str] = {
     # during GatewayRunner.start(). Observer-only; return values ignored.
     # No meaningful payload fields beyond the standard additive envelope.
     "on_gateway_start",
+    # gateway_failure: one adapter went fatal at the real fatal boundary
+    # (gateway/run_adapters.py::_handle_adapter_fatal_error_impl), after the
+    # superseded-instance gate, before disconnect/reconnect-queue decisions.
+    # Observer-only. Frozen v1 payload: platform / error_code /
+    # error_message (egress-scrubbed, bounded) / retryable. Deliberately NOT
+    # in the invoke_hook timeout-bounded set — the fire site isolates a hung
+    # callback with its own wait_for guard instead of abandoning it on the
+    # loop thread.
+    "gateway_failure",
+    # gateway_failure_consume: watcher-side drain consumer for queued
+    # gateway_failure incidents (gateway/run_notifications.py). Called with
+    # (runner, event); returns a verdict string ("delivered" / "retry" /
+    # "consumed" / "suppress" / "drop"). Resolved through the hook registry
+    # so the gateway never hard-imports a plugin module by name.
+    "gateway_failure_consume",
 }
 
 # Hooks whose directive the shell-hook response parser has no channel for. VALID_HOOKS doubles as
