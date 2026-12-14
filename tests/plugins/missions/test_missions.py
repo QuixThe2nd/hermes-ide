@@ -133,14 +133,11 @@ class TestDispatchAgent:
 
 class TestDispatchAssistant:
 
-    def test_background_guidance_prefers_blocking_unless_multitasking(self, missions_home):
-        description = missions_home.DELEGATE_ASSISTANT_SCHEMA["parameters"][
-            "properties"
-        ]["background"]["description"]
-        assert (
-            "Prefer blocking (background=false): avoid running in the background "
-            "unless you are doing multiple things at a time"
-        ) in description
+    def test_schema_has_no_background_parameter(self, missions_home):
+        """The delivery mode is session-derived; the schema must not
+        advertise a `background` parameter."""
+        props = missions_home.DELEGATE_ASSISTANT_SCHEMA["parameters"]["properties"]
+        assert "background" not in props
 
     def test_start_captures_origin_session(self, missions_home):
         r = _start_origin(missions_home)

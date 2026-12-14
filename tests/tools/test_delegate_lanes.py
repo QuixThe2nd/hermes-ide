@@ -26,6 +26,14 @@ def workdir(tmp_path):
     directory.mkdir()
     return directory
 
+@pytest.fixture(autouse=True)
+def _finite_session(monkeypatch):
+    """These tests exercise the inline lane chain; the detached dispatch
+    contract lives in test_delegate_work_start_nonblocking.py."""
+    monkeypatch.setattr(
+        "tools.async_delegation._omitted_default_delivery_supported", lambda: False
+    )
+
 
 def _configure(monkeypatch, lanes, omp_config=None, **delegation):
     # Pin the omp binary so the harness probe is host-independent; dispatch
@@ -551,6 +559,7 @@ def test_existing_harnesses_use_shared_dispatch_and_inject_prompt_material(
 
     def _dispatch(args, **kwargs):
         captured.update(args)
+        captured["_kw"] = kwargs
         # The lane deletes the claude soul temp file once the run returns, so
         # its content must be captured here, at dispatch time.
         if args.get("system_prompt_file"):
@@ -564,7 +573,10 @@ def test_existing_harnesses_use_shared_dispatch_and_inject_prompt_material(
     assert result["success"] is True
     assert captured["backend"] == harness
     assert captured["model"] == "provider/model"
-    assert captured["background"] is False
+    assert "background" not in captured  # not a model-visible arg anymore
+    # The lane pins its inline-receipt contract through the trusted kw
+    # channel, never through model-visible args.
+    assert captured["_kw"]["background"] is False
     assert captured.get("allowed_tools") == (",".join(tools) if tools else None)
     # Soul material is pinned at the harness level via a system prompt
     # file (deleted after the run), not concatenated into the goal.

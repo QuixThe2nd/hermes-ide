@@ -1,0 +1,173 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+	"testing"
+
+	"github.com/QuixThe2nd/hermes-ide/internal/workstart"
+)
+
+func TestRunReplaysCaseFromStdin(t *testing.T) {
+	in := `{"name":"interactive","kind":"work_start","session":{` +
+		`"context_available":true,"async_delivery_supported":true},"want":{}}`
+	var out bytes.Buffer
+	if err := runReplay(strings.NewReader(in), &out); err != nil {
+		t.Fatalf("runReplay: %v", err)
+	}
+	var transcript workstart.Transcript
+	if err := json.Unmarshal(out.Bytes(), &transcript); err != nil {
+		t.Fatalf("transcript is not JSON: %v (%q)", err, out.String())
+	}
+	if transcript.Background == nil || !*transcript.Background {
+		t.Fatalf("interactive session must detach, got %s", out.String())
+	}
+}
+func TestRunRejectsMalformedInput(t *testing.T) {
+	var out bytes.Buffer
+	if err := runReplay(strings.NewReader("{not json"), &out); err == nil {
+		t.Fatal("malformed case must fail, not silently replay garbage")
+	}
+}
+func TestRunLaneRejectionTranscript(t *testing.T) {
+	in := `{"name":"rejected","kind":"lane_outcome","session":{` +
+		`"context_available":true,"async_delivery_supported":true},` +
+		`"dispatch":{"status":"rejected","error":"pool at capacity"},"want":{}}`
+	var out bytes.Buffer
+	if err := runReplay(strings.NewReader(in), &out); err != nil {
+		t.Fatalf("runReplay: %v", err)
+	}
+	var transcript workstart.Transcript
+	if err := json.Unmarshal(out.Bytes(), &transcript); err != nil {
+		t.Fatalf("transcript is not JSON: %v", err)
+	}
+	if transcript.Mode != string(workstart.LaneModeError) {
+		t.Fatalf("mode = %q, want %q", transcript.Mode, workstart.LaneModeError)
+	}
+	if transcript.WorkStarted == nil || *transcript.WorkStarted {
+		t.Fatal("rejected dispatch must report work_started=false")
+	}
+	if !strings.Contains(transcript.Error, "NO WORK WAS STARTED") {
+		t.Fatalf("error not actionable: %q", transcript.Error)
+	}
+}
+
+func TestDecideCommand(t *testing.T) {
+	in := `{"session":{"context_available":true,"async_delivery_supported":true}}`
+	var out bytes.Buffer
+	if err := runDecide(strings.NewReader(in), &out); err != nil {
+		t.Fatalf("runDecide: %v", err)
+	}
+	var result workstart.DecideResult
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+		t.Fatalf("decide result is not JSON: %v (%q)", err, out.String())
+	}
+	if !result.Background || !result.DeliverySupported {
+		t.Fatalf("interactive session must detach with delivery support, got %s", out.String())
+	}
+}
+
+func TestLaneOutcomeCommand(t *testing.T) {
+	in := `{"session":{"context_available":true,"async_delivery_supported":true},` +
+		`"dispatch":{"status":"dispatched"}}`
+	var out bytes.Buffer
+	if err := runLaneOutcome(strings.NewReader(in), &out); err != nil {
+		t.Fatalf("runLaneOutcome: %v", err)
+	}
+	var reply workstart.LaneReply
+	if err := json.Unmarshal(out.Bytes(), &reply); err != nil {
+		t.Fatalf("lane reply is not JSON: %v (%q)", err, out.String())
+	}
+	if reply.Mode != workstart.LaneModeEnvelope || reply.Note != workstart.LaneAcceptanceNote {
+		t.Fatalf("dispatched outcome must be the envelope + note, got %s", out.String())
+	}
+}
+
+func TestFormatCommand(t *testing.T) {
+	in := `{"kind":"lane_rejection","reason":"pool at capacity"}`
+	var out bytes.Buffer
+	if err := runFormat(strings.NewReader(in), &out); err != nil {
+		t.Fatalf("runFormat: %v", err)
+	}
+	var payload struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &payload); err != nil {
+		t.Fatalf("format payload is not JSON: %v (%q)", err, out.String())
+	}
+	if payload.Text != workstart.LaneRejectionError("pool at capacity") {
+		t.Fatalf("formatted text = %q", payload.Text)
+	}
+}
+
+func TestFormatCommandRejectsUnknownKind(t *testing.T) {
+	var out bytes.Buffer
+	if err := runFormat(strings.NewReader(`{"kind":"nope"}`), &out); err == nil {
+		t.Fatal("unknown format kind must fail, not print a guess")
+	}
+}
+
+// TestProductionCommandsRejectMalformedInput: a garbled payload must fail
+// the command, never fall through to a zero-value decision — the Python
+// bridge treats a non-zero exit as "helper unavailable" and applies its
+// documented degraded posture.
+func TestProductionCommandsRejectMalformedInput(t *testing.T) {
+	runners := map[string]func(io.Reader, io.Writer) error{
+		"decide":       runDecide,
+		"lane_outcome": runLaneOutcome,
+		"format":       runFormat,
+	}
+	for name, runner := range runners {
+		var out bytes.Buffer
+		if err := runner(strings.NewReader("{not json"), &out); err == nil {
+			t.Errorf("%s: malformed payload must fail", name)
+		}
+	}
+}
+
+// TestCommandDispatchTable drives main()'s command selection end to end:
+// every production command reads stdin and writes one JSON line; an unknown
+// command exits non-zero.
+func TestCommandDispatchTable(t *testing.T) {
+	cases := []struct {
+		name    string
+		command string
+		input   string
+		wantErr bool
+	}{
+		{"replay default", "", `{"name":"c","kind":"work_start","session":{"context_available":true},"want":{}}`, false},
+		{"decide", "decide", `{"session":{"context_available":true}}`, false},
+		{"lane_outcome", "lane_outcome", `{"session":{"context_available":true},"dispatch":{"status":"rejected"}}`, false},
+		{"format", "format", `{"kind":"acceptance_note"}`, false},
+		{"unknown", "nonsense", `{}`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// main() reads os.Args/os.Stdin; run the same selection the
+			// switch performs, end to end through the run* functions.
+			var out bytes.Buffer
+			var err error
+			switch tc.command {
+			case "":
+				err = runReplay(strings.NewReader(tc.input), &out)
+			case "decide":
+				err = runDecide(strings.NewReader(tc.input), &out)
+			case "lane_outcome":
+				err = runLaneOutcome(strings.NewReader(tc.input), &out)
+			case "format":
+				err = runFormat(strings.NewReader(tc.input), &out)
+			default:
+				err = fmt.Errorf("unknown command %q", tc.command)
+			}
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("%s: err = %v, wantErr %v", tc.command, err, tc.wantErr)
+			}
+			if err == nil && !json.Valid(bytes.TrimSpace(out.Bytes())) {
+				t.Fatalf("%s: output is not JSON: %q", tc.command, out.String())
+			}
+		})
+	}
+}

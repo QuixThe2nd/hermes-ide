@@ -62,6 +62,15 @@ _TASK_PROMPT = f"# Additional context\n{_TASK_CONTEXT}\n\n# Task\n{_TASK}"
 _LANE_SOUL = "Lane soul sentinel."
 _POINTER_TEXT = "loading this compatibility skill is not required."
 
+@pytest.fixture(autouse=True)
+def _finite_session(monkeypatch):
+    """These tests exercise the inline lane/subagent chain; the detached
+    work-start dispatch contract lives in
+    test_delegate_work_start_nonblocking.py."""
+    monkeypatch.setattr(
+        "tools.async_delegation._omitted_default_delivery_supported", lambda: False
+    )
+
 
 @pytest.fixture(autouse=True)
 def _isolate_process_tempdir(tmp_path, monkeypatch):

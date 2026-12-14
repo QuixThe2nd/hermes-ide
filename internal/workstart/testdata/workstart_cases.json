@@ -1,0 +1,255 @@
+{
+  "comment": "Shared contract table for the delegate_* work-start delivery-mode policy. Replayed through internal/workstart (Go twin, see contract_test.go) and through the Python runtime (tests/tools/test_workstart_go_contract.py); both transcripts must equal `want` byte-for-byte after JSON normalization. Strings are owned by the Go twin and mirrored by the Python runtime — a drift in either fails both suites.",
+  "cases": [
+    {
+      "name": "resolve/explicit-true-on-capable-session",
+      "kind": "resolve",
+      "session": {"context_available": true, "async_delivery_supported": true},
+      "explicit": true,
+      "has_explicit": true,
+      "want": {"background": true}
+    },
+    {
+      "name": "resolve/explicit-false-on-capable-session",
+      "kind": "resolve",
+      "session": {"context_available": true, "async_delivery_supported": true},
+      "explicit": false,
+      "has_explicit": true,
+      "want": {"background": false}
+    },
+    {
+      "name": "resolve/explicit-true-on-finite-session-as-written",
+      "kind": "resolve",
+      "session": {"context_available": true, "async_delivery_supported": false},
+      "explicit": true,
+      "has_explicit": true,
+      "want": {"background": true}
+    },
+    {
+      "name": "resolve/explicit-string-yes-on-finite-session",
+      "kind": "resolve",
+      "session": {"context_available": true, "async_delivery_supported": false},
+      "explicit": "yes",
+      "has_explicit": true,
+      "want": {"background": true}
+    },
+    {
+      "name": "resolve/explicit-string-off-on-capable-session",
+      "kind": "resolve",
+      "session": {"context_available": true, "async_delivery_supported": true},
+      "explicit": "off",
+      "has_explicit": true,
+      "want": {"background": false}
+    },
+    {
+      "name": "resolve/explicit-string-padded-TRUE",
+      "kind": "resolve",
+      "session": {"context_available": true, "async_delivery_supported": true},
+      "explicit": " TRUE ",
+      "has_explicit": true,
+      "want": {"background": true}
+    },
+    {
+      "name": "resolve/explicit-number-zero",
+      "kind": "resolve",
+      "session": {"context_available": true, "async_delivery_supported": true},
+      "explicit": 0,
+      "has_explicit": true,
+      "want": {"background": false}
+    },
+    {
+      "name": "resolve/explicit-number-one",
+      "kind": "resolve",
+      "session": {"context_available": true, "async_delivery_supported": true},
+      "explicit": 1,
+      "has_explicit": true,
+      "want": {"background": true}
+    },
+    {
+      "name": "resolve/omitted-on-capable-session-detaches",
+      "kind": "resolve",
+      "session": {"context_available": true, "async_delivery_supported": true},
+      "want": {"background": true}
+    },
+    {
+      "name": "resolve/omitted-on-finite-session-stays-inline",
+      "kind": "resolve",
+      "session": {"context_available": true, "async_delivery_supported": false},
+      "want": {"background": false}
+    },
+    {
+      "name": "resolve/explicit-null-behaves-as-omitted-capable",
+      "kind": "resolve",
+      "session": {"context_available": true, "async_delivery_supported": true},
+      "explicit": null,
+      "has_explicit": true,
+      "want": {"background": true}
+    },
+    {
+      "name": "resolve/explicit-null-behaves-as-omitted-finite",
+      "kind": "resolve",
+      "session": {"context_available": true, "async_delivery_supported": false},
+      "explicit": null,
+      "has_explicit": true,
+      "want": {"background": false}
+    },
+    {
+      "name": "work_start/interactive-session-detaches",
+      "kind": "work_start",
+      "session": {"context_available": true, "async_delivery_supported": true},
+      "want": {"background": true}
+    },
+    {
+      "name": "work_start/unavailable-context-answers-capable",
+      "kind": "work_start",
+      "session": {"context_available": false},
+      "want": {"background": true}
+    },
+    {
+      "name": "work_start/single-query-chat-stays-inline",
+      "kind": "work_start",
+      "session": {"context_available": true, "async_delivery_supported": true, "single_query_session": true},
+      "want": {"background": false}
+    },
+    {
+      "name": "work_start/cron-session-stays-inline",
+      "kind": "work_start",
+      "session": {"context_available": true, "async_delivery_supported": false},
+      "want": {"background": false}
+    },
+    {
+      "name": "work_start/stateless-http-with-declared-consumer-detaches",
+      "kind": "work_start",
+      "session": {"context_available": true, "async_delivery_supported": false, "origin_session_id": "sess-1", "session_history_delivery_declared": true},
+      "want": {"background": true}
+    },
+    {
+      "name": "work_start/stateless-http-without-declared-consumer-default-deny",
+      "kind": "work_start",
+      "session": {"context_available": true, "async_delivery_supported": false, "origin_session_id": "sess-1"},
+      "want": {"background": false}
+    },
+    {
+      "name": "work_start/declared-consumer-without-origin-id-stays-inline",
+      "kind": "work_start",
+      "session": {"context_available": true, "async_delivery_supported": false, "session_history_delivery_declared": true},
+      "want": {"background": false}
+    },
+    {
+      "name": "delivery_gate/interactive-supported",
+      "kind": "delivery_gate",
+      "session": {"context_available": true, "async_delivery_supported": true},
+      "want": {"supported": true}
+    },
+    {
+      "name": "delivery_gate/unavailable-context-supported",
+      "kind": "delivery_gate",
+      "session": {"context_available": false},
+      "want": {"supported": true}
+    },
+    {
+      "name": "delivery_gate/api-origin-id-is-a-wake-channel",
+      "kind": "delivery_gate",
+      "session": {"context_available": true, "async_delivery_supported": false, "origin_session_id": "sess-9"},
+      "want": {"supported": true}
+    },
+    {
+      "name": "delivery_gate/single-query-still-supported-on-wide-gate",
+      "kind": "delivery_gate",
+      "session": {"context_available": true, "async_delivery_supported": true, "single_query_session": true},
+      "want": {"supported": true}
+    },
+    {
+      "name": "delivery_gate/cron-refused-with-owned-reason",
+      "kind": "delivery_gate",
+      "session": {"context_available": true, "async_delivery_supported": false},
+      "want": {
+        "supported": false,
+        "reason": "background delivery is not available in this session: it cannot receive a detached result after the turn ends (a one-shot runner such as `hermes -z`, a cron job, or a stateless HTTP endpoint). NO WORK WAS STARTED. Run the task in the foreground this turn instead."
+      }
+    },
+    {
+      "name": "capacity_message/zero-max-pool-refuses-before-work",
+      "kind": "capacity_message",
+      "running": 0,
+      "want": {
+        "error": "Async delegation capacity reached (0 running). Wait for one to finish (its result will re-enter the chat), then retry. Raise delegation.max_concurrent_children in config.yaml to allow more concurrent background subagents."
+      }
+    },
+    {
+      "name": "lane_outcome/capable-session-detaches-to-envelope",
+      "kind": "lane_outcome",
+      "session": {"context_available": true, "async_delivery_supported": true},
+      "dispatch": {"status": "dispatched"},
+      "want": {"mode": "envelope", "work_started": true}
+    },
+    {
+      "name": "lane_outcome/capable-session-rejection-errors-without-work",
+      "kind": "lane_outcome",
+      "session": {"context_available": true, "async_delivery_supported": true},
+      "dispatch": {"status": "rejected", "error": "pool at capacity"},
+      "want": {
+        "mode": "error",
+        "work_started": false,
+        "error": "The background dispatch was rejected and NO WORK WAS STARTED: pool at capacity Wait for a running delegation to finish (its result re-enters the chat), then retry the lane call — do not poll or re-run immediately."
+      }
+    },
+    {
+      "name": "lane_outcome/rejection-without-reason-uses-pool-default",
+      "kind": "lane_outcome",
+      "session": {"context_available": true, "async_delivery_supported": true},
+      "dispatch": {"status": "rejected"},
+      "want": {
+        "mode": "error",
+        "work_started": false,
+        "error": "The background dispatch was rejected and NO WORK WAS STARTED: the background delegation pool is at capacity Wait for a running delegation to finish (its result re-enters the chat), then retry the lane call — do not poll or re-run immediately."
+      }
+    },
+    {
+      "name": "lane_outcome/finite-session-runs-inline-pool-never-consulted",
+      "kind": "lane_outcome",
+      "session": {"context_available": true, "async_delivery_supported": false},
+      "dispatch": {"status": "rejected", "error": "pool at capacity"},
+      "want": {"mode": "inline", "work_started": true}
+    },
+    {
+      "name": "lane_outcome/finite-session-runs-inline-on-happy-path",
+      "kind": "lane_outcome",
+      "session": {"context_available": true, "async_delivery_supported": false},
+      "dispatch": {"status": "dispatched"},
+      "want": {"mode": "inline", "work_started": true}
+    },
+    {
+      "name": "claude_rejection/named-reason",
+      "kind": "claude_rejection",
+      "reason": "pool at capacity",
+      "want": {
+        "error": "The background dispatch was rejected and NO WORK WAS STARTED: pool at capacity Wait for a running delegation to finish, then retry."
+      }
+    },
+    {
+      "name": "claude_rejection/empty-reason-uses-pool-default",
+      "kind": "claude_rejection",
+      "reason": "",
+      "want": {
+        "error": "The background dispatch was rejected and NO WORK WAS STARTED: the background delegation pool is at capacity Wait for a running delegation to finish, then retry."
+      }
+    },
+    {
+      "name": "mission_rejection/named-reason",
+      "kind": "mission_rejection",
+      "reason": "capacity reached (3 running)",
+      "want": {
+        "error": "The background registration was rejected and the mission was rolled back — nothing is running and the chat is untouched. Reason: capacity reached (3 running). Wait for a running delegation to finish, then retry."
+      }
+    },
+    {
+      "name": "mission_rejection/empty-reason-uses-registration-refused",
+      "kind": "mission_rejection",
+      "reason": "",
+      "want": {
+        "error": "The background registration was rejected and the mission was rolled back — nothing is running and the chat is untouched. Reason: registration refused. Wait for a running delegation to finish, then retry."
+      }
+    }
+  ]
+}

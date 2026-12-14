@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
 from functools import partial
 from pathlib import Path
-from typing import Any, Dict, Mapping
+from typing import Any, Dict, Mapping, Optional
 
 from tools.delegate_lane_specs import (
     LANE_NAMES, LANE_TOOL_NAMES, RECEIPT_FIELDS,
@@ -18,6 +19,8 @@ from tools.delegate_tool_config import _cfg
 from tools.delegate_tool_omp import is_quota_error, run_omp_lane
 from tools.delegation_ownership import ensure_codebase_ownership
 from tools.registry import no_cache_check_fn, registry
+
+logger = logging.getLogger(__name__)
 
 
 def _soul_material(spec: Mapping[str, Any]) -> str:
@@ -66,7 +69,7 @@ def _run_external(spec, task, workdir, model, timeout_seconds, context):
 
     args = {
         "backend": spec["harness"], "goal": task, "workdir": workdir,
-        "model": model, "timeout_seconds": timeout_seconds, "background": False,
+        "model": model, "timeout_seconds": timeout_seconds,
     }
     if spec["harness"] == "claude" and spec.get("tools_allowlist"):
         args["allowed_tools"] = ",".join(spec["tools_allowlist"])
@@ -75,6 +78,10 @@ def _run_external(spec, task, workdir, model, timeout_seconds, context):
         if soul_file:
             args["system_prompt_file"] = soul_file
     forwarded = {key: context[key] for key in ("task_id", "session_id", "tool_call_id") if key in context}
+    # The lane contract returns the run's receipt inline; pin the foreground
+    # delivery mode through the trusted internal channel (model args would be
+    # ignored — there is no public `background` parameter).
+    forwarded["background"] = False
     return _delegate_agent_handler(args, **forwarded)
 
 
@@ -235,6 +242,29 @@ def delegate_lane(
         dispatch_context = {**dispatch_context, "_claude_soul_file": soul_path}
     if spec["harness"] == "subagent" and soul_material:
         dispatch_context = {**dispatch_context, "_ephemeral_soul": soul_material}
+    from tools import async_delegation as _ad
+
+    if _ad.resolve_work_start_background():
+        return _dispatch_lane_background(
+            spec, task, prompt, workdir, context, timeout_seconds,
+            dispatch_context, claude_soul_file,
+        )
+    return _execute_lane_chain(
+        spec, task, prompt, workdir, timeout_seconds, dispatch_context,
+        claude_soul_file,
+    )
+
+
+def _execute_lane_chain(
+    spec: Mapping[str, Any], task: str, prompt: str, workdir: str,
+    timeout_seconds: int, dispatch_context: Dict[str, Any],
+    claude_soul_file: Optional[str],
+) -> str:
+    """Run the lane's ordered model chain inline; returns the receipt JSON.
+
+    Owns the claude soul temp-file lifecycle so the same code path is safe
+    whether it runs on the caller's thread or on the async-delegation worker.
+    """
     attempts = []
     payload: Dict[str, Any] = {"success": False, "error": "no model attempted"}
     selected = "none"
@@ -267,6 +297,138 @@ def delegate_lane(
 
         payload = apply_review(spec, task, payload, timeout_seconds=timeout_seconds)
     return _format_result(spec, payload, selected, attempts)
+
+
+def _lane_dispatch_routing() -> Dict[str, Any]:
+    """Capture the owning session's routing identifiers on the CALLER's thread.
+    (The daemon worker carries no contextvars, so this must run before detach.)
+
+    Same capture the subagent dispatch performs
+    (``tools.delegate_tool_dispatch._dispatch_background``): the session key
+    (or the durable agent session id the CLI drains by), the bound UI session
+    id, the parent's durable session id, and the detached-result target for a
+    stateless api_server channel. Without these the completion can never
+    route back — the CLI ownership filter fails closed on an empty
+    ``session_key`` and the gateway cannot enrich platform routing.
+    """
+    from tools.agent_dispatch_context import get_agent_dispatch_context
+    from tools.delegate_tool_dispatch import (
+        _resolve_async_session_key, _resolve_async_wake_sid,
+    )
+
+    parent_agent = get_agent_dispatch_context()
+    session_key, origin_ui_session_id = _resolve_async_session_key(parent_agent, "")
+    origin_wake_sid = ""
+    history_delivery = False
+    try:
+        from gateway.session_context import session_history_delivery_supported
+        from tools.async_delegation import _current_origin_session_id
+
+        origin_wake_sid = _current_origin_session_id()
+        history_delivery = session_history_delivery_supported()
+    except Exception:
+        pass
+    origin_session_id = _resolve_async_wake_sid(origin_wake_sid, history_delivery)
+    return {
+        "session_key": session_key,
+        "parent_session_id": str(getattr(parent_agent, "session_id", "") or "") or None,
+        "origin_ui_session_id": origin_ui_session_id,
+        # None = the wake resolver refused a detached target (single-query /
+        # undeclared stateless channel): the caller falls back to inline.
+        "origin_session_id": origin_session_id,
+    }
+
+
+def _dispatch_lane_background(
+    spec: Mapping[str, Any], task: str, prompt: str, workdir: str,
+    context: str, timeout_seconds: int, dispatch_context: Dict[str, Any],
+    claude_soul_file: Optional[str],
+) -> str:
+    """Detach the lane run on the async-delegation rail.
+
+    The runner result is shaped for the completion rail: ``summary`` carries
+    the final report (receipt line included), ``status`` drives the terminal
+    event classification, and the full receipt rides along as
+    ``lane_receipt``.
+
+    A dispatch rejection (pool exhausted, no slot) fails CLEARLY with no work
+    started: an interactive work-start must neither block the turn on an
+    inline run nor execute the lane at all — the caller's retry would
+    double-run it. (The finite-session inline fallback lives one level up in
+    :func:`delegate_lane`, keyed on the session, never on pool pressure.)
+    """
+    from tools import async_delegation as _ad
+
+    routing = _lane_dispatch_routing()
+    if routing["origin_session_id"] is None:
+        # The work-start gate already refused these sessions, so this is
+        # unreachable in practice; if the gate and the wake resolver ever
+        # disagree, the safe side is the finite-session behavior.
+        logger.info(
+            "delegate_lane %s: no detached result target; running inline",
+            spec["name"],
+        )
+        return _execute_lane_chain(
+            spec, task, prompt, workdir, timeout_seconds, dispatch_context,
+            claude_soul_file,
+        )
+
+    def _runner() -> Dict[str, Any]:
+        receipt = json.loads(_execute_lane_chain(
+            spec, task, prompt, workdir, timeout_seconds, dict(dispatch_context),
+            claude_soul_file,
+        ))
+        return {
+            "status": "completed" if receipt.get("success") else "error",
+            "summary": receipt.get("final_report") or receipt.get("error") or "",
+            "error": receipt.get("error"),
+            "model": receipt.get("model"),
+            "lane_receipt": receipt,
+        }
+
+    from tools import workstart_bridge
+    from tools.delegate_tool import _get_max_async_children
+
+    dispatch = _ad.dispatch_background_delegation(
+        tool=f"delegate_{spec['name']}",
+        result_kind=_ad.RESULT_KIND_LANE,
+        goal=task,
+        runner=_runner,
+        context=context or None,
+        session_key=routing["session_key"],
+        parent_session_id=routing["parent_session_id"],
+        origin_ui_session_id=routing["origin_ui_session_id"],
+        origin_session_id=routing["origin_session_id"],
+        max_async_children=_get_max_async_children(),
+        note=workstart_bridge.lane_acceptance_note(),
+    )
+    if dispatch.get("status") == "dispatched":
+        return json.dumps(dispatch, ensure_ascii=False)
+    logger.info(
+        "delegate_lane %s: background dispatch rejected (%s); no work started",
+        spec["name"], dispatch.get("error"),
+    )
+    if claude_soul_file:
+        # The runner that would own the temp-file lifecycle never started.
+        try:
+            os.unlink(claude_soul_file)
+        except OSError:
+            pass
+    # The outcome mapping and its refusal text are owned by
+    # internal/workstart.DecideLaneOutcome; a missing helper degrades to the
+    # bridge's generic-but-actionable fallback, never to a silent inline run.
+    outcome = workstart_bridge.lane_outcome(
+        str(dispatch.get("status") or ""), str(dispatch.get("error") or "")
+    )
+    error_text = (outcome or {}).get("error") or workstart_bridge.lane_rejection_error(
+        str(dispatch.get("error") or "")
+    )
+    return json.dumps({
+        "success": False,
+        "status": "dispatch_rejected",
+        "lane": spec["name"],
+        "error": error_text,
+    }, ensure_ascii=False)
 
 
 def _handle_registered_lane(lane_name, args, **kwargs):

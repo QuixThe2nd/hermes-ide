@@ -392,6 +392,11 @@ def test_omp_lane_accepts_git_free_workdir(monkeypatch, tmp_path):
             "ui_dev", {"ui_dev": {"harness": "omp",
                                   "models": ["provider/m"]}}),
     )
+    # Inline lane chain under test (the detached work-start contract lives in
+    # test_delegate_work_start_nonblocking.py).
+    monkeypatch.setattr(
+        "tools.async_delegation._omitted_default_delivery_supported", lambda: False
+    )
     calls = []
 
     def _record(spec, task, workdir, model, timeout_seconds, context):

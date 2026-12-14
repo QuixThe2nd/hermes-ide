@@ -3882,18 +3882,19 @@ class AIAgent(
             _strip_model_hidden_task_fields,
             delegate_agent as _delegate_agent,
         )
-        # Uniform delegation lifecycle: an explicit `background` argument
-        # passes through exactly as the model wrote it. Omitted is forwarded
-        # as None (NOT defaulted to False) — the handler resolves it through
-        # the one shared capability-aware default: detached where the session
-        # can receive a late completion, blocking otherwise.
+        # Uniform delegation lifecycle: there is no public `background`
+        # parameter — a model-supplied value (replayed transcript, stale
+        # cached schema) is NOT honored. Forward None (NOT the model value)
+        # so the handler takes the session-derived work-start mode: detached
+        # where the session can receive a late completion, blocking
+        # otherwise.
         return _delegate_agent(
             goal=function_args.get("goal"),
             context=function_args.get("context"),
             tasks=_strip_model_hidden_task_fields(function_args.get("tasks")),
             max_iterations=function_args.get("max_iterations"),
             role=function_args.get("role"),
-            background=function_args.get("background"),
+            background=None,
             images=function_args.get("images"),
             action=function_args.get("action"),
             subagent_id=function_args.get("subagent_id"),

@@ -1,10 +1,12 @@
 """Foreground ``delegate_assistant`` waits — the blocking half of the lifecycle.
 
-``background`` omitted/false must BLOCK the calling tool thread until the
-mission is terminal and return the final outcome INLINE, with exactly zero
-completion-queue events; ``background=true`` must return the shared
-acceptance envelope immediately and deliver exactly one terminal event on the
-rail. These tests pin the whole matrix around that split:
+On a session that cannot receive a late completion (the finite-session
+marker, pinned by default in this file) ``delegate_assistant`` must BLOCK
+the calling tool thread until the mission is terminal and return the final
+outcome INLINE, with exactly zero completion-queue events; on a capable
+session it must return the shared acceptance envelope immediately and
+deliver exactly one terminal event on the rail. These tests pin the whole
+matrix around that split:
 
 - inline wake (no rail event, record + durable row retired);
 - /stop-style interrupt: the WAIT is abandoned, the mission stays active, and
@@ -68,6 +70,10 @@ def missions_env(tmp_path, monkeypatch):
     # A failed/hung wait must not poison the foreground-slot counter for the
     # next test in this process.
     monkeypatch.setattr(pm, "_foreground_wait_count", 0)
+    # Default to a FINITE session: handle_delegate_assistant derives the
+    # delivery mode from the session alone, and this file mostly exercises
+    # the blocking half. Dispatch-path tests re-pin capable locally.
+    monkeypatch.setattr(ad, "_omitted_default_delivery_supported", lambda: False)
     yield pm
     ad._reset_for_tests()
     _drain()
@@ -77,9 +83,6 @@ def missions_env(tmp_path, monkeypatch):
 
 def _start_mission(pm, chat_id=CHAT, **extra):
     """Start a mission through the public dispatch_agent action surface."""
-    # This file exercises the FOREGROUND wait contract; the tool's
-    # omitted-arg default is capability-aware async, so pin blocking mode.
-    extra.setdefault("background", False)
     return json.loads(
         pm.handle_dispatch_agent(
             {"action": "start", "chat_id": chat_id, "goal": "Agree picnic time", **extra},
@@ -96,9 +99,6 @@ def _wait_in_thread(pm, chat_id=CHAT, **extra):
     live — i.e. exactly the state a real origin turn is in while it waits.
     """
     box = {}
-    # Foreground contract under test: pin the explicit blocking mode (the
-    # omitted-arg default is capability-aware async).
-    extra.setdefault("background", False)
 
     def _run():
         box["out"] = pm.handle_delegate_assistant(
@@ -321,8 +321,7 @@ class TestForegroundCapacity:
 
         refused = json.loads(
             missions_env.handle_delegate_assistant(
-                {"chat_id": OTHER_CHAT, "goal": "second mission",
-                 "background": False},
+                {"chat_id": OTHER_CHAT, "goal": "second mission"},
                 session_key=ORIGIN_KEY,
                 session_id="sess-fg-2",
             )
@@ -330,7 +329,7 @@ class TestForegroundCapacity:
         assert refused["ok"] is False
         assert refused["error"] == "foreground_wait_capacity"
         assert "NO mission was created" in refused["message"]
-        assert "background=true" in refused["message"]
+        assert "then retry" in refused["message"]
         # Refused BEFORE the side effect: no mission, no message sent, nothing
         # queued.
         assert missions_env.find_active_mission_for_chat(OTHER_CHAT) is None
@@ -409,12 +408,13 @@ class TestForegroundRestart:
         assert events[0]["delegation_id"] == delegation_id
         assert "Saturday 11am" in events[0]["summary"]
 
-    def test_running_background_mission_row_is_never_recovered(self, missions_env):
+    def test_running_background_mission_row_is_never_recovered(self, missions_env, monkeypatch):
         """A gateway restart must not fire on a still-active background mission."""
+        monkeypatch.setattr(ad, "_omitted_default_delivery_supported", lambda: True)
         missions_env.register(_RegistrationCtx())
         out = json.loads(
             missions_env.handle_delegate_assistant(
-                {"chat_id": CHAT, "goal": "Agree picnic time", "background": True},
+                {"chat_id": CHAT, "goal": "Agree picnic time"},
                 session_key=ORIGIN_KEY,
                 session_id="sess-fg",
             )
@@ -694,7 +694,8 @@ class TestCrossProcessTerminalization:
 
 
 class TestLegacyAliasVisibility:
-    def test_removed_dispatch_assistant_not_registered(self, missions_env):
+    def test_removed_dispatch_assistant_not_registered(self, missions_env, monkeypatch):
+        monkeypatch.setattr(ad, "_omitted_default_delivery_supported", lambda: True)
         scope = registry.current_scope_key()
 
         class _Ctx:
@@ -714,7 +715,7 @@ class TestLegacyAliasVisibility:
             via_new = json.loads(
                 registry.dispatch(
                     "delegate_assistant",
-                    {"chat_id": CHAT, "goal": "g", "background": True},
+                    {"chat_id": CHAT, "goal": "g"},
                     scope=scope,
                     session_key=ORIGIN_KEY,
                     session_id="sess-alias-1",
@@ -726,7 +727,7 @@ class TestLegacyAliasVisibility:
             rejected = json.loads(
                 registry.dispatch(
                     "dispatch_assistant",
-                    {"chat_id": OTHER_CHAT, "goal": "g", "background": True},
+                    {"chat_id": OTHER_CHAT, "goal": "g"},
                     scope=scope,
                     session_key=ORIGIN_KEY,
                     session_id="sess-alias-2",

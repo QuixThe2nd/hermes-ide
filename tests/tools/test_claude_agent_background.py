@@ -159,32 +159,19 @@ def test_foreground_returns_inline_result_and_emits_no_event(
     assert process_registry.completion_queue.empty()
 
 
-def test_schema_describes_capability_conditional_default():
-    """No static schema default: omitted is capability-conditional, so a plain
-    ``default`` key would lie on half the sessions. The description must state
-    the real semantics of all three spellings."""
+def test_schema_has_no_background_parameter():
+    """There is no public ``background`` parameter: the delivery mode is
+    derived from the session, so the schema must not advertise one."""
     from tools.registry import registry
 
     entry = registry.get_entry("delegate_claude_agent")
-    prop = entry.schema["parameters"]["properties"]["background"]
-    assert prop["type"] == "boolean"
-    assert "default" not in prop
-    desc = prop["description"]
-    # Omitted detaches where late delivery works...
-    assert "background" in desc.lower()
-    assert "inline this turn" in desc
-    # ...and silently blocks where it cannot (cron/one-shot/worker sessions).
-    assert "cannot receive a late completion" in desc
-    assert "blocks to completion" in desc
-    # Explicit spellings keep their exact meaning.
-    assert "false: always block inline" in desc
-    assert "rejected up front" in desc
+    assert "background" not in entry.schema["parameters"]["properties"]
 
 
-def test_handler_resolves_background_through_the_shared_resolver(monkeypatch, repo):
-    """The registry handler resolves the mode through the ONE shared
-    resolver: explicit values pass through exactly as written (any truthy
-    spelling), and only the OMITTED argument is capability-aware."""
+def test_handler_derives_mode_from_session_not_model_args(monkeypatch, repo):
+    """A model-supplied ``background`` (replayed transcript, stale schema) is
+    NOT honored at the model-facing boundary; only the trusted kw channel
+    pins the mode for internal callers."""
     import tools.claude_agent_tool as mod
 
     seen = {}
@@ -194,51 +181,34 @@ def test_handler_resolves_background_through_the_shared_resolver(monkeypatch, re
         return "{}"
 
     monkeypatch.setattr(mod, "delegate_claude_agent", _capture)
+
+    # Model args: ignored in both spellings — the session decides.
     _patch_delivery(monkeypatch, True)
-
-    # Explicit truthy spellings normalize as the schema promises.
-    mod._handle_delegate_claude_agent(
-        {"task": "t", "workdir": str(repo), "background": True}, task_id="tk"
-    )
-    assert seen["background"] is True
-    seen.clear()
-    mod._handle_delegate_claude_agent(
-        {"task": "t", "workdir": str(repo), "background": "true"}, task_id="tk"
-    )
-    assert seen["background"] is True
-
-    # Explicit falsey spellings block even in a capable session.
-    seen.clear()
-    mod._handle_delegate_claude_agent(
-        {"task": "t", "workdir": str(repo), "background": ""}, task_id="tk"
-    )
-    assert seen["background"] is False
-    seen.clear()
-    mod._handle_delegate_claude_agent(
-        {"task": "t", "workdir": str(repo), "background": False}, task_id="tk"
-    )
-    assert seen["background"] is False
-
-    # Omitted: async-by-default in a capable session, silent blocking
-    # fallback in an incapable one — never an error for the omitted path.
-    seen.clear()
-    mod._handle_delegate_claude_agent({"task": "t", "workdir": str(repo)}, task_id="tk")
-    assert seen["background"] is True
+    for raw in (True, "true", "", False):
+        seen.clear()
+        mod._handle_delegate_claude_agent(
+            {"task": "t", "workdir": str(repo), "background": raw}, task_id="tk"
+        )
+        assert seen["background"] is True
 
     _patch_delivery(monkeypatch, False)
     seen.clear()
     mod._handle_delegate_claude_agent({"task": "t", "workdir": str(repo)}, task_id="tk")
     assert seen["background"] is False
 
-    # delegation.default_background=false restores the old blocking default.
-    monkeypatch.setattr(
-        "tools.delegate_tool._load_config",
-        lambda: {"default_background": False},
-    )
+    # The trusted kw channel pins the mode for internal callers, both ways.
     _patch_delivery(monkeypatch, True)
     seen.clear()
-    mod._handle_delegate_claude_agent({"task": "t", "workdir": str(repo)}, task_id="tk")
+    mod._handle_delegate_claude_agent(
+        {"task": "t", "workdir": str(repo)}, background=False
+    )
     assert seen["background"] is False
+    _patch_delivery(monkeypatch, False)
+    seen.clear()
+    mod._handle_delegate_claude_agent(
+        {"task": "t", "workdir": str(repo)}, background=True
+    )
+    assert seen["background"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -385,7 +355,7 @@ def test_unsupported_channel_rejects_before_any_side_effect(
     parsed = json.loads(out)
     assert parsed["success"] is False
     assert "NO WORK WAS STARTED" in parsed["error"]
-    assert "background=false" in parsed["error"]
+    assert "this turn instead" in parsed["error"]
     assert process_registry.completion_queue.empty()
 
     from tools import async_delegation as ad
@@ -425,7 +395,7 @@ def test_capacity_rejection_starts_no_subprocess(monkeypatch, repo, fake_binary)
     assert parsed["success"] is False
     assert "NO WORK WAS STARTED" in parsed["error"]
     assert "pool at capacity" in parsed["error"]
-    assert "background=false" in parsed["error"]
+    assert "then retry" in parsed["error"]
     assert ad.active_count() == 0
     assert process_registry.completion_queue.empty()
 

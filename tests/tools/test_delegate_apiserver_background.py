@@ -54,6 +54,12 @@ def _clean_queue_and_context(monkeypatch):
             process_registry.completion_queue.get_nowait()
         except Exception:
             break
+    # The dispatched background run completes but its terminal record stays
+    # in the process-global registry; drop it so sibling test modules in the
+    # same worker don't observe a delegation they never started.
+    from tools import async_delegation as ad
+
+    ad._reset_for_tests()
 
 
 def _drain_one(timeout=5.0):
@@ -178,6 +184,6 @@ def test_apiserver_session_without_id_rejects_background(monkeypatch):
     parsed = json.loads(out)
     assert parsed.get("error"), parsed
     assert "NO WORK WAS STARTED" in parsed.get("error", "")
-    assert "background=false" in parsed.get("error", "")
+    assert "this turn instead" in parsed.get("error", "")
     assert process_registry.completion_queue.empty()
     assert ad.active_count() == 0

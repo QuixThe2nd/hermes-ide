@@ -265,6 +265,15 @@ def _async_delegation_header(evt: dict) -> "tuple[str, str]":
             "outcome. You may have moved on since dispatching it; the mission "
             "source and outcome are below so you can act on the result.",
         )
+    if kind == "lane_receipt" or tool in (
+            "delegate_ui_dev", "delegate_client_dev",
+            "delegate_backend_dev", "delegate_reverse_engineer"):
+        return (
+            "DELEGATION LANE RUN COMPLETE",
+            "A delegation lane run you dispatched earlier has finished. You "
+            "may have moved on since dispatching it; the task source and the "
+            "lane's receipt are below so you can act on the result.",
+        )
     return (
         "ASYNC DELEGATION COMPLETE",
         "A background subagent you dispatched earlier has finished. You may "
@@ -351,7 +360,10 @@ def async_delegation_display_text(evt: dict) -> str:
         goal = goals[index] if 0 <= index < len(goals) else result.get("goal", "")
         titles.append(" ".join(str(goal or "Background task").split()))
     if len(results) == 1:
-        return f"Subagent Task {labels[0]}: {titles[0]}"
+        # The compact UI title names the unit that finished; lane runs are
+        # not subagents (the harness may be omp or the Claude CLI).
+        unit = "Lane Run" if str(evt.get("result_kind") or "") == "lane_receipt" else "Subagent Task"
+        return f"{unit} {labels[0]}: {titles[0]}"
     outcome = labels[0] if len(set(labels)) == 1 else "Finished with Issues"
     title = " ".join(str(evt.get("group") or "").split()) or "; ".join(titles)
     return f"Subagent Tasks {outcome}: {title} ({len(results)} tasks)"
