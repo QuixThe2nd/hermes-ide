@@ -1,0 +1,189 @@
+{
+  "constants": {
+    "processing_emoji": "👀",
+    "max_tracked_processing_reactions": 4096
+  },
+  "cases": [
+    {
+      "name": "add unicode emoji",
+      "method": "add_reaction",
+      "message_cached": true,
+      "channel_id": "5511",
+      "message_id": "8822",
+      "self_id": "9001",
+      "member_id": "9001",
+      "emoji": {"kind": "string", "raw": "👀"},
+      "expect": {
+        "proceed": true,
+        "route": "add_reaction",
+        "args": ["5511", "8822", "👀"],
+        "result": true,
+        "uses_live_session": true
+      }
+    },
+    {
+      "name": "add wrapped custom emoji string is stripped",
+      "method": "add_reaction",
+      "message_cached": true,
+      "channel_id": "5511",
+      "message_id": "8822",
+      "self_id": "9001",
+      "member_id": "9001",
+      "emoji": {"kind": "string", "raw": "<:party:123>"},
+      "expect": {
+        "proceed": true,
+        "route": "add_reaction",
+        "args": ["5511", "8822", ":party:123"],
+        "result": true,
+        "uses_live_session": true
+      }
+    },
+    {
+      "name": "add bare custom emoji string is unchanged",
+      "method": "add_reaction",
+      "message_cached": true,
+      "channel_id": "5511",
+      "message_id": "8822",
+      "self_id": "9001",
+      "member_id": "9001",
+      "emoji": {"kind": "string", "raw": ":party:123"},
+      "expect": {
+        "proceed": true,
+        "route": "add_reaction",
+        "args": ["5511", "8822", ":party:123"],
+        "result": true,
+        "uses_live_session": true
+      }
+    },
+    {
+      "name": "add full Emoji renders name colon id",
+      "method": "add_reaction",
+      "message_cached": true,
+      "channel_id": "5511",
+      "message_id": "8822",
+      "self_id": "9001",
+      "member_id": "9001",
+      "emoji": {"kind": "emoji", "name": "party", "id": "456"},
+      "expect": {
+        "proceed": true,
+        "route": "add_reaction",
+        "args": ["5511", "8822", "party:456"],
+        "result": true,
+        "uses_live_session": true
+      }
+    },
+    {
+      "name": "add custom PartialEmoji renders name colon id",
+      "method": "add_reaction",
+      "message_cached": true,
+      "channel_id": "5511",
+      "message_id": "8822",
+      "self_id": "9001",
+      "member_id": "9001",
+      "emoji": {"kind": "partial_emoji", "name": "party", "id": "456"},
+      "expect": {
+        "proceed": true,
+        "route": "add_reaction",
+        "args": ["5511", "8822", "party:456"],
+        "result": true,
+        "uses_live_session": true
+      }
+    },
+    {
+      "name": "add unicode PartialEmoji renders bare name",
+      "method": "add_reaction",
+      "message_cached": true,
+      "channel_id": "5511",
+      "message_id": "8822",
+      "self_id": "9001",
+      "member_id": "9001",
+      "emoji": {"kind": "partial_emoji", "name": "👀"},
+      "expect": {
+        "proceed": true,
+        "route": "add_reaction",
+        "args": ["5511", "8822", "👀"],
+        "result": true,
+        "uses_live_session": true
+      }
+    },
+    {
+      "name": "add Reaction unwraps its inner emoji",
+      "method": "add_reaction",
+      "message_cached": true,
+      "channel_id": "5511",
+      "message_id": "8822",
+      "self_id": "9001",
+      "member_id": "9001",
+      "emoji": {"kind": "reaction", "emoji": {"kind": "string", "raw": "🔥"}},
+      "expect": {
+        "proceed": true,
+        "route": "add_reaction",
+        "args": ["5511", "8822", "🔥"],
+        "result": true,
+        "uses_live_session": true
+      }
+    },
+    {
+      "name": "remove own reaction routes to remove_own_reaction",
+      "method": "remove_reaction",
+      "message_cached": true,
+      "channel_id": "5511",
+      "message_id": "8822",
+      "self_id": "9001",
+      "member_id": "9001",
+      "emoji": {"kind": "string", "raw": "👀"},
+      "expect": {
+        "proceed": true,
+        "route": "remove_own_reaction",
+        "args": ["5511", "8822", "👀"],
+        "result": true,
+        "uses_live_session": true
+      }
+    },
+    {
+      "name": "remove other member reaction appends member id",
+      "method": "remove_reaction",
+      "message_cached": true,
+      "channel_id": "5511",
+      "message_id": "8822",
+      "self_id": "9001",
+      "member_id": "7331",
+      "emoji": {"kind": "string", "raw": "🔥"},
+      "expect": {
+        "proceed": true,
+        "route": "remove_reaction",
+        "args": ["5511", "8822", "🔥", "7331"],
+        "result": true,
+        "uses_live_session": true
+      }
+    },
+    {
+      "name": "message absent from cache resolves to false with no call",
+      "method": "add_reaction",
+      "message_cached": false,
+      "channel_id": "5511",
+      "message_id": "8822",
+      "self_id": "9001",
+      "member_id": "9001",
+      "emoji": {"kind": "string", "raw": "👀"},
+      "expect": {
+        "proceed": false,
+        "result": false,
+        "uses_live_session": false
+      }
+    },
+    {
+      "name": "invalid emoji shape fails closed like the library TypeError",
+      "method": "add_reaction",
+      "message_cached": true,
+      "channel_id": "5511",
+      "message_id": "8822",
+      "self_id": "9001",
+      "member_id": "9001",
+      "emoji": {"kind": "invalid"},
+      "expect": {
+        "error": true
+      }
+    }
+  ]
+}
