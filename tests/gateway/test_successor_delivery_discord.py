@@ -260,6 +260,79 @@ async def test_stale_predecessor_handoff_reaches_successor_without_retry_storm()
     assert len(predecessor_received) == 3  # handoffs never re-delivered to it
 
 
+@pytest.mark.asyncio
+async def test_handoff_still_routes_after_successor_session_cleanup():
+    """Regression for the successor-cleanup wedge: the successor's NORMAL
+    idle-session cleanup unregisters hub ownership. A still-draining
+    predecessor whose later handoff arrives after that cleanup must keep
+    routing — cleanup must not recreate the permanent
+    not-accepting-new-work refusal. Drives the real client path:
+    ``_handle_message`` → overlap handoff → hub router."""
+    from plugins.platforms.discord.hub import DiscordSessionRouter
+
+    router = DiscordSessionRouter()
+    predecessor_received = []
+    successor_received = []
+
+    adapter, handoffs = _hub_adapter(successor_ready=True, router=router)
+    router.attach(adapter._generation_id, lambda key, record: _record(
+        predecessor_received, key, record))
+    adapter.set_message_handler(AsyncMock())
+    handler = adapter._message_handler
+    runner = _make_gate_runner(adapter)
+    runner._draining = True
+    runner._restart_requested = True
+    runner._busy_input_mode = "queue"
+    probe = _make_event("probe")
+    session_key = runner._session_key_for_source(probe.source)
+
+    # The predecessor owns the session; two follow-ups arrive while it drains.
+    assert await router.route(session_key, {
+        "session_key": session_key, "event": {"text": "original delivery"},
+    }) == adapter._generation_id
+    router.attach("successor-gen", lambda key, record: _record(
+        successor_received, key, record))
+    assert await router.route(session_key, {
+        "session_key": session_key, "event": {"text": "second"},
+    }) == adapter._generation_id
+    assert await router.route(session_key, {
+        "session_key": session_key, "event": {"text": "third"},
+    }) == adapter._generation_id
+    adapter._session_versions[session_key] = 3
+
+    second = _make_event("second")
+    second._hub_version = 2
+    third = _make_event("third")
+    third._hub_version = 3
+
+    # First handoff moves ownership to the successor (hub version 4).
+    assert await asyncio.wait_for(runner._handle_message(second), 5) is None
+    assert router.owner_for(session_key) == "successor-gen"
+
+    # The successor finishes the turn; its normal cleanup releases ownership.
+    assert router.unregister(session_key, "successor-gen", 4) is True
+    # A later user turn re-owns the session and releases it again.
+    assert await router.route(session_key, {
+        "session_key": session_key, "event": {"text": "fourth"},
+    }) == "successor-gen"
+    assert router.unregister(
+        session_key, "successor-gen",
+        successor_received[-1][1]["_discord_hub_version"]) is True
+
+    # Bounded: before the repair this handoff refuses on the deleted version
+    # and retries forever against a ready successor.
+    assert await asyncio.wait_for(runner._handle_message(third), 5) is None
+
+    assert [record["event"]["text"] for _, record in successor_received] == [
+        "second", "fourth", "third",
+    ]
+    assert len(handoffs) == 2  # no retry storm across the cleanup cycles
+    handler.assert_not_called()
+    assert not adapter._pending_messages
+    assert not drain_queue_path().exists()
+    assert len(predecessor_received) == 3  # handoffs never re-delivered to it
+
+
 async def _record(sink, key, record):
     sink.append((key, record))
 

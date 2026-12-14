@@ -248,6 +248,74 @@ async def test_stale_predecessor_handoff_reaches_successor_without_retry_storm()
 
 
 @pytest.mark.asyncio
+async def test_handoff_still_routes_after_successor_session_cleanup():
+    """Matrix twin of the Discord successor-cleanup wedge: the successor's
+    normal idle-session unregister must not make the draining predecessor's
+    later handoff refuse forever. The Matrix hub shares the
+    DiscordSessionRouter ownership mechanism; this exercises it through the
+    Matrix client seam."""
+    from plugins.platforms.discord.hub import DiscordSessionRouter
+
+    router = DiscordSessionRouter(version_field="_matrix_hub_version")
+    predecessor_received = []
+    successor_received = []
+
+    adapter, handoffs = _hub_adapter(successor_ready=True, router=router)
+    router.attach(adapter._generation_id, lambda key, record: _record(
+        predecessor_received, key, record))
+    adapter.set_message_handler(AsyncMock())
+    handler = adapter._message_handler
+    runner = _make_gate_runner(adapter)
+    runner._draining = True
+    runner._restart_requested = True
+    runner._busy_input_mode = "queue"
+    probe = _make_event("probe")
+    session_key = runner._session_key_for_source(probe.source)
+
+    assert await router.route(session_key, {
+        "session_key": session_key, "event": {"text": "original delivery"},
+    }) == adapter._generation_id
+    router.attach("successor-gen", lambda key, record: _record(
+        successor_received, key, record))
+    assert await router.route(session_key, {
+        "session_key": session_key, "event": {"text": "second"},
+    }) == adapter._generation_id
+    assert await router.route(session_key, {
+        "session_key": session_key, "event": {"text": "third"},
+    }) == adapter._generation_id
+    adapter._session_versions[session_key] = 3
+
+    second = _make_event("second")
+    second._hub_version = 2
+    third = _make_event("third")
+    third._hub_version = 3
+
+    assert await asyncio.wait_for(runner._handle_message(second), 5) is None
+    assert router.owner_for(session_key) == "successor-gen"
+
+    assert router.unregister(session_key, "successor-gen", 4) is True
+    assert await router.route(session_key, {
+        "session_key": session_key, "event": {"text": "fourth"},
+    }) == "successor-gen"
+    assert router.unregister(
+        session_key, "successor-gen",
+        successor_received[-1][1]["_matrix_hub_version"]) is True
+
+    # Bounded: before the repair this retries forever against a ready
+    # successor — the cleanup deleted the version the fence needs.
+    assert await asyncio.wait_for(runner._handle_message(third), 5) is None
+
+    assert [record["event"]["text"] for _, record in successor_received] == [
+        "second", "fourth", "third",
+    ]
+    assert len(handoffs) == 2
+    handler.assert_not_called()
+    assert not adapter._pending_messages
+    assert not drain_queue_path().exists()
+    assert len(predecessor_received) == 3
+
+
+@pytest.mark.asyncio
 async def test_dead_hub_refuses_honestly_after_attach_deadline():
     """Crash-only fallback: a hub refusing every handoff (hub died) with no
     successor attaching refuses honestly after the successor-attach deadline

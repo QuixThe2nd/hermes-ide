@@ -72,7 +72,7 @@ class DiscordSessionRouter:
         self._owners: Dict[str, str] = {}
         self._versions: Dict[str, int] = {}
         self._current: Optional[str] = None
-        self._handoff_consumed: Dict[str, set] = {}
+        self._handoff_consumed: Dict[str, Dict[tuple, str]] = {}
         self._undelivered: list[Dict[str, Any]] = []
         self._store_path: Optional[Path] = None
         self._lock = asyncio.Lock()
@@ -152,9 +152,14 @@ class DiscordSessionRouter:
             return False
         if version is not None and self._versions.get(session_key) != version:
             return False
+        # Release ownership ONLY. The version counter and the consumed-handoff
+        # ledger must outlive every owner's cleanup: a still-draining
+        # predecessor can hand off a queued event — or retry a handoff whose
+        # ack was lost — after the successor's idle session unregistered, and
+        # deleting either piece would refuse that handoff forever or re-route
+        # an already-consumed event. Ownership alone gates where NEW events
+        # route, so retaining the counter changes nothing for fresh traffic.
         del self._owners[session_key]
-        self._versions.pop(session_key, None)
-        self._handoff_consumed.pop(session_key, None)
         return True
 
     async def register(self, session_key: str, generation_id: str) -> Dict[str, Any]:
@@ -240,6 +245,25 @@ class DiscordSessionRouter:
         async with self._lock:
             return await self._route_locked(session_key, record, excluded=excluded)
 
+    def _handoff_fingerprint(self, record: Dict[str, Any]) -> str:
+        """Stable identity of the handed-off event across client re-serialization.
+
+        The client re-flattens the event on every handoff attempt, so the
+        volatile envelope field it regenerates (the queue timestamp) and the
+        hub's own stamps (version, handoff trail) are excluded; everything
+        that identifies the ORIGINAL delivery — source, event payload,
+        timestamps — stays in. A retry of the same event fingerprints
+        identically; a different record reusing its token does not.
+        """
+        stable = {
+            key: value for key, value in record.items()
+            if key not in ("queued_at", self._handoff_field, self._version_field)
+        }
+        return hashlib.sha256(
+            json.dumps(stable, sort_keys=True, separators=(",", ":"),
+                       default=str).encode("utf-8")
+        ).hexdigest()
+
     async def handoff(self, session_key: str, generation_id: str,
                       version: int, record: Dict[str, Any], *,
                       target_pid: Optional[int] = None,
@@ -254,11 +278,13 @@ class DiscordSessionRouter:
         the successor owns and advanced the session, including via the
         predecessor's own earlier handoffs — re-admits its unserved event:
         it is routed once under the lock, and the (generation, event_version)
-        token is remembered so a retried handoff of the SAME event (its ack
-        was lost) is acknowledged without a duplicate delivery. An
-        ``event_version`` the hub never issued (ahead of the hub's version,
-        or for an unknown session) is a genuine conflict, not staleness, and
-        still refuses rather than overwriting the newer session.
+        token is remembered WITH the event's fingerprint, so a retried
+        handoff of the SAME event (its ack was lost) is acknowledged without
+        a duplicate delivery while a different record reusing the token is a
+        conflict and refuses. An ``event_version`` the hub never issued
+        (ahead of the hub's version, or for an unknown session) is a genuine
+        conflict, not staleness, and still refuses rather than overwriting
+        the newer session.
         """
         if not session_key:
             raise ValueError("session_key is required")
@@ -273,8 +299,13 @@ class DiscordSessionRouter:
             if event_version is not None:
                 event_version = int(event_version)
                 token = (generation_id, event_version)
-                if token in self._handoff_consumed.get(session_key, ()):
-                    return True  # routed already; the ack never reached the client
+                fingerprint = self._handoff_fingerprint(record)
+                consumed = self._handoff_consumed.get(session_key, {})
+                if token in consumed:
+                    # Routed already; the ack never reached the client.
+                    # Acknowledge only the identical original event — a
+                    # different record reusing the token is a conflict.
+                    return consumed[token] == fingerprint
                 if current is None or current < event_version:
                     return False
             elif current != version:
@@ -284,7 +315,7 @@ class DiscordSessionRouter:
             ):
                 return False
             if event_version is not None:
-                self._handoff_consumed.setdefault(session_key, set()).add(token)
+                self._handoff_consumed.setdefault(session_key, {})[token] = fingerprint
             # None means the hub retained the record after a delivery failure or
             # with no eligible generation; either way the caller must not queue it.
             await self._route_locked(
