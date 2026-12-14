@@ -282,9 +282,9 @@ class DiscordSessionRouter:
         handoff of the SAME event (its ack was lost) is acknowledged without
         a duplicate delivery while a different record reusing the token is a
         conflict and refuses. An ``event_version`` the hub never issued
-        (ahead of the hub's version, or for an unknown session) is a genuine
         conflict, not staleness, and still refuses rather than overwriting
-        the newer session.
+        the newer session. Non-positive versions are never issued by the hub
+        and refuse before any token acknowledgement or routing.
         """
         if not session_key:
             raise ValueError("session_key is required")
@@ -298,6 +298,12 @@ class DiscordSessionRouter:
             current = self._versions.get(session_key)
             if event_version is not None:
                 event_version = int(event_version)
+                if event_version <= 0:
+                    # The hub stamps versions from 1; a non-positive
+                    # event_version was never issued. Refuse it before the
+                    # retry-token ack so it neither acknowledges nor routes,
+                    # and never enters the consumed ledger.
+                    return False
                 token = (generation_id, event_version)
                 fingerprint = self._handoff_fingerprint(record)
                 consumed = self._handoff_consumed.get(session_key, {})

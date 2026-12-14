@@ -455,6 +455,47 @@ async def test_conflicting_newer_event_version_is_refused_without_overwriting():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("bogus_version", [0, -1])
+async def test_nonpositive_event_version_is_refused_without_consuming(bogus_version):
+    """Hub-stamped versions start at 1, so 0 and negative event_versions were
+    never issued: a conflict, not staleness. Refuse BEFORE retry-token
+    acknowledgement or routing — no successor delivery, no retained event,
+    and no consumed-ledger entry — so a retried bogus handoff still refuses
+    and a later legitimate stale event still routes."""
+    router = DiscordSessionRouter()
+    received = {"A": [], "B": []}
+    second_copy, _ = await _drain_window_setup(router, received)
+
+    assert await router.handoff(
+        "busy", "A", 3, second_copy, event_version=bogus_version,
+    ) is False
+    assert received["B"] == []
+    assert router.undelivered == []
+
+    # A retry of the bogus handoff must not be acknowledged: the ledger
+    # never consumed a token the hub never issued.
+    assert await router.handoff(
+        "busy", "A", 3, second_copy, event_version=bogus_version,
+    ) is False
+    assert received["B"] == []
+    assert router.undelivered == []
+
+    # The same event with its genuine version still routes and its retry
+    # still acknowledges — the refusal poisoned no state.
+    assert await router.handoff(
+        "busy", "A", 3, second_copy,
+        event_version=second_copy["_discord_hub_version"],
+    ) is True
+    assert [r["event"]["text"] for r in received["B"]] == ["second"]
+    assert await router.handoff(
+        "busy", "A", 3, second_copy,
+        event_version=second_copy["_discord_hub_version"],
+    ) is True
+    assert [r["event"]["text"] for r in received["B"]] == ["second"]
+    assert router.undelivered == []
+
+
+@pytest.mark.asyncio
 async def test_stale_handoff_parks_when_no_eligible_successor():
     """Pre-attach retention through the stale path: with no eligible
     generation the hub holds the handed-off record and replays it when the
