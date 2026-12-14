@@ -2208,9 +2208,14 @@ class GatewayInboundMixin:
             # role alternation is preserved). One table-driven block covers all
             # three instead of three copies.
             _rewrite_args = event.get_command_args().strip()
-            await self._send_command_ack(
-                source, _prompt_rewrite_ack(_rewrite_args, canonical), canonical
-            )
+            _ack = _prompt_rewrite_ack(_rewrite_args, canonical)
+            try:
+                adapter = self._adapter_for_source(source)
+                if adapter:
+                    _ack_meta = self._thread_metadata_for_source(source)
+                    await adapter.send(str(source.chat_id), _ack, metadata=_ack_meta)
+            except Exception:
+                logger.debug(f"{canonical} ack send failed", exc_info=True)
             try:
                 event.text = _prompt_rewrite_builder(canonical)(_rewrite_args)
                 # fall through to agent processing
