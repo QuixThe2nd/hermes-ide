@@ -336,7 +336,9 @@ def test_clamp_timeout_seconds():
     )
 
     assert _clamp_timeout_seconds(59) == MIN_TIMEOUT_SECONDS
-    assert _clamp_timeout_seconds(3601) == MAX_TIMEOUT_SECONDS
+    assert _clamp_timeout_seconds(MAX_TIMEOUT_SECONDS) == 0
+    # No ceiling: values past the removed 3600 cap are honored as given.
+    assert _clamp_timeout_seconds(3601) == 3601
     assert _clamp_timeout_seconds("garbage") == DEFAULT_TIMEOUT_SECONDS
     assert _clamp_timeout_seconds(None) == DEFAULT_TIMEOUT_SECONDS
     assert _clamp_timeout_seconds(0) == 0

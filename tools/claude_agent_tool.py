@@ -100,7 +100,10 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT_SECONDS = 0  # 0 = no wall-clock limit
 MIN_TIMEOUT_SECONDS = 60
-MAX_TIMEOUT_SECONDS = 3600
+# 0 = no ceiling: a positive caller timeout is honored as given after the
+# minimum. Claude Code delegations are the long-running lane, so the tool
+# imposes no wall-clock cap of its own.
+MAX_TIMEOUT_SECONDS = 0
 _clamp_timeout_seconds = partial(
     _clamp_timeout_seconds_impl,
     default=DEFAULT_TIMEOUT_SECONDS,
@@ -1166,8 +1169,8 @@ DELEGATE_CLAUDE_AGENT_SCHEMA = {
                 "description": (
                     f"Maximum wall-clock seconds before the run is terminated. "
                     f"0 (default) means no limit at all — a quiet run is never "
-                    f"killed for silence. Positive values clamp to "
-                    f"{MIN_TIMEOUT_SECONDS}–{MAX_TIMEOUT_SECONDS}."
+                    f"killed for silence. A positive value is honored as given "
+                    f"(minimum {MIN_TIMEOUT_SECONDS}); there is no upper cap."
                 ),
                 "default": DEFAULT_TIMEOUT_SECONDS,
             },
