@@ -824,7 +824,10 @@ def test_unix_hub_supports_two_clients_rpc_and_detach(short_af_unix_path):
 
 
 @pytest.mark.platforms("posix")
-def test_overlap_admission_opens_only_after_successor_attaches(short_af_unix_path):
+def test_overlap_admission_opens_only_after_successor_attaches(short_af_unix_path, monkeypatch):
+    # Exercise the mocked hub launcher even under a systemd-managed test runner.
+    monkeypatch.delenv("INVOCATION_ID", raising=False)
+
     async def scenario():
         server = DiscordHubServer(short_af_unix_path)
 
