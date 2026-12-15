@@ -371,6 +371,52 @@ func ResolveRunnerNotifyStopping(
 		HardExitRequested
 }
 
+// RestartBlockingCount is the Go twin of the Python restart-drain wait
+// count (gateway/run_shutdown.py _restart_wait_blocking_count, mirrored
+// by the boundary recheck in _run_restart): how many active work units
+// still block a draining predecessor's exit. A non-positive active
+// count passes through unchanged — 0 is the proven-drained boundary,
+// and the Python probe reports a failed read as blocked, never as
+// zero, so no discount may manufacture a boundary out of an error.
+//
+// A restart from update discounts wedged units (agents idle past the
+// inactivity timeout below) and that discount wins when both apply:
+// an update must eventually complete, so wedged work cannot hold it
+// forever. Otherwise, once an overlap successor has started — and
+// therefore owns authority, the latch being cleared the moment the
+// successor is lost — cached agents whose turn already finished and
+// released its lease are discounted. Their sessions resume on the
+// successor (auto-resume against the persisted transcript), while
+// counting them would pin the predecessor until the idle cache evicts
+// the agent: a lingering predecessor is the state in which external
+// repair tooling SIGKILLs the lingering pid, and when that pid is the
+// service unit's MainPID, systemd reads a unit failure and
+// cgroup-kills the healthy successor with it (KillMode=mixed). Live
+// turns are never discounted here: their agents hold lease tokens,
+// and the Python probe counts them in active until they finish.
+//
+// The caller supplies the discount inputs from its own probes:
+// wedged counts agents idle past the inactivity timeout (the Python
+// probe reads each agent's activity summary and fails open — an
+// unreadable summary is never wedged), and idleCached counts agents
+// still cached in the running-agents map whose session holds no turn
+// lease token. A counted unit therefore always traces to a probe the
+// caller could read; when no probe can answer, the Python side
+// reports the count as blocked rather than zero, and this function
+// is never given the chance to invent a boundary.
+func RestartBlockingCount(active int, fromUpdate bool, wedged int, successorStarted bool, idleCached int) int {
+	if active <= 0 {
+		return active
+	}
+	if fromUpdate {
+		return max(0, active-wedged)
+	}
+	if successorStarted {
+		return max(0, active-idleCached)
+	}
+	return active
+}
+
 // Decide derives the transport plan for one restart request.
 //
 // supervised mirrors is_gateway_supervisor_process (a manager with a

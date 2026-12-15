@@ -2011,6 +2011,38 @@ class GatewayShutdownMixin:
                 wedged += 1
         return wedged
 
+    def _idle_cached_agent_count(self) -> int:
+        """Count cached agents whose turn already finished (lease released).
+
+        A finished turn's agent stays in ``_running_agents`` until the idle
+        cache evicts it (``.turn.agent`` is only replaced at the next claim),
+        so dict membership reads as active work for up to the cache TTL.
+        The lease token is the ownership marker: acquired per turn, popped
+        exactly once at release — an agent whose session holds no token
+        backs no live turn and resumes on an overlap successor. Fail-open:
+        any unreadable source discounts nothing; the pending sentinel
+        (a turn being admitted) always counts live.
+        """
+        try:
+            from gateway.run import _AGENT_PENDING_SENTINEL
+            live_ids = set()
+            for state in list(self._sessions_map().values()):
+                turn = getattr(state, "turn", None)
+                agent = getattr(turn, "agent", None)
+                if agent is None:
+                    continue
+                if agent is _AGENT_PENDING_SENTINEL or getattr(turn, "lease_tokens", None):
+                    live_ids.add(id(agent))
+            idle = 0
+            for agent in list((getattr(self, "_running_agents", None) or {}).values()):
+                if agent is None or agent is _AGENT_PENDING_SENTINEL:
+                    continue
+                if id(agent) not in live_ids:
+                    idle += 1
+            return idle
+        except Exception:
+            return 0
+
     def _awaitable_work_count(self) -> int:
         """Active work minus wedged turns — what the restart wait waits on."""
         return max(0, self._active_work_count() - self._wedged_agent_count())
@@ -2146,12 +2178,19 @@ class GatewayShutdownMixin:
         idle past the inactivity timeout hold it: an update must eventually
         complete, so wedged units are discounted there — unlike a
         user-requested restart, which keeps counting them forever.
+
+        One more discount, narrower than the update one: once an overlap
+        successor has started (the latch clears the moment it is lost),
+        cached agents without a live turn resume on the successor and do
+        not pin this predecessor. See ``_idle_cached_agent_count``.
         """
         active = self._probed_active_work_count()
         if active is None or active <= 0:
             return active
         if getattr(self, "_restart_from_update", False):
             return max(0, active - self._wedged_agent_count())
+        if getattr(self, "_overlap_restart_successor_started", False):
+            return max(0, active - self._idle_cached_agent_count())
         return active
 
     def request_restart(
@@ -2257,11 +2296,16 @@ class GatewayShutdownMixin:
                 # wait; it can never authorize stop().
                 try:
                     active_now = self._authoritative_active_work_count()
-                    # Same update-drain semantics as the wait: a
+                    # Same discount semantics as the wait: a
                     # restart-from-update discounts units idle past the
-                    # inactivity timeout so it does not stall on wedged work.
+                    # inactivity timeout so it does not stall on wedged work;
+                    # an overlap predecessor whose successor owns authority
+                    # discounts cached agents with no live turn (they resume
+                    # on the successor).
                     if getattr(self, "_restart_from_update", False):
                         active_now -= self._wedged_agent_count()
+                    elif getattr(self, "_overlap_restart_successor_started", False):
+                        active_now -= self._idle_cached_agent_count()
                 except Exception:
                     logger.exception(
                         "Restart boundary: the active-work probe failed — "

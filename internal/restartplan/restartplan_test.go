@@ -724,3 +724,39 @@ func TestSharedTableCoversEveryStoppingNotifyOutcome(t *testing.T) {
 			seen[true], seen[false])
 	}
 }
+
+func TestRestartBlockingCount(t *testing.T) {
+	tests := []struct {
+		name             string
+		active           int
+		fromUpdate       bool
+		wedged           int
+		successorStarted bool
+		idleCached       int
+		want             int
+	}{
+		{name: "zero passes through", active: 0, want: 0},
+		{name: "negative passes through", active: -1, want: -1},
+		{name: "no discount without update or successor", active: 3, wedged: 2, idleCached: 2, want: 3},
+		{name: "update discounts wedged", active: 3, fromUpdate: true, wedged: 2, want: 1},
+		{name: "update discount wins over successor", active: 3, fromUpdate: true, wedged: 2, successorStarted: true, idleCached: 2, want: 1},
+		{name: "successor discounts idle cached only", active: 3, successorStarted: true, wedged: 2, idleCached: 2, want: 1},
+		{name: "successor started without husks discounts nothing", active: 2, successorStarted: true, want: 2},
+		{name: "husk plus live turn leaves one blocker", active: 2, successorStarted: true, idleCached: 1, want: 1},
+		{name: "single husk unblocks the predecessor", active: 1, successorStarted: true, idleCached: 1, want: 0},
+		{name: "successor discount clamps at zero", active: 2, successorStarted: true, idleCached: 5, want: 0},
+		{name: "update discount clamps at zero", active: 2, fromUpdate: true, wedged: 5, want: 0},
+		{name: "update with no wedged units discounts nothing", active: 2, fromUpdate: true, wedged: 0, idleCached: 2, want: 2},
+		{name: "large plain count passes through", active: 1000, successorStarted: true, idleCached: 0, want: 1000},
+		{name: "zero stays zero under both discounts", active: 0, fromUpdate: true, wedged: 3, successorStarted: true, idleCached: 3, want: 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RestartBlockingCount(tc.active, tc.fromUpdate, tc.wedged, tc.successorStarted, tc.idleCached)
+			if got != tc.want {
+				t.Fatalf("RestartBlockingCount(active=%d fromUpdate=%t wedged=%d successorStarted=%t idleCached=%d) = %d, want %d",
+					tc.active, tc.fromUpdate, tc.wedged, tc.successorStarted, tc.idleCached, got, tc.want)
+			}
+		})
+	}
+}
