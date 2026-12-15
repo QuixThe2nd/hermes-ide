@@ -13,9 +13,23 @@ production env markers, so overlap identity, hub attestation and the
 generation registry are all real.
 
 Protocol: newline-delimited JSON on stdin/stdout.  The child emits
-``{"event": ...}`` records (``boot``, ``attached``, ``claimed``, ``received``,
-``restart_result``, ``probe``, ``fatal``) and accepts commands ``end_turn``,
-``queue_restart`` and ``probe``.  Stdin EOF exits.
+``{"event": ...}`` records (``boot``, ``attach_barrier``, ``attached``,
+``claimed``, ``received``, ``finished``, ``handed_off``, ``restart_result``, ``probe``,
+``fatal``) and accepts commands ``end_turn``, ``queue_restart`` and ``probe``.
+Stdin EOF exits.  Like the production run loop, the process also exits with
+``runner._exit_code`` once a restart drain finishes and ``stop()`` sets
+``_shutdown_event`` — without that mirror a drained predecessor would idle
+forever answering probes.
+
+Admission and synchronization:
+
+* Drain admission (``gateway/run_inbound.py``): while draining, a freshly
+  admitted event this generation does not own is handed back to the hub via
+  the production ``handoff_overlap_event`` instead of starting a local turn.
+* Attach barrier (test-only): when ``RESTART_ARRAY_ATTACH_BARRIER`` names a
+  file, the child parks before its hub attach until that file exists, so the
+  parent can hold the spawned-but-unattached transition window open
+  deterministically instead of racing the successor's boot.
 """
 
 from __future__ import annotations
@@ -55,7 +69,8 @@ async def main() -> None:
     from gateway.config import Platform, PlatformConfig
     from gateway.overlap_restart import (
         OVERLAP_PREDECESSOR_PID_ENV, OVERLAP_SUCCESSOR_ENV,
-        claim_authority_when_lock_frees, remember_pending_predecessor,
+        admits_owned_work, claim_authority_when_lock_frees, handoff_overlap_event,
+        remember_pending_predecessor,
     )
     from gateway.restart import queue_user_restart
     from gateway.run import GatewayRunner
@@ -94,10 +109,17 @@ async def main() -> None:
 
     async def _record_event(event) -> None:
         session_key = adapter._event_session_key(event)
+        if runner._draining and not admits_owned_work(runner, event.source):
+            accepted = await handoff_overlap_event(
+                runner, event, session_key, require_successor_ready=True)
+            emit({"event": "handed_off" if accepted else "fatal",
+                  "text": event.text, "session_key": session_key})
+            return
         restart_resume = getattr(event, "_hub_generation_restart", None)
         emit({
             "event": "received", "session_key": session_key,
             "generation_changed": bool(restart_resume),
+            "text": getattr(event, "text", None),
         })
         event._gateway_accepted = True
         # A live turn: holds the session busy (adapter guard is already
@@ -108,6 +130,7 @@ async def main() -> None:
         held = held_turns[session_key] = asyncio.Event()
         try:
             await held.wait()
+            emit({"event": "finished", "text": event.text})
         finally:
             held_turns.pop(session_key, None)
             runner._running_agents.pop(session_key, None)
@@ -116,6 +139,14 @@ async def main() -> None:
     adapter.set_restart_request_handler(runner._handle_forwarded_restart)
 
     runner.adapters = {Platform.DISCORD: adapter}
+
+    async def _exit_when_stopped() -> None:
+        """Mirror production: the run loop returns with ``_exit_code`` once
+        ``stop()`` completes, so a drained predecessor's process exits."""
+        await runner._shutdown_event.wait()
+        os._exit(int(runner._exit_code or 0))
+
+    asyncio.create_task(_exit_when_stopped())
 
     successor_mode = os.environ.get(OVERLAP_SUCCESSOR_ENV) == "1"
     predecessor_pid = 0
@@ -152,6 +183,15 @@ async def main() -> None:
         acquire_gateway_runtime_lock()
         write_pid_file()
 
+    attach_barrier = os.environ.get("RESTART_ARRAY_ATTACH_BARRIER", "")
+    if attach_barrier:
+        # Test-only determinism: park BEFORE the hub attach so the parent can
+        # hold the spawned-but-unattached transition window open and exercise
+        # the predecessor's drain handoff without racing this process's boot.
+        emit({"event": "attach_barrier", "pid": os.getpid()})
+        while not os.path.exists(attach_barrier):
+            await asyncio.sleep(0.05)
+
     connected = await adapter.connect()
     if not connected:
         emit({"event": "fatal", "error": "hub attach failed"})
@@ -166,10 +206,12 @@ async def main() -> None:
             "draining": bool(runner._draining),
             "restart_requested": bool(runner._restart_requested),
             "successor_pid": getattr(runner, "_overlap_restart_successor_pid", None),
+            "successor_ready": bool(
+                getattr(adapter, "_overlap_successor_ready", False)),
             "active_sessions": sorted(
                 str(key) for key in getattr(adapter, "_active_sessions", {})),
             "pending": sorted(
-                str(key) for key in (runner._pending_messages or {})),
+                str(key) for key in getattr(adapter, "_pending_messages", {})),
             "running": sorted(
                 str(key) for key in (runner._running_agents or {})),
         })
