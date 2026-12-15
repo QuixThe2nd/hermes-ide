@@ -308,6 +308,48 @@ class DiscordSessionRouter:
         event = event if isinstance(event, dict) else {}
         return str(event.get(kind) or "") == value
 
+    def _legacy_event_version(self, session_key: str, generation_id: str, version: int,
+                              record: Dict[str, Any],
+                              current: Optional[int]) -> tuple[bool, Optional[int]]:
+        """Resolve a legacy (no ``event_version``) handoff to its delivery's stamp.
+
+        Old clients send only their cached session version, which falls
+        behind the moment their own first handoff advances the session. The
+        hub still knows what it delivered: a record whose platform message id
+        was issued to exactly this generation (and not yet handed back), or
+        whose identical event this generation already handed off, resolves to
+        that version and takes the stamped admission path — routed once,
+        retries acknowledged through the consumed ledger. Text alone never
+        resolves (identical-text deliveries are indistinguishable), so such
+        records, unknown ids and ambiguous matches keep the equality fence.
+        Returns ``(admissible, event_version)``; ``None`` means equality fence.
+        """
+        if current is None or not 0 < version <= current:
+            return False, None
+        identity = self._event_identity(record)
+        if identity[0] != "message_id":
+            return True, None
+        fingerprint = self._handoff_fingerprint(record)
+        matches = [
+            (recipient, consumed_version)
+            for (recipient, consumed_version), consumed_fingerprint
+            in self._handoff_consumed.get(session_key, {}).items()
+            if consumed_fingerprint == fingerprint
+        ] + [
+            (recipient, issued_version)
+            for issued_version, (recipient, held) in self._issued.get(session_key, {}).items()
+            if held == identity
+        ]
+        owned = [stamp for recipient, stamp in matches if recipient == generation_id]
+        if len(owned) == 1:
+            # A cache older than the delivery it presents is a conflict.
+            return owned[0] <= version, owned[0]
+        if not owned and matches:
+            # Issued to (or handed back by) another generation: a sibling's
+            # record is not provenance, whatever cache it presents.
+            return False, None
+        return True, None
+
     def _handoff_fingerprint(self, record: Dict[str, Any]) -> str:
         """Stable identity of the handed-off event across client re-serialization.
 
@@ -334,9 +376,11 @@ class DiscordSessionRouter:
         """Return an admitted event to the hub without revisiting a generation.
 
         ``event_version`` is the hub version stamped on THIS event's original
-        delivery; clients from before the stale-version fix omit it and keep
-        the plain equality fence on ``version`` (their latest cached session
-        version), which refuses a stale predecessor forever. Fenced on the
+        delivery; clients from before the stale-version fix omit it and send
+        only ``version`` (their latest cached session version). Such a record
+        is resolved to its delivery's stamp by unique platform message id and
+        recipient (``_legacy_event_version``); anything unresolvable keeps
+        the plain equality fence, which refuses a stale cache. Fenced on the
         per-event version instead, a predecessor whose cache fell behind —
         the successor owns and advanced the session, including via the
         predecessor's own earlier handoffs — re-admits its unserved event:
@@ -369,6 +413,12 @@ class DiscordSessionRouter:
                               event_version: Optional[int]) -> bool:
         async with self._lock:
             current = self._versions.get(session_key)
+            if event_version is None:
+                admissible, event_version = self._legacy_event_version(
+                    session_key, generation_id, version, record, current,
+                )
+                if not admissible:
+                    return False
             if event_version is not None:
                 event_version = int(event_version)
                 if event_version <= 0:

@@ -155,6 +155,42 @@ async def test_legacy_retries_ack_once_delivered_across_successor_unregister(tmp
 
 
 @pytest.mark.asyncio
+async def test_legacy_retry_of_m2_acks_after_successor_unregister(tmp_path):
+    """m2 alone: B's ordinary cleanup runs before A's lost-ack retry, with no
+    m3 handoff in between to advance or mask the session state."""
+    hub = _LegacyHub(tmp_path)
+    m2, _ = await _observed_drain_window(hub)
+    assert await hub.legacy_handoff("A", m2, 3) is True
+    assert hub.ids("B") == ["m2"]
+
+    assert await hub.legacy_unregister("B") is True
+    assert hub.router.owner_for(hub.session_key) is None
+
+    assert await hub.legacy_handoff("A", m2, 3) is True
+    assert hub.ids("B") == ["m2"]
+    assert hub.ids("A") == ["m1", "m2", "m3"]
+    assert hub.router.owner_for(hub.session_key) is None
+    assert hub.router.undelivered == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cache", [2, 5, 0])
+async def test_legacy_cache_conflicting_with_the_delivery_is_refused(tmp_path, cache):
+    """Negative control: a cache older than m3's own stamp (2), a counter the
+    hub never reached (5) or never issues (0) is a conflict, not staleness."""
+    hub = _LegacyHub(tmp_path)
+    m2, m3 = await _observed_drain_window(hub)
+    assert await hub.legacy_handoff("A", m2, 3) is True
+
+    assert await hub.legacy_handoff("A", m3, cache) is False
+    assert hub.ids("B") == ["m2"]
+    assert hub.router.undelivered == []
+    # The refusal poisoned nothing: the genuine handoff still routes once.
+    assert await hub.legacy_handoff("A", m3, 3) is True
+    assert hub.ids("B") == ["m2", "m3"]
+
+
+@pytest.mark.asyncio
 async def test_legacy_handoff_at_a_current_cache_routes_once(tmp_path):
     """Positive control: the compatible legacy case keeps working."""
     hub = _LegacyHub(tmp_path)
