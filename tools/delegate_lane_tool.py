@@ -295,7 +295,9 @@ def _execute_lane_chain(
         # receipt is issued; failures already carry their own verdict.
         from tools.delegate_lane_review import apply_review
 
-        payload = apply_review(spec, task, payload, timeout_seconds=timeout_seconds)
+        payload = apply_review(
+            spec, task, payload, timeout_seconds=timeout_seconds, workdir=workdir
+        )
     return _format_result(spec, payload, selected, attempts)
 
 
