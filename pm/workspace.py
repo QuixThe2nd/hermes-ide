@@ -116,6 +116,20 @@ def _copy_core_inputs(source: Path, destination: Path) -> None:
             if target.exists():
                 shutil.rmtree(target)
             shutil.copytree(entry, target, ignore=ignore)
+
+    # The bundled skills tree is build DATA, not a package: runtime code
+    # (tools/delegation_ownership.py's dev-lanes conventions, lane souls)
+    # resolves it relative to the generated root, so a package-root-only
+    # copy drops it and import of those modules crashes under a managed
+    # runtime. Carry it with the same ignore rules as the package roots.
+    skills = source / "skills"
+    if (skills.is_dir() and not skills.is_symlink()
+            and skills.resolve() != destination.resolve()):
+        target = destination / "skills"
+        if target.exists():
+            shutil.rmtree(target)
+        shutil.copytree(skills, target, ignore=ignore)
+
     for name in files:
         entry = source / name
         if not entry.is_file() or entry.is_symlink():
