@@ -84,6 +84,8 @@ class DiscordSessionRouter:
         self._undelivered: list[Dict[str, Any]] = []
         self._store_path: Optional[Path] = None
         self._lock = asyncio.Lock()
+        # Strong references to router-owned work whose caller was cancelled.
+        self._owned_tasks: set[asyncio.Future] = set()
         self._transport = transport
         self._version_field = version_field
         self._handoff_field = f"{version_field}_handoffs"
@@ -228,7 +230,7 @@ class DiscordSessionRouter:
             issued[version] = (generation, self._event_identity(record))
             while len(issued) > _MAX_ISSUED_PER_SESSION:
                 issued.popitem(last=False)
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             # A gateway that was SIGKILLed cannot have received anything. Its
             # socket write fails before the server notices EOF, so drop that
             # generation now and route to a live one instead of parking the
@@ -244,6 +246,10 @@ class DiscordSessionRouter:
                     session_key, record, excluded=excluded | {generation},
                 )
             # Do not send a possibly-received event to a second generation.
+            # Cancellation is the same ambiguity: callers are shielded (see
+            # _router_owned), so the callback itself or loop teardown stopped
+            # it at an unknown point — possibly after its bytes were written.
+            # Swallowing it keeps the outcome "delivered or retained".
             self._hold(record)
             logger.exception("%s hub retained an event for %s after delivery failed", self._transport, session_key)
             return None
@@ -254,8 +260,24 @@ class DiscordSessionRouter:
         if not session_key:
             raise ValueError("session_key is required")
         excluded = frozenset(str(item) for item in record.get(self._handoff_field) or [])
-        async with self._lock:
-            return await self._route_locked(session_key, record, excluded=excluded)
+
+        async def locked() -> Optional[str]:
+            async with self._lock:
+                return await self._route_locked(session_key, record, excluded=excluded)
+        return await self._router_owned(locked())
+
+    def _router_owned(self, work: Awaitable[Any]) -> Awaitable[Any]:
+        """Run routing — lock wait, delivery, outcome bookkeeping — to completion.
+
+        A cancelled caller (RPC handler, inbound adapter task) only stops
+        waiting; the work it started still delivers or retains the event and
+        records that outcome, so a retry never acknowledges a half-done route.
+        """
+        task = asyncio.ensure_future(work)
+        self._owned_tasks.add(task)
+        task.add_done_callback(self._owned_tasks.discard)
+        task.add_done_callback(consume_detached_task_result)
+        return asyncio.shield(task)
 
     @staticmethod
     def _event_identity(record: Dict[str, Any]) -> tuple[str, str]:
@@ -335,6 +357,16 @@ class DiscordSessionRouter:
         ]))
         handed_record = dict(record)
         handed_record[self._handoff_field] = visited
+        return await self._router_owned(self._handoff_fenced(
+            session_key, generation_id, version, record, handed_record, visited,
+            target_pid=target_pid, event_version=event_version,
+        ))
+
+    async def _handoff_fenced(self, session_key: str, generation_id: str,
+                              version: int, record: Dict[str, Any],
+                              handed_record: Dict[str, Any], visited: list[str], *,
+                              target_pid: Optional[int],
+                              event_version: Optional[int]) -> bool:
         async with self._lock:
             current = self._versions.get(session_key)
             if event_version is not None:
@@ -368,30 +400,38 @@ class DiscordSessionRouter:
                 self._routing_state(), visited=visited, target_pid=target_pid,
             ):
                 return False
-            if event_version is not None:
-                self._handoff_consumed.setdefault(session_key, {})[token] = fingerprint
-                # Retries now ack through the consumed ledger above.
-                del self._issued[session_key][event_version]
             # None means the hub retained the record after a delivery failure or
             # with no eligible generation; either way the caller must not queue it.
             await self._route_locked(
                 session_key, handed_record, excluded=frozenset(visited),
                 target_pid=target_pid,
             )
+            if event_version is not None:
+                # Consumed only once the event is delivered or retained (the
+                # lock keeps retries out until then); retries now ack through
+                # the consumed ledger above.
+                self._handoff_consumed.setdefault(session_key, {})[token] = fingerprint
+                self._issued.get(session_key, {}).pop(event_version, None)
             return True
 
     async def replay_undelivered(self) -> int:
         """Replay retained records after an attach; leave failures queued."""
         pending, self._undelivered = self._undelivered, []
         delivered = 0
-        for record in pending:
-            key = str(record.get("session_key") or "")
-            if not key:
-                self._hold(record)
-                continue
-            if await self.route(key, record) is not None:
-                delivered += 1
-        self._save_undelivered()
+        try:
+            while pending:
+                record = pending.pop(0)
+                key = str(record.get("session_key") or "")
+                if not key:
+                    self._hold(record)
+                    continue
+                if await self.route(key, record) is not None:
+                    delivered += 1
+        finally:
+            # A cancelled replay keeps the records it never reached; the one
+            # in flight is router-owned and lands delivered or retained.
+            self._undelivered.extend(pending)
+            self._save_undelivered()
         return delivered
 
 
