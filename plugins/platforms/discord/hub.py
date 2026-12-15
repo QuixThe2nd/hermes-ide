@@ -39,6 +39,10 @@ logger = logging.getLogger(__name__)
 
 Delivery = Callable[[str, Dict[str, Any]], Awaitable[None]]
 
+# Handoff provenance retained per session; far above any drain queue depth,
+# so only long-served deliveries that can no longer be handed back age out.
+_MAX_ISSUED_PER_SESSION = 1024
+
 
 def _pid_gone(pid: Optional[int]) -> bool:
     """True only when the PID provably no longer exists (unknown counts as alive)."""
@@ -73,6 +77,10 @@ class DiscordSessionRouter:
         self._versions: Dict[str, int] = {}
         self._current: Optional[str] = None
         self._handoff_consumed: Dict[str, Dict[tuple, str]] = {}
+        # session → version → (recipient generation, event identity) for every
+        # stamped delivery not yet handed back: the provenance a per-event
+        # handoff must match.
+        self._issued: Dict[str, "OrderedDict[int, tuple[str, tuple[str, str]]]"] = {}
         self._undelivered: list[Dict[str, Any]] = []
         self._store_path: Optional[Path] = None
         self._lock = asyncio.Lock()
@@ -216,6 +224,10 @@ class DiscordSessionRouter:
                 delivered_record["_hub_previous_generation"] = previous_owner
                 delivered_record["_hub_previous_pid"] = self._client_pids.get(previous_owner)
             await self._clients[generation](session_key, delivered_record)
+            issued = self._issued.setdefault(session_key, OrderedDict())
+            issued[version] = (generation, self._event_identity(record))
+            while len(issued) > _MAX_ISSUED_PER_SESSION:
+                issued.popitem(last=False)
         except Exception as exc:
             # A gateway that was SIGKILLed cannot have received anything. Its
             # socket write fails before the server notices EOF, so drop that
@@ -244,6 +256,35 @@ class DiscordSessionRouter:
         excluded = frozenset(str(item) for item in record.get(self._handoff_field) or [])
         async with self._lock:
             return await self._route_locked(session_key, record, excluded=excluded)
+
+    @staticmethod
+    def _event_identity(record: Dict[str, Any]) -> tuple[str, str]:
+        """The original message's identity, stable across client re-serialization.
+
+        The platform message id when the DELIVERED record carries one; a
+        delivery without it (sparse fixtures, synthetic events) falls back to
+        the text, which the client's full re-serialization preserves even when
+        it adds fields — a message id included — the delivery never had.
+        """
+        event = record.get("event")
+        event = event if isinstance(event, dict) else {}
+        message_id = event.get("message_id")
+        if message_id not in (None, ""):
+            return ("message_id", str(message_id))
+        return ("text", str(event.get("text") or ""))
+
+    def _issued_matches(self, session_key: str, event_version: int,
+                        generation_id: str, record: Dict[str, Any]) -> bool:
+        """Was ``event_version`` delivered to ``generation_id`` carrying this message?"""
+        issued = self._issued.get(session_key, {}).get(event_version)
+        if issued is None:
+            return False
+        recipient, (kind, value) = issued
+        if recipient != generation_id:
+            return False
+        event = record.get("event")
+        event = event if isinstance(event, dict) else {}
+        return str(event.get(kind) or "") == value
 
     def _handoff_fingerprint(self, record: Dict[str, Any]) -> str:
         """Stable identity of the handed-off event across client re-serialization.
@@ -314,6 +355,13 @@ class DiscordSessionRouter:
                     return consumed[token] == fingerprint
                 if current is None or current < event_version:
                     return False
+                # Only the generation the hub delivered this version to may
+                # hand it back, and only for the message it carried: a sibling
+                # replaying another generation's stamp, a register-only
+                # version, or a different message under a real stamp would
+                # otherwise route a second copy of an event already in flight.
+                if not self._issued_matches(session_key, event_version, generation_id, record):
+                    return False
             elif current != version:
                 return False
             if target_pid is not None and not handoff_eligible(
@@ -322,6 +370,8 @@ class DiscordSessionRouter:
                 return False
             if event_version is not None:
                 self._handoff_consumed.setdefault(session_key, {})[token] = fingerprint
+                # Retries now ack through the consumed ledger above.
+                del self._issued[session_key][event_version]
             # None means the hub retained the record after a delivery failure or
             # with no eligible generation; either way the caller must not queue it.
             await self._route_locked(
