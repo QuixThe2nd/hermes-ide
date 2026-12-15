@@ -1723,7 +1723,33 @@ async def test_verified_successor_ticks_while_predecessor_drains_indefinitely(mo
     assert all(not thread.is_alive() for _stop, _provider, thread, _hk in handles)
 
 
+@pytest.fixture
+def restore_predecessor_process_state(monkeypatch):
+    """Undo the process-wide state a real overlap drain leaves behind.
+
+    ``release_authority`` latches ``gateway.status``'s module-level
+    "authority released" flag, which silences every later runtime-status
+    write in this interpreter, and the first ``hermes_bootstrap`` import
+    exports scratch temp vars rooted in this test's home.
+    """
+    import tempfile
+    import gateway.status as gateway_status
+    from hermes_constants import SCRATCH_DIR_MARKER_ENV, SCRATCH_TMP_ENV_VARS
+
+    monkeypatch.setattr(
+        gateway_status, "_runtime_status_authority_released",
+        gateway_status._runtime_status_authority_released,
+    )
+    monkeypatch.setattr(tempfile, "tempdir", tempfile.tempdir)
+    for key in (*SCRATCH_TMP_ENV_VARS, SCRATCH_DIR_MARKER_ENV):
+        if key in os.environ:
+            monkeypatch.setenv(key, os.environ[key])
+        else:
+            monkeypatch.delenv(key, raising=False)
+
+
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("restore_predecessor_process_state")
 async def test_overlap_successor_starts_before_predecessor_finishes_owned_work():
     from tests.gateway.restart_test_helpers import RestartTestAdapter, make_restart_runner
 
