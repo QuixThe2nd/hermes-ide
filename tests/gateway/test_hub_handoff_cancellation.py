@@ -20,7 +20,13 @@ import socket
 
 import pytest
 
-from plugins.platforms.discord.hub import DiscordSessionRouter, _Client
+from gateway.config import Platform, PlatformConfig
+from gateway.platforms.base import BasePlatformAdapter
+from gateway.platforms.event import MessageEvent
+from gateway.run_drain_queue import serialize_drain_event
+from gateway.session import SessionSource
+from plugins.platforms.discord.hub import DiscordHubServer, DiscordSessionRouter, _Client, _token_key
+from plugins.platforms.discord.hub_client import DiscordHubClientAdapter
 from tests.gateway.test_discord_hub_handoff import _delivery
 
 M1 = {"session_key": "busy", "event": {"text": "m1", "message_id": "m1"}}
@@ -185,12 +191,19 @@ async def test_cancelled_replay_keeps_unprocessed_records():
 # --- real socket: the hub's _Client delivery over an AF_UNIX stream ---------
 
 
-async def _socket_client(generation):
+async def _socket_streams(*, buffer=None):
+    """(hub reader, hub writer, peer reader, peer writer) over one AF_UNIX pair."""
     hub_sock, peer_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-    hub_sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
-    peer_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-    reader, writer = await asyncio.open_unix_connection(sock=hub_sock)
+    if buffer is not None:
+        hub_sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, buffer)
+        peer_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, buffer)
+    reader, writer = await asyncio.open_unix_connection(sock=hub_sock, limit=1 << 21)
     peer_reader, peer_writer = await asyncio.open_unix_connection(sock=peer_sock, limit=1 << 24)
+    return reader, writer, peer_reader, peer_writer
+
+
+async def _socket_client(generation):
+    reader, writer, peer_reader, peer_writer = await _socket_streams(buffer=4096)
     client = _Client(generation, reader, writer, asyncio.Lock(), {})
     return client, peer_reader, peer_writer
 
@@ -247,6 +260,105 @@ async def _events_read_after_retry(router, stamped, client, peer_reader, peer_wr
     await asyncio.wait_for(pumping, 5)
     peer_writer.close()
     return [m["record"]["event"]["text"] for m in lines if m.get("type") == "event"]
+
+
+async def _attach_gateway(server, processed):
+    """A real hub-client gateway generation served by *server* over AF_UNIX.
+
+    Every turn its gateway actually starts is recorded in *processed* as
+    ``(generation, text)`` — admission into processing, not frames on the wire.
+    """
+    hub_reader, hub_writer, reader, writer = await _socket_streams()
+    serving = asyncio.create_task(server._serve_client(hub_reader, hub_writer))
+    gateway = DiscordHubClientAdapter(PlatformConfig(token="fake-token", typing_indicator=False))
+
+    async def open_socket():
+        gateway._reader, gateway._writer = reader, writer
+
+    async def handler(event):
+        processed.append((gateway._generation_id, event.text))
+
+    gateway._open_socket = open_socket
+    gateway.set_message_handler(handler)
+    assert await gateway.connect()
+    return gateway, serving
+
+
+async def _quiesce(server, gateway):
+    """Every frame the hub wrote so far was read, admitted and processed."""
+    while any(not task.done() for task in server._rpc_tasks):
+        await asyncio.gather(*server._rpc_tasks, return_exceptions=True)
+    # One in-order socket: the ping reply follows every earlier event frame.
+    await gateway._call("ping")
+    tasks = lambda: [t for t in (*gateway._inbound_tasks, *gateway._background_tasks) if not t.done()]
+    while pending := tasks():
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
+async def _detach_gateway(gateway, serving):
+    await BasePlatformAdapter.cancel_background_tasks(gateway)
+    await gateway.disconnect()
+    await asyncio.wait_for(serving, 5)
+
+
+def _hub_server(tmp_path):
+    server = DiscordHubServer(tmp_path / "unused.sock")
+
+    class FakeDiscordConnection:
+        """Hub-side Discord transport: every adapter RPC (typing, lifecycle) is a no-op."""
+
+        def __getattr__(self, _name):
+            async def noop(*_args, **_kwargs):
+                return None
+            return noop
+
+    async def fake_attach(generation_id, config_data, *_args, **_kwargs):
+        server._adapters[_token_key(config_data["token"])] = FakeDiscordConnection()
+
+    server._attach_adapter = fake_attach
+    return server
+
+
+@pytest.mark.asyncio
+@pytest.mark.platforms("posix")
+async def test_drain_cancelled_after_write_is_processed_once_across_generations(tmp_path):
+    """B reads a delivery whose hub-side drain was cancelled after the write.
+
+    The hub cannot tell from its own write whether B got the frame; B's
+    admission must still be the only one once B detaches and C replays.
+    """
+    server = _hub_server(tmp_path)
+    processed = []
+    b, serving_b = await _attach_gateway(server, processed)
+    c = serving_c = None
+    try:
+        hub_b = server._clients[b._generation_id]
+        drain = hub_b.writer.drain
+
+        async def cancelled_after_write():
+            hub_b.writer.drain = drain
+            raise asyncio.CancelledError
+
+        hub_b.writer.drain = cancelled_after_write
+        source = SessionSource(platform=Platform.DISCORD, chat_id="42", chat_type="dm", user_id="7")
+        record = serialize_drain_event(
+            "agent:main:discord:42", MessageEvent(text="m1", source=source, message_id="d1"))
+        await server.router.route(record["session_key"], record)
+        await _quiesce(server, b)
+        assert processed == [(b._generation_id, "m1")]
+
+        await _detach_gateway(b, serving_b)
+        c, serving_c = await _attach_gateway(server, processed)
+        await server.router.replay_undelivered()
+        await _quiesce(server, c)
+
+        assert [text for _generation, text in processed] == ["m1"]
+        assert processed == [(b._generation_id, "m1")]
+        assert server.router.undelivered == []
+    finally:
+        for gateway, serving in ((b, serving_b), (c, serving_c)):
+            if gateway is not None and not serving.done():
+                await _detach_gateway(gateway, serving)
 
 
 class _CancellingLock:
