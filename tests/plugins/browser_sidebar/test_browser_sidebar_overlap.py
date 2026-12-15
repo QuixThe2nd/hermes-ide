@@ -454,13 +454,16 @@ async def test_draining_predecessor_hands_off_unowned_sidebar_event(short_af_uni
 
         event = bs._chat_frame_to_event(_chat_frame("hand me off", "m5"))
         tab_key = old.session_key_for(_chat_frame("hand me off", "m5"))
+        # Arm before triggering: the awaited handoff may already have delivered
+        # m5 to the successor by the time it returns.
+        successor.message_arrived.clear()
         await old.adapter._handle_message_while_active(event, tab_key)
         assert event._gateway_accepted is True
         assert tab_key not in old.adapter._pending_messages
 
-        successor.message_arrived.clear()
         await asyncio.wait_for(successor.message_arrived.wait(), 5)
         assert successor.events[-1].text.endswith("hand me off")
+        assert [e.text.splitlines()[-1] for e in successor.events] == ["hand me off"]
         await ws.close()
 
 
