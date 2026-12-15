@@ -114,6 +114,22 @@ def _stopping_notify(case):
     """The stop-notification gate reads the same hard-exit action."""
     return stopping_notify_on_action(_hard_exit_action(case))
 
+def _successor_feed(case):
+    """Which boot milestone feeds the unit watchdog (Go twin: ResolveSuccessorFeedStage)."""
+    from gateway.overlap_restart import successor_feed_stage
+
+    return successor_feed_stage(
+        successor_pending=case["successor_pending"],
+        watchdog_enabled=case["watchdog_enabled"],
+        authoritative=case["authoritative"],
+    )
+
+def _ping_cadence(case):
+    """Ping cadence for a WatchdogSec interval (Go twin: PingCadenceSeconds)."""
+    from gateway.systemd_notify import watchdog_ping_cadence_seconds
+
+    return watchdog_ping_cadence_seconds(case["interval_seconds"])
+
 def _python_answer(case):
     if case["op"] == "decide":
         return _decide(case)
@@ -123,6 +139,10 @@ def _python_answer(case):
         return _hard_exit_code(case)
     if case["op"] == "stopping_notify":
         return _stopping_notify(case)
+    if case["op"] == "successor_feed":
+        return _successor_feed(case)
+    if case["op"] == "ping_cadence":
+        return _ping_cadence(case)
     return _exit_code(case)
 
 def _expected(case):
@@ -136,6 +156,10 @@ def _expected(case):
         return case["expect_code"] if case["expect_exited"] else None
     if case["op"] == "stopping_notify":
         return case["expect_notify"]
+    if case["op"] == "successor_feed":
+        return case["expect_stage"]
+    if case["op"] == "ping_cadence":
+        return case["expect_cadence"]
     return case["expect_exit_code"]
 
 
@@ -169,6 +193,12 @@ def test_go_binary_decides_the_shared_table(case, go_restartplan):
     elif case["op"] == "stopping_notify":
         # {"notify": bool} ↔ the Python stop-notification gate.
         assert answer == {"notify": _expected(case)}
+    elif case["op"] == "successor_feed":
+        # {"stage": ...} ↔ the Python feed-stage decision.
+        assert answer == {"stage": _expected(case)}
+    elif case["op"] == "ping_cadence":
+        # {"cadence": ...} ↔ the Python cadence rule.
+        assert answer == {"cadence": _expected(case)}
     elif case["op"] == "exit_code":
         # {"code": N, "special": bool} ↔ the Python None-or-int answer.
         want = _expected(case)

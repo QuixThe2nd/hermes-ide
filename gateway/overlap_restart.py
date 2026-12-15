@@ -828,6 +828,37 @@ def stopping_notify_on_action(action: str) -> bool:
     return action == HARD_EXIT_REQUESTED
 
 
+SUCCESSOR_FEED_NEVER = "never"                # watchdog disabled: nothing to feed
+SUCCESSOR_FEED_BEFORE_AUTHORITY = "before_authority"  # adopted, still pending: feed now
+SUCCESSOR_FEED_AT_AUTHORITY = "at_authority"  # no adoption gap: the running-gated start owns it
+
+
+def successor_feed_stage(
+    *,
+    successor_pending: bool,
+    watchdog_enabled: bool,
+    authoritative: bool,
+) -> str:
+    """Which boot milestone feeds the unit watchdog for this process.
+
+    A PENDING overlap successor — adopted as MainPID, authority not yet
+    claimed — must feed immediately (Go twin: ResolveSuccessorFeedStage):
+    systemd's WatchdogSec clock has been running since the predecessor's
+    last accepted ping, and the successor's own boot (adapter starts, MCP
+    discovery, the claim poll itself) can outlast what is left of it. The
+    ping asserts only that this event loop is alive, which is true from the
+    first tick; readiness stays with the running-gated
+    ``_start_systemd_watchdog``. Once authoritative — or on a normal boot,
+    where no adoption gap exists — that gate owns both feed and readiness.
+    Watchdog disabled → never.
+    """
+    if not watchdog_enabled:
+        return SUCCESSOR_FEED_NEVER
+    if authoritative or not successor_pending:
+        return SUCCESSOR_FEED_AT_AUTHORITY
+    return SUCCESSOR_FEED_BEFORE_AUTHORITY
+
+
 def stopping_notify_permitted(runner: Any) -> bool:
     """May THIS draining process still tell systemd it is stopping?
 

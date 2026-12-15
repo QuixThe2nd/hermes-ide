@@ -58,6 +58,19 @@
 //	  managed/handover bits mirror the hard_exit request shape; they never
 //	  change the answer — both of their outcomes stay silent.
 //
+//	{"op": "successor_feed", "successor_pending": bool,
+//	 "watchdog_enabled": bool, "authoritative": bool}
+//	  → prints {"stage": "never" | "before_authority" | "at_authority"}: which
+//	  boot milestone feeds the unit watchdog (ResolveSuccessorFeedStage) —
+//	  an adopted-but-pending successor must feed before its authority claim,
+//	  because the WatchdogSec clock has been running since the predecessor's
+//	  last accepted ping.
+//
+//	{"op": "ping_cadence", "interval_seconds": float}
+//	  → prints {"cadence": float}: the ping cadence the feed loop runs at for
+//	  a WatchdogSec interval (PingCadenceSeconds) — half the budget, floored
+//	  so a degenerate interval still yields a real sleep.
+//
 // An unknown op or trigger exits 2 with a message on stderr.
 package main
 
@@ -71,21 +84,25 @@ import (
 
 func main() {
 	var request struct {
-		Op                      string `json:"op"`
-		Trigger                 string `json:"trigger"`
-		Supervised              bool   `json:"supervised"`
-		Container               bool   `json:"container"`
-		RestartRequested        bool   `json:"restart_requested"`
-		ViaService              bool   `json:"via_service"`
-		SuccessorStarted        bool   `json:"successor_started"`
-		NewerLiveGeneration     bool   `json:"newer_live_generation"`
-		ProbeFailed             bool   `json:"probe_failed"`
-		SuccessorIdentity       string `json:"successor_identity"`
-		SystemdManaged          bool   `json:"systemd_managed"`
-		MainpidHandoverDone     bool   `json:"mainpid_handover_done"`
-		MainpidTransferSucceeds bool   `json:"mainpid_transfer_succeeds"`
-		Action                  string `json:"action"`
-		ArmedExitCode           int    `json:"armed_exit_code"`
+		Op                      string  `json:"op"`
+		Trigger                 string  `json:"trigger"`
+		Supervised              bool    `json:"supervised"`
+		Container               bool    `json:"container"`
+		RestartRequested        bool    `json:"restart_requested"`
+		ViaService              bool    `json:"via_service"`
+		SuccessorStarted        bool    `json:"successor_started"`
+		NewerLiveGeneration     bool    `json:"newer_live_generation"`
+		ProbeFailed             bool    `json:"probe_failed"`
+		SuccessorIdentity       string  `json:"successor_identity"`
+		SystemdManaged          bool    `json:"systemd_managed"`
+		MainpidHandoverDone     bool    `json:"mainpid_handover_done"`
+		MainpidTransferSucceeds bool    `json:"mainpid_transfer_succeeds"`
+		Action                  string  `json:"action"`
+		ArmedExitCode           int     `json:"armed_exit_code"`
+		SuccessorPending        bool    `json:"successor_pending"`
+		WatchdogEnabled         bool    `json:"watchdog_enabled"`
+		Authoritative           bool    `json:"authoritative"`
+		IntervalSeconds         float64 `json:"interval_seconds"`
 	}
 	if err := json.NewDecoder(os.Stdin).Decode(&request); err != nil {
 		fmt.Fprintf(os.Stderr, "restartplan: unreadable request: %v\n", err)
@@ -152,6 +169,16 @@ func main() {
 				request.SuccessorIdentity, request.NewerLiveGeneration,
 				request.SystemdManaged, request.MainpidHandoverDone,
 			))})
+	case "successor_feed":
+		emit(struct {
+			Stage restartplan.SuccessorFeedStage `json:"stage"`
+		}{restartplan.ResolveSuccessorFeedStage(
+			request.SuccessorPending, request.WatchdogEnabled, request.Authoritative,
+		)})
+	case "ping_cadence":
+		emit(struct {
+			Cadence float64 `json:"cadence"`
+		}{restartplan.PingCadenceSeconds(request.IntervalSeconds)})
 	default:
 		fmt.Fprintf(os.Stderr, "restartplan: unknown op %q\n", op)
 		os.Exit(2)

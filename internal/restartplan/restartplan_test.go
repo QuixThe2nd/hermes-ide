@@ -53,6 +53,18 @@ type sharedCase struct {
 	// whether the draining predecessor may emit sd_notify STOPPING=1 for
 	// that action (nil = the row forgot its expectation).
 	ExpectNotify *bool `json:"expect_notify"`
+	// successor_feed inputs: whether this boot is an overlap successor whose
+	// authority claim is still pending, whether the unit watchdog is
+	// configured, and whether authority has been claimed; expect_stage is
+	// which boot milestone feeds the watchdog.
+	SuccessorPending bool   `json:"successor_pending"`
+	WatchdogEnabled  bool   `json:"watchdog_enabled"`
+	Authoritative    bool   `json:"authoritative"`
+	ExpectStage      string `json:"expect_stage"`
+	// ping_cadence inputs: the WatchdogSec interval and the expected feed
+	// cadence (half the budget, floored).
+	IntervalSeconds float64 `json:"interval_seconds"`
+	ExpectCadence   float64 `json:"expect_cadence"`
 }
 
 func loadSharedCases(t *testing.T) []sharedCase {
@@ -81,11 +93,12 @@ func loadSharedCases(t *testing.T) []sharedCase {
 	return cases
 }
 
-// TestSharedTable pins all five decisions against the shared table: the
+// TestSharedTable pins all seven decisions against the shared table: the
 // transport rows (op "decide"), the planned-exit rows (op "exit_code"), the
 // watchdog hard-exit rows (op "hard_exit"), the resolver's evidence-selection
-// rows (op "hard_exit_runner"), and the action→exit-code rows
-// (op "hard_exit_code").
+// rows (op "hard_exit_runner"), the action→exit-code rows
+// (op "hard_exit_code"), the successor watchdog-feed rows
+// (op "successor_feed"), and the ping-cadence rows (op "ping_cadence").
 func TestSharedTable(t *testing.T) {
 	for _, tc := range loadSharedCases(t) {
 		t.Run(tc.Name, func(t *testing.T) {
@@ -143,6 +156,23 @@ func TestSharedTable(t *testing.T) {
 					t.Fatalf("NotifyStoppingOnAction(ResolveHardExitAction(%q, newer_live=%t, managed=%t, handover=%t)) = %t, want %t",
 						tc.SuccessorIdentity, tc.NewerLiveGeneration, tc.SystemdManaged,
 						tc.MainpidHandoverDone, got, *tc.ExpectNotify)
+				}
+			case "successor_feed":
+				if tc.ExpectStage == "" {
+					t.Fatalf("successor_feed case %q has no stage expectation", tc.Name)
+				}
+				got := ResolveSuccessorFeedStage(tc.SuccessorPending, tc.WatchdogEnabled, tc.Authoritative)
+				if string(got) != tc.ExpectStage {
+					t.Fatalf("ResolveSuccessorFeedStage(pending=%t, watchdog=%t, authoritative=%t) = %q, want %q",
+						tc.SuccessorPending, tc.WatchdogEnabled, tc.Authoritative, got, tc.ExpectStage)
+				}
+			case "ping_cadence":
+				if tc.ExpectCadence == 0 {
+					t.Fatalf("ping_cadence case %q has no cadence expectation", tc.Name)
+				}
+				if got := PingCadenceSeconds(tc.IntervalSeconds); got != tc.ExpectCadence {
+					t.Fatalf("PingCadenceSeconds(%g) = %g, want %g",
+						tc.IntervalSeconds, got, tc.ExpectCadence)
 				}
 			default:
 				t.Fatalf("unknown op %q", tc.Op)
@@ -534,7 +564,7 @@ func TestSharedTableNamesEveryOp(t *testing.T) {
 	ops := map[string]bool{
 		"decide": false, "exit_code": false,
 		"hard_exit": false, "hard_exit_runner": false, "hard_exit_code": false,
-		"stopping_notify": false,
+		"stopping_notify": false, "successor_feed": false, "ping_cadence": false,
 	}
 	for _, tc := range loadSharedCases(t) {
 		if _, known := ops[tc.Op]; !known {
@@ -722,5 +752,221 @@ func TestSharedTableCoversEveryStoppingNotifyOutcome(t *testing.T) {
 	if !seen[true] || !seen[false] {
 		t.Fatalf("shared table stopping_notify rows must cover both outcomes, got notify=%t silent=%t",
 			seen[true], seen[false])
+	}
+}
+
+// successorFeedStage names one cell of the successor-feed space: whether the
+// boot is an adopted-but-pending overlap successor, whether the unit
+// watchdog is configured at all, and whether authority has been claimed.
+type successorFeedStage struct {
+	pending       bool
+	watchdog      bool
+	authoritative bool
+	want          SuccessorFeedStage
+	why           string
+}
+
+// successorFeedSpace is the complete 2x2x2 input space of
+// ResolveSuccessorFeedStage, one named cell per row: every combination the
+// runtime can present is pinned, so a refactor cannot silently drop the
+// pending-successor feed or widen it into a readiness report.
+var successorFeedSpace = []successorFeedStage{
+	{pending: true, watchdog: true, authoritative: false, want: FeedBeforeAuthority,
+		why: "the incident cell: adopted as MainPID, claim pending — the feed must start before the boot's long work"},
+	{pending: true, watchdog: true, authoritative: true, want: FeedAtAuthority,
+		why: "authority claimed: the running-gated start owns feed and readiness"},
+	{pending: false, watchdog: true, authoritative: false, want: FeedAtAuthority,
+		why: "normal boot: no adoption gap, so no early feed"},
+	{pending: false, watchdog: true, authoritative: true, want: FeedAtAuthority,
+		why: "a non-pending boot is authoritative by construction; the running-gated start owns it"},
+	{pending: true, watchdog: false, authoritative: false, want: FeedNever,
+		why: "no watchdog configured: feeding would be a fabricated datagram"},
+	{pending: true, watchdog: false, authoritative: true, want: FeedNever,
+		why: "watchdog disabled outranks everything"},
+	{pending: false, watchdog: false, authoritative: false, want: FeedNever,
+		why: "watchdog disabled on a normal boot"},
+	{pending: false, watchdog: false, authoritative: true, want: FeedNever,
+		why: "watchdog disabled, authoritative"},
+}
+
+// TestSuccessorFeedFullSpace pins every cell of the feed decision space.
+func TestSuccessorFeedFullSpace(t *testing.T) {
+	for _, row := range successorFeedSpace {
+		got := ResolveSuccessorFeedStage(row.pending, row.watchdog, row.authoritative)
+		if got != row.want {
+			t.Fatalf("ResolveSuccessorFeedStage(pending=%t, watchdog=%t, authoritative=%t) = %s, want %s (%s)",
+				row.pending, row.watchdog, row.authoritative, got, row.want, row.why)
+		}
+	}
+}
+
+// TestSuccessorFeedAdoptedPendingFeedsBeforeAuthority is the incident stated
+// directly: a pending successor with the watchdog enabled must answer
+// "before_authority" — the claim poll, MCP discovery and adapter starts may
+// all outlast what remains of WatchdogSec, so waiting for the claim is a
+// watchdog kill mid-boot.
+func TestSuccessorFeedAdoptedPendingFeedsBeforeAuthority(t *testing.T) {
+	if got := ResolveSuccessorFeedStage(true, true, false); got != FeedBeforeAuthority {
+		t.Fatalf("pending successor with watchdog enabled feeds at %s, want %s", got, FeedBeforeAuthority)
+	}
+}
+
+// TestSuccessorFeedNeverFabricatesReadiness pins the stage vocabulary
+// itself: the pending answer differs from the authoritative one, because the
+// early feed carries WATCHDOG=1 only — readiness (READY=1) stays with the
+// running-gated start at the claim. If the two stages ever collapsed into
+// one, a pending boot would either stay silent again or report readiness it
+// does not have.
+func TestSuccessorFeedNeverFabricatesReadiness(t *testing.T) {
+	if ResolveSuccessorFeedStage(true, true, false) == ResolveSuccessorFeedStage(true, true, true) {
+		t.Fatal("pending and authoritative boots must resolve to different feed stages")
+	}
+}
+
+// TestSuccessorFeedSharedTableCoversEveryOutcome guards the parity rows the
+// same way the hard-exit rows are guarded: all three stages must appear in
+// the shared table, so no answer of the twin can lose its Python parity pin
+// by rows being dropped.
+func TestSuccessorFeedSharedTableCoversEveryOutcome(t *testing.T) {
+	seen := map[SuccessorFeedStage]bool{}
+	for _, tc := range loadSharedCases(t) {
+		if tc.Op != "successor_feed" {
+			continue
+		}
+		if tc.ExpectStage == "" {
+			t.Fatalf("successor_feed case %q has no stage expectation", tc.Name)
+		}
+		seen[SuccessorFeedStage(tc.ExpectStage)] = true
+	}
+	for _, stage := range []SuccessorFeedStage{FeedNever, FeedBeforeAuthority, FeedAtAuthority} {
+		if !seen[stage] {
+			t.Fatalf("shared table successor_feed rows must cover %q", stage)
+		}
+	}
+}
+
+// pingCadenceRow is one named cell of the cadence space: a WatchdogSec
+// interval and the ping cadence the feed loop must run at.
+type pingCadenceRow struct {
+	interval float64
+	want     float64
+	why      string
+}
+
+// pingCadenceSpace covers the cadence rule end to end: the real unit
+// budgets (the 90s incident unit, small units, multi-minute units), the
+// floor boundary where half the budget stops being a real sleep, and the
+// sub-floor degenerate intervals.
+var pingCadenceSpace = []pingCadenceRow{
+	{interval: 90, want: 45,
+		why: "the incident unit: WatchdogSec 90s pings every 45s"},
+	{interval: 10, want: 5,
+		why: "a small unit still spends only half its budget between pings"},
+	{interval: 300, want: 150,
+		why: "a multi-minute unit keeps the half-budget rule at scale"},
+	{interval: 120, want: 60,
+		why: "two-minute unit"},
+	{interval: 2, want: 1,
+		why: "sub-second slack, integer case"},
+	{interval: 0.02, want: 0.01,
+		why: "floor boundary: half the budget is exactly the floor"},
+	{interval: 0.01, want: 0.01,
+		why: "degenerate interval: half alone would be 5ms, still a real sleep at the floor"},
+	{interval: 0.004, want: 0.01,
+		why: "sub-floor interval: the floor wins so the loop never busy-spins"},
+}
+
+// TestPingCadenceFullSpace pins every cell of the cadence rule.
+func TestPingCadenceFullSpace(t *testing.T) {
+	for _, row := range pingCadenceSpace {
+		if got := PingCadenceSeconds(row.interval); got != row.want {
+			t.Fatalf("PingCadenceSeconds(%g) = %g, want %g (%s)",
+				row.interval, got, row.want, row.why)
+		}
+	}
+}
+
+// TestPingCadenceSpendsAtMostHalfTheBudget pins the budget side of the
+// rule: the cadence must never exceed half the interval, because pinging
+// later than that leaves zero slack for an event-loop stall before systemd
+// fires — and never drop to zero, because pinging every loop tick would
+// busy-loop.
+func TestPingCadenceSpendsAtMostHalfTheBudget(t *testing.T) {
+	for _, interval := range []float64{90, 45, 10, 2, 0.5, 0.02} {
+		got := PingCadenceSeconds(interval)
+		if got <= 0 || got > interval/2 {
+			t.Fatalf("PingCadenceSeconds(%g) = %g: must be in (0, %g]",
+				interval, got, interval/2)
+		}
+	}
+}
+
+// TestPingCadenceFloorIsStable pins the floor's monotonicity: once the
+// interval drops below the floor, the cadence stops shrinking — a loop that
+// slept proportionally on a near-zero WatchdogUsec would busy-spin the
+// event loop to the exclusion of real work.
+func TestPingCadenceFloorIsStable(t *testing.T) {
+	baseline := PingCadenceSeconds(0.001)
+	for _, interval := range []float64{0.002, 0.0005, 0.0001} {
+		if got := PingCadenceSeconds(interval); got != baseline {
+			t.Fatalf("PingCadenceSeconds(%g) = %g: below the floor the cadence must stay at %g",
+				interval, got, baseline)
+		}
+	}
+}
+
+// TestSuccessorFeedSharedTableMirrorsFullSpace ties the shared table to the
+// full input space: every cell of the 2x2x2 space must appear in the table
+// with the answer this twin computes, so the Python parity pin cannot drift
+// from the decision for any combination the runtime can present.
+func TestSuccessorFeedSharedTableMirrorsFullSpace(t *testing.T) {
+	byCell := map[string]bool{}
+	for _, tc := range loadSharedCases(t) {
+		if tc.Op != "successor_feed" {
+			continue
+		}
+		if tc.ExpectStage == "" {
+			t.Fatalf("successor_feed case %q has no stage expectation", tc.Name)
+		}
+		byCell[cellKey(tc.SuccessorPending, tc.WatchdogEnabled, tc.Authoritative)] = true
+	}
+	for _, row := range successorFeedSpace {
+		want := ResolveSuccessorFeedStage(row.pending, row.watchdog, row.authoritative)
+		key := cellKey(row.pending, row.watchdog, row.authoritative)
+		if !byCell[key] {
+			t.Fatalf("shared table has no successor_feed row for pending=%t watchdog=%t authoritative=%t (want %s — %s)",
+				row.pending, row.watchdog, row.authoritative, want, row.why)
+		}
+	}
+}
+
+func cellKey(pending, watchdog, authoritative bool) string {
+	return fmt.Sprintf("%t/%t/%t", pending, watchdog, authoritative)
+}
+
+// TestSharedTableCoversEveryPingCadenceClass guards the cadence rows the
+// same way the hard-exit rows are guarded: a real unit budget (the 90s
+// incident unit and smaller ones) and the floor class (at and below the
+// degenerate boundary) must each carry rows, so no input class of the
+// cadence rule can lose its Python parity pin by rows being dropped.
+func TestSharedTableCoversEveryPingCadenceClass(t *testing.T) {
+	classes := map[string]bool{"unit": false, "floor": false}
+	for _, tc := range loadSharedCases(t) {
+		if tc.Op != "ping_cadence" {
+			continue
+		}
+		if tc.ExpectCadence == 0 {
+			t.Fatalf("ping_cadence case %q has no cadence expectation", tc.Name)
+		}
+		if tc.IntervalSeconds >= 1 {
+			classes["unit"] = true
+		} else {
+			classes["floor"] = true
+		}
+	}
+	for class, seen := range classes {
+		if !seen {
+			t.Fatalf("shared table ping_cadence rows must cover the %q class", class)
+		}
 	}
 }

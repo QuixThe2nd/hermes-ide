@@ -2330,16 +2330,38 @@ class GatewayShutdownMixin:
 
     def _start_systemd_watchdog(self) -> bool:
         """Start sd_notify only after a configured gateway is truly running."""
-        if not self._running or self.config.systemd_watchdog_seconds <= 0:
+        if not self._running or not self._start_watchdog_feed():
             return False
+        # Exactly one READY=1 per feed: the normal-boot start creates the feed
+        # and reports; on the overlap path the claim-time start adopts the
+        # early feed and reports at the moment the boot earned it. A repeat
+        # call stays silent, like the pre-feed guard did.
+        if getattr(self, "_systemd_watchdog_ready", False):
+            return True
+        self._systemd_watchdog_ready = True
+        self._systemd_watchdog.ready("Hermes Gateway running")
+        return True
+
+    def _start_watchdog_feed(self) -> bool:
+        """Start the WATCHDOG=1 ping loop without reporting readiness.
+
+        Safe before the gateway is fully booted: the ping asserts only that
+        this event loop is alive, true the moment the loop runs. An overlap
+        successor systemd adopted as MainPID starts its feed here, at claim-
+        pending boot, instead of at the authority claim — the unit's
+        WatchdogSec clock has been running since the predecessor's last
+        accepted ping. Idempotent: a later `_start_systemd_watchdog` reuses
+        this feed's ping task rather than arming a second one.
+        """
         if self._systemd_watchdog is not None:
             return True
+        if self.config.systemd_watchdog_seconds <= 0:
+            return False
         from gateway.systemd_notify import SystemdWatchdog
         watchdog = SystemdWatchdog(config_enabled=True)
         if not watchdog.start():
             return False
         self._systemd_watchdog = watchdog
-        watchdog.ready("Hermes Gateway running")
         return True
 
     async def _stop_systemd_watchdog(self) -> None:
@@ -2357,6 +2379,7 @@ class GatewayShutdownMixin:
         if watchdog is None:
             return
         self._systemd_watchdog = None
+        self._systemd_watchdog_ready = False  # a future feed reports readiness again
         from gateway.overlap_restart import stopping_notify_permitted
 
         permitted = stopping_notify_permitted(self)
