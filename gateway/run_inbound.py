@@ -38,6 +38,36 @@ if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
 
+# Prompt-rewriting built-ins (/reframe, /sharpen, /s): canonical -> (ack label,
+# empty-argument ack). One table drives both dispatch paths instead of three
+# copy-pasted blocks; the builders live in agent/reframe_sharpen_prompt.py.
+_HM_PROMPT_REWRITE_COMMANDS: Dict[str, Tuple[str, str]] = {
+    "reframe": ("Reframing", "Reframing from this conversation's context…"),
+    "sharpen": ("Sharpening", "Sharpening this conversation's task…"),
+    "s": ("Reframing + sharpening", "Reframing + sharpening this conversation's prompt…"),
+}
+
+
+def _prompt_rewrite_ack(args: str, command: str) -> str:
+    """Ack line for a prompt-rewrite command, truncating the argument like /plan."""
+    label, empty_ack = _HM_PROMPT_REWRITE_COMMANDS[command]
+    return f"{label}: {args[:80]}{'…' if len(args) > 80 else ''}" if args else empty_ack
+
+
+def _prompt_rewrite_builder(command: str):
+    """Resolve the prompt builder late — keeps the gateway import light."""
+    from agent.reframe_sharpen_prompt import (
+        build_reframe_prompt,
+        build_s_prompt,
+        build_sharpen_prompt,
+    )
+
+    return {
+        "reframe": build_reframe_prompt,
+        "sharpen": build_sharpen_prompt,
+        "s": build_s_prompt,
+    }[command]
+
 
 def discord_triggering_note(message_id: Any) -> str:
     """Model-facing routing note for a Discord turn (rides the API-bound user message only)."""
@@ -762,6 +792,23 @@ class GatewayInboundMixin:
         qc = (cfg.get("quick_commands") if isinstance(cfg, dict) else getattr(cfg, "quick_commands", None)) or {}
         return qc if isinstance(qc, dict) else {}
 
+    def _hm_quick_command_shadows_builtin(
+        self, command: Optional[str], canonical: Optional[str]
+    ) -> bool:
+        """True when the operator's own quick command outranks this builtin.
+
+        ``/reframe``, ``/sharpen`` and ``/s`` only enrich the next turn, and ``s`` is a name
+        operators already claim (``s`` → ``/status``). An entry in ``quick_commands`` under the
+        typed name therefore keeps the name on every dispatch path instead of being shadowed.
+        """
+        from hermes_cli.commands import PROMPT_REWRITE_COMMANDS
+
+        return (
+            bool(command)
+            and canonical in PROMPT_REWRITE_COMMANDS
+            and command in self._hm_quick_commands()
+        )
+
     @staticmethod
     def _hm_expand_alias_quick_command(event: "MessageEvent", qcmd: dict) -> Optional[str]:
         """Rewrite ``event.text`` to an alias quick command's target; returns the new command name."""
@@ -839,8 +886,11 @@ class GatewayInboundMixin:
 
         # Expand alias quick commands before built-in dispatch so targets like /model openai/gpt-5.5
         # --provider openrouter reach the /model handler. Built-ins keep precedence: aliases only
-        # need early handling when the typed command is not already known.
-        if command and _cmd_def is None:
+        # need early handling when the typed command is not already known — or when the typed
+        # command is a prompt-rewrite builtin, which user quick commands outrank.
+        if command and (
+            _cmd_def is None or self._hm_quick_command_shadows_builtin(command, canonical)
+        ):
             qcmd = self._hm_quick_commands().get(command)
             if qcmd is not None and qcmd.get("type") == "alias":
                 new_command = self._hm_expand_alias_quick_command(event, qcmd)
@@ -903,6 +953,28 @@ class GatewayInboundMixin:
         _ack = f"Planning: {task[:80]}{'…' if len(task) > 80 else ''}" if task else "Planning from this conversation's context…"
         return await self._hm_rewrite_turn_to_prompt(event, source, "plan", _ack, lambda: build_plan_prompt(task))
 
+    # /reframe, /sharpen and /s: same ack-then-fall-through shape as /plan.
+    async def _hm_cmd_reframe(self, event, source, _quick_key):
+        return await self._hm_prompt_rewrite(event, source, "reframe")
+
+    async def _hm_cmd_sharpen(self, event, source, _quick_key):
+        return await self._hm_prompt_rewrite(event, source, "sharpen")
+
+    async def _hm_cmd_s(self, event, source, _quick_key):
+        return await self._hm_prompt_rewrite(event, source, "s")
+
+    async def _hm_prompt_rewrite(self, event, source, command: str) -> Tuple[bool, Optional[str]]:
+        if self._hm_quick_command_shadows_builtin(event.get_command(), command):
+            # The operator's quick command owns this name: leave the turn untouched so the
+            # quick-command dispatch below runs it instead of the builtin rewrite.
+            return False, None
+        args = event.get_command_args().strip()
+        return await self._hm_rewrite_turn_to_prompt(
+            event, source, command,
+            _prompt_rewrite_ack(args, command),
+            lambda: _prompt_rewrite_builder(command)(args),
+        )
+
     async def _hm_cmd_init(self, event, source, _quick_key):
         # /init builds the prompt first: the ack wording depends on whether AGENTS.md exists.
         from hermes_cli.init_command import build_init_prompt_for_cwd
@@ -956,7 +1028,8 @@ class GatewayInboundMixin:
     # Idle-path built-ins with bespoke flow (confirmations, prompt rewrites), each
     # handled by ``_hm_cmd_<name>`` → ``(handled, result)``; ``(False, None)`` falls through to the agent.
     _HM_CANONICAL_COMMANDS = frozenset({
-        "new", "incognito", "start", "learn", "plan", "init", "blueprint", "undo", "queue",
+        "new", "incognito", "start", "learn", "plan", "reframe", "sharpen", "s",
+        "init", "blueprint", "undo", "queue",
     })
 
     async def _hm_dispatch_canonical_command(
@@ -1768,6 +1841,12 @@ class GatewayInboundMixin:
             from hermes_cli.commands import resolve_command as _resolve_cmd_inner
             _evt_cmd = event.get_command()
             _cmd_def_inner = _resolve_cmd_inner(_evt_cmd) if _evt_cmd else None
+            if _cmd_def_inner is not None and self._hm_quick_command_shadows_builtin(
+                _evt_cmd, _cmd_def_inner.name
+            ):
+                # The operator's quick command owns this name mid-run too: treat it like any
+                # other quick command (interrupt/queue below) instead of rejecting the builtin.
+                _cmd_def_inner = None
 
             # /status and /context are intentionally pre-gate so users
             # always see session state.
@@ -1936,9 +2015,12 @@ class GatewayInboundMixin:
 
         # Expand alias quick commands before built-in dispatch so targets like
         # /model openai/gpt-5.5 --provider openrouter reach the /model handler.
-        # Preserve built-in precedence; aliases only need early handling when
-        # the typed command is not already known.
-        if command and _cmd_def is None:
+        # Preserve built-in precedence; aliases only need early handling when the
+        # typed command is not already known — or when it is a prompt-rewrite
+        # builtin, which user quick commands outrank.
+        if command and (
+            _cmd_def is None or self._hm_quick_command_shadows_builtin(command, canonical)
+        ):
             if isinstance(self.config, dict):
                 quick_commands = self.config.get("quick_commands", {}) or {}
             else:
@@ -2152,6 +2234,28 @@ class GatewayInboundMixin:
                 # fall through to agent processing
             except Exception:
                 return "Could not start /plan — please try again."
+
+        if canonical in _HM_PROMPT_REWRITE_COMMANDS and not self._hm_quick_command_shadows_builtin(
+            command, canonical
+        ):
+            # /reframe, /sharpen and /s rewrite the turn to a builder prompt and
+            # fall through to normal agent processing (the /plan pattern, so
+            # role alternation is preserved). One table-driven block covers all
+            # three instead of three copies.
+            _rewrite_args = event.get_command_args().strip()
+            _ack = _prompt_rewrite_ack(_rewrite_args, canonical)
+            try:
+                adapter = self._adapter_for_source(source)
+                if adapter:
+                    _ack_meta = self._thread_metadata_for_source(source)
+                    await adapter.send(str(source.chat_id), _ack, metadata=_ack_meta)
+            except Exception:
+                logger.debug(f"{canonical} ack send failed", exc_info=True)
+            try:
+                event.text = _prompt_rewrite_builder(canonical)(_rewrite_args)
+                # fall through to agent processing
+            except Exception:
+                return f"Could not start /{canonical} — please try again."
 
         if canonical == "init":
             # /init: rewrite the turn to a guidance-laden prompt and fall

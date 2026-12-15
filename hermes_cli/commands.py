@@ -113,6 +113,12 @@ COMMAND_REGISTRY: list[CommandDef] = [
                argument_mode="mixed", busy_policy="dispatch", busy_handler="loop"),
     CommandDef("plan", "Write a markdown implementation plan to .hermes/plans/ without executing anything", "Session",
                args_hint="[task]"),
+    CommandDef("reframe", "Teach the expert words for what you are building, then rewrite your description with them", "Session",
+               args_hint="[description]"),
+    CommandDef("sharpen", "Make a task deeper, not bigger, then rewrite the prompt", "Session",
+               args_hint="[prompt]"),
+    CommandDef("s", "Reframe + sharpen a prompt in one pass", "Session",
+               aliases=("reframe-sharpen",), args_hint="[prompt]"),
     CommandDef("subgoal", "Add or manage extra criteria on the active goal", "Session",
                args_hint="[text | remove N | clear]", busy_policy="dispatch"),
     CommandDef("status", "Show session, model, token, and context info", "Session",
@@ -308,6 +314,13 @@ HELP_SESSION_SUBGROUPS: dict[str, tuple[str, ...]] = {
 GATEWAY_KNOWN_COMMANDS: frozenset[str] = frozenset(
     name for cmd in COMMAND_REGISTRY if not cmd.cli_only or cmd.gateway_config_gate
     for name in (cmd.name, *cmd.aliases))
+
+
+# Prompt-rewriting built-ins (/reframe, /sharpen, /s): they only enrich the next turn (no
+# engine, no tool schema), and ``s`` is a name operators already claim as a quick command
+# (``s`` → ``/status``). A user-defined ``quick_commands`` entry under one of these names
+# therefore outranks the builtin on every surface — CLI and gateway both read this set.
+PROMPT_REWRITE_COMMANDS: frozenset[str] = frozenset({"reframe", "sharpen", "s"})
 
 
 def is_gateway_known_command(name: str | None) -> bool:
