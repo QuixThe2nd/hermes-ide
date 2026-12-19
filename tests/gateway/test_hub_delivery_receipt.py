@@ -8,19 +8,31 @@ pinned by tests/gateway/test_hub_handoff_cancellation.py and
 test_hub_prewrite_replay.py):
 
 - a client's delivery receipt drops the retained copy, exactly once per
-  stamped version, only for the generation the stamp was issued to;
+  stamped version, only for the generation the stamp was issued to —
+  including when ledger capacity already evicted that version's stamp
+  (refusal there must not drop any retained copy);
 - a handback of the ambiguous copy drops it too, and the re-route's own
-  retention (no eligible generation) is the event's one live copy.
+  retention (no eligible generation) is the event's one live copy;
+- the client half emits its delivery_receipt RPC only for an event its
+  gateway actually admitted.
 """
 
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 
+from gateway.config import Platform, PlatformConfig
+from gateway.platforms.event import MessageEvent
+from gateway.run_drain_queue import serialize_drain_event
+from gateway.session import SessionSource
 from plugins.platforms.discord.hub import DiscordSessionRouter
+from plugins.platforms.discord.hub_client import DiscordHubClientAdapter
 from tests.gateway.test_discord_hub_handoff import _delivery
 
 M1 = {"session_key": "busy", "event": {"text": "m1", "message_id": "m1"}}
+M2 = {"session_key": "busy", "event": {"text": "m2", "message_id": "m2"}}
+M3 = {"session_key": "busy", "event": {"text": "m3", "message_id": "m3"}}
 
 
 def _flaky():
@@ -132,3 +144,84 @@ async def test_handback_retains_only_the_handed_copy_without_a_successor():
     assert await router.replay_undelivered() == 1
     assert [record["event"]["text"] for record in received["B"]] == ["m1"]
     assert router.undelivered == []
+
+
+@pytest.fixture
+def tiny_ledger(monkeypatch):
+    """Shrink the router's receipt ledger so eviction is cheap to reach."""
+    monkeypatch.setattr(
+        "plugins.platforms.discord.hub._LEDGER_CAPACITY_PER_SESSION", 2)
+
+
+@pytest.mark.asyncio
+async def test_evicted_stamp_refuses_the_receipt_and_retains_every_copy(tiny_ledger):
+    """Capacity evicts ledger stamps; it must never drop a retained event.
+
+    The shared Go/Python ledger table pins the eviction refusal at ledger
+    level; here the refusal goes through the router and its _undelivered
+    store, proving retain-and-replay survives a stamp the ledger forgot.
+    """
+    router = DiscordSessionRouter()
+    received = {"B": []}
+    deliver, captured = _flaky()
+    router.attach("A", deliver)
+    for record in (M1, M2, M3):
+        assert await router.route("busy", dict(record)) is None
+    # Capacity 2: stamping m2 and m3 evicted the version-1 stamp of m1.
+    assert [record["_discord_hub_version"] for record in captured] == [1, 2, 3]
+    assert [r["event"]["text"] for r in router.undelivered] == ["m1", "m2", "m3"]
+
+    # A receipt for the evicted stamp is unknown: refused, and purges nothing.
+    assert await router.confirm_delivery("busy", "A", 1) is False
+    assert [r["event"]["text"] for r in router.undelivered] == ["m1", "m2", "m3"]
+
+    # Retain-and-replay is intact: every retained event reaches a successor once.
+    router.attach("B", _delivery(received, "B"))
+    assert await router.replay_undelivered() == 3
+    assert [r["event"]["text"] for r in received["B"]] == ["m1", "m2", "m3"]
+    assert router.undelivered == []
+
+
+def _hub_frame(adapter, text):
+    """A real serialized event as the hub stamps it on the wire (version 1)."""
+    source = SessionSource(
+        platform=Platform.DISCORD, chat_id="42", chat_type="dm", user_id="7")
+    event = MessageEvent(text=text, source=source, message_id=text)
+    session_key = adapter._event_session_key(event)
+    record = serialize_drain_event(session_key, event)
+    record["_discord_hub_version"] = 1
+    return session_key, record
+
+
+@pytest.mark.asyncio
+async def test_unaccepted_hub_event_sends_no_delivery_receipt():
+    """Admission is the receipt: an event the gateway did not take must not
+    tell the hub to drop the copy it retained of the ambiguous write."""
+    adapter = DiscordHubClientAdapter(
+        PlatformConfig(token="fake-token", typing_indicator=False))
+    calls = []
+
+    async def rpc(method, params=None):
+        calls.append((method, params))
+
+    adapter._call = rpc
+    adapter.handle_message = AsyncMock()  # admission leaves _gateway_accepted False
+    session_key, record = _hub_frame(adapter, "m1")
+
+    await adapter._receive_event({"session_key": session_key, "record": record})
+
+    assert adapter.handle_message.await_count == 1
+    refused = adapter.handle_message.await_args.args[0]
+    assert refused._gateway_accepted is False
+    assert refused._hub_version == 1  # the frame was fully processed
+    assert calls == []
+
+    # Control: the same frame, admitted, sends exactly one receipt.
+    async def admit(admitted):
+        admitted._gateway_accepted = True
+
+    adapter.handle_message = AsyncMock(side_effect=admit)
+    session_key, record = _hub_frame(adapter, "m1")
+    await adapter._receive_event({"session_key": session_key, "record": record})
+    assert calls == [
+        ("delivery_receipt", {"session_key": session_key, "version": 1})]
