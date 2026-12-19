@@ -24,7 +24,9 @@ func litellmAccounts(in Inputs) ([]Account, []string) {
 	}
 
 	var accounts []Account
-	seen := map[string]int{} // provider + fingerprint + hostfamily → index
+	seen := map[string]int{}      // provider + fingerprint + hostfamily → index
+	readable := map[string]bool{} // provider + hostfamily with a readable secret
+	var masked []map[string]any
 	for i, row := range rows {
 		params, _ := row["litellm_params"].(map[string]any)
 		if params == nil {
@@ -32,6 +34,7 @@ func litellmAccounts(in Inputs) ([]Account, []string) {
 		}
 		secret, brokered := upstreamSecret(params)
 		if secret == "" {
+			masked = append(masked, row)
 			continue
 		}
 		fp := SecretFingerprint(secret)
@@ -58,6 +61,7 @@ func litellmAccounts(in Inputs) ([]Account, []string) {
 			continue
 		}
 		seen[dedupeKey] = len(accounts)
+		readable[provider+"\x00"+fam] = true
 		accounts = append(accounts, Account{
 			Key:          provider + ":" + keyHash("llsecret:"+fp+"|"+fam),
 			Provider:     provider,
@@ -72,7 +76,106 @@ func litellmAccounts(in Inputs) ([]Account, []string) {
 			ModelHint:    modelName,
 		})
 	}
+	accounts = append(accounts, maskedRouteAccounts(masked, readable, &warnings)...)
 	return accounts, warnings
+}
+
+// maskedRouteAccounts discovers accounts from /model/info rows that carry no
+// readable upstream secret (production LiteLLM omits litellm_params.api_key
+// and masks extra_headers.Authorization). Identity is the provider plus the
+// canonical upstream base URL; every alias/route of the same deployment
+// collapses to one account with a deterministic route id. Rows a readable
+// account already covers, and masked BROKER routes (their caller token is
+// hidden, so they can never be attributed without double-counting native
+// accounts behind the same broker), degrade to warnings instead of rows.
+func maskedRouteAccounts(rows []map[string]any, readable map[string]bool, warnings *[]string) []Account {
+	byRoute := map[string]*Account{} // provider + hostfamily → account
+	for _, row := range rows {
+		params, _ := row["litellm_params"].(map[string]any)
+		baseURL := strings.TrimSpace(stringField(params, "api_base"))
+		model := strings.TrimSpace(stringField(params, "model"))
+		brokered := maskedAuthorization(params)
+		provider := resolveLiteLLMProvider("", baseURL, model, modelFamily(model), brokered)
+		if provider == UnknownProviderID {
+			*warnings = append(*warnings, fmt.Sprintf("litellm masked row %q: no registry match; skipped (no secret to fall back on)", stringField(row, "model_name")))
+			continue
+		}
+		if brokered {
+			// A masked broker caller token can serve any number of upstream
+			// accounts; native discovery supplies their identities, so a
+			// row here would double-count. Degraded, never dropped silently.
+			*warnings = append(*warnings, fmt.Sprintf("litellm masked broker route %q (%s): unattributable without the upstream credential; native discovery owns these accounts", stringField(row, "model_name"), hostnameOf(baseURL)))
+			continue
+		}
+		fam := hostFamily(baseURL)
+		group := provider + "\x00" + fam
+		if readable[group] {
+			continue // a readable row for the same deployment already owns it
+		}
+		routeID := routeIDOf(row)
+		if routeID == "" {
+			*warnings = append(*warnings, fmt.Sprintf("litellm masked row %q: no deployment id or model name; skipped", model))
+			continue
+		}
+		if acct, dup := byRoute[group]; dup {
+			// Deterministic collapse: the lexicographically smallest route
+			// id wins so the account key is stable across ticks.
+			if routeID < acct.Credential.RouteID {
+				acct.Credential.RouteID = routeID
+				acct.Key = routeAccountKey(provider, fam, routeID)
+			}
+			if acct.ModelHint == "" {
+				acct.ModelHint = strings.TrimSpace(stringField(row, "model_name"))
+			}
+			continue
+		}
+		fp := SecretFingerprint("route:" + provider + "|" + fam)
+		byRoute[group] = &Account{
+			Key:          routeAccountKey(provider, fam, routeID),
+			Provider:     provider,
+			BaseLabel:    baseLabelFor(provider, fam),
+			Source:       SourceLiteLLM,
+			AuthType:     "route",
+			BaseURL:      baseURL,
+			HostFamily:   fam,
+			Fingerprint:  fp,
+			Fingerprints: []string{fp},
+			Credential:   Credential{Kind: CredKindLiteLLMRoute, RouteID: routeID},
+			ModelHint:    strings.TrimSpace(stringField(row, "model_name")),
+		}
+	}
+	accounts := make([]Account, 0, len(byRoute))
+	for _, acct := range byRoute {
+		accounts = append(accounts, *acct)
+	}
+	return accounts
+}
+
+// routeAccountKey derives the stable row identity for a masked route account.
+func routeAccountKey(provider, fam, routeID string) string {
+	return provider + ":" + keyHash("llroute:"+provider+"|"+fam+"|"+routeID)
+}
+
+// routeIDOf picks the deployment id LiteLLM exposes, else the model name.
+func routeIDOf(row map[string]any) string {
+	if info, _ := row["model_info"].(map[string]any); info != nil {
+		if id := strings.TrimSpace(stringField(info, "id")); id != "" {
+			return id
+		}
+	}
+	return strings.TrimSpace(stringField(row, "model_name"))
+}
+
+// maskedAuthorization reports a broker indirection whose caller token is
+// present but masked — proof of a broker route without a usable secret.
+func maskedAuthorization(params map[string]any) bool {
+	headers, _ := params["extra_headers"].(map[string]any)
+	for name := range headers {
+		if strings.EqualFold(name, "Authorization") {
+			return true
+		}
+	}
+	return false
 }
 
 // modelInfoRows tolerates both the documented {"data": [...]} envelope and
@@ -99,7 +202,7 @@ func modelInfoRows(payload any) []map[string]any {
 // a relay such as .../p/anthropic) hold the caller token in
 // extra_headers.Authorization. Returns (secret, brokered).
 func upstreamSecret(params map[string]any) (string, bool) {
-	if key := strings.TrimSpace(stringField(params, "api_key")); key != "" {
+	if key := strings.TrimSpace(stringField(params, "api_key")); key != "" && !maskedSecret(key) {
 		return key, false
 	}
 	headers, _ := params["extra_headers"].(map[string]any)
@@ -111,11 +214,18 @@ func upstreamSecret(params map[string]any) (string, bool) {
 		if rest, ok := strings.CutPrefix(token, "Bearer "); ok {
 			token = strings.TrimSpace(rest)
 		}
-		if token != "" {
+		if token != "" && !maskedSecret(token) {
 			return token, true
 		}
 	}
 	return "", false
+}
+
+// maskedSecret reports a redacted credential marker ("sk-***...", "****")
+// rather than a usable secret. Masked markers must never be fingerprinted
+// as though they identified an account.
+func maskedSecret(secret string) bool {
+	return strings.Contains(secret, "*")
 }
 
 // modelFamily is the litellm_params.model routing prefix ("anthropic" in

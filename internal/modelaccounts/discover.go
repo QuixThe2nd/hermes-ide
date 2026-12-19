@@ -182,7 +182,8 @@ func anthropicProbeRequests(native, litellm []Account, identities []Identity) []
 	seen := map[string]bool{}
 	var requests []ProbeRequest
 	for _, acct := range append(append([]Account{}, native...), litellm...) {
-		if acct.Provider != "anthropic" || acct.Credential.Kind == "" {
+		if acct.Provider != "anthropic" || acct.Credential.Kind == "" ||
+			acct.Credential.Kind == CredKindLiteLLMRoute {
 			continue
 		}
 		fp := acct.Fingerprint

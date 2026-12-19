@@ -242,6 +242,141 @@ func TestLiteLLMAliasesCollapseAndCallerKeySkipped(t *testing.T) {
 	}
 }
 
+// Production LiteLLM omits litellm_params.api_key and masks
+// extra_headers.Authorization: the route identity (provider + canonical
+// base URL + deployment id) is the account, never a hashed masked marker.
+func TestLiteLLMMaskedRowsDiscoverRouteAccount(t *testing.T) {
+	out := Discover(Inputs{
+		Env: map[string]string{},
+		LiteLLM: LiteLLMInputs{
+			Configured: true,
+			Status:     liteLLMStatusOK,
+			ModelInfo: map[string]any{"data": []any{
+				map[string]any{
+					"model_name": "kimi-for-coding",
+					"model_info": map[string]any{"id": "deploy-b"},
+					"litellm_params": map[string]any{
+						"model":    "kimi/kimi-for-coding",
+						"api_base": "https://api.kimi.com/coding/v1",
+					},
+				},
+				map[string]any{
+					"model_name": "claude-kimi-k3",
+					"model_info": map[string]any{"id": "deploy-a"},
+					"litellm_params": map[string]any{
+						"model":    "kimi/kimi-k2",
+						"api_base": "https://api.kimi.com/coding",
+					},
+				},
+			}},
+		},
+	})
+	if len(out.Accounts) != 1 {
+		t.Fatalf("masked aliases of one deployment must collapse to one account, got %+v", out.Accounts)
+	}
+	acct := out.Accounts[0]
+	if acct.Provider != "kimi" || acct.Source != SourceLiteLLM || acct.AuthType != "route" {
+		t.Fatalf("account = %+v", acct)
+	}
+	if acct.Credential.Kind != CredKindLiteLLMRoute || acct.Credential.RouteID != "deploy-a" {
+		t.Fatalf("route credential must pick the deterministic smallest route id, got %+v", acct.Credential)
+	}
+	if acct.Fingerprint == SecretFingerprint("") || acct.Key == "" {
+		t.Fatalf("route account needs a stable synthetic identity, got %+v", acct)
+	}
+}
+
+// A masked broker caller token can front any number of upstream accounts;
+// it degrades to a warning rather than double-counting native accounts.
+func TestLiteLLMMaskedBrokerRouteUnattributed(t *testing.T) {
+	out := Discover(Inputs{
+		Env: map[string]string{"ANTHROPIC_API_KEY": "sk-ant-native"},
+		LiteLLM: LiteLLMInputs{
+			Configured: true,
+			Status:     liteLLMStatusOK,
+			ModelInfo: map[string]any{"data": []any{
+				litellmRow("broker-claude", map[string]any{
+					"model":    "anthropic/claude-opus-4-5",
+					"api_base": "https://relay.internal/p/anthropic",
+					"extra_headers": map[string]any{
+						"Authorization": "Bearer sk-****abcd",
+					},
+				}),
+			}},
+		},
+	})
+	if len(out.Accounts) != 1 || out.Accounts[0].Source != SourceNative {
+		t.Fatalf("masked broker route must not add a row, got %+v", out.Accounts)
+	}
+	found := false
+	for _, w := range out.Warnings {
+		if strings.Contains(w, "unattributable") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("masked broker route must surface a warning, got %v", out.Warnings)
+	}
+}
+
+// A masked api_key marker is never fingerprinted as an account secret; the
+// row falls back to route identity. And a masked Anthropic route never
+// produces an identity probe the adapter cannot resolve.
+func TestLiteLLMMaskedSecretMarkerNeverFingerprinted(t *testing.T) {
+	out := Discover(Inputs{
+		Env: map[string]string{},
+		LiteLLM: LiteLLMInputs{
+			Configured: true,
+			Status:     liteLLMStatusOK,
+			ModelInfo: map[string]any{"data": []any{
+				litellmRow("claude-direct", map[string]any{
+					"model":    "anthropic/claude-opus-4-5",
+					"api_base": "https://api.anthropic.com",
+					"api_key":  "sk-ant-****masked",
+				}),
+			}},
+		},
+	})
+	if len(out.Accounts) != 1 {
+		t.Fatalf("masked api_key row must still yield one route account, got %+v", out.Accounts)
+	}
+	if out.Accounts[0].Credential.Kind != CredKindLiteLLMRoute {
+		t.Fatalf("masked marker must not become a litellm secret credential, got %+v", out.Accounts[0].Credential)
+	}
+	if len(out.ProbeRequests) != 0 {
+		t.Fatalf("route credentials are unresolvable for probes, got %+v", out.ProbeRequests)
+	}
+}
+
+// A readable secret for the same provider + base wins over masked routes of
+// the same deployment — no duplicate rows.
+func TestLiteLLMReadableAccountShadowsMaskedRoutes(t *testing.T) {
+	out := Discover(Inputs{
+		Env: map[string]string{},
+		LiteLLM: LiteLLMInputs{
+			Configured: true,
+			Status:     liteLLMStatusOK,
+			ModelInfo: map[string]any{"data": []any{
+				litellmRow("kimi-readable", map[string]any{
+					"model":    "kimi/kimi-for-coding",
+					"api_base": "https://api.kimi.com/coding/v1",
+					"api_key":  "sk-kimi-READABLE",
+				}),
+				litellmRow("kimi-masked", map[string]any{
+					"model":    "kimi/kimi-k2",
+					"api_base": "https://api.kimi.com/coding",
+				}),
+			}},
+		},
+	})
+	if len(out.Accounts) != 1 {
+		t.Fatalf("masked route of a readable deployment must not duplicate, got %+v", out.Accounts)
+	}
+	if out.Accounts[0].Credential.Kind != CredKindLiteLLM {
+		t.Fatalf("the readable credential keeps the account, got %+v", out.Accounts[0].Credential)
+	}
+}
+
 // A broker route holds the caller token in extra_headers.Authorization; the
 // upstream provider comes from the path hint when host and family miss.
 func TestLiteLLMBrokerRoute(t *testing.T) {

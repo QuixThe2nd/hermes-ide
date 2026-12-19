@@ -31,6 +31,12 @@ const (
 	// /model/info payload. The adapter re-extracts it by Fingerprint from
 	// the payload it fetched this tick.
 	CredKindLiteLLM = "litellm"
+	// CredKindLiteLLMRoute names a LiteLLM deployment whose upstream secret
+	// is absent/masked in /model/info. RouteID is the deployment id (or
+	// model name when no id is exposed); the adapter reads quota through
+	// the proxy's read-only quota endpoint with the admin credential, so
+	// no upstream secret ever crosses the bridge.
+	CredKindLiteLLMRoute = "litellm_route"
 )
 
 // Source values for Account.Source.
@@ -61,6 +67,8 @@ type Credential struct {
 	// Fingerprint is "sha256:<16 hex>" of the secret when known. For the
 	// litellm kind it is the lookup key back into the /model/info payload.
 	Fingerprint string `json:"fingerprint,omitempty"`
+	// RouteID addresses a LiteLLM deployment (litellm_route kind).
+	RouteID string `json:"route_id,omitempty"`
 }
 
 // Account is one distinct linked model account — one Discord voice row.
