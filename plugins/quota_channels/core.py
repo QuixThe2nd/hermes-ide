@@ -1997,31 +1997,24 @@ def run_zai_wallet_quota(
     return display_label, reset_secs, name, rename, provider_info
 
 
-def run_tick(
+def _legacy_quota_tick(
     config: dict,
+    state: Mapping[str, Any],
+    last: float,
+    headers: dict,
     *,
-    force: bool = False,
-    sleep_fn: SleepFn = time.sleep,  # kept for API compatibility; no longer called
-    now_fn: NowFn = time.time,
-    http_fn: HttpFn = default_http,
-) -> dict:
+    http_fn: HttpFn,
+    now_fn: NowFn,
+) -> Tuple[Dict[str, Any], bool, float]:
+    """Config-driven 4-provider tick (the pre-discovery behavior), kept as
+    the fallback when account discovery is unavailable. Returns
+    (provider_results, sorted_channels, last_quota_success).
+    """
     from plugins.quota_channels import zai_wallets
-
-    state = load_state()
-    interval = config["quota_interval_seconds"]
-    did_quota = quota_due(state, interval, force, now_fn=now_fn)
 
     provider_results: Dict[str, Any] = {}
     sorted_channels = False
-
-    try:
-        last = float(state.get("last_quota_success") or 0)
-    except (TypeError, ValueError):
-        last = 0.0
-
-    headers = discord_headers()
-
-    if did_quota:
+    if True:  # legacy `if did_quota:` body, kept at one indent for the move
         successes: List[Tuple[str, str, str]] = []
         prior_readings = state.get("readings") or {}
         if not isinstance(prior_readings, Mapping):
@@ -2246,6 +2239,36 @@ def run_tick(
             last = save_state(
                 readings, now_fn=now_fn, wallet_state=wallet_state or None
             )
+
+    return provider_results, sorted_channels, last
+
+
+def run_tick(
+    config: dict,
+    *,
+    force: bool = False,
+    sleep_fn: SleepFn = time.sleep,  # kept for API compatibility; no longer called
+    now_fn: NowFn = time.time,
+    http_fn: HttpFn = default_http,
+) -> dict:
+    state = load_state()
+    interval = config["quota_interval_seconds"]
+    did_quota = quota_due(state, interval, force, now_fn=now_fn)
+
+    provider_results: Dict[str, Any] = {}
+    sorted_channels = False
+
+    try:
+        last = float(state.get("last_quota_success") or 0)
+    except (TypeError, ValueError):
+        last = 0.0
+
+    headers = discord_headers()
+
+    if did_quota:
+        provider_results, sorted_channels, last = _legacy_quota_tick(
+            config, state, last, headers, http_fn=http_fn, now_fn=now_fn
+        )
 
     category_status = update_category(
         config["category_id"],
