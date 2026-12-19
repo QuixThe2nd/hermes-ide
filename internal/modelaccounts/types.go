@@ -1,0 +1,172 @@
+// Package modelaccounts discovers the model accounts Hermes can reach —
+// through native Hermes linking (auth.json credential_pool, legacy
+// providers.<slug>.tokens, .env keys) and through a LiteLLM deployment's
+// Admin /model/info payload — and reconciles them into one stable,
+// de-duplicated account list for the Discord Models quota wall.
+//
+// The package never touches the process environment, the filesystem, or the
+// network: every fact arrives injected through Inputs, which makes the whole
+// discovery pipeline table-testable. Raw secrets are only ever read to
+// compute sha256 fingerprints; the emitted Account records carry
+// reference-style credentials (pool entry, env var, store slot, or LiteLLM
+// payload row) so the Python adapter resolves the usable secret at request
+// time and nothing secret crosses the bridge in either direction.
+package modelaccounts
+
+// Credential kinds emitted in Account.Credential.Kind.
+const (
+	// CredKindInline references a credential_pool entry whose secret lives
+	// inline in auth.json (access_token / agent_key). The adapter re-reads
+	// the entry by ProviderSlug + EntryID at request time.
+	CredKindInline = "inline"
+	// CredKindEnv references an env var (source "env:<VAR>" pool rows and
+	// plain .env keys). The adapter reads EnvFile (relative to HERMES_HOME)
+	// and trusts the value only when its sha256 matches Fingerprint.
+	CredKindEnv = "env"
+	// CredKindStore references the legacy auth.json providers.<slug>.tokens
+	// block. The adapter drives the existing store readers so OAuth
+	// refresh-on-401 keeps working.
+	CredKindStore = "store"
+	// CredKindLiteLLM references a secret the LiteLLM proxy holds in its
+	// /model/info payload. The adapter re-extracts it by Fingerprint from
+	// the payload it fetched this tick.
+	CredKindLiteLLM = "litellm"
+)
+
+// Source values for Account.Source.
+const (
+	SourceNative  = "native"
+	SourceLiteLLM = "litellm"
+	SourceBoth    = "native+litellm"
+)
+
+// LiteLLM source statuses (LiteLLMInputs.Status).
+const (
+	liteLLMStatusOK       = "ok"
+	liteLLMStatusDegraded = "degraded"
+)
+
+// Credential is a reference-style handle to an account's secret. It never
+// carries the secret itself.
+type Credential struct {
+	Kind string `json:"kind"`
+	// ProviderSlug + EntryID address a credential_pool entry (inline kind).
+	ProviderSlug string `json:"provider_slug,omitempty"`
+	EntryID      string `json:"entry_id,omitempty"`
+	// Var + EnvFile address an env value; Fingerprint must match its sha256.
+	Var     string `json:"var,omitempty"`
+	EnvFile string `json:"env_file,omitempty"`
+	// StoreSlug addresses legacy providers.<slug>.tokens (store kind).
+	StoreSlug string `json:"store_slug,omitempty"`
+	// Fingerprint is "sha256:<16 hex>" of the secret when known. For the
+	// litellm kind it is the lookup key back into the /model/info payload.
+	Fingerprint string `json:"fingerprint,omitempty"`
+}
+
+// Account is one distinct linked model account — one Discord voice row.
+type Account struct {
+	// Key is the stable row identity: "<provider>:<16 hex>". It derives from
+	// stable material (pool entry id, store slot, or secret fingerprint) so
+	// Discord channel bindings survive token rotation and tick boundaries.
+	Key string `json:"key"`
+	// Provider is the registry id (anthropic, kimi, zai, codex, grok,
+	// openai, openrouter, minimax, alibaba, copilot, actual, unknown).
+	Provider string `json:"provider"`
+	// ProviderSlug is the native credential_pool slug the account came from.
+	ProviderSlug string `json:"provider_slug,omitempty"`
+	// Label is the display label including the ordinal ("Claude 2");
+	// BaseLabel strips it ("Claude").
+	Label     string `json:"label"`
+	BaseLabel string `json:"base_label"`
+	// Ordinal is the stable per-provider display number; 0 when unassigned.
+	Ordinal int `json:"ordinal"`
+	// PoolLabel is the operator-facing label from the pool entry.
+	PoolLabel string `json:"pool_label,omitempty"`
+	// Source records which linking surfaces saw this account.
+	Source   string `json:"source"`
+	AuthType string `json:"auth_type,omitempty"`
+	EntryID  string `json:"entry_id,omitempty"`
+	BaseURL  string `json:"base_url,omitempty"`
+	// HostFamily normalizes the upstream host so the same secret reachable
+	// through two routes does not collapse (e.g. direct api.kimi.com vs a
+	// broker proxy): registry hosts map to their domain, anything else
+	// keeps its host[:port].
+	HostFamily string `json:"host_family,omitempty"`
+	// Fingerprint is "sha256:<16 hex>" of the account secret, or of the
+	// stored secret_fingerprint material when the secret is unreadable.
+	Fingerprint string `json:"fingerprint"`
+	// Fingerprints lists every secret fingerprint merged into this account
+	// (cross-source and identity merges), primary first.
+	Fingerprints []string   `json:"fingerprints,omitempty"`
+	Credential   Credential `json:"credential"`
+	// LastStatus mirrors the pool entry's last_status (ok/exhausted/dead).
+	LastStatus string `json:"last_status,omitempty"`
+	// ModelHint is one upstream model the account serves (LiteLLM routes).
+	ModelHint string `json:"model_hint,omitempty"`
+}
+
+// Identity is the Anthropic OAuth profile identity for one credential
+// fingerprint, fetched by the adapter from /api/oauth/profile.
+type Identity struct {
+	Fingerprint      string `json:"fingerprint"`
+	AccountUUID      string `json:"account_uuid"`
+	OrganizationUUID string `json:"organization_uuid,omitempty"`
+}
+
+// LiteLLMInputs carries the Admin /model/info fetch outcome. ModelInfo is
+// the raw payload (a {"data": [...]} object or a bare list); Status is "ok"
+// when the fetch succeeded, "degraded" when the source is configured but
+// unreachable/forbidden, and "" when LiteLLM is not configured at all.
+type LiteLLMInputs struct {
+	Configured bool   `json:"configured"`
+	Status     string `json:"status,omitempty"`
+	Error      string `json:"error,omitempty"`
+	ModelInfo  any    `json:"model_info,omitempty"`
+	// CallerFingerprints are sha256 fingerprints of the keys used to TALK to
+	// LiteLLM (admin/master/virtual keys). A model row whose upstream secret
+	// matches one is the proxy's own caller key, not an account credential.
+	CallerFingerprints []string `json:"caller_fingerprints,omitempty"`
+}
+
+// Inputs is the complete injected fact set for one discovery pass.
+type Inputs struct {
+	// AuthStore is the parsed auth.json document (credential_pool +
+	// legacy providers.<slug>.tokens). May be empty.
+	AuthStore map[string]any `json:"auth_store"`
+	// Env holds the .env values (never the process environment).
+	Env map[string]string `json:"env"`
+	// EnvFiles records which HERMES_HOME-relative file each env var came
+	// from (".env" default; e.g. "secrets/zai.env").
+	EnvFiles map[string]string `json:"env_files,omitempty"`
+	LiteLLM  LiteLLMInputs     `json:"litellm"`
+	// Identities carries Anthropic profile identities by secret fingerprint.
+	Identities []Identity `json:"identities,omitempty"`
+	// PriorOrdinals / PriorHighWater carry the persisted ordinal bindings so
+	// numbers are stable across ticks and retired numbers are never reused.
+	PriorOrdinals map[string]int `json:"prior_ordinals,omitempty"`
+	// PriorOrdinalsByEntry seeds ordinals from the legacy z.ai wallet state,
+	// which was keyed by pool entry id rather than account key.
+	PriorOrdinalsByEntry map[string]int `json:"prior_ordinals_by_entry,omitempty"`
+	PriorHighWater       map[string]int `json:"prior_high_water,omitempty"`
+}
+
+// ProbeRequest asks the adapter to fetch an Anthropic OAuth profile for one
+// credential so the next pass can de-duplicate by account UUID.
+type ProbeRequest struct {
+	Fingerprint string     `json:"fingerprint"`
+	Provider    string     `json:"provider"`
+	Credential  Credential `json:"credential"`
+}
+
+// Outputs is the discovery verdict.
+type Outputs struct {
+	Accounts      []Account      `json:"accounts"`
+	ProbeRequests []ProbeRequest `json:"probe_requests,omitempty"`
+	// Ordinals / HighWater are the bindings the adapter persists verbatim.
+	Ordinals  map[string]int `json:"ordinals"`
+	HighWater map[string]int `json:"high_water"`
+	// LiteLLM echoes the source status (ModelInfo stripped) so the adapter
+	// can record degraded sources without re-deriving them.
+	LiteLLM  LiteLLMInputs `json:"litellm"`
+	Warnings []string      `json:"warnings,omitempty"`
+}

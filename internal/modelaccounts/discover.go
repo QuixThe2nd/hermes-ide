@@ -1,0 +1,276 @@
+package modelaccounts
+
+import (
+	"sort"
+	"strings"
+)
+
+// deadPoolStatus marks a native credential the pool quarantined as
+// permanently failed; a working LiteLLM-held copy of the same account is
+// preferred for the row's reading, though both entries stay in the output.
+const deadPoolStatus = "dead"
+
+// Discover unions native and LiteLLM accounts into the stable, de-duplicated
+// row set for the Models wall.
+//
+// Merge order:
+//  1. cross-source: same (provider, secret fingerprint) in both surfaces →
+//     one account, native key, source "native+litellm";
+//  2. Anthropic identity: two accounts whose fetched OAuth profiles share an
+//     account UUID → one account (native key when present), both
+//     fingerprints retained;
+//  3. anything left distinct stays its own row — different fingerprints are
+//     different accounts or a stale copy, and the adapter's probe decides
+//     which one supplies the reading.
+func Discover(in Inputs) Outputs {
+	native, warnNative := nativeAccounts(in)
+	litellm, warnLite := litellmAccounts(in)
+	warnings := append(append([]string{}, warnNative...), warnLite...)
+
+	probeRequests := anthropicProbeRequests(native, litellm, in.Identities)
+
+	accounts := append(append([]Account{}, native...), litellm...)
+	accounts = mergeCrossSource(accounts)
+	accounts = mergeAnthropicIdentities(accounts, in.Identities)
+
+	sort.SliceStable(accounts, func(i, j int) bool {
+		if accounts[i].Provider != accounts[j].Provider {
+			return accounts[i].Provider < accounts[j].Provider
+		}
+		return accounts[i].Key < accounts[j].Key
+	})
+
+	ordinals, highWater := assignOrdinals(accounts, in)
+	for i := range accounts {
+		accounts[i].Ordinal = ordinals[accounts[i].Key]
+	}
+	assignLabels(accounts, ordinals)
+
+	litellmEcho := in.LiteLLM
+	litellmEcho.ModelInfo = nil
+	return Outputs{
+		Accounts:      accounts,
+		ProbeRequests: probeRequests,
+		Ordinals:      ordinals,
+		HighWater:     highWater,
+		LiteLLM:       litellmEcho,
+		Warnings:      warnings,
+	}
+}
+
+// mergeCrossSource folds a LiteLLM account into the native account holding
+// the same secret for the same provider. The native record survives (its
+// key derives from the stable pool entry id); the surviving credential
+// prefers the side that works — a DEAD native credential never supplies the
+// reading while a LiteLLM copy of the same secret is right there.
+func mergeCrossSource(accounts []Account) []Account {
+	out := make([]Account, 0, len(accounts))
+	byFP := map[string]int{} // provider + fingerprint → index in out
+	for _, acct := range accounts {
+		if acct.Source == SourceNative {
+			if acct.Credential.Kind != CredKindStore {
+				// Store slots rotate secrets; they never merge by fingerprint.
+				if _, exists := byFP[acct.Provider+"\x00"+acct.Fingerprint]; !exists {
+					byFP[acct.Provider+"\x00"+acct.Fingerprint] = len(out)
+				}
+			}
+			out = append(out, acct)
+			continue
+		}
+		idx, merge := byFP[acct.Provider+"\x00"+acct.Fingerprint]
+		if !merge {
+			out = append(out, acct)
+			continue
+		}
+		survivor := &out[idx]
+		survivor.Source = SourceBoth
+		survivor.Fingerprints = unionStrings(survivor.Fingerprints, acct.Fingerprints)
+		if survivor.LastStatus == deadPoolStatus {
+			survivor.Credential = acct.Credential
+		}
+		if survivor.ModelHint == "" {
+			survivor.ModelHint = acct.ModelHint
+		}
+	}
+	return out
+}
+
+// mergeAnthropicIdentities folds accounts whose fetched OAuth profiles share
+// an account UUID — the durable answer to "native OAuth token and the
+// LiteLLM-held sk-ant-oat... are the same Claude account".
+func mergeAnthropicIdentities(accounts []Account, identities []Identity) []Account {
+	uuidByFP := map[string]string{}
+	for _, id := range identities {
+		if id.AccountUUID != "" {
+			uuidByFP[id.Fingerprint] = id.AccountUUID
+		}
+	}
+	indexByUUID := map[string]int{}
+	out := make([]Account, 0, len(accounts))
+	for _, acct := range accounts {
+		if acct.Provider != "anthropic" {
+			out = append(out, acct)
+			continue
+		}
+		uuid := ""
+		for _, fp := range acct.Fingerprints {
+			if u, ok := uuidByFP[fp]; ok {
+				uuid = u
+				break
+			}
+		}
+		if uuid == "" {
+			out = append(out, acct)
+			continue
+		}
+		idx, dup := indexByUUID[uuid]
+		if !dup {
+			indexByUUID[uuid] = len(out)
+			out = append(out, acct)
+			continue
+		}
+		survivor := &out[idx]
+		// The native record wins the row identity; a LiteLLM-only pair keeps
+		// the first-seen key. Either way both fingerprints stay attached.
+		if survivor.Source == SourceLiteLLM && acct.Source != SourceLiteLLM {
+			fps := unionStrings(acct.Fingerprints, survivor.Fingerprints)
+			source := mergedSource(survivor.Source, acct.Source)
+			*survivor = acct
+			survivor.Fingerprints = fps
+			survivor.Source = source
+		} else {
+			survivor.Fingerprints = unionStrings(survivor.Fingerprints, acct.Fingerprints)
+			survivor.Source = mergedSource(survivor.Source, acct.Source)
+			if survivor.Credential.Kind == "" {
+				survivor.Credential = acct.Credential
+			}
+		}
+	}
+	return out
+}
+
+func mergedSource(a, b string) string {
+	if a == b {
+		return a
+	}
+	return SourceBoth
+}
+
+func unionStrings(a, b []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(a)+len(b))
+	for _, list := range [][]string{a, b} {
+		for _, item := range list {
+			if item == "" || seen[item] {
+				continue
+			}
+			seen[item] = true
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// anthropicProbeRequests lists every Anthropic credential fingerprint with
+// no identity yet, pre-merge, so the adapter can fetch both halves of a
+// cross-source pair in one pass.
+func anthropicProbeRequests(native, litellm []Account, identities []Identity) []ProbeRequest {
+	have := map[string]bool{}
+	for _, id := range identities {
+		have[id.Fingerprint] = true
+	}
+	seen := map[string]bool{}
+	var requests []ProbeRequest
+	for _, acct := range append(append([]Account{}, native...), litellm...) {
+		if acct.Provider != "anthropic" || acct.Credential.Kind == "" {
+			continue
+		}
+		fp := acct.Fingerprint
+		if have[fp] || seen[fp] {
+			continue
+		}
+		seen[fp] = true
+		requests = append(requests, ProbeRequest{
+			Fingerprint: fp,
+			Provider:    acct.Provider,
+			Credential:  acct.Credential,
+		})
+	}
+	return requests
+}
+
+// assignOrdinals binds stable display numbers per provider: prior bindings
+// (by account key, then by legacy pool entry id) survive, new accounts take
+// the next high-water number, and retired numbers are never reclaimed.
+func assignOrdinals(accounts []Account, in Inputs) (map[string]int, map[string]int) {
+	ordinals := map[string]int{}
+	highWater := map[string]int{}
+	for provider, n := range in.PriorHighWater {
+		highWater[provider] = n
+	}
+	// Providers are already grouped by the sort above, but walk defensively.
+	byProvider := map[string][]int{}
+	for i, acct := range accounts {
+		byProvider[acct.Provider] = append(byProvider[acct.Provider], i)
+	}
+	for provider, indexes := range byProvider {
+		for _, i := range indexes {
+			acct := accounts[i]
+			ordinal := 0
+			if n, ok := in.PriorOrdinals[acct.Key]; ok && n > 0 {
+				ordinal = n
+			} else if acct.EntryID != "" {
+				if n, ok := in.PriorOrdinalsByEntry[acct.EntryID]; ok && n > 0 {
+					ordinal = n
+				}
+			}
+			if ordinal == 0 {
+				highWater[provider]++
+				ordinal = highWater[provider]
+			}
+			if ordinal > highWater[provider] {
+				highWater[provider] = ordinal
+			}
+			ordinals[acct.Key] = ordinal
+		}
+	}
+	return ordinals, highWater
+}
+
+// assignLabels applies the z.ai wallet display rule to every provider: a
+// single account is unnumbered ("Claude"), several carry their stable
+// ordinal ("Claude 1", "Claude 2").
+func assignLabels(accounts []Account, ordinals map[string]int) {
+	counts := map[string]int{}
+	for _, acct := range accounts {
+		counts[acct.Provider]++
+	}
+	for i := range accounts {
+		base := accounts[i].BaseLabel
+		if base == "" {
+			base = baseLabelFor(accounts[i].Provider, accounts[i].HostFamily)
+			accounts[i].BaseLabel = base
+		}
+		if counts[accounts[i].Provider] > 1 {
+			accounts[i].Label = base + " " + itoa(ordinals[accounts[i].Key])
+		} else {
+			accounts[i].Label = base
+		}
+	}
+}
+
+// itoa avoids strconv for the tiny ordinal range; ordinals never exceed the
+// account count, and the explicit loop keeps the intent obvious.
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var digits [8]byte
+	i := len(digits)
+	for n > 0 {
+		i--
+		digits[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return strings.TrimLeft(string(digits[i:]), "\x00")
+}
