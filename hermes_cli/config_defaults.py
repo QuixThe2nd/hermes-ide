@@ -1060,6 +1060,12 @@ DEFAULT_CONFIG = {
         # goals.auto.retrospective.enabled=false keeps only the arrival-time decision.
         "auto": {"enabled": True, "retrospective": {"enabled": True}},
     },
+    # Papercuts — opt-in post-turn Jev retrospective that flags tool/workflow friction in a
+    # completed exchange. Dry-run by default: candidates are agent.log lines only; setting
+    # dry_run=false logs detected friction through the papercuts plugin into its JSONL journal.
+    "papercuts": {
+        "retrospective": {"enabled": False, "dry_run": True},
+    },
     # Loops — /loop re-runs a prompt or slash command on a cadence in-session. Fixed interval fires
     # on the user's clock; self-paced (no interval) starts at the floor and backs off exponentially
     # while replies stop changing.

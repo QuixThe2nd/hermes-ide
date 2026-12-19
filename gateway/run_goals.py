@@ -387,6 +387,17 @@ class GatewayGoalsMixin:
             except Exception as exc:
                 logger.debug("retrospective goal hook failed: %s", exc)
             try:
+                await self._friction_retrospective_after_turn(
+                    event=event,
+                    source=source,
+                    session_entry=session_entry,
+                    agent_result=agent_result,
+                    final_response=final_text,
+                    is_internal=is_internal,
+                )
+            except Exception as exc:
+                logger.debug("friction retrospective hook failed: %s", exc)
+            try:
                 await self._post_turn_goal_continuation(
                     session_entry=session_entry,
                     source=source,
