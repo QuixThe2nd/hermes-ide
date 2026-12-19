@@ -1,0 +1,104 @@
+{
+  "doc": "Shared delivery-receipt ledger scenarios, replayed by BOTH twins: Go (internal/generations/receipts_test.go) and Python (tests/gateway/test_generations_receipts.py). Ops: record (expect ok|conflict), confirm (new = first valid receipt), consume (found), matches, find_identity (expect = [version, recipient] pairs in stamp order), len (expect = live entries of the session).",
+  "cases": [
+    {
+      "name": "receipt confirms exactly once and provenance survives",
+      "capacity": 4,
+      "ops": [
+        {"op": "record", "session": "s", "version": 1, "recipient": "A", "kind": "message_id", "value": "m1", "expect": "ok"},
+        {"op": "confirm", "session": "s", "version": 1, "recipient": "A", "new": true},
+        {"op": "confirm", "session": "s", "version": 1, "recipient": "A", "new": false},
+        {"op": "matches", "session": "s", "version": 1, "recipient": "A", "kind": "message_id", "value": "m1", "expect": true},
+        {"op": "len", "session": "s", "expect": 1}
+      ]
+    },
+    {
+      "name": "unknown delivery id is not proof of ownership",
+      "capacity": 4,
+      "ops": [
+        {"op": "confirm", "session": "s", "version": 9, "recipient": "A", "new": false},
+        {"op": "matches", "session": "s", "version": 9, "recipient": "A", "kind": "message_id", "value": "m1", "expect": false},
+        {"op": "len", "session": "s", "expect": 0}
+      ]
+    },
+    {
+      "name": "foreign recipient cannot confirm another generation's stamp",
+      "capacity": 4,
+      "ops": [
+        {"op": "record", "session": "s", "version": 1, "recipient": "A", "kind": "message_id", "value": "m1", "expect": "ok"},
+        {"op": "confirm", "session": "s", "version": 1, "recipient": "B", "new": false},
+        {"op": "confirm", "session": "s", "version": 1, "recipient": "A", "new": true},
+        {"op": "matches", "session": "s", "version": 1, "recipient": "B", "kind": "message_id", "value": "m1", "expect": false}
+      ]
+    },
+    {
+      "name": "re-record is idempotent and conflict refuses",
+      "capacity": 4,
+      "ops": [
+        {"op": "record", "session": "s", "version": 1, "recipient": "A", "kind": "message_id", "value": "m1", "expect": "ok"},
+        {"op": "record", "session": "s", "version": 2, "recipient": "A", "kind": "message_id", "value": "m2", "expect": "ok"},
+        {"op": "confirm", "session": "s", "version": 1, "recipient": "A", "new": true},
+        {"op": "record", "session": "s", "version": 1, "recipient": "A", "kind": "message_id", "value": "m1", "expect": "ok"},
+        {"op": "confirm", "session": "s", "version": 1, "recipient": "A", "new": false},
+        {"op": "record", "session": "s", "version": 1, "recipient": "A", "kind": "message_id", "value": "mX", "expect": "conflict"},
+        {"op": "record", "session": "s", "version": 1, "recipient": "B", "kind": "message_id", "value": "m1", "expect": "conflict"},
+        {"op": "find_identity", "session": "s", "kind": "message_id", "value": "m1", "expect": [[1, "A"]]},
+        {"op": "len", "session": "s", "expect": 2}
+      ]
+    },
+    {
+      "name": "capacity churn evicts oldest and eviction fails closed",
+      "capacity": 2,
+      "ops": [
+        {"op": "record", "session": "s", "version": 1, "recipient": "A", "kind": "message_id", "value": "m1", "expect": "ok"},
+        {"op": "record", "session": "s", "version": 2, "recipient": "A", "kind": "message_id", "value": "m2", "expect": "ok"},
+        {"op": "record", "session": "s", "version": 3, "recipient": "A", "kind": "message_id", "value": "m3", "expect": "ok"},
+        {"op": "len", "session": "s", "expect": 2},
+        {"op": "confirm", "session": "s", "version": 1, "recipient": "A", "new": false},
+        {"op": "matches", "session": "s", "version": 1, "recipient": "A", "kind": "message_id", "value": "m1", "expect": false},
+        {"op": "confirm", "session": "s", "version": 2, "recipient": "A", "new": true},
+        {"op": "len", "session": "s", "expect": 2}
+      ]
+    },
+    {
+      "name": "saturated ledger keeps each recipient to its own stamps",
+      "capacity": 2,
+      "ops": [
+        {"op": "record", "session": "s", "version": 1, "recipient": "A", "kind": "message_id", "value": "m1", "expect": "ok"},
+        {"op": "record", "session": "s", "version": 2, "recipient": "B", "kind": "message_id", "value": "m2", "expect": "ok"},
+        {"op": "record", "session": "t", "version": 1, "recipient": "B", "kind": "message_id", "value": "m9", "expect": "ok"},
+        {"op": "confirm", "session": "s", "version": 2, "recipient": "A", "new": false},
+        {"op": "confirm", "session": "s", "version": 2, "recipient": "B", "new": true},
+        {"op": "confirm", "session": "t", "version": 1, "recipient": "A", "new": false},
+        {"op": "confirm", "session": "t", "version": 1, "recipient": "B", "new": true},
+        {"op": "len", "session": "s", "expect": 2},
+        {"op": "len", "session": "t", "expect": 1}
+      ]
+    },
+    {
+      "name": "consume retires the stamp and a later receipt is unknown",
+      "capacity": 4,
+      "ops": [
+        {"op": "record", "session": "s", "version": 1, "recipient": "A", "kind": "message_id", "value": "m1", "expect": "ok"},
+        {"op": "consume", "session": "s", "version": 1, "found": true},
+        {"op": "consume", "session": "s", "version": 1, "found": false},
+        {"op": "matches", "session": "s", "version": 1, "recipient": "A", "kind": "message_id", "value": "m1", "expect": false},
+        {"op": "confirm", "session": "s", "version": 1, "recipient": "A", "new": false},
+        {"op": "find_identity", "session": "s", "kind": "message_id", "value": "m1", "expect": []},
+        {"op": "len", "session": "s", "expect": 0}
+      ]
+    },
+    {
+      "name": "find_identity reports stamp order across recipients",
+      "capacity": 8,
+      "ops": [
+        {"op": "record", "session": "s", "version": 1, "recipient": "A", "kind": "message_id", "value": "m1", "expect": "ok"},
+        {"op": "record", "session": "s", "version": 2, "recipient": "B", "kind": "message_id", "value": "m2", "expect": "ok"},
+        {"op": "record", "session": "s", "version": 3, "recipient": "A", "kind": "message_id", "value": "m1", "expect": "ok"},
+        {"op": "find_identity", "session": "s", "kind": "message_id", "value": "m1", "expect": [[1, "A"], [3, "A"]]},
+        {"op": "find_identity", "session": "s", "kind": "message_id", "value": "m2", "expect": [[2, "B"]]},
+        {"op": "find_identity", "session": "s", "kind": "text", "value": "m1", "expect": []}
+      ]
+    }
+  ]
+}

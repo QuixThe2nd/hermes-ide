@@ -33,15 +33,18 @@ from gateway.generations import (
     register_decision,
     route_choice,
 )
+from gateway.generations_receipts import DeliveryLedger
 from hermes_constants import get_default_hermes_root
 
 logger = logging.getLogger(__name__)
 
 Delivery = Callable[[str, Dict[str, Any]], Awaitable[None]]
 
-# Handoff provenance retained per session; far above any drain queue depth,
-# so only long-served deliveries that can no longer be handed back age out.
-_MAX_ISSUED_PER_SESSION = 1024
+# Delivery provenance retained per session; far above any drain queue depth,
+# so only long-served deliveries that can no longer be handed back — or whose
+# ambiguous write can no longer be receipt-confirmed — age out (fail closed
+# to retain-and-replay, never to silent loss).
+_LEDGER_CAPACITY_PER_SESSION = 1024
 
 
 def _pid_gone(pid: Optional[int]) -> bool:
@@ -77,10 +80,11 @@ class DiscordSessionRouter:
         self._versions: Dict[str, int] = {}
         self._current: Optional[str] = None
         self._handoff_consumed: Dict[str, Dict[tuple, str]] = {}
-        # session → version → (recipient generation, event identity) for every
-        # stamped delivery not yet handed back: the provenance a per-event
-        # handoff must match.
-        self._issued: Dict[str, "OrderedDict[int, tuple[str, tuple[str, str]]]"] = {}
+        # session → version → stamped delivery attempt (recipient, event
+        # identity, receipt state): the provenance a per-event handoff must
+        # match AND the record a delivery receipt resolves an ambiguous write
+        # against. Stamped BEFORE the socket write (see _route_locked).
+        self._ledger = DeliveryLedger(max_per_session=_LEDGER_CAPACITY_PER_SESSION)
         self._undelivered: list[Dict[str, Any]] = []
         self._store_path: Optional[Path] = None
         self._lock = asyncio.Lock()
@@ -225,11 +229,14 @@ class DiscordSessionRouter:
                 delivered_record["_hub_generation_changed"] = True
                 delivered_record["_hub_previous_generation"] = previous_owner
                 delivered_record["_hub_previous_pid"] = self._client_pids.get(previous_owner)
+            # Stamp BEFORE the write: a failed write or a drain cancelled
+            # after the bytes left is ambiguous — the frame may already have
+            # reached the generation. The ledger entry is what a later
+            # delivery receipt (or a handback of the ambiguous copy)
+            # resolves against.
+            self._ledger.record(
+                session_key, version, generation, self._event_identity(record))
             await self._clients[generation](session_key, delivered_record)
-            issued = self._issued.setdefault(session_key, OrderedDict())
-            issued[version] = (generation, self._event_identity(record))
-            while len(issued) > _MAX_ISSUED_PER_SESSION:
-                issued.popitem(last=False)
         except (Exception, asyncio.CancelledError) as exc:
             # A gateway that was SIGKILLed cannot have received anything. Its
             # socket write fails before the server notices EOF, so drop that
@@ -298,15 +305,14 @@ class DiscordSessionRouter:
     def _issued_matches(self, session_key: str, event_version: int,
                         generation_id: str, record: Dict[str, Any]) -> bool:
         """Was ``event_version`` delivered to ``generation_id`` carrying this message?"""
-        issued = self._issued.get(session_key, {}).get(event_version)
-        if issued is None:
-            return False
-        recipient, (kind, value) = issued
-        if recipient != generation_id:
+        entry = self._ledger.get(session_key, event_version)
+        if entry is None or entry.recipient != generation_id:
             return False
         event = record.get("event")
         event = event if isinstance(event, dict) else {}
-        return str(event.get(kind) or "") == value
+        # Compare on the DELIVERY's identity kind: the client's full
+        # re-serialization may add a message id the sparse delivery lacked.
+        return str(event.get(entry.kind) or "") == entry.value
 
     def _legacy_event_version(self, session_key: str, generation_id: str, version: int,
                               record: Dict[str, Any],
@@ -337,8 +343,8 @@ class DiscordSessionRouter:
             if consumed_fingerprint == fingerprint
         ] + [
             (recipient, issued_version)
-            for issued_version, (recipient, held) in self._issued.get(session_key, {}).items()
-            if held == identity
+            for issued_version, recipient
+            in self._ledger.find_identity(session_key, identity)
         ]
         owned = [stamp for recipient, stamp in matches if recipient == generation_id]
         if len(owned) == 1:
@@ -450,6 +456,17 @@ class DiscordSessionRouter:
                 self._routing_state(), visited=visited, target_pid=target_pid,
             ):
                 return False
+            if event_version is not None:
+                # A handback proves the client received this delivery. If the
+                # original socket write failed ambiguously and the hub retained
+                # a copy, that copy must not replay beside the routed handoff.
+                # Purge BEFORE the route below: a copy the route itself retains
+                # (no eligible generation) is THIS event's one live copy. The
+                # purge keys on the hub-stamped identity, not the client's
+                # re-serialization (which may add an id the delivery lacked).
+                entry = self._ledger.get(session_key, event_version)
+                if entry is not None:
+                    self._purge_retained(session_key, (entry.kind, entry.value))
             # None means the hub retained the record after a delivery failure or
             # with no eligible generation; either way the caller must not queue it.
             await self._route_locked(
@@ -461,7 +478,7 @@ class DiscordSessionRouter:
                 # lock keeps retries out until then); retries now ack through
                 # the consumed ledger above.
                 self._handoff_consumed.setdefault(session_key, {})[token] = fingerprint
-                self._issued.get(session_key, {}).pop(event_version, None)
+                self._ledger.consume(session_key, event_version)
             return True
 
     async def replay_undelivered(self) -> int:
@@ -483,6 +500,48 @@ class DiscordSessionRouter:
             self._undelivered.extend(pending)
             self._save_undelivered()
         return delivered
+
+    def _purge_retained(self, session_key: str, identity: tuple[str, str]) -> bool:
+        """Drop the oldest retained copy of a delivery proven received.
+
+        One copy per proof: two retained copies of the same event identity
+        are two ambiguous writes, and a single receipt (or handback)
+        confirms only one of them.
+        """
+        for index, retained in enumerate(self._undelivered):
+            if str(retained.get("session_key") or "") != session_key:
+                continue
+            if self._event_identity(retained) != identity:
+                continue
+            del self._undelivered[index]
+            self._save_undelivered()
+            return True
+        return False
+
+    async def confirm_delivery(self, session_key: str, generation_id: str,
+                               version: int) -> bool:
+        """Validate a client's delivery receipt and drop the copy it replaces.
+
+        The hub's own result of a socket write is ambiguous exactly when
+        the write or the drain failed: the frame may already have reached
+        the generation, which then processed the event while the hub
+        retained a copy for replay. A receipt resolves the ambiguity — the
+        generation took responsibility for this stamped delivery — so the
+        retained copy must not be admitted again. Only the generation the
+        stamp was issued to can confirm it, only once, and only while the
+        stamp is still on the ledger: an unknown delivery id is never
+        proof of ownership, a replayed or foreign receipt changes nothing,
+        and a stamp already consumed by a handoff confirms nothing (the
+        handoff itself already purged the copy). Router-owned like route
+        and handoff: a caller cancelled mid-RPC still completes the purge.
+        """
+        async def locked() -> bool:
+            async with self._lock:
+                entry, newly = self._ledger.confirm(session_key, version, generation_id)
+                if newly and entry is not None:
+                    self._purge_retained(session_key, entry.identity)
+                return newly
+        return await self._router_owned(locked())
 
 
 # Tightest AF_UNIX bind limit on supported platforms: macOS's sun_path holds
@@ -1096,6 +1155,13 @@ class DiscordHubServer:
                 int(params["version"]), params["record"],
                 target_pid=int(target_pid) if target_pid is not None else None,
                 event_version=int(event_version) if event_version is not None else None,
+            )
+        if method == "delivery_receipt":
+            # Deliberately NOT in _CONCURRENT_RPC_METHODS: the receipt must be
+            # applied in wire order, after this client's earlier handoff RPCs.
+            return await (client.router or self.router).confirm_delivery(
+                str(params["session_key"]), client.generation_id,
+                int(params["version"]),
             )
         if method == "ping":
             return {

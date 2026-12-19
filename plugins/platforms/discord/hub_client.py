@@ -34,6 +34,27 @@ _OVERLAP_SUCCESSOR_ATTACH_POLL_SECONDS = 0.5
 _HUB_STREAM_LIMIT = 16 * 1024 * 1024
 
 
+async def ack_hub_delivery(adapter: Any, hub_label: str, session_key: str,
+                           version: Any) -> None:
+    """Best-effort delivery receipt, shared by hub-attached client adapters.
+
+    The hub retains a copy of every delivery whose own socket write failed
+    ambiguously; this receipt is how it learns the frame DID arrive and the
+    retained copy must not replay to a successor. A failed receipt only
+    means the hub keeps its retain-and-replay fallback, so every error is
+    swallowed — the event path must never break on a receipt.
+    """
+    if not session_key or version is None:
+        return
+    try:
+        await adapter._call("delivery_receipt", {
+            "session_key": session_key, "version": int(version),
+        })
+    except Exception:
+        logger.debug("[%s] %s delivery receipt failed",
+                     adapter.name, hub_label, exc_info=True)
+
+
 class HubOverlapClientMixin:
     """Client half of the instant-overlap hub protocol, shared by hub-attached
     adapters (Discord, browser sidebar).
@@ -46,7 +67,6 @@ class HubOverlapClientMixin:
     ``BasePlatformAdapter`` session-state maps. Compose BEFORE
     ``BasePlatformAdapter`` so the release hooks wrap the base lifecycle.
     """
-
     supports_overlap_restart = True
     # Read by gateway.overlap_restart.handoff_overlap_event: how long a
     # draining predecessor keeps retrying a hub-parked handoff before the
@@ -59,6 +79,9 @@ class HubOverlapClientMixin:
     async def _receive_event(self, message: Dict[str, Any]) -> None:
         from gateway.run_drain_queue import deserialize_drain_event
 
+        accepted = False
+        session_key = ""
+        version = None
         try:
             record = message["record"]
             session_key = str(message.get("session_key") or record.get("session_key") or "")
@@ -82,8 +105,15 @@ class HubOverlapClientMixin:
                 }
             self._decorate_hub_event(event, record)
             await self.handle_message(event)
+            accepted = bool(getattr(event, "_gateway_accepted", False))
         except Exception:
             logger.exception("[%s] Could not admit %s event", self.name, self._hub_label)
+        # Admission is the receipt: once this generation has durably taken the
+        # event (queued or scheduled), the hub must drop any copy it retained
+        # of an ambiguously failed write. Sent only after handle_message
+        # returns, so a handoff inside admission always reaches the hub first.
+        if accepted and version is not None:
+            await ack_hub_delivery(self, self._hub_label, session_key, version)
 
     def _decorate_hub_event(self, event: MessageEvent, record: Dict[str, Any]) -> None:
         """Stamp platform-specific metadata onto a hub-delivered event."""
