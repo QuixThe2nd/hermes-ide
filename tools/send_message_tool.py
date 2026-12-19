@@ -532,16 +532,20 @@ _PLUGIN_STANDALONE_MEDIA = {"discord": ("Discord", False, True, [], False),
 
 
 async def _send_plugin_standalone(platform_name, pconfig, chat_id, message, chunks, media_files, *, thread_id,
-                                  max_len, force_document, mentions=None):
+                                  max_len, force_document, mentions=None, mention_user_id=None):
     """Chunked send through a plugin's standalone_sender_fn; one captionable file + short text
     rides as the media caption. WhatsApp re-pings recipients on every message that carries
-    ``mentions``, so only the first payload of a logical send gets them."""
+    ``mentions``, so only the first payload of a logical send gets them. ``mention_user_id``
+    (Discord only — cron failure notices pinging the job's origin user) likewise rides the
+    first payload only."""
     label, discover, captionable, empty_media, pass_force = _PLUGIN_STANDALONE_MEDIA[platform_name]
     sender, err = _plugin_standalone_sender(platform_name, label=label, discover=discover)
     if err:
         return err
     extra = {"force_document": force_document} if pass_force else {}
     first_only = {"mentions": mentions} if mentions else {}
+    if mention_user_id and platform_name == "discord":
+        first_only["mention_user_id"] = str(mention_user_id)
     if captionable:
         # Cap on the platform's own message limit so the caption is deliverable.
         caption, _ = _media_caption_split(message, media_files, max_caption_len=(max_len or _DEFAULT_CAPTION_LIMIT))
@@ -581,7 +585,7 @@ _MEDIA_PLATFORMS_NOTE = "discord, matrix, whatsapp"
 
 
 async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None, media_files=None,
-                            force_document=False, mentions=None, args=None):
+                            force_document=False, mentions=None, args=None, mention_user_id=None):
     """Route to the platform sender, chunking long text with the adapters' splitter."""
     from gateway.config import Platform
     platform_name = platform.value if hasattr(platform, "value") else str(platform)
@@ -593,7 +597,7 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
             or (media_files and platform_name in _PLUGIN_STANDALONE_MEDIA)):
         return await _send_plugin_standalone(platform_name, pconfig, chat_id, message, chunks, media_files,
                                              thread_id=thread_id, max_len=max_len, force_document=force_document,
-                                             mentions=mentions)
+                                             mentions=mentions, mention_user_id=mention_user_id)
     route = _CHUNKED_ROUTES.get(platform_name)
     if route is not None and (media_files or not route[0]):
         _, empty_media, sender = route

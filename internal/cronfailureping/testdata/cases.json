@@ -1,0 +1,104 @@
+{
+  "cases": [
+    {
+      "name": "failure_lane_same_platform_mentions_origin_user",
+      "input": {
+        "for_failure": true,
+        "target_platform": "discord",
+        "origin_platform": "discord",
+        "origin_user_id": "111222333444555666"
+      },
+      "expect": {"mention_user_id": "111222333444555666"}
+    },
+    {
+      "name": "success_lane_never_mentions",
+      "input": {
+        "for_failure": false,
+        "target_platform": "discord",
+        "origin_platform": "discord",
+        "origin_user_id": "111222333444555666"
+      },
+      "expect": {"mention_user_id": ""}
+    },
+    {
+      "name": "cross_platform_target_mentions_nobody",
+      "input": {
+        "for_failure": true,
+        "target_platform": "whatsapp",
+        "origin_platform": "discord",
+        "origin_user_id": "111222333444555666"
+      },
+      "expect": {"mention_user_id": ""}
+    },
+    {
+      "name": "platform_case_is_folded",
+      "input": {
+        "for_failure": true,
+        "target_platform": "Discord",
+        "origin_platform": "discord",
+        "origin_user_id": "111222333444555666"
+      },
+      "expect": {"mention_user_id": "111222333444555666"}
+    },
+    {
+      "name": "missing_origin_user_id_mentions_nobody",
+      "input": {
+        "for_failure": true,
+        "target_platform": "discord",
+        "origin_platform": "discord",
+        "origin_user_id": ""
+      },
+      "expect": {"mention_user_id": ""}
+    },
+    {
+      "name": "whitespace_origin_user_id_mentions_nobody",
+      "input": {
+        "for_failure": true,
+        "target_platform": "discord",
+        "origin_platform": "discord",
+        "origin_user_id": "   "
+      },
+      "expect": {"mention_user_id": ""}
+    },
+    {
+      "name": "missing_origin_platform_mentions_nobody",
+      "input": {
+        "for_failure": true,
+        "target_platform": "discord",
+        "origin_platform": "",
+        "origin_user_id": "111222333444555666"
+      },
+      "expect": {"mention_user_id": ""}
+    },
+    {
+      "name": "missing_target_platform_mentions_nobody",
+      "input": {
+        "for_failure": true,
+        "target_platform": "",
+        "origin_platform": "discord",
+        "origin_user_id": "111222333444555666"
+      },
+      "expect": {"mention_user_id": ""}
+    },
+    {
+      "name": "non_numeric_id_passes_through_verbatim",
+      "input": {
+        "for_failure": true,
+        "target_platform": "matrix",
+        "origin_platform": "matrix",
+        "origin_user_id": "@owner:server.example"
+      },
+      "expect": {"mention_user_id": "@owner:server.example"}
+    },
+    {
+      "name": "id_surrounding_whitespace_is_trimmed",
+      "input": {
+        "for_failure": true,
+        "target_platform": "discord",
+        "origin_platform": "discord",
+        "origin_user_id": "  111222333444555666\n"
+      },
+      "expect": {"mention_user_id": "111222333444555666"}
+    }
+  ]
+}

@@ -1076,6 +1076,8 @@ class _TargetDelivery:
     # thread: deliver token (fork): this target must auto-create its delivery thread.
     thread_auto: bool = False
     deliver_token: Optional[str] = None
+    # Failure-lane notice (NS-788 routing): only this lane may ping the origin user.
+    for_failure: bool = False
 
     @property
     def is_relay(self) -> bool:
@@ -1171,6 +1173,20 @@ def _inchannel_surface_supported(runtime_adapter, platform_name: str) -> bool:
     return bool(getattr(runtime_adapter, "supports_inchannel_continuable", False))
 
 
+def _failure_notice_mention(t: _TargetDelivery) -> Optional[str]:
+    """The origin user a FAILURE-lane notice mentions on this target, or None.
+
+    Only the failure lane pings, only the origin user, only when the target sits on the
+    origin's own platform (decision shared with ``internal/cronfailureping`` via
+    ``cron/failure_mention.py``); success deliveries, cross-platform targets and jobs
+    with no origin user id deliver unchanged with no mention."""
+    from cron.failure_mention import failure_notice_mention_user_id
+    uid = failure_notice_mention_user_id(
+        for_failure=t.for_failure, target_platform=t.platform_name,
+        origin_platform=str(t.origin.get("platform", "")), origin_user_id=t.origin.get("user_id"))
+    return uid or None
+
+
 def _live_route_metadata(t: _TargetDelivery) -> tuple[Optional[str], dict, dict]:
     """Compute ``(route_thread_id, route_metadata, media_metadata)`` for a live send, ONCE so text
     and media agree."""
@@ -1183,6 +1199,12 @@ def _live_route_metadata(t: _TargetDelivery) -> tuple[Optional[str], dict, dict]
     # key bypasses that check and lets the adapter route via a plain message_thread_id. See #52060.
     route_thread_id = str(thread_id) if thread_id is not None else None
     route_metadata = {"job_id": job["id"], "notify": t.notify_delivery}
+    # Failure-lane notices ping the origin user so the platform notifies them; the
+    # adapter owns the mention rendering + allowed-mentions (Discord needs the user in
+    # allowed_mentions — a bare <@id> does not notify when the send path restricts them).
+    mention_user_id = _failure_notice_mention(t)
+    if mention_user_id is not None:
+        route_metadata["mention_user_id"] = mention_user_id
     if route_thread_id:
         route_metadata["thread_id"] = route_thread_id
     media_metadata = {"notify": t.notify_delivery}
@@ -1417,7 +1439,7 @@ def _standalone_send(
     def _send():
         return _send_to_platform(
             t.platform, t.pconfig, t.chat_id, content, thread_id=t.thread_id,
-            media_files=media_files)
+            media_files=media_files, mention_user_id=_failure_notice_mention(t))
 
     def _warned(msg: str) -> tuple[None, str]:
         logger.warning("Job '%s': %s", job["id"], msg)
@@ -1498,7 +1520,7 @@ def _deliver_standalone(
 
 def _prepare_target_delivery(
     job: dict, target: dict, *, adapters, loop, config, notify_delivery: bool, mirror_enabled: bool,
-    mirror_text: str, delivery_errors: list,
+    mirror_text: str, delivery_errors: list, for_failure: bool = False,
 ) -> Optional[_TargetDelivery]:
     """Per-target prologue of ``_deliver_result``: origin/mirror/in_channel gates, transport
     resolution, continuable-thread open. None (error noted in ``delivery_errors``) if unservable."""
@@ -1641,7 +1663,8 @@ def _prepare_target_delivery(
         is_dm_target=is_dm_target, mirror_text=mirror_text, mirror_this_target=mirror_this_target,
         in_channel_surface=in_channel_surface, inchannel_continuable=inchannel_continuable,
         opened_thread_id=opened_thread_id, live_adapter_ready=live_adapter_ready,
-        thread_auto=thread_auto, deliver_token=target.get("_deliver_token"))
+        thread_auto=thread_auto, deliver_token=target.get("_deliver_token"),
+        for_failure=for_failure)
 
 
 def _unresolved_delivery_outcome(
@@ -1812,7 +1835,8 @@ def _deliver_result(
         t = _prepare_target_delivery(
             job, target, adapters=adapters, loop=loop, config=config,
             notify_delivery=notify_delivery,
-            mirror_enabled=mirror_enabled, mirror_text=mirror_text, delivery_errors=delivery_errors)
+            mirror_enabled=mirror_enabled, mirror_text=mirror_text, delivery_errors=delivery_errors,
+            for_failure=for_failure)
         if t is None:
             continue
         target_errors: list = []

@@ -4509,10 +4509,29 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             # the root author inline instead of losing the reply
             # notification to fail_if_not_exists=False.
             mention_prefix = ""
+            direct_ping_id: Optional[int] = None
             if reference is None:
                 mention_prefix = await self._final_mention_prefix(
                     reply_to, channel, metadata
                 )
+                if not mention_prefix:
+                    # Sends with no reply anchor at all (cron failure notices):
+                    # the caller-addressed mention IS the notification. The
+                    # per-message allowed_mentions below restricts the ping to
+                    # exactly that user — a bare <@id> does not notify when the
+                    # client-level policy restricts mentions.
+                    direct_ping_id = self._direct_mention_user_id(metadata)
+                    if direct_ping_id is not None:
+                        mention_prefix = f"<@{direct_ping_id}> "
+            mention_send_kwargs: Dict[str, Any] = {}
+            if direct_ping_id is not None:
+                allowed_mentions_cls = getattr(discord, "AllowedMentions", None)
+                object_cls = getattr(discord, "Object", None)
+                if allowed_mentions_cls is not None and object_cls is not None:
+                    mention_send_kwargs["allowed_mentions"] = allowed_mentions_cls(
+                        users=[object_cls(id=direct_ping_id)],
+                        roles=False, everyone=False, replied_user=False,
+                    )
 
             # Format and split the BODY first, then attach the mention
             # without re-splitting.  Prefixing the pre-split input moved
@@ -4556,8 +4575,12 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                     chunk_reference = reference
                 else:  # "first" (default) or "off"
                     chunk_reference = reference if i == 0 else None
+                # The caller-addressed mention (cron failure notices) rides chunk 0
+                # only — re-pinging on every chunk would multi-notify.
+                chunk_mention_kwargs = mention_send_kwargs if i == 0 else {}
                 try:
-                    msg = await channel.send(content=chunk, reference=chunk_reference)
+                    msg = await channel.send(
+                        content=chunk, reference=chunk_reference, **chunk_mention_kwargs)
                 except Exception as e:
                     if (
                         chunk_reference is not None
@@ -4572,7 +4595,8 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                             self.name, reply_to,
                         )
                         reference = None
-                        msg = await channel.send(content=chunk, reference=None)
+                        msg = await channel.send(
+                            content=chunk, reference=None, **chunk_mention_kwargs)
                     else:
                         raise
                 if i == 0:
@@ -7134,6 +7158,21 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         except Exception:
             return None
 
+    def _direct_mention_user_id(self, metadata: Optional[dict]) -> Optional[int]:
+        """``mention_user_id`` for a notify-worthy non-interactive send (cron failure notices).
+
+        These sends carry no ``reply_to`` to hang a reference ping off, so the metadata id is
+        the ONLY way they notify. Same notify contract as ``_final_send_wants_ping`` minus the
+        reply anchor: interim sends never ping, and a caller that unset ``notify`` opted out.
+        """
+        try:
+            if not metadata or metadata.get("_interim_send") or not metadata.get("notify"):
+                return None
+            uid = str(metadata.get("mention_user_id") or "")
+            return int(uid) if uid.isascii() and uid.isdigit() else None
+        except Exception:
+            return None
+
     async def _send_prompt(
         self, chat_id: str, metadata: Optional[dict], build, *, fail_log: Optional[str] = None,
     ) -> SendResult:
@@ -8609,14 +8648,28 @@ async def _standalone_is_forum(aiohttp, chat_id: str, json_headers: dict, sess_k
     return is_forum
 
 
+def _standalone_mention(message: str, mention_user_id: Optional[str]) -> tuple:
+    """``(content, payload_extra)`` for a REST send that must ping one user (cron failure
+    notices): prefix the mention and pin ``allowed_mentions`` to exactly that user — a bare
+    ``<@id>`` does not notify when the send path restricts mentions. Missing or non-numeric
+    ids pass the message through unchanged."""
+    uid = str(mention_user_id or "").strip()
+    if not (uid.isascii() and uid.isdigit()):
+        return message, {}
+    return f"<@{uid}>\n{message}", {"allowed_mentions": {"users": [uid], "parse": []}}
+
+
 async def _standalone_send(
     pconfig, chat_id: str, message: str, *, thread_id: Optional[str] = None,
     media_files: Optional[list] = None, force_document: bool = False, caption: Optional[str] = None,
+    mention_user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Send via Discord REST without a live gateway adapter (token: ``pconfig.token`` then env var).
     Forum channels (type 15) reject ``POST /messages``, so a thread post is created via
     ``POST /channels/{id}/threads`` with media as multipart attachments. Channel type: directory
-    cache → process-local probe cache → memoized GET. ``force_document`` accepted but unused."""
+    cache → process-local probe cache → memoized GET. ``force_document`` accepted but unused.
+    ``mention_user_id`` prefixes a ping and pins allowed_mentions to that user (cron failure
+    notices); it rides the text post only, never media follow-ups."""
     try:
         import aiohttp
     except ImportError:
@@ -8658,7 +8711,11 @@ async def _standalone_send(
                             {"id": str(idx), "filename": os.path.basename(path)}
                             for idx, path in enumerate(valid_media)
                         ]
-                        starter_message = {"content": (caption or message), "attachments": attachments_meta}
+                        starter_content, starter_mention = _standalone_mention(
+                            caption or message, mention_user_id)
+                        starter_message = {
+                            "content": starter_content, "attachments": attachments_meta,
+                            **starter_mention}
                         payload_json = json.dumps({"name": thread_name, "message": starter_message})
                         form = aiohttp.FormData()
                         form.add_field("payload_json", payload_json, content_type="application/json")
@@ -8677,9 +8734,12 @@ async def _standalone_send(
                             return send_error(f"Discord forum thread upload failed: {e}")
                     else:
                         # No media: JSON POST creates the thread with the text starter.
+                        starter_content, starter_mention = _standalone_mention(message, mention_user_id)
                         async with session.post(
                             thread_url, headers=json_headers,
-                            json={"name": thread_name, "message": {"content": message}}, **_req_kw,
+                            json={"name": thread_name,
+                                  "message": {"content": starter_content, **starter_mention}},
+                            **_req_kw,
                         ) as resp:
                             data, err = await _standalone_response_json_or_error(resp, "Discord forum thread creation error")
                             if err:
@@ -8696,7 +8756,11 @@ async def _standalone_send(
             url = f"https://discord.com/api/v10/channels/{chat_id}/messages"
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), **_sess_kw) as session:
             if message.strip() or not media_files:
-                async with session.post(url, headers=json_headers, json={"content": message}, **_req_kw) as resp:
+                text_content, text_mention = _standalone_mention(message, mention_user_id)
+                async with session.post(
+                    url, headers=json_headers, json={"content": text_content, **text_mention},
+                    **_req_kw,
+                ) as resp:
                     last_data, err = await _standalone_response_json_or_error(resp, "Discord API error")
                     if err:
                         return err
