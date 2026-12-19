@@ -258,9 +258,15 @@ def footer_phase_times(result: dict[str, Any] | None, *, turn_ended_at: Optional
 
 def turn_metrics(result: dict[str, Any] | None) -> dict[str, Any]:
     """Footer inputs carried from an agent result onto the gateway's agent_result dict; spread
-    it (``**turn_metrics(result)``) into every return path so the timing fields never get dropped."""
+    it (``**turn_metrics(result)``) into every return path so the timing fields never get dropped.
+    ``router_reasoning`` / ``served_reasoning_effort`` ride along for the same reason:
+    ``run_sync`` rebuilds the agent result, and without them here the footer loses the
+    router-reported effort and falls back to the configured effort the router ignored."""
     result = result or {}
     return {
         key: result.get(key)
-        for key in ("api_time", "tool_time", "tool_calls", *(f"{k}_time" for k in _PHASE_ORDER))
+        for key in (
+            "api_time", "tool_time", "tool_calls", *(f"{k}_time" for k in _PHASE_ORDER),
+            "router_reasoning", "served_reasoning_effort",
+        )
     }

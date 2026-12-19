@@ -54,6 +54,12 @@ CONTEXT_INJECTION_GENERIC_LABEL = "🧠 Injecting context"
 # discrete recall count) rather than a table label.
 KIND_MEMORY = "memory"
 
+# Recall-start lifecycle line: emitted the moment the recall lookup BEGINS
+# (the prefetch blocks the first model call for seconds; the line makes the
+# wait legible). Display-only. Mirrors RecallStartLabel in the Go twin; the
+# shared table (testdata/labels.json, "recall_start_label") pins both.
+CONTEXT_INJECTION_RECALL_START_LABEL = "🧠 Initiating memory recall"
+
 
 def _memory_heading(recalled_count: Any) -> str:
     if (
