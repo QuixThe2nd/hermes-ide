@@ -114,6 +114,29 @@ func MemoryHeading(recalledCount int) string {
 	}
 }
 
+// RecallStartLabel is the lifecycle status line emitted the moment the
+// memory recall lookup BEGINS. The prefetch blocks the first model call of
+// the turn for seconds; this line makes that wait legible on chat
+// platforms, riding the same status rail as the compaction lifecycle
+// lines. It is display-only: no prompt bytes, message ordering, or the
+// recall call itself change. Mirrors CONTEXT_INJECTION_RECALL_START_LABEL
+// in gateway/context_injection_labels.py; the shared table
+// (testdata/labels.json, "recall_start_label") pins both byte-for-byte.
+const RecallStartLabel = "🧠 Initiating memory recall"
+
+// RecallStartGate decides whether the recall-start line fires for a turn.
+// It mirrors the guard sequence the Python turn prologue
+// (agent/turn_context.py, _memory_turn_start_and_prefetch) applies before
+// the prefetch: the line fires exactly when the recall will actually run —
+// a memory manager is wired, the turn is not incognito (a start line would
+// leak that recall happens at all), not a transparent continuation (no new
+// user text to query with), and the prompt is not trivial. The gates are
+// independent: any closed gate silences the line, and an open turn fires
+// it exactly once (the prologue runs once per turn, never per model call).
+func RecallStartGate(hasManager, incognito, continuation, trivial bool) bool {
+	return hasManager && !incognito && !continuation && !trivial
+}
+
 // FormatHeading renders one table label with its optional meta detail:
 // "label (detail)". Blank detail renders the bare label, so a producer
 // without a name never renders empty parentheses.

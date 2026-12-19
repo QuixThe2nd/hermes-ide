@@ -26,6 +26,14 @@
     "one": "🧠 Injecting 1 memory",
     "many": "🧠 Injecting 3 memories"
   },
+  "recall_start_label": "🧠 Initiating memory recall",
+  "recall_start_cases": [
+    {"name": "substantive prompt runs the recall", "has_manager": true, "incognito": false, "continuation": false, "trivial": false, "expect_emit": true},
+    {"name": "no memory manager wired", "has_manager": false, "incognito": false, "continuation": false, "trivial": false, "expect_emit": false},
+    {"name": "incognito turn never reveals recall", "has_manager": true, "incognito": true, "continuation": false, "trivial": false, "expect_emit": false},
+    {"name": "transparent continuation has no new query", "has_manager": true, "incognito": false, "continuation": true, "trivial": false, "expect_emit": false},
+    {"name": "trivial prompt skips the recall", "has_manager": true, "incognito": false, "continuation": false, "trivial": true, "expect_emit": false}
+  ],
   "section_row_labels": {
     "rows": {
       "identity:soul": "🪪 SOUL.md",

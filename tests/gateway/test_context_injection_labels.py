@@ -438,6 +438,16 @@ def test_headings_match_the_shared_contract_table():
         assert lines == case["expect_lines"], case["name"]
 
 
+def test_recall_start_label_matches_the_shared_contract_table():
+    """The recall-start lifecycle line is pinned from BOTH sides: the Python
+    constant the turn prologue emits and the Go twin's RecallStartLabel must
+    equal the shared table, so the two implementations cannot drift."""
+    from gateway.context_injection_labels import CONTEXT_INJECTION_RECALL_START_LABEL
+
+    table = json.loads(_LABELS_TABLE.read_text(encoding="utf-8"))
+    assert CONTEXT_INJECTION_RECALL_START_LABEL == table["recall_start_label"]
+
+
 def test_section_row_labels_match_the_shared_contract_table():
     """The session-inventory row labels are pinned from BOTH sides: the
     Python card builder's table and the Go twin's SectionRowLabels /
