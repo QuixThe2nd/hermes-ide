@@ -1,0 +1,873 @@
+"""Discovery-driven Models wall — Python adapter over the Go modelaccounts
+bridge (``internal/modelaccounts``).
+
+The Go module owns discovery: it unions native Hermes linking (auth.json
+credential_pool, legacy providers.<slug>.tokens, .env keys) with LiteLLM
+linking (Admin /model/info) into one stable, de-duplicated account list and
+emits reference-style credentials — never secrets. This adapter owns the
+side effects: it gathers the bridge inputs (auth.json document, .env values,
+/model/info payload, persisted identities/ordinals), resolves each account
+to a usable credential AT REQUEST TIME (env references re-validated against
+their stored fingerprint), fetches Anthropic profile identities the bridge
+asked for, reconciles Discord voice rows (create missing only — rows are
+never deleted), refreshes each row's quota name, and persists bindings.
+
+Bridge unavailable (no Go toolchain, no module, bad verdict) → ``None``
+propagates and ``run_tick`` keeps the legacy 4-provider behavior for the
+tick. A degraded LiteLLM source (admin /model/info 403/timeout) never
+blocks native accounts and never widens the chat key's scope: the admin
+credential is a named env reference (``quota_channels.litellm.key_env``),
+resolved from HERMES_HOME env files, never a literal secret in config.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+logger = logging.getLogger(__name__)
+
+HttpFn = Callable[[urllib.request.Request, float], Tuple[int, bytes]]
+NowFn = Callable[[], float]
+
+_BINARY_SOURCES = ("types.go", "fingerprint.go", "registry.go", "native.go", "litellm.go", "discover.go", "cmd/modelaccounts/main.go")
+_BUILD_TIMEOUT_SECONDS = 180
+_BRIDGE_TIMEOUT_SECONDS = 30
+_MAX_PROBES_PER_TICK = 8
+_DISCORD_NAME_LIMIT = 100
+
+_binary_lock = threading.Lock()
+_binary_cache: Optional[str] = None
+
+
+def _hermes_home() -> Path:
+    from hermes_constants import get_hermes_home
+
+    return get_hermes_home()
+
+
+# ---------------------------------------------------------------------------
+# Bridge binary (content-hashed cache, mirroring plugins/hermes_starts/sparks_cron.py)
+# ---------------------------------------------------------------------------
+
+
+def _repo_module_dir() -> Optional[Path]:
+    """The ``internal/modelaccounts`` checkout this tree ships, when present."""
+    candidate = Path(__file__).resolve().parents[2] / "internal" / "modelaccounts"
+    if (candidate / "go.mod").is_file():
+        return candidate
+    return None
+
+
+def _cached_binary_path() -> Path:
+    """Cache location keyed by a hash of the Go sources (staleness-proof)."""
+    module_dir = _repo_module_dir()
+    digest = "unavailable"
+    if module_dir is not None:
+        hasher = hashlib.sha256()
+        for rel in _BINARY_SOURCES:
+            path = module_dir / rel
+            try:
+                hasher.update(rel.encode())
+                hasher.update(path.read_bytes())
+            except OSError:
+                continue
+        digest = hasher.hexdigest()[:16]
+    return _hermes_home() / "cache" / "modelaccounts" / f"modelaccounts-{digest}"
+
+
+def _go_binary() -> Optional[str]:
+    """A usable ``cmd/modelaccounts`` binary: cached, or built from the checkout."""
+    global _binary_cache
+    with _binary_lock:
+        if _binary_cache is not None:
+            return _binary_cache
+        module_dir = _repo_module_dir()
+        if module_dir is None:
+            return None
+        import shutil
+
+        go = shutil.which("go")
+        if go is None:
+            return None
+        dest = _cached_binary_path()
+        if dest.is_file() and os.access(dest, os.X_OK):
+            _binary_cache = str(dest)
+            return _binary_cache
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        build = subprocess.run(
+            [go, "build", "-o", str(dest), "./cmd/modelaccounts"],
+            cwd=str(module_dir),
+            capture_output=True,
+            text=True,
+            timeout=_BUILD_TIMEOUT_SECONDS,
+        )
+        if build.returncode != 0:
+            logger.warning("modelaccounts: go build failed: %s", build.stderr.strip()[:300])
+            return None
+        _binary_cache = str(dest)
+        return _binary_cache
+
+
+def _run_bridge(binary: str, inputs: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """One discovery verdict from the Go owner, or None when it failed."""
+    try:
+        proc = subprocess.run(
+            [binary],
+            input=json.dumps(inputs),
+            capture_output=True,
+            text=True,
+            timeout=_BRIDGE_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.warning("modelaccounts: bridge run failed: %s", exc)
+        return None
+    if proc.returncode != 0:
+        logger.warning("modelaccounts: bridge exit %d: %s", proc.returncode, proc.stderr.strip()[:300])
+        return None
+    try:
+        verdict = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        logger.warning("modelaccounts: bridge verdict is not JSON")
+        return None
+    if not isinstance(verdict, dict) or not isinstance(verdict.get("accounts"), list):
+        return None
+    return verdict
+
+
+# ---------------------------------------------------------------------------
+# Input gathering (auth.json, .env files, LiteLLM /model/info)
+# ---------------------------------------------------------------------------
+
+
+def _load_auth_store(hermes_home: Path) -> Dict[str, Any]:
+    path = hermes_home / "auth.json"
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _parse_env_file(path: Path) -> Dict[str, str]:
+    values: Dict[str, str] = {}
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except OSError:
+        return values
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if key:
+            values[key] = value.strip().strip('"').strip("'")
+    return values
+
+
+def _collect_env(hermes_home: Path) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """All HERMES_HOME env values + which relative file each came from.
+
+    The bridge only reads the registry's model-credential variables; the
+    full map crosses because Go filters by name and nothing is persisted.
+    """
+    env: Dict[str, str] = {}
+    files: Dict[str, str] = {}
+    candidates = [hermes_home / ".env"]
+    secrets_dir = hermes_home / "secrets"
+    if secrets_dir.is_dir():
+        candidates.extend(sorted(secrets_dir.glob("*.env")))
+    for path in candidates:
+        rel = path.name if path.parent == hermes_home else f"secrets/{path.name}"
+        for key, value in _parse_env_file(path).items():
+            if key not in env:
+                env[key] = value
+                files[key] = rel
+    return env, files
+
+
+def _load_raw_config() -> Mapping[str, Any]:
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        raw = load_config_readonly()
+    except Exception:
+        return {}
+    return raw if isinstance(raw, Mapping) else {}
+
+
+def _litellm_settings(raw_config: Mapping[str, Any]) -> Optional[Dict[str, str]]:
+    """Admin endpoint + env var NAME for the LiteLLM source, or None.
+
+    ``quota_channels.litellm`` wins (``api`` + ``key_env``/``master_key_env``);
+    ``providers.litellm`` (the chat wiring) is the fallback. Only env var
+    names cross this boundary — the secret itself stays in the env files.
+    """
+    for section_path in (("quota_channels", "litellm"), ("providers", "litellm")):
+        section = raw_config.get(section_path[0])
+        if not isinstance(section, Mapping):
+            continue
+        entry = section.get(section_path[1])
+        if not isinstance(entry, Mapping):
+            continue
+        api = str(entry.get("api") or "").strip()
+        key_env = str(entry.get("key_env") or entry.get("master_key_env") or "").strip()
+        if api:
+            return {"api": api.rstrip("/"), "key_env": key_env}
+    return None
+
+
+def _fingerprint(secret: str) -> str:
+    return "sha256:" + hashlib.sha256(secret.encode()).hexdigest()[:16]
+
+
+def _fetch_litellm_inputs(
+    raw_config: Mapping[str, Any],
+    env: Mapping[str, str],
+    http_fn: HttpFn,
+) -> Dict[str, Any]:
+    """The LiteLLM source half of the bridge inputs.
+
+    401/403 from Admin /model-info means the configured key is not allowed
+    there — the source is recorded degraded and native accounts still show;
+    the key's scope is never widened silently.
+    """
+    settings = _litellm_settings(raw_config)
+    if settings is None:
+        return {"configured": False}
+    caller_fps: List[str] = []
+    admin_key = ""
+    if settings["key_env"]:
+        admin_key = env.get(settings["key_env"], "").strip()
+        if admin_key:
+            caller_fps.append(_fingerprint(admin_key))
+    if not admin_key:
+        return {
+            "configured": True,
+            "status": "degraded",
+            "error": f"litellm admin key env {settings['key_env'] or '<unset>'} unreadable",
+            "caller_fingerprints": caller_fps,
+        }
+    req = urllib.request.Request(
+        f"{settings['api']}/model/info",
+        headers={"Authorization": f"Bearer {admin_key}", "Accept": "application/json"},
+    )
+    try:
+        status, body = http_fn(req, 25.0)
+    except Exception as exc:
+        return {
+            "configured": True,
+            "status": "degraded",
+            "error": f"model/info: {type(exc).__name__}",
+            "caller_fingerprints": caller_fps,
+        }
+    text = body.decode(errors="replace") if isinstance(body, bytes) else str(body)
+    if status != 200:
+        return {
+            "configured": True,
+            "status": "degraded",
+            "error": f"model/info: HTTP {status}",
+            "caller_fingerprints": caller_fps,
+        }
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return {
+            "configured": True,
+            "status": "degraded",
+            "error": "model/info: invalid JSON",
+            "caller_fingerprints": caller_fps,
+        }
+    return {
+        "configured": True,
+        "status": "ok",
+        "model_info": payload,
+        "caller_fingerprints": caller_fps,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Credential resolution (request-time, reference in -> secret out)
+# ---------------------------------------------------------------------------
+
+
+def _litellm_rows(payload: Any) -> List[Mapping[str, Any]]:
+    rows = payload.get("data") if isinstance(payload, Mapping) else payload
+    if not isinstance(rows, list):
+        return []
+    return [row for row in rows if isinstance(row, Mapping)]
+
+
+def _litellm_row_secret(params: Mapping[str, Any]) -> str:
+    key = str(params.get("api_key") or "").strip()
+    if key:
+        return key
+    headers = params.get("extra_headers")
+    if isinstance(headers, Mapping):
+        for name, value in headers.items():
+            if str(name).lower() != "authorization":
+                continue
+            token = str(value).strip()
+            if token.lower().startswith("bearer "):
+                token = token[7:].strip()
+            if token:
+                return token
+    return ""
+
+
+def _find_litellm_secret(payload: Any, fingerprint: str) -> Optional[str]:
+    for row in _litellm_rows(payload):
+        params = row.get("litellm_params")
+        if not isinstance(params, Mapping):
+            continue
+        secret = _litellm_row_secret(params)
+        if secret and _fingerprint(secret) == fingerprint:
+            return secret
+    return None
+
+
+def _find_pool_entry(auth_store: Mapping[str, Any], slug: str, entry_id: str) -> Optional[Mapping[str, Any]]:
+    pool = auth_store.get("credential_pool")
+    if not isinstance(pool, Mapping):
+        return None
+    entries = pool.get(slug)
+    if not isinstance(entries, list):
+        return None
+    for entry in entries:
+        if isinstance(entry, Mapping) and str(entry.get("id") or "") == entry_id:
+            return entry
+    return None
+
+
+def resolve_credential(
+    credential: Mapping[str, Any],
+    auth_store: Mapping[str, Any],
+    env: Mapping[str, str],
+    litellm_payload: Any,
+) -> Optional[str]:
+    """Reference-style credential -> the usable secret, or None.
+
+    Env references are trusted only when the live value's digest matches the
+    fingerprint the bridge recorded (mismatch = unreadable, non-destructive).
+    """
+    kind = str(credential.get("kind") or "")
+    if kind == "inline":
+        entry = _find_pool_entry(
+            auth_store,
+            str(credential.get("provider_slug") or ""),
+            str(credential.get("entry_id") or ""),
+        )
+        if entry is None:
+            return None
+        for field in ("access_token", "agent_key"):
+            token = str(entry.get(field) or "").strip()
+            if token:
+                return token
+        return None
+    if kind == "env":
+        var = str(credential.get("var") or "")
+        value = env.get(var, "").strip()
+        if not value:
+            return None
+        expected = str(credential.get("fingerprint") or "")
+        if expected and _fingerprint(value) != expected:
+            return None
+        return value
+    if kind == "store":
+        providers = auth_store.get("providers")
+        if not isinstance(providers, Mapping):
+            return None
+        block = providers.get(str(credential.get("store_slug") or ""))
+        if not isinstance(block, Mapping):
+            return None
+        tokens = block.get("tokens")
+        if not isinstance(tokens, Mapping):
+            return None
+        token = str(tokens.get("access_token") or "").strip()
+        return token or None
+    if kind == "litellm":
+        return _find_litellm_secret(
+            litellm_payload, str(credential.get("fingerprint") or "")
+        )
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Anthropic identity probes
+# ---------------------------------------------------------------------------
+
+
+def _run_probes(
+    probe_requests: Sequence[Mapping[str, Any]],
+    auth_store: Mapping[str, Any],
+    env: Mapping[str, str],
+    litellm_payload: Any,
+    known: Mapping[str, Any],
+    http_fn: HttpFn,
+) -> Dict[str, Dict[str, str]]:
+    """Fetch /api/oauth/profile for every fingerprint the bridge lacks.
+
+    Failures are silent (retried next tick); a profile is never persisted
+    beyond the two UUIDs, and neither crosses into logs.
+    """
+    from plugins.quota_channels.core import ANTHROPIC_PROFILE_URL, http_text
+
+    fetched: Dict[str, Dict[str, str]] = {}
+    attempts = 0
+    for request in probe_requests:
+        if attempts >= _MAX_PROBES_PER_TICK:
+            break
+        fingerprint = str(request.get("fingerprint") or "")
+        if not fingerprint or fingerprint in known or fingerprint in fetched:
+            continue
+        attempts += 1
+        secret = resolve_credential(
+            request.get("credential") or {}, auth_store, env, litellm_payload
+        )
+        if not secret:
+            continue
+        req = urllib.request.Request(
+            ANTHROPIC_PROFILE_URL,
+            headers={
+                "Authorization": f"Bearer {secret}",
+                "anthropic-beta": "oauth-2025-04-20",
+                "anthropic-version": "2023-06-01",
+                "User-Agent": "claude-cli/2.0.0 (external, cli)",
+            },
+        )
+        try:
+            status, text = http_text(req, http_fn=http_fn)
+        except Exception:
+            continue
+        if status != 200:
+            continue
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        account = payload.get("account") if isinstance(payload, Mapping) else None
+        uuid = str((account or {}).get("uuid") or "").strip()
+        if not uuid:
+            continue
+        org = payload.get("organization") if isinstance(payload, Mapping) else None
+        fetched[fingerprint] = {
+            "account_uuid": uuid,
+            "organization_uuid": str((org or {}).get("uuid") or "").strip(),
+        }
+    return fetched
+
+
+# ---------------------------------------------------------------------------
+# State persistence
+# ---------------------------------------------------------------------------
+
+
+def _state_path() -> Path:
+    from plugins.quota_channels.core import state_path
+
+    return state_path()
+
+
+def save_modelaccount_state(
+    channels: Mapping[str, str],
+    ordinals: Mapping[str, int],
+    high_water: Mapping[str, int],
+    identities: Mapping[str, Any],
+) -> None:
+    """Persist account bindings without advancing quota success or readings."""
+    from plugins.quota_channels.core import QuotaChannelsError, load_state
+
+    state = dict(load_state())
+    state["modelaccount_channels"] = dict(channels)
+    state["modelaccount_ordinals"] = dict(ordinals)
+    state["modelaccount_ordinal_high_water"] = dict(high_water)
+    state["modelaccount_identities"] = dict(identities)
+    path = _state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".quota-state.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(state, handle, indent=2)
+        os.replace(tmp, path)
+    except OSError as exc:
+        raise QuotaChannelsError(f"cannot write {path}: {exc}") from exc
+
+
+# ---------------------------------------------------------------------------
+# Binding reconciliation (create missing only; never delete, never recreate)
+# ---------------------------------------------------------------------------
+
+
+def _account_key_for_pool_entry(provider: str, entry_id: str) -> str:
+    material = f"pool:{provider}:{entry_id}"
+    return f"{provider}:{hashlib.sha256(material.encode()).hexdigest()[:16]}"
+
+
+def _account_key_for_env_secret(provider: str, secret: str) -> str:
+    material = f"envsecret:{_fingerprint(secret)}"
+    return f"{provider}:{hashlib.sha256(material.encode()).hexdigest()[:16]}"
+
+
+def _migrate_zai_wallet_bindings(
+    channels: Dict[str, str],
+    state: Mapping[str, Any],
+    hermes_home: Path,
+) -> None:
+    """Adopt legacy zai_wallet_channels (keyed by pool entry id) into the
+    generic account bindings so existing installs keep their rows."""
+    legacy = state.get("zai_wallet_channels")
+    if not isinstance(legacy, Mapping):
+        return
+    for entry_id, channel_id in legacy.items():
+        entry_id = str(entry_id)
+        if entry_id == "legacy-env":
+            secret = _parse_env_file(hermes_home / "secrets" / "zai.env").get("ZAI_API_KEY", "")
+            if not secret:
+                continue
+            key = _account_key_for_env_secret("zai", secret)
+        else:
+            key = _account_key_for_pool_entry("zai", entry_id)
+        if key not in channels:
+            channels[key] = str(channel_id)
+
+
+def _seed_legacy_channel_ids(
+    channels: Dict[str, str],
+    accounts: Sequence[Mapping[str, Any]],
+    config: Mapping[str, Any],
+) -> None:
+    """Existing ``quota_channels.channel_ids`` entries bind the first
+    discovered account of their provider — seeds, never duplicates."""
+    legacy_ids = config.get("channel_ids")
+    if not isinstance(legacy_ids, Mapping):
+        return
+    for quota_key, channel_id in legacy_ids.items():
+        channel_id = str(channel_id or "").strip()
+        if not channel_id:
+            continue
+        # Legacy quota keys ("kimi", "zai", "codex", "grok") are the Go
+        # bridge's provider IDs already — map nothing.
+        provider = str(quota_key)
+        for account in accounts:
+            if account.get("provider") != provider:
+                continue
+            key = str(account.get("key") or "")
+            if key and key not in channels:
+                channels[key] = channel_id
+            break
+
+
+# ---------------------------------------------------------------------------
+# Quota fetch per account
+# ---------------------------------------------------------------------------
+
+
+def _account_metrics(
+    account: Mapping[str, Any],
+    secret: Optional[str],
+    *,
+    http_fn: HttpFn,
+    now_fn: NowFn,
+) -> Tuple[int, float, Any, Optional[str]]:
+    """(remaining, reset_secs, resets, reset_error) for one account.
+
+    Store-slot accounts (Codex/Grok) drive the existing store readers so
+    OAuth refresh-on-401 keeps working; keyed accounts use their resolved
+    secret. Providers without a quota reader raise KeyError — the account
+    is skipped, never rendered as a phantom row.
+    """
+    from plugins.quota_channels import core as core
+
+    provider = str(account.get("provider") or "")
+    if provider == "anthropic":
+        remaining, reset_secs = core._anthropic_quota_metrics(secret or "", http_fn=http_fn, now_fn=now_fn)
+        return remaining, reset_secs, None, None
+    if provider == "kimi":
+        remaining, reset_secs = core._kimi_quota_metrics(http_fn=http_fn, now_fn=now_fn, api_key=secret)
+        return remaining, reset_secs, None, None
+    if provider == "zai":
+        return core._zai_quota_metrics(http_fn=http_fn, now_fn=now_fn, api_key=secret)
+    if provider == "codex":
+        return core._codex_quota_metrics(http_fn=http_fn, now_fn=now_fn)
+    if provider == "grok":
+        remaining, reset_secs = core._grok_quota_metrics(http_fn=http_fn, now_fn=now_fn)
+        resets, reset_error = core.grok_reset_credits(http_fn=http_fn, now_fn=now_fn)
+        return remaining, reset_secs, resets, reset_error
+    raise KeyError(f"no quota reader for provider {provider!r}")
+
+
+_QUOTA_READERS = frozenset({"anthropic", "kimi", "zai", "codex", "grok"})
+
+
+def _format_account_name(
+    label: str,
+    remaining: int,
+    reset_secs: float,
+    *,
+    resets: Any = None,
+) -> str:
+    from plugins.quota_channels.core import format_reset_left, format_resets_segment
+
+    name = f"{label}: {remaining}% \u2022 {format_reset_left(reset_secs)}"
+    if resets is not None and getattr(resets, "count", 0):
+        name += f" \u2022 {format_resets_segment(resets)}"
+    return name[:_DISCORD_NAME_LIMIT]
+
+
+def _provider_visible(provider: str, raw_config: Mapping[str, Any]) -> bool:
+    """Hide-list semantics for ``quota_channels.enabled_providers`` under
+    discovery: absent entries are visible; only explicit ``False`` (or, for
+    a legacy list, absence from the list) hides a provider."""
+    section = raw_config.get("quota_channels") if isinstance(raw_config, Mapping) else None
+    raw = section.get("enabled_providers") if isinstance(section, Mapping) else None
+    if raw is None:
+        return True
+    if isinstance(raw, Mapping):
+        return bool(raw.get(provider, True))
+    if isinstance(raw, list):
+        return provider in {
+            str(item).strip().lower() for item in raw if isinstance(item, str)
+        }
+    return True
+
+
+# ---------------------------------------------------------------------------
+# The tick
+# ---------------------------------------------------------------------------
+
+
+def _bridge_inputs(
+    auth_store: Mapping[str, Any],
+    env: Mapping[str, str],
+    env_files: Mapping[str, str],
+    litellm: Mapping[str, Any],
+    identities: Mapping[str, Any],
+    state: Mapping[str, Any],
+) -> Dict[str, Any]:
+    identity_list = [
+        {
+            "fingerprint": fp,
+            "account_uuid": str(entry.get("account_uuid") or ""),
+            "organization_uuid": str(entry.get("organization_uuid") or ""),
+        }
+        for fp, entry in identities.items()
+        if isinstance(entry, Mapping) and entry.get("account_uuid")
+    ]
+    return {
+        "auth_store": dict(auth_store),
+        "env": dict(env),
+        "env_files": dict(env_files),
+        "litellm": dict(litellm),
+        "identities": identity_list,
+        "prior_ordinals": dict(state.get("modelaccount_ordinals") or {}),
+        # legacy z.ai wallet ordinals were keyed by pool entry id
+        "prior_ordinals_by_entry": dict(state.get("zai_wallet_ordinals") or {}),
+        "prior_high_water": dict(state.get("modelaccount_ordinal_high_water") or {}),
+    }
+
+
+def run_accounts_quota(
+    config: Mapping[str, Any],
+    state: Mapping[str, Any],
+    *,
+    headers: dict,
+    http_fn: HttpFn,
+    now_fn: NowFn = time.time,
+) -> Optional[Dict[str, Any]]:
+    """Discovery-driven quota tick. None = bridge unavailable (legacy path)."""
+    binary = _go_binary()
+    if binary is None:
+        return None
+
+    from plugins.quota_channels import core as core
+    from plugins.quota_channels.reliability import rates_for_providers
+    from plugins.quota_channels.zai_wallets import create_voice_channel, pick_best_zai_reading
+
+    raw_config = _load_raw_config()
+    hermes_home = _hermes_home()
+    auth_store = _load_auth_store(hermes_home)
+    env, env_files = _collect_env(hermes_home)
+    litellm = _fetch_litellm_inputs(raw_config, env, http_fn)
+    identities: Dict[str, Any] = dict(state.get("modelaccount_identities") or {})
+    inputs = _bridge_inputs(auth_store, env, env_files, litellm, identities, state)
+    verdict = _run_bridge(binary, inputs)
+    if verdict is None:
+        return None
+
+    # Identity probes the bridge asked for, then one re-run so the merges
+    # see them this tick.
+    fetched = _run_probes(
+        verdict.get("probe_requests") or [],
+        auth_store,
+        env,
+        litellm.get("model_info"),
+        identities,
+        http_fn,
+    )
+    if fetched:
+        identities.update(fetched)
+        inputs = _bridge_inputs(auth_store, env, env_files, litellm, identities, state)
+        verdict = _run_bridge(binary, inputs)
+        if verdict is None:
+            return None
+
+    accounts: List[Mapping[str, Any]] = [
+        account for account in verdict.get("accounts") or [] if isinstance(account, Mapping)
+    ]
+    ordinals = {str(k): int(v) for k, v in (verdict.get("ordinals") or {}).items()}
+    high_water = {str(k): int(v) for k, v in (verdict.get("high_water") or {}).items()}
+
+    # TASK contract: enabled_providers is an operator HIDE list under
+    # discovery — accounts are never added by config, only hidden. The raw
+    # section is consulted (the validated map applies whitelist semantics
+    # for the legacy path).
+    visible = [
+        account
+        for account in accounts
+        if _provider_visible(str(account.get("provider") or ""), raw_config)
+    ]
+
+    channels: Dict[str, str] = dict(state.get("modelaccount_channels") or {})
+    _migrate_zai_wallet_bindings(channels, state, hermes_home)
+    _seed_legacy_channel_ids(channels, visible, config)
+
+    prior_readings = state.get("readings") if isinstance(state.get("readings"), Mapping) else {}
+    readings: Dict[str, Dict[str, Any]] = {}
+    provider_results: Dict[str, Any] = {}
+    participants: List[Tuple[str, str, str]] = []
+    litellm_payload = litellm.get("model_info")
+    channels_changed = False
+
+    def _ensure_channel(account: Mapping[str, Any]) -> Optional[str]:
+        nonlocal channels_changed
+        key = str(account.get("key") or "")
+        channel_id = channels.get(key)
+        if channel_id:
+            return channel_id
+        channel_id = create_voice_channel(
+            str(config["guild_id"]),
+            str(config["category_id"]),
+            headers,
+            http_fn,
+            placeholder_name=str(account.get("base_label") or account.get("label") or "account"),
+        )
+        channels[key] = channel_id
+        channels_changed = True
+        return channel_id
+
+    for account in visible:
+        label = str(account.get("label") or account.get("base_label") or "account")
+        key = str(account.get("key") or "")
+        provider = str(account.get("provider") or "")
+        if provider not in _QUOTA_READERS:
+            continue
+        secret = resolve_credential(
+            account.get("credential") or {}, auth_store, env, litellm_payload
+        )
+        if not secret:
+            # Store slots resolve through the store readers themselves.
+            if str((account.get("credential") or {}).get("kind") or "") != "store":
+                provider_results[label] = {"error": "credential unreadable"}
+                if key in prior_readings and isinstance(prior_readings.get(key), Mapping):
+                    readings[key] = dict(prior_readings[key])
+                    if channels.get(key):
+                        participants.append((label, channels[key], key))
+                continue
+        try:
+            remaining, reset_secs, resets, reset_error = _account_metrics(
+                account, secret, http_fn=http_fn, now_fn=now_fn
+            )
+        except KeyError:
+            continue
+        except Exception as exc:
+            provider_results[label] = {
+                "error": core.redact_secrets(core._error_text(exc), (secret,))
+            }
+            if key in prior_readings and isinstance(prior_readings.get(key), Mapping):
+                readings[key] = dict(prior_readings[key])
+                if channels.get(key):
+                    participants.append((label, channels[key], key))
+            continue
+
+        channel_id = _ensure_channel(account)
+        if channel_id is None:
+            continue
+        name = _format_account_name(label, int(remaining), float(reset_secs), resets=resets)
+        try:
+            rename = core.rename_channel(channel_id, name, headers, http_fn=http_fn)
+        except Exception as exc:
+            rename = f"rename failed: {core.redact_secrets(core._error_text(exc), (secret,))}"
+
+        provider_info: Dict[str, Any] = {"rename": rename, "account_key": key}
+        if reset_error:
+            provider_info["reset_error"] = reset_error
+        if resets is not None:
+            provider_info["reset_count"] = resets.count
+            if getattr(resets, "expiry_secs", None) is not None:
+                provider_info["reset_expiry_seconds"] = resets.expiry_secs
+            if getattr(resets, "expiry_horizons", None):
+                provider_info["reset_expiry_horizons"] = list(resets.expiry_horizons)
+        provider_results[label] = {
+            "remaining": int(remaining),
+            "reset_seconds": float(reset_secs),
+            **provider_info,
+        }
+        reading: Dict[str, Any] = {
+            "pct": int(remaining),
+            "reset_seconds": float(reset_secs),
+            "label": label,
+        }
+        for field in ("reset_count", "reset_expiry_seconds", "reset_expiry_horizons"):
+            if field in provider_info:
+                reading[field] = provider_info[field]
+        readings[key] = reading
+        participants.append((label, channel_id, key))
+
+    # Provider aliases keep the legacy readings keys ("zai", "kimi", ...)
+    # pointing at the best current reading of that provider.
+    reliability = rates_for_providers(
+        {str(account.get("provider") or "") for account in visible}, now_fn=now_fn
+    )
+    zai_alias = pick_best_zai_reading(
+        {k: entry for k, entry in readings.items() if k.startswith("zai:")},
+        reliability,
+    )
+    if zai_alias is not None:
+        readings["zai"] = {**zai_alias, "label": "z.ai"}
+
+    sorted_channels = False
+    if participants:
+        ranks = core.quota_display_ranks(readings, reliability)
+        entries = [
+            (label, channel_id, ranks.get(key, 2 * 1e9))
+            for label, channel_id, key in participants
+        ]
+        sorted_channels = core.sort_voice_channels(config, entries, headers, http_fn=http_fn)
+
+    last = float(state.get("last_quota_success") or 0)
+    if readings:
+        last = core.save_state(readings, now_fn=now_fn)
+    save_modelaccount_state(channels, ordinals, high_water, identities)
+
+    return {
+        "providers": provider_results,
+        "sorted": sorted_channels,
+        "last": last,
+        "litellm": {
+            "configured": bool(litellm.get("configured")),
+            "status": litellm.get("status") or "",
+            "error": litellm.get("error") or "",
+        },
+        "accounts": len(visible),
+        "warnings": [str(w) for w in verdict.get("warnings") or []],
+    }

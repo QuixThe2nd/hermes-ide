@@ -2,6 +2,32 @@
 
 Discord voice-channel model quota display for **Codex**, **Kimi**, **z.ai**, and **Grok** under a **Models** category. Renames configured voice channels with remaining quota percentages, a granular time-until-reset countdown (days at 2+ days out, then hours, then minutes), rolling 7-day consumed tokens for Codex and z.ai, and pending usage-limit resets for Codex, Grok, and z.ai — all in the channel name. Codex, Kimi, and Grok each have one voice row; **z.ai has one row per credential-pool wallet** (`z.ai 1`, `z.ai 2`, …) keyed by the immutable pool entry id. Channels are ordered by this plugin's spendability score (see below), and the category label stays fresh between cron ticks.
 
+## Discovery-driven rows (default)
+
+With only `guild_id` + `category_id` configured, one tick reconciles the category to exactly the accounts Hermes can reach — one voice row per distinct account, no provider list to maintain. Discovery unions two sources:
+
+- **Native Hermes linking** — `HERMES_HOME/auth.json` (`credential_pool.<provider>[]` and legacy `providers.<slug>.tokens`) plus `HERMES_HOME/.env` API keys.
+- **LiteLLM linking** — the proxy's Admin `/model/info`, read with a separately configured admin credential (see `quota_channels.litellm` below). Model-group aliases collapse to the upstream account behind them; a caller/virtual key is never mistaken for an account.
+
+Anthropic accounts are read via `GET https://api.anthropic.com/api/oauth/usage` (5-hour + weekly windows; the binding constraint wins the percentage) and de-duplicated across sources by `/api/oauth/profile` account UUID. Multiple accounts of one provider get stable numbered rows (`Claude`, `Claude 2`, …), the same rule z.ai wallets already used. An account whose quota read fails keeps its last-good reading with an error; a credential whose *first* read fails gets no row. Rows are renamed in place — the plugin never deletes or recreates a channel, and an unlinked row stays untouched.
+
+Discovery runs in a Go helper (`internal/modelaccounts`, built on demand and cached by source hash under `HERMES_HOME/cache/modelaccounts/`). If the helper is unavailable the tick falls back to the legacy config-driven 4-provider behaviour for that tick — quota display keeps working.
+
+```yaml
+quota_channels:
+  guild_id: "YOUR_GUILD_ID"
+  category_id: "YOUR_CATEGORY_CHANNEL_ID"
+  # optional: LiteLLM account discovery
+  litellm:
+    api: "https://litellm.internal"
+    key_env: "LITELLM_ADMIN_KEY"   # env var NAME holding an admin key, never the key itself
+  enabled_providers:               # optional HIDE list only — never adds accounts
+    grok: false
+```
+
+`channel_ids` entries are honoured once as seed bindings (an existing row adopts the first discovered account of its provider, so upgrades create no duplicates) and are unnecessary afterwards. Secrets never appear in state, logs, snapshots, or Discord.
+
+
 ## What it does
 
 Each tick (typically every minute via cron):

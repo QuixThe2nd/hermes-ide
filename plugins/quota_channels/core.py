@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -16,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
+
 from plugins.quota_channels.reliability import (
     ReliabilityRates,
     rates_for_providers,
@@ -27,6 +29,8 @@ from plugins.quota_channels.scoring import (
     sanitize_reset_expiry_horizons,
     score_provider,
 )
+
+logger = logging.getLogger(__name__)
 
 HttpFn = Callable[[urllib.request.Request, float], Tuple[int, bytes]]
 SleepFn = Callable[[float], None]
@@ -67,6 +71,16 @@ CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 CODEX_PROFILE_URL = "https://chatgpt.com/backend-api/wham/profiles/me"
 ZAI_MODEL_USAGE_URL = "https://api.z.ai/api/monitor/usage/model-usage"
 
+# Anthropic OAuth usage + identity (verified live 2026-12-20): usage returns
+# five_hour/seven_day windows with utilization_precise + resets_at RFC3339;
+# the profile endpoint supplies the account UUID the Go discovery merges on.
+ANTHROPIC_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+ANTHROPIC_PROFILE_URL = "https://api.anthropic.com/api/oauth/profile"
+_ANTHROPIC_OAUTH_HEADERS = {
+    "anthropic-beta": "oauth-2025-04-20",
+    "anthropic-version": "2023-06-01",
+    "User-Agent": "claude-cli/2.0.0 (external, cli)",
+}
 TOKEN_WINDOW_DAYS = 7
 
 # Only credits of this reset type spend against the Codex quota channel, and
@@ -207,6 +221,11 @@ def save_state(
             state[key] = wallet_state[key]
         elif key in prior:
             state[key] = prior[key]
+    # Discovery-owned keys (channel bindings + per-account rate cache) ride
+    # forward untouched; only the modelaccounts module writes them.
+    for key, value in prior.items():
+        if key.startswith("modelaccounts_"):
+            state[key] = value
     path = state_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(
@@ -961,16 +980,12 @@ def validate_quota_config(
             continue
         channel_id = channel_ids.get(key)
         if require_discord and not channel_id:
-            raise QuotaChannelsError(
-                f"quota_channels.channel_ids.{key} required when {key} is enabled"
-            )
+            # channel_ids are seed bindings now: account discovery creates
+            # rows, so a missing id never blocks validation.
+            continue
         active.append((key, label, str(channel_id) if channel_id else ""))
 
-    if not active:
-        if require_discord:
-            raise QuotaChannelsError(
-                "quota_channels requires at least one enabled provider with a channel id"
-            )
+    if not active and not require_discord:
         raise QuotaChannelsError(
             "quota_channels requires at least one enabled provider"
         )
@@ -980,6 +995,8 @@ def validate_quota_config(
         "category_id": str(category_id) if category_id else "",
         "channel_ids": {key: cid for key, _, cid in active if cid},
         "providers": active,
+        # normalized hide list: discovery-created rows honor it too
+        "enabled_providers": dict(enabled),
         "quota_interval_seconds": int(
             section.get("quota_interval_seconds", DEFAULT_QUOTA_INTERVAL_SECONDS)
         ),
@@ -1370,11 +1387,92 @@ def run_codex_provider(
 def _kimi_quota_metrics(
     http_fn: HttpFn = default_http,
     now_fn: NowFn = time.time,
+    api_key: Optional[str] = None,
 ) -> Tuple[int, float]:
-    status, text = fetch_kimi_usage(kimi_api_key(), http_fn=http_fn)
+    key = api_key if api_key is not None else kimi_api_key()
+    status, text = fetch_kimi_usage(key, http_fn=http_fn)
     if status != 200:
         raise QuotaChannelsError(f"kimi usage endpoint returned {status}: {text[:200]}")
     return parse_kimi_usage(text, now_fn=now_fn)
+
+
+def fetch_anthropic_usage(
+    secret: str,
+    http_fn: HttpFn = default_http,
+) -> Tuple[int, str]:
+    req = urllib.request.Request(
+        ANTHROPIC_USAGE_URL,
+        headers={
+            "Authorization": f"Bearer {secret}",
+            **_ANTHROPIC_OAUTH_HEADERS,
+        },
+    )
+    return http_text(req, http_fn=http_fn)
+
+
+def _anthropic_window(payload: Mapping[str, Any], name: str, now_fn: NowFn) -> Optional[Tuple[int, float]]:
+    """(remaining_pct, reset_secs) for one usage window, else None."""
+    window = payload.get(name)
+    if not isinstance(window, Mapping):
+        return None
+    used = window.get("utilization_precise", window.get("utilization"))
+    if not isinstance(used, (int, float)) or isinstance(used, bool):
+        return None
+    # utilization is a 0..1 fraction (a >1 value tolerates a 0..100 scale)
+    frac = float(used) / 100.0 if float(used) > 1.0 else float(used)
+    remaining = max(0, min(100, round((1.0 - frac) * 100)))
+    resets_at = window.get("resets_at")
+    reset_secs = 0.0
+    if isinstance(resets_at, str) and resets_at.strip():
+        try:
+            parsed = datetime.fromisoformat(resets_at.strip().replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            reset_secs = max(0.0, parsed.timestamp() - now_fn())
+        except ValueError:
+            reset_secs = 0.0
+    return remaining, reset_secs
+
+
+def parse_anthropic_usage(
+    text: str, now_fn: NowFn = time.time
+) -> Tuple[int, float]:
+    """(remaining, reset_secs) from /api/oauth/usage.
+
+    The weekly window is the plan's real quota horizon and scores the row;
+    the 5-hour window is shown only when it is the binding constraint (less
+    remaining than the weekly one) — a capped 5h window must never hide
+    behind a healthy weekly number.
+    """
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise QuotaChannelsError("anthropic: invalid usage JSON") from exc
+    if not isinstance(payload, Mapping):
+        raise QuotaChannelsError("anthropic: usage payload is not an object")
+    weekly = _anthropic_window(payload, "seven_day", now_fn)
+    five_hour = _anthropic_window(payload, "five_hour", now_fn)
+    if weekly is None and five_hour is None:
+        raise QuotaChannelsError("anthropic: usage payload has no readable window")
+    if weekly is None:
+        return five_hour
+    if five_hour is None:
+        return weekly
+    return five_hour if five_hour[0] < weekly[0] else weekly
+
+
+def _anthropic_quota_metrics(
+    secret: str,
+    *,
+    http_fn: HttpFn = default_http,
+    now_fn: NowFn = time.time,
+) -> Tuple[int, float]:
+    if not secret:
+        raise QuotaChannelsError("anthropic: credential unreadable")
+    status, text = fetch_anthropic_usage(secret, http_fn=http_fn)
+    if status != 200:
+        raise QuotaChannelsError(f"anthropic: usage fetch returned HTTP {status}")
+    return parse_anthropic_usage(text, now_fn=now_fn)
 
 
 def run_kimi_provider(
@@ -1737,9 +1835,15 @@ def quota_display_ranks(
     rates = reliability or {}
     ranks: Dict[str, float] = {}
     for key, entry in readings.items():
-        provider = QUOTA_KEY_TO_PROVIDER.get(key, key)
-        if str(key).startswith("zai:"):
-            provider = "zai"
+        key_str = str(key)
+        provider = QUOTA_KEY_TO_PROVIDER.get(key_str)
+        if provider is None and ":" in key_str:
+            # account keys are "<provider>:<hex>"; the prefix maps like a
+            # legacy quota key (covers the old "zai:<entry_id>" shape too)
+            prefix = key_str.split(":", 1)[0]
+            provider = QUOTA_KEY_TO_PROVIDER.get(prefix, prefix)
+        if provider is None:
+            provider = key_str
         reading = QuotaReading(
             channel_key=key,
             provider=provider,
@@ -2257,7 +2361,7 @@ def run_tick(
 
     provider_results: Dict[str, Any] = {}
     sorted_channels = False
-
+    litellm_info: Dict[str, Any] = {}
     try:
         last = float(state.get("last_quota_success") or 0)
     except (TypeError, ValueError):
@@ -2266,9 +2370,24 @@ def run_tick(
     headers = discord_headers()
 
     if did_quota:
-        provider_results, sorted_channels, last = _legacy_quota_tick(
-            config, state, last, headers, http_fn=http_fn, now_fn=now_fn
-        )
+        try:
+            from plugins.quota_channels import modelaccounts
+
+            discovery = modelaccounts.run_accounts_quota(
+                config, state, headers=headers, http_fn=http_fn, now_fn=now_fn
+            )
+        except Exception as exc:  # discovery must never kill the tick
+            logger.warning("modelaccounts discovery failed; legacy rows only: %s", exc)
+            discovery = None
+        if discovery is None:
+            provider_results, sorted_channels, last = _legacy_quota_tick(
+                config, state, last, headers, http_fn=http_fn, now_fn=now_fn
+            )
+        else:
+            provider_results = discovery["providers"]
+            sorted_channels = discovery["sorted"]
+            last = discovery["last"]
+            litellm_info = discovery.get("litellm") or {}
 
     category_status = update_category(
         config["category_id"],
@@ -2279,13 +2398,16 @@ def run_tick(
         now_fn=now_fn,
     )
 
-    return {
+    result = {
         "success": True,
         "did_quota": did_quota,
         "providers": provider_results,
         "category": category_status,
         "sorted": sorted_channels,
     }
+    if litellm_info:
+        result["litellm"] = litellm_info
+    return result
 
 
 def _remaining_from_name(channel_name: str, label: str) -> Any:
