@@ -20,10 +20,13 @@ import pytest
 
 _REPO = Path(__file__).resolve().parents[2]
 
-# name -> (python twin module, python decide function). Each twin's contract is
-# one internal/<name>/testdata/cases.json table of {"name", "input", "expect"}.
+# name -> (python twin module, python decide function, wire field the twin's
+# scalar decision is wrapped in). Each twin's contract is one
+# internal/<name>/testdata/cases.json table of {"name", "input", "expect"}.
 _TWINS = (
-    ("cronfailureping", "cron.failure_mention", "failure_notice_mention_user_id"),
+    ("cronfailureping", "cron.failure_mention", "failure_notice_mention_user_id",
+     "mention_user_id"),
+    ("cronrunsagain", "cron.scheduler_failure_copy", "runs_again", "runs_again"),
 )
 
 
@@ -32,14 +35,14 @@ def _shared_cases(name: str):
     return json.loads(table.read_text(encoding="utf-8"))["cases"]
 
 
-def _python_decide(module_name: str, func_name: str, case: dict) -> dict:
-    module = __import__(module_name, fromlist=[func_name])
-    result = getattr(module, func_name)(**case["input"])
+def _python_decide(twin, case: dict) -> dict:
+    module = __import__(twin[1], fromlist=[twin[2]])
+    result = getattr(module, twin[2])(**case["input"])
     if isinstance(result, dict):
         return result
     # Twins whose decision is a bare scalar render the single-field decision
     # object the Go twin emits on the wire.
-    return {"mention_user_id": result}
+    return {twin[3]: result}
 
 
 @pytest.fixture(scope="session")
@@ -49,7 +52,7 @@ def go_binaries(tmp_path_factory):
     half is the canonical reference, pinned wherever a toolchain is present)."""
     go = shutil.which("go")
     out = {}
-    for name, _, _ in _TWINS:
+    for name, *_ in _TWINS:
         binary = None
         if go is not None:
             binary = tmp_path_factory.mktemp(f"twin-{name}") / name
@@ -79,7 +82,7 @@ def _case_id(v):
 
 @pytest.mark.parametrize("twin,case", _all_cases(), ids=_case_id)
 def test_python_twin_matches_shared_table(twin, case):
-    assert _python_decide(twin[1], twin[2], case) == case["expect"]
+    assert _python_decide(twin, case) == case["expect"]
 
 
 @pytest.mark.parametrize("twin,case", _all_cases(), ids=_case_id)
@@ -87,4 +90,4 @@ def test_python_twin_matches_the_running_go_binary(twin, case, go_binaries):
     binary = go_binaries[twin[0]]
     if binary is None:
         pytest.skip("no Go toolchain on PATH")
-    assert _go_decide(binary, case) == _python_decide(twin[1], twin[2], case) == case["expect"]
+    assert _go_decide(binary, case) == _python_decide(twin, case) == case["expect"]

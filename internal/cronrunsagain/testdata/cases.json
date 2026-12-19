@@ -1,0 +1,44 @@
+{
+  "cases": [
+    {
+      "name": "one_shot_with_spent_budget_never_runs_again",
+      "input": {"schedule_kind": "once", "has_times": true, "times": 1, "completed": 1},
+      "expect": {"runs_again": false}
+    },
+    {
+      "name": "one_shot_kind_alone_never_runs_again",
+      "input": {"schedule_kind": "once", "has_times": false, "times": 0, "completed": 0},
+      "expect": {"runs_again": false}
+    },
+    {
+      "name": "recurring_infinite_budget_runs_again",
+      "input": {"schedule_kind": "cron", "has_times": false, "times": 0, "completed": 3},
+      "expect": {"runs_again": true}
+    },
+    {
+      "name": "recurring_budget_not_yet_spent_runs_again",
+      "input": {"schedule_kind": "cron", "has_times": true, "times": 3, "completed": 1},
+      "expect": {"runs_again": true}
+    },
+    {
+      "name": "recurring_budget_spent_never_runs_again",
+      "input": {"schedule_kind": "cron", "has_times": true, "times": 2, "completed": 2},
+      "expect": {"runs_again": false}
+    },
+    {
+      "name": "interval_kind_with_spent_budget_never_runs_again",
+      "input": {"schedule_kind": "interval", "has_times": true, "times": 1, "completed": 1},
+      "expect": {"runs_again": false}
+    },
+    {
+      "name": "completed_past_budget_never_runs_again",
+      "input": {"schedule_kind": "cron", "has_times": true, "times": 1, "completed": 5},
+      "expect": {"runs_again": false}
+    },
+    {
+      "name": "unknown_kind_infinite_budget_runs_again",
+      "input": {"schedule_kind": "", "has_times": false, "times": 0, "completed": 0},
+      "expect": {"runs_again": true}
+    }
+  ]
+}

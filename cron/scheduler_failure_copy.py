@@ -51,6 +51,37 @@ def _provider_failure_cause(reason: str) -> Optional[str]:
 
 _TRANSIENT_REASONS = frozenset({"timeout", "rate_limit", "upstream_rate_limit", "overloaded", "server_error"})
 
+
+def runs_again(*, schedule_kind: str, has_times: bool, times: int = 0, completed: int = 0) -> bool:
+    """Whether the job fires again after this run — Python twin of
+    ``internal/cronrunsagain`` (shared table: testdata/cases.json).
+
+    Evaluated on the job state AFTER the run was booked (repeat.completed
+    already bumped): a ``once`` schedule never runs again, and a finite
+    repeat budget that is spent (completed >= times) never runs again;
+    everything else does. The failure notice must not promise a next
+    scheduled run that will never happen.
+    """
+    if schedule_kind == "once":
+        return False
+    if has_times and completed >= times:
+        return False
+    return True
+
+
+def cron_job_runs_again(job: dict) -> bool:
+    """``runs_again`` for a stored job record (malformed fields fall back to the
+    recurring claim, matching the pre-gate wording)."""
+    schedule = job.get("schedule") or {}
+    repeat = job.get("repeat") or {}
+    times = repeat.get("times")
+    return runs_again(
+        schedule_kind=str(schedule.get("kind") or ""),
+        has_times=times is not None,
+        times=times if isinstance(times, int) else 0,
+        completed=repeat.get("completed") or 0,
+    )
+
 # Reason -> what to do. Transient reasons get the backup-provider clause from the scheduler
 # (it knows whether a fallback chain is configured) instead of a fixed sentence.
 _PROVIDER_FAILURE_ACTION: dict[str, str] = {
@@ -83,18 +114,27 @@ _DEFAULT_FAILURE_ACTION = "Run it again with `hermes cron run {job_id}`, or edit
 
 def provider_failure_notice(
     job_name: str, job_id: str, reason: str, *, backup_provider_phrase: str, provider: Any = None,
+    runs_again: bool = True,
 ) -> Optional[str]:
     """The notice for a provider-shaped ``reason``, or None when the reason is not one.
     ``provider`` is the provider slug the run actually used (if known) so the auth action names its
-    exact sign-in; per-job provider pins no longer exist, so callers pass the fleet-resolved one."""
+    exact sign-in; per-job provider pins no longer exist, so callers pass the fleet-resolved one.
+    ``runs_again`` (see ``cron_job_runs_again``) gates the transient-retry wording: a job whose
+    schedule is spent must not be told it will run again at its next scheduled time."""
     cause = _provider_failure_cause(reason)
     if cause is None:
         return None
     if reason in _TRANSIENT_REASONS:
-        action = (
-            f"{backup_provider_phrase} It will run again at its next scheduled time; "
-            f"`hermes cron run {job_id}` tries now."
-        )
+        if runs_again:
+            action = (
+                f"{backup_provider_phrase} It will run again at its next scheduled time; "
+                f"`hermes cron run {job_id}` tries now."
+            )
+        else:
+            action = (
+                f"{backup_provider_phrase} It will not run again by itself — its "
+                f"schedule is spent; `hermes cron run {job_id}` runs it now."
+            )
     else:
         from agent.turn_failure_copy import relogin_command_hint
 
