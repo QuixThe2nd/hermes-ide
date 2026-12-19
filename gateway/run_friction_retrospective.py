@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Tuple
+from typing import TYPE_CHECKING, Any, Tuple
 
 if TYPE_CHECKING:
     from gateway.run import GatewayRunner
@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger("gateway.run")
 
 _EXCERPT_LIMIT = 200
-_ACTIVITY_TOOL_LIMIT = 24
+_RESULT_HEAD_LIMIT = 200
 
 
 def _excerpt(text: str) -> str:
@@ -30,17 +30,18 @@ def _excerpt(text: str) -> str:
     return text
 
 
-def _tool_activity_summary(agent_result: Any) -> str:
-    """Compact evidence for the classifier: tool names in call order plus the
-    count of tool results that reported failure. Tool payloads never leave
-    the process — only names and the error count."""
+def _tool_activity_records(agent_result: Any) -> Tuple[list, list]:
+    """Collect the raw records the Go binary summarizes: tool call names in
+    call order and bounded heads of tool results. Tool payloads never leave
+    the process beyond these heads — the classifier's evidence string is
+    assembled in Go from names and failure markers only."""
+    names: list = []
+    heads: list = []
     if not isinstance(agent_result, dict):
-        return ""
+        return names, heads
     messages = agent_result.get("messages")
     if not isinstance(messages, list):
-        return ""
-    names: list[str] = []
-    failures = 0
+        return names, heads
     for message in messages:
         if not isinstance(message, dict):
             continue
@@ -53,18 +54,20 @@ def _tool_activity_summary(agent_result: Any) -> str:
                 if name:
                     names.append(str(name))
         elif role == "tool":
-            content = str(message.get("content") or "")
-            head = content[:200].lower()
-            if '"success": false' in head or '"success":false' in head or head.startswith(("❌", "error")):
-                failures += 1
-    if not names and not failures:
+            heads.append(str(message.get("content") or "")[:_RESULT_HEAD_LIMIT])
+    return names, heads
+
+
+def _tool_activity_summary(agent_result: Any) -> str:
+    """The compact evidence string for the classifier, assembled by the Go
+    binary from the collected records; "" when the turn had no tool activity
+    or the bridge is unavailable."""
+    names, heads = _tool_activity_records(agent_result)
+    if not names and not heads:
         return ""
-    shown = names[:_ACTIVITY_TOOL_LIMIT]
-    suffix = f", … (+{len(names) - len(shown)} more)" if len(names) > len(shown) else ""
-    return (
-        f"tools called ({len(names)}): {', '.join(shown)}{suffix}; "
-        f"tool results reporting errors: {failures}"
-    )
+    from gateway.jev_friction import summarize_tool_activity
+
+    return summarize_tool_activity(names, heads)
 
 
 class GatewayFrictionRetrospectiveMixin:
@@ -181,33 +184,35 @@ class GatewayFrictionRetrospectiveMixin:
     ) -> None:
         """Log one detected candidate through the papercuts plugin's own handler.
 
-        The summary is prefixed ``[auto]`` so a classifier-detected candidate
-        is never mistaken for agent-confirmed friction, and the plugin's own
-        validation, redaction, dedup and turn-limit stay authoritative.
+        The draft fields are assembled in Go (the ``[auto]`` marker there
+        guarantees a classifier-detected candidate is never mistaken for
+        agent-confirmed friction); the plugin's own validation, redaction,
+        dedup and turn-limit stay authoritative.
         """
+        from gateway.jev_friction import draft_friction_papercut
         from plugins.papercuts import handle_papercuts
 
-        platform = getattr(getattr(source, "platform", None), "value", "")
-        observed = (
-            f"User message: {_excerpt(message)}\n"
-            f"Final response: {_excerpt(final_response)}"
+        draft = draft_friction_papercut(
+            message=message,
+            final_response=final_response,
+            tool_activity=tool_activity,
+            category=category,
+            severity=severity,
+            confidence=confidence,
+            platform=str(getattr(getattr(source, "platform", None), "value", "") or ""),
         )
-        if tool_activity:
-            observed += f"\nTool activity: {tool_activity}"
-        if platform:
-            observed += f"\nPlatform: {platform}"
+        if draft is None:
+            logger.debug(
+                "friction retrospective draft unavailable; papercut skipped "
+                "(session=%s)", session_id,
+            )
+            return
         outcome = handle_papercuts(
             {
                 "action": "log",
-                "summary": (
-                    f"[auto] Jev retrospective detected {category} friction "
-                    f"({confidence:.2f}): {_excerpt(message)}"
-                ),
-                "observed": observed,
-                "suggested_fix": (
-                    f"Review the turn and confirm the {category} friction; "
-                    "auto-detection flags candidates but cannot propose a concrete fix."
-                ),
+                "summary": draft["summary"],
+                "observed": draft["observed"],
+                "suggested_fix": draft["suggested_fix"],
                 "severity": severity,
                 "category": category,
             },

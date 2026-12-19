@@ -4,8 +4,11 @@
 // owning profile disables notices). With op=classify_retrospective, it reads
 // one completed exchange and its scoped credential on stdin and writes a
 // structured RetrospectiveResult; with op=detect_friction, one completed turn
-// and writes a structured FrictionResult. Classification and formatting stay
-// in Go.
+// and writes a structured FrictionResult (sanitized against the final verdict
+// contract before encoding). op=summarize_tool_activity assembles the
+// friction classifier's evidence string from raw tool records, and
+// op=draft_friction_papercut assembles the papercut fields for a detected
+// candidate. Classification and formatting stay in Go.
 //
 // The production gateway resolves this binary from a content-hash-keyed cache
 // under $HERMES_HOME/cache/jevnotices and builds it from the repo checkout when
@@ -51,6 +54,10 @@ func run(stdin io.Reader, stdout, stderr io.Writer) int {
 		return runRetrospective(data, stdout, stderr)
 	case "detect_friction":
 		return runFriction(data, stdout, stderr)
+	case "summarize_tool_activity":
+		return runToolActivity(data, stdout, stderr)
+	case "draft_friction_papercut":
+		return runFrictionDraft(data, stdout, stderr)
 	default:
 		fmt.Fprintln(stderr, "jevnotice: unsupported operation")
 		return 2
@@ -89,11 +96,48 @@ func runFriction(data []byte, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "jevnotice: unreadable friction request: %v\n", err)
 		return 2
 	}
-	result := jevnotices.DetectFriction(
+	result := jevnotices.SanitizeFrictionResult(jevnotices.DetectFriction(
 		context.Background(), jevnotices.DefaultRetrospectiveClient(), jevnotices.JEVDecisionsURL, request,
-	)
+	))
 	if err := json.NewEncoder(stdout).Encode(result); err != nil {
 		fmt.Fprintln(stderr, "jevnotice: could not encode friction result")
+		return 2
+	}
+	return 0
+}
+
+// runToolActivity assembles the compact evidence string for the friction
+// classifier from the raw records the gateway collected (tool names plus
+// bounded result heads); the string is the only place those records meet.
+func runToolActivity(data []byte, stdout, stderr io.Writer) int {
+	var request struct {
+		ToolNames       []string `json:"tool_names"`
+		ToolResultHeads []string `json:"tool_result_heads"`
+	}
+	if err := json.Unmarshal(data, &request); err != nil {
+		fmt.Fprintf(stderr, "jevnotice: unreadable tool activity request: %v\n", err)
+		return 2
+	}
+	result := struct {
+		ToolActivity string `json:"tool_activity"`
+	}{ToolActivity: jevnotices.SummarizeToolActivity(request.ToolNames, request.ToolResultHeads)}
+	if err := json.NewEncoder(stdout).Encode(result); err != nil {
+		fmt.Fprintln(stderr, "jevnotice: could not encode tool activity")
+		return 2
+	}
+	return 0
+}
+
+// runFrictionDraft assembles the papercut fields for one detected friction
+// candidate; the gateway only forwards them to the papercuts plugin.
+func runFrictionDraft(data []byte, stdout, stderr io.Writer) int {
+	var request jevnotices.FrictionDraftInput
+	if err := json.Unmarshal(data, &request); err != nil {
+		fmt.Fprintf(stderr, "jevnotice: unreadable friction draft request: %v\n", err)
+		return 2
+	}
+	if err := json.NewEncoder(stdout).Encode(jevnotices.DraftFrictionPapercut(request)); err != nil {
+		fmt.Fprintln(stderr, "jevnotice: could not encode friction draft")
 		return 2
 	}
 	return 0

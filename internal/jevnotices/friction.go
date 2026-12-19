@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"regexp"
 	"strings"
 )
 
@@ -226,4 +227,56 @@ func detectFrictionAttempt(ctx context.Context, client *http.Client, endpoint st
 
 func failedFriction(errorClass string) FrictionResult {
 	return FrictionResult{Friction: false, Error: errorClass}
+}
+
+// frictionErrorTokenRE is the shape a final-verdict error class may carry:
+// a bounded token with no whitespace, so an error class can never smuggle
+// request or response detail across the bridge.
+var frictionErrorTokenRE = regexp.MustCompile(`^[A-Za-z0-9_.\-]{1,48}$`)
+
+// SanitizeFrictionResult enforces the FINAL verdict contract the Python
+// gateway trusts (gateway/jev_friction.py performs only a minimal shape
+// check): Go is the single owner of the consistency rules. A verdict that
+// violates them — only possible through a construction bug, since
+// DetectFriction builds results from validated answers — is replaced by the
+// fail-closed invalid_bridge_result verdict, so a degraded result can never
+// mint a papercut.
+func SanitizeFrictionResult(result FrictionResult) FrictionResult {
+	if validFrictionResult(result) {
+		return result
+	}
+	return failedFriction("invalid_bridge_result")
+}
+
+// validFrictionResult reports whether a final verdict is internally
+// consistent: a friction verdict names one of the six papercut categories
+// (never "none" — the classifier-only clean-turn label) with a severity; an
+// error class is a bounded token and excludes every verdict field; a clean
+// verdict carries neither. Category/severity/confidence are only meaningful
+// in the combinations the bridge contract allows.
+func validFrictionResult(result FrictionResult) bool {
+	if result.Category != "" {
+		if _, ok := frictionCategories[result.Category]; !ok || result.Category == "none" {
+			return false
+		}
+	}
+	if result.Severity != "" {
+		if _, ok := frictionSeverities[result.Severity]; !ok {
+			return false
+		}
+	}
+	if math.IsNaN(result.Confidence) || math.IsInf(result.Confidence, 0) ||
+		result.Confidence < 0 || result.Confidence > 1 {
+		return false
+	}
+	if result.Error != "" {
+		if !frictionErrorTokenRE.MatchString(result.Error) {
+			return false
+		}
+		return !result.Friction && result.Category == "" && result.Severity == ""
+	}
+	if result.Friction {
+		return result.Category != "" && result.Severity != ""
+	}
+	return result.Category == "" && result.Severity == ""
 }
