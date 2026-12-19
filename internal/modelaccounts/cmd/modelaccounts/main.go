@@ -19,7 +19,26 @@ import (
 )
 
 func main() {
-	os.Exit(run(os.Stdin, os.Stdout, os.Stderr))
+	os.Exit(dispatch(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+}
+
+// dispatch serves the one auxiliary mode before the bridge: the adapter
+// calls `-print-env-vars` to learn the registry .env allowlist it filters
+// bridge inputs by, so unrelated secrets never enter this process.
+func dispatch(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) == 1 && args[0] == "-print-env-vars" {
+		out, err := json.Marshal(modelaccounts.RegistryEnvVars())
+		if err != nil {
+			fmt.Fprintf(stderr, "modelaccounts: encoding env var allowlist: %v\n", err)
+			return 2
+		}
+		if _, err := fmt.Fprintln(stdout, string(out)); err != nil {
+			fmt.Fprintf(stderr, "modelaccounts: writing env var allowlist: %v\n", err)
+			return 2
+		}
+		return 0
+	}
+	return run(stdin, stdout, stderr)
 }
 
 func run(stdin io.Reader, stdout, stderr io.Writer) int {

@@ -782,3 +782,29 @@ func TestHostFamily(t *testing.T) {
 		t.Error("distinct proxy IPs must keep distinct families")
 	}
 }
+
+// The env allowlist the adapter filters bridge inputs by: sorted, unique,
+// and every entry resolves back to a registry provider — a drifted list
+// silently stops filtering or drops discovery of a whole provider.
+func TestRegistryEnvVars(t *testing.T) {
+	vars := RegistryEnvVars()
+	if len(vars) == 0 {
+		t.Fatal("registry must expose env vars for bare .env discovery")
+	}
+	seen := map[string]bool{}
+	for i, name := range vars {
+		if name == "" {
+			t.Fatalf("empty env var at index %d", i)
+		}
+		if seen[name] {
+			t.Fatalf("duplicate env var %q", name)
+		}
+		seen[name] = true
+		if i > 0 && vars[i-1] >= name {
+			t.Fatalf("env vars not sorted: %q before %q", vars[i-1], name)
+		}
+		if providerByEnvVar(name) == nil {
+			t.Fatalf("allowlisted env var %q resolves to no provider", name)
+		}
+	}
+}

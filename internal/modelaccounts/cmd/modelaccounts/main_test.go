@@ -64,3 +64,38 @@ func TestBridgeVerdictCarriesNoSecrets(t *testing.T) {
 		t.Fatal("secret leaked into the verdict")
 	}
 }
+
+// The adapter's env-filter contract: `-print-env-vars` prints the registry
+// allowlist as a JSON array and exits 0 without touching stdin.
+func TestDispatchPrintEnvVars(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := dispatch([]string{"-print-env-vars"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
+	}
+	var vars []string
+	if err := json.Unmarshal(stdout.Bytes(), &vars); err != nil {
+		t.Fatalf("stdout is not a JSON array: %v (%q)", err, stdout.String())
+	}
+	if len(vars) == 0 {
+		t.Fatal("allowlist must not be empty")
+	}
+	// The allowlist mode must never echo bridge material back out.
+	if strings.Contains(stdout.String(), "sk-") {
+		t.Fatal("allowlist output contains secret-shaped material")
+	}
+}
+
+// Any other argv falls through to the bridge.
+func TestDispatchFallsThroughToBridge(t *testing.T) {
+	raw, _ := json.Marshal(modelaccounts.Inputs{Env: map[string]string{}})
+	var stdout, stderr bytes.Buffer
+	code := dispatch([]string{"--bogus"}, bytes.NewReader(raw), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
+	}
+	var verdict modelaccounts.Outputs
+	if err := json.Unmarshal(stdout.Bytes(), &verdict); err != nil {
+		t.Fatalf("stdout is not the verdict: %v", err)
+	}
+}

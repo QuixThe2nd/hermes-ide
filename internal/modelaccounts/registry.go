@@ -3,6 +3,7 @@ package modelaccounts
 import (
 	"net"
 	"net/url"
+	"sort"
 	"strings"
 )
 
@@ -196,6 +197,26 @@ func providerByEnvVar(name string) *ProviderSpec {
 		}
 	}
 	return nil
+}
+
+// RegistryEnvVars returns the sorted .env variable names that alone
+// constitute a linked account for some registry provider. The Python
+// adapter filters bridge inputs to exactly this set so unrelated secrets
+// (bot tokens, webhook secrets, ...) never cross the Go boundary.
+func RegistryEnvVars() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, spec := range registry {
+		for _, name := range spec.EnvVars {
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // hostnameOf extracts a lowercase hostname (no port) from a base_url.
