@@ -1,9 +1,11 @@
 // Command jevnotice is the shared executable boundary for Jev notices and
-// retrospective goal-intent classification. With no "op", it reads one notice
+// retrospective classification. With no "op", it reads one notice
 // record as JSON on stdin and writes the rendered line (or nothing when the
 // owning profile disables notices). With op=classify_retrospective, it reads
 // one completed exchange and its scoped credential on stdin and writes a
-// structured RetrospectiveResult; classification and formatting stay in Go.
+// structured RetrospectiveResult; with op=detect_friction, one completed turn
+// and writes a structured FrictionResult. Classification and formatting stay
+// in Go.
 //
 // The production gateway resolves this binary from a content-hash-keyed cache
 // under $HERMES_HOME/cache/jevnotices and builds it from the repo checkout when
@@ -47,6 +49,8 @@ func run(stdin io.Reader, stdout, stderr io.Writer) int {
 	case "":
 	case "classify_retrospective":
 		return runRetrospective(data, stdout, stderr)
+	case "detect_friction":
+		return runFriction(data, stdout, stderr)
 	default:
 		fmt.Fprintln(stderr, "jevnotice: unsupported operation")
 		return 2
@@ -74,6 +78,22 @@ func runRetrospective(data []byte, stdout, stderr io.Writer) int {
 	)
 	if err := json.NewEncoder(stdout).Encode(result); err != nil {
 		fmt.Fprintln(stderr, "jevnotice: could not encode retrospective result")
+		return 2
+	}
+	return 0
+}
+
+func runFriction(data []byte, stdout, stderr io.Writer) int {
+	var request jevnotices.FrictionRequest
+	if err := json.Unmarshal(data, &request); err != nil {
+		fmt.Fprintf(stderr, "jevnotice: unreadable friction request: %v\n", err)
+		return 2
+	}
+	result := jevnotices.DetectFriction(
+		context.Background(), jevnotices.DefaultRetrospectiveClient(), jevnotices.JEVDecisionsURL, request,
+	)
+	if err := json.NewEncoder(stdout).Encode(result); err != nil {
+		fmt.Fprintln(stderr, "jevnotice: could not encode friction result")
 		return 2
 	}
 	return 0
