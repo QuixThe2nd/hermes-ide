@@ -33,11 +33,18 @@ from gateway.generations import (
     register_decision,
     route_choice,
 )
+from gateway.generations_receipts import DeliveryLedger
 from hermes_constants import get_default_hermes_root
 
 logger = logging.getLogger(__name__)
 
 Delivery = Callable[[str, Dict[str, Any]], Awaitable[None]]
+
+# Delivery provenance retained per session; far above any drain queue depth,
+# so only long-served deliveries that can no longer be handed back — or whose
+# ambiguous write can no longer be receipt-confirmed — age out (fail closed
+# to retain-and-replay, never to silent loss).
+_LEDGER_CAPACITY_PER_SESSION = 1024
 
 
 def _pid_gone(pid: Optional[int]) -> bool:
@@ -72,9 +79,17 @@ class DiscordSessionRouter:
         self._owners: Dict[str, str] = {}
         self._versions: Dict[str, int] = {}
         self._current: Optional[str] = None
+        self._handoff_consumed: Dict[str, Dict[tuple, str]] = {}
+        # session → version → stamped delivery attempt (recipient, event
+        # identity, receipt state): the provenance a per-event handoff must
+        # match AND the record a delivery receipt resolves an ambiguous write
+        # against. Stamped BEFORE the socket write (see _route_locked).
+        self._ledger = DeliveryLedger(max_per_session=_LEDGER_CAPACITY_PER_SESSION)
         self._undelivered: list[Dict[str, Any]] = []
         self._store_path: Optional[Path] = None
         self._lock = asyncio.Lock()
+        # Strong references to router-owned work whose caller was cancelled.
+        self._owned_tasks: set[asyncio.Future] = set()
         self._transport = transport
         self._version_field = version_field
         self._handoff_field = f"{version_field}_handoffs"
@@ -151,8 +166,14 @@ class DiscordSessionRouter:
             return False
         if version is not None and self._versions.get(session_key) != version:
             return False
+        # Release ownership ONLY. The version counter and the consumed-handoff
+        # ledger must outlive every owner's cleanup: a still-draining
+        # predecessor can hand off a queued event — or retry a handoff whose
+        # ack was lost — after the successor's idle session unregistered, and
+        # deleting either piece would refuse that handoff forever or re-route
+        # an already-consumed event. Ownership alone gates where NEW events
+        # route, so retaining the counter changes nothing for fresh traffic.
         del self._owners[session_key]
-        self._versions.pop(session_key, None)
         return True
 
     async def register(self, session_key: str, generation_id: str) -> Dict[str, Any]:
@@ -208,8 +229,15 @@ class DiscordSessionRouter:
                 delivered_record["_hub_generation_changed"] = True
                 delivered_record["_hub_previous_generation"] = previous_owner
                 delivered_record["_hub_previous_pid"] = self._client_pids.get(previous_owner)
+            # Stamp BEFORE the write: a failed write or a drain cancelled
+            # after the bytes left is ambiguous — the frame may already have
+            # reached the generation. The ledger entry is what a later
+            # delivery receipt (or a handback of the ambiguous copy)
+            # resolves against.
+            self._ledger.record(
+                session_key, version, generation, self._event_identity(record))
             await self._clients[generation](session_key, delivered_record)
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             # A gateway that was SIGKILLed cannot have received anything. Its
             # socket write fails before the server notices EOF, so drop that
             # generation now and route to a live one instead of parking the
@@ -225,6 +253,10 @@ class DiscordSessionRouter:
                     session_key, record, excluded=excluded | {generation},
                 )
             # Do not send a possibly-received event to a second generation.
+            # Cancellation is the same ambiguity: callers are shielded (see
+            # _router_owned), so the callback itself or loop teardown stopped
+            # it at an unknown point — possibly after its bytes were written.
+            # Swallowing it keeps the outcome "delivered or retained".
             self._hold(record)
             logger.exception("%s hub retained an event for %s after delivery failed", self._transport, session_key)
             return None
@@ -235,13 +267,138 @@ class DiscordSessionRouter:
         if not session_key:
             raise ValueError("session_key is required")
         excluded = frozenset(str(item) for item in record.get(self._handoff_field) or [])
-        async with self._lock:
-            return await self._route_locked(session_key, record, excluded=excluded)
+
+        async def locked() -> Optional[str]:
+            async with self._lock:
+                return await self._route_locked(session_key, record, excluded=excluded)
+        return await self._router_owned(locked())
+
+    def _router_owned(self, work: Awaitable[Any]) -> Awaitable[Any]:
+        """Run routing — lock wait, delivery, outcome bookkeeping — to completion.
+
+        A cancelled caller (RPC handler, inbound adapter task) only stops
+        waiting; the work it started still delivers or retains the event and
+        records that outcome, so a retry never acknowledges a half-done route.
+        """
+        task = asyncio.ensure_future(work)
+        self._owned_tasks.add(task)
+        task.add_done_callback(self._owned_tasks.discard)
+        task.add_done_callback(consume_detached_task_result)
+        return asyncio.shield(task)
+
+    @staticmethod
+    def _event_identity(record: Dict[str, Any]) -> tuple[str, str]:
+        """The original message's identity, stable across client re-serialization.
+
+        The platform message id when the DELIVERED record carries one; a
+        delivery without it (sparse fixtures, synthetic events) falls back to
+        the text, which the client's full re-serialization preserves even when
+        it adds fields — a message id included — the delivery never had.
+        """
+        event = record.get("event")
+        event = event if isinstance(event, dict) else {}
+        message_id = event.get("message_id")
+        if message_id not in (None, ""):
+            return ("message_id", str(message_id))
+        return ("text", str(event.get("text") or ""))
+
+    def _issued_matches(self, session_key: str, event_version: int,
+                        generation_id: str, record: Dict[str, Any]) -> bool:
+        """Was ``event_version`` delivered to ``generation_id`` carrying this message?"""
+        entry = self._ledger.get(session_key, event_version)
+        if entry is None or entry.recipient != generation_id:
+            return False
+        event = record.get("event")
+        event = event if isinstance(event, dict) else {}
+        # Compare on the DELIVERY's identity kind: the client's full
+        # re-serialization may add a message id the sparse delivery lacked.
+        return str(event.get(entry.kind) or "") == entry.value
+
+    def _legacy_event_version(self, session_key: str, generation_id: str, version: int,
+                              record: Dict[str, Any],
+                              current: Optional[int]) -> tuple[bool, Optional[int]]:
+        """Resolve a legacy (no ``event_version``) handoff to its delivery's stamp.
+
+        Old clients send only their cached session version, which falls
+        behind the moment their own first handoff advances the session. The
+        hub still knows what it delivered: a record whose platform message id
+        was issued to exactly this generation (and not yet handed back), or
+        whose identical event this generation already handed off, resolves to
+        that version and takes the stamped admission path — routed once,
+        retries acknowledged through the consumed ledger. Text alone never
+        resolves (identical-text deliveries are indistinguishable), so such
+        records, unknown ids and ambiguous matches keep the equality fence.
+        Returns ``(admissible, event_version)``; ``None`` means equality fence.
+        """
+        if current is None or not 0 < version <= current:
+            return False, None
+        identity = self._event_identity(record)
+        if identity[0] != "message_id":
+            return True, None
+        fingerprint = self._handoff_fingerprint(record)
+        matches = [
+            (recipient, consumed_version)
+            for (recipient, consumed_version), consumed_fingerprint
+            in self._handoff_consumed.get(session_key, {}).items()
+            if consumed_fingerprint == fingerprint
+        ] + [
+            (recipient, issued_version)
+            for issued_version, recipient
+            in self._ledger.find_identity(session_key, identity)
+        ]
+        owned = [stamp for recipient, stamp in matches if recipient == generation_id]
+        if len(owned) == 1:
+            # A cache older than the delivery it presents is a conflict.
+            return owned[0] <= version, owned[0]
+        if not owned and matches:
+            # Issued to (or handed back by) another generation: a sibling's
+            # record is not provenance, whatever cache it presents.
+            return False, None
+        return True, None
+
+    def _handoff_fingerprint(self, record: Dict[str, Any]) -> str:
+        """Stable identity of the handed-off event across client re-serialization.
+
+        The client re-flattens the event on every handoff attempt, so the
+        volatile envelope field it regenerates (the queue timestamp) and the
+        hub's own stamps (version, handoff trail) are excluded; everything
+        that identifies the ORIGINAL delivery — source, event payload,
+        timestamps — stays in. A retry of the same event fingerprints
+        identically; a different record reusing its token does not.
+        """
+        stable = {
+            key: value for key, value in record.items()
+            if key not in ("queued_at", self._handoff_field, self._version_field)
+        }
+        return hashlib.sha256(
+            json.dumps(stable, sort_keys=True, separators=(",", ":"),
+                       default=str).encode("utf-8")
+        ).hexdigest()
 
     async def handoff(self, session_key: str, generation_id: str,
                       version: int, record: Dict[str, Any], *,
-                      target_pid: Optional[int] = None) -> bool:
-        """Return an admitted event to the hub without revisiting a generation."""
+                      target_pid: Optional[int] = None,
+                      event_version: Optional[int] = None) -> bool:
+        """Return an admitted event to the hub without revisiting a generation.
+
+        ``event_version`` is the hub version stamped on THIS event's original
+        delivery; clients from before the stale-version fix omit it and send
+        only ``version`` (their latest cached session version). Such a record
+        is resolved to its delivery's stamp by unique platform message id and
+        recipient (``_legacy_event_version``); anything unresolvable keeps
+        the plain equality fence, which refuses a stale cache. Fenced on the
+        per-event version instead, a predecessor whose cache fell behind —
+        the successor owns and advanced the session, including via the
+        predecessor's own earlier handoffs — re-admits its unserved event:
+        it is routed once under the lock, and the (generation, event_version)
+        token is remembered WITH the event's fingerprint, so a retried
+        handoff of the SAME event (its ack was lost) is acknowledged without
+        a duplicate delivery while a different record reusing the token is a
+        conflict and refuses. An ``event_version`` the hub never issued
+        conflict, not staleness, and still refuses rather than overwriting
+        the newer session. Non-positive versions are never issued by the hub
+        and refuse before any token acknowledgement or routing.
+        """
         if not session_key:
             raise ValueError("session_key is required")
         visited = list(dict.fromkeys([
@@ -250,34 +407,141 @@ class DiscordSessionRouter:
         ]))
         handed_record = dict(record)
         handed_record[self._handoff_field] = visited
+        return await self._router_owned(self._handoff_fenced(
+            session_key, generation_id, version, record, handed_record, visited,
+            target_pid=target_pid, event_version=event_version,
+        ))
+
+    async def _handoff_fenced(self, session_key: str, generation_id: str,
+                              version: int, record: Dict[str, Any],
+                              handed_record: Dict[str, Any], visited: list[str], *,
+                              target_pid: Optional[int],
+                              event_version: Optional[int]) -> bool:
         async with self._lock:
-            if self._versions.get(session_key) != version:
+            current = self._versions.get(session_key)
+            if event_version is None:
+                admissible, event_version = self._legacy_event_version(
+                    session_key, generation_id, version, record, current,
+                )
+                if not admissible:
+                    return False
+            if event_version is not None:
+                event_version = int(event_version)
+                if event_version <= 0:
+                    # The hub stamps versions from 1; a non-positive
+                    # event_version was never issued. Refuse it before the
+                    # retry-token ack so it neither acknowledges nor routes,
+                    # and never enters the consumed ledger.
+                    return False
+                token = (generation_id, event_version)
+                fingerprint = self._handoff_fingerprint(record)
+                consumed = self._handoff_consumed.get(session_key, {})
+                if token in consumed:
+                    # Routed already; the ack never reached the client.
+                    # Acknowledge only the identical original event — a
+                    # different record reusing the token is a conflict.
+                    return consumed[token] == fingerprint
+                if current is None or current < event_version:
+                    return False
+                # Only the generation the hub delivered this version to may
+                # hand it back, and only for the message it carried: a sibling
+                # replaying another generation's stamp, a register-only
+                # version, or a different message under a real stamp would
+                # otherwise route a second copy of an event already in flight.
+                if not self._issued_matches(session_key, event_version, generation_id, record):
+                    return False
+            elif current != version:
                 return False
             if target_pid is not None and not handoff_eligible(
                 self._routing_state(), visited=visited, target_pid=target_pid,
             ):
                 return False
+            if event_version is not None:
+                # A handback proves the client received this delivery. If the
+                # original socket write failed ambiguously and the hub retained
+                # a copy, that copy must not replay beside the routed handoff.
+                # Purge BEFORE the route below: a copy the route itself retains
+                # (no eligible generation) is THIS event's one live copy. The
+                # purge keys on the hub-stamped identity, not the client's
+                # re-serialization (which may add an id the delivery lacked).
+                entry = self._ledger.get(session_key, event_version)
+                if entry is not None:
+                    self._purge_retained(session_key, (entry.kind, entry.value))
             # None means the hub retained the record after a delivery failure or
             # with no eligible generation; either way the caller must not queue it.
             await self._route_locked(
                 session_key, handed_record, excluded=frozenset(visited),
                 target_pid=target_pid,
             )
+            if event_version is not None:
+                # Consumed only once the event is delivered or retained (the
+                # lock keeps retries out until then); retries now ack through
+                # the consumed ledger above.
+                self._handoff_consumed.setdefault(session_key, {})[token] = fingerprint
+                self._ledger.consume(session_key, event_version)
             return True
 
     async def replay_undelivered(self) -> int:
         """Replay retained records after an attach; leave failures queued."""
         pending, self._undelivered = self._undelivered, []
         delivered = 0
-        for record in pending:
-            key = str(record.get("session_key") or "")
-            if not key:
-                self._hold(record)
-                continue
-            if await self.route(key, record) is not None:
-                delivered += 1
-        self._save_undelivered()
+        try:
+            while pending:
+                record = pending.pop(0)
+                key = str(record.get("session_key") or "")
+                if not key:
+                    self._hold(record)
+                    continue
+                if await self.route(key, record) is not None:
+                    delivered += 1
+        finally:
+            # A cancelled replay keeps the records it never reached; the one
+            # in flight is router-owned and lands delivered or retained.
+            self._undelivered.extend(pending)
+            self._save_undelivered()
         return delivered
+
+    def _purge_retained(self, session_key: str, identity: tuple[str, str]) -> bool:
+        """Drop the oldest retained copy of a delivery proven received.
+
+        One copy per proof: two retained copies of the same event identity
+        are two ambiguous writes, and a single receipt (or handback)
+        confirms only one of them.
+        """
+        for index, retained in enumerate(self._undelivered):
+            if str(retained.get("session_key") or "") != session_key:
+                continue
+            if self._event_identity(retained) != identity:
+                continue
+            del self._undelivered[index]
+            self._save_undelivered()
+            return True
+        return False
+
+    async def confirm_delivery(self, session_key: str, generation_id: str,
+                               version: int) -> bool:
+        """Validate a client's delivery receipt and drop the copy it replaces.
+
+        The hub's own result of a socket write is ambiguous exactly when
+        the write or the drain failed: the frame may already have reached
+        the generation, which then processed the event while the hub
+        retained a copy for replay. A receipt resolves the ambiguity — the
+        generation took responsibility for this stamped delivery — so the
+        retained copy must not be admitted again. Only the generation the
+        stamp was issued to can confirm it, only once, and only while the
+        stamp is still on the ledger: an unknown delivery id is never
+        proof of ownership, a replayed or foreign receipt changes nothing,
+        and a stamp already consumed by a handoff confirms nothing (the
+        handoff itself already purged the copy). Router-owned like route
+        and handoff: a caller cancelled mid-RPC still completes the purge.
+        """
+        async def locked() -> bool:
+            async with self._lock:
+                entry, newly = self._ledger.confirm(session_key, version, generation_id)
+                if newly and entry is not None:
+                    self._purge_retained(session_key, entry.identity)
+                return newly
+        return await self._router_owned(locked())
 
 
 # Tightest AF_UNIX bind limit on supported platforms: macOS's sun_path holds
@@ -885,10 +1149,19 @@ class DiscordHubServer:
             )
         if method == "handoff":
             target_pid = params.get("target_pid")
+            event_version = params.get("event_version")
             return await (client.router or self.router).handoff(
                 str(params["session_key"]), client.generation_id,
                 int(params["version"]), params["record"],
                 target_pid=int(target_pid) if target_pid is not None else None,
+                event_version=int(event_version) if event_version is not None else None,
+            )
+        if method == "delivery_receipt":
+            # Deliberately NOT in _CONCURRENT_RPC_METHODS: the receipt must be
+            # applied in wire order, after this client's earlier handoff RPCs.
+            return await (client.router or self.router).confirm_delivery(
+                str(params["session_key"]), client.generation_id,
+                int(params["version"]),
             )
         if method == "ping":
             return {

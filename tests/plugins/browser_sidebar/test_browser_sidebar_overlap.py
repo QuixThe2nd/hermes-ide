@@ -336,8 +336,11 @@ async def test_stale_release_cannot_steal_successor_ownership(short_af_unix_path
         successor_version = successor.adapter._session_versions.get(
             successor.session_key_for(_chat_frame("successor's turn", "m2")))
         assert successor_version is not None
-        # A clean release resets the fence; the successor's claim is fresh.
-        assert successor_version == 1
+        # A clean release retains the version counter across owners (a
+        # draining predecessor's later handoff must keep routing, so
+        # unregister releases ownership only); the successor's claim is a
+        # new version strictly newer than the predecessor's fence.
+        assert successor_version > old_version
 
         # A stale unregister from the old generation (version fence from the
         # pre-handoff delivery) must not move the session.
@@ -451,13 +454,16 @@ async def test_draining_predecessor_hands_off_unowned_sidebar_event(short_af_uni
 
         event = bs._chat_frame_to_event(_chat_frame("hand me off", "m5"))
         tab_key = old.session_key_for(_chat_frame("hand me off", "m5"))
+        # Arm before triggering: the awaited handoff may already have delivered
+        # m5 to the successor by the time it returns.
+        successor.message_arrived.clear()
         await old.adapter._handle_message_while_active(event, tab_key)
         assert event._gateway_accepted is True
         assert tab_key not in old.adapter._pending_messages
 
-        successor.message_arrived.clear()
         await asyncio.wait_for(successor.message_arrived.wait(), 5)
         assert successor.events[-1].text.endswith("hand me off")
+        assert [e.text.splitlines()[-1] for e in successor.events] == ["hand me off"]
         await ws.close()
 
 

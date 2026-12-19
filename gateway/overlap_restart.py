@@ -1109,7 +1109,14 @@ async def watch_successor(
         if await _newer_generation_continues_line(runner):
             continue
         try:
-            new_pid = await spawn_successor(runner, via_service=via_service)
+            # The replacement-spawn window has a successor coming just like
+            # the initial pre-attach window: mark it so the hub handoff keeps
+            # retaining new events instead of reading a successor-less drain.
+            runner._overlap_successor_spawning = True
+            try:
+                new_pid = await spawn_successor(runner, via_service=via_service)
+            finally:
+                runner._overlap_successor_spawning = False
         except Exception:
             logger.exception("Replacement overlap successor could not start; retrying")
             new_pid = None
