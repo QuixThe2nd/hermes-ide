@@ -862,6 +862,14 @@ def _memory_turn_start_and_prefetch(
     ext_prefetch_cache = ""
     with timed_phase(agent, "mem"), suppress(Exception):
         if not is_trivial_prompt(_query):
+            # Recall-start line: the prefetch below blocks the first model
+            # call for seconds; announce it on the lifecycle status rail.
+            # Best-effort — a broken presenter must never skip the recall.
+            with suppress(Exception):
+                from gateway.context_injection_labels import (
+                    CONTEXT_INJECTION_RECALL_START_LABEL,
+                )
+                agent._emit_status(CONTEXT_INJECTION_RECALL_START_LABEL)
             try:
                 ext_prefetch_cache = agent._memory_manager.prefetch_all(_query, session_id=agent.session_id) or ""
             except TypeError:

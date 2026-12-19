@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import threading
 import types
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -21,6 +22,7 @@ from agent.turn_context import (
     TurnContext,
     build_turn_context,
 )
+from gateway.context_injection_labels import CONTEXT_INJECTION_RECALL_START_LABEL
 from hermes_state import SessionDB
 
 
@@ -499,6 +501,68 @@ def test_recall_indicator_skipped_when_nothing_injected():
     mm.describe_recall.assert_not_called()
     for call in agent._emit_status.call_args_list:
         assert "👁️" not in str(call)
+
+# Recall-start status line ("🧠 Initiating memory recall"): the prefetch
+# blocks the first model call for seconds, so the prologue announces the
+# lookup's START on the lifecycle status rail. The gate is pinned by the
+# shared table (labels.json "recall_start_cases"); the Go twin asserts the
+# same cases against RecallStartGate, so the twins cannot drift.
+_RECALL_START_CASES = json.loads(
+    (Path(__file__).resolve().parents[2]
+     / "internal" / "injectionlabels" / "testdata" / "labels.json").read_text(encoding="utf-8")
+)["recall_start_cases"]
+
+
+def _recall_start_calls(agent):
+    return [c for c in agent._emit_status.call_args_list
+            if CONTEXT_INJECTION_RECALL_START_LABEL in str(c)]
+
+
+@pytest.mark.parametrize("case", _RECALL_START_CASES, ids=[c["name"] for c in _RECALL_START_CASES])
+def test_recall_start_gate_matches_shared_table(case):
+    agent = _FakeAgent()
+    agent._emit_status = MagicMock()
+    agent._incognito = case["incognito"]
+    if case["has_manager"]:
+        mm = MagicMock()
+        mm.prefetch_all.return_value = "- recalled fact"
+        agent._memory_manager = mm
+    message = "hi" if case["trivial"] else "what did we decide about the deploy pipeline?"
+
+    _build(agent, user_message=message, continue_interrupted_turn=case["continuation"])
+
+    calls = _recall_start_calls(agent)
+    assert bool(calls) == case["expect_emit"]
+    assert len(calls) <= 1  # one line per turn, never per model call
+
+
+def test_recall_start_emitted_before_prefetch_runs():
+    """The line must be visible DURING the lookup: emitted before prefetch_all."""
+    order = []
+    agent = _FakeAgent()
+    agent._emit_status = lambda msg: order.append(("status", msg))
+    mm = MagicMock()
+    mm.prefetch_all.side_effect = lambda *a, **k: order.append(("prefetch",)) or "- recalled fact"
+    agent._memory_manager = mm
+
+    _build(agent, user_message="what did we decide about the deploy pipeline?")
+
+    assert order[0] == ("status", CONTEXT_INJECTION_RECALL_START_LABEL)
+    assert order[1][0] == "prefetch"
+
+
+def test_recall_start_emission_failure_never_skips_the_recall():
+    """A broken presenter must not break or skip the recall itself."""
+    agent = _FakeAgent()
+    agent._emit_status = MagicMock(side_effect=RuntimeError("presentation broke"))
+    mm = MagicMock()
+    mm.prefetch_all.return_value = "- recalled fact"
+    agent._memory_manager = mm
+
+    ctx = _build(agent, user_message="what did we decide about the deploy pipeline?")
+
+    mm.prefetch_all.assert_called_once()
+    assert ctx.ext_prefetch_cache == "- recalled fact"
 
 
 def test_ensure_db_session_runs_after_system_prompt_restore():
