@@ -59,6 +59,25 @@ def proxy_fallback_chain_exhausted(text: str) -> bool:
     return bool(_FALLBACK_ALSO_FAILED.search(text) or _DEPLOYMENTS_IN_COOLDOWN.search(text))
 
 
+# Platforms whose user-mention markup is ``<@user_id>`` — the same prefix the
+# gateway's clarify/starts paths use, so failure notices reuse one convention.
+_MENTION_PLATFORMS = frozenset({"discord", "slack"})
+_MENTION_SAFE_ID = re.compile(r"[A-Za-z0-9]+")
+
+
+def owner_mention_prefix(platform: Any, user_id: Any) -> str:
+    """``"<@user_id> "`` ping prefix for the job's owner, or ``""``.
+
+    Only for origins on mention-capable platforms with a plausible id — a bare
+    alphanumeric token, so a hand-edited jobs.json user_id cannot break out of the
+    mention markup into notice text."""
+    plat = str(platform or "").strip().lower()
+    uid = str(user_id or "").strip()
+    if plat in _MENTION_PLATFORMS and _MENTION_SAFE_ID.fullmatch(uid or ""):
+        return f"<@{uid}> "
+    return ""
+
+
 def classify_cron_failure_reason(text: str) -> str:
     """``FailoverReason`` value for a cron failure string (``"unknown"`` when unclassifiable).
 
