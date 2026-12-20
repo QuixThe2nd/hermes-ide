@@ -81,6 +81,15 @@ def llm_call_heading(model: Any, attempt: Any) -> str:
     return f"{LLM_CALL_LABEL} ({', '.join(details)})" if details else LLM_CALL_LABEL
 
 
+def llm_call_gate(tool_progress: Any, run_current: Any, interrupted: Any) -> bool:
+    """Whether the per-call line renders: tool progress on for the session
+    (``display.tool_progress``), the owning run still current (a superseded
+    turn never speaks), and no stop landed. Display-only. Mirrors
+    ``LLMCallGate`` in the Go twin; the shared table
+    (``llm_call_gate_cases``) pins both."""
+    return bool(tool_progress) and bool(run_current) and not interrupted
+
+
 def _memory_heading(recalled_count: Any) -> str:
     if (
         isinstance(recalled_count, int)

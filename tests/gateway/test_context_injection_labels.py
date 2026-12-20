@@ -490,11 +490,15 @@ def _python_twin(section, case):
     from gateway.context_injection_labels import (
         classify_user_message_injection,
         context_injection_heading_lines,
+        llm_call_gate,
         llm_call_heading,
     )
 
     if section == "llm_call_cases":
         return llm_call_heading(case["model"], case["attempt"])
+
+    if section == "llm_call_gate_cases":
+        return llm_call_gate(case["tool_progress"], case["run_current"], case["interrupted"])
 
     if section == "continuation_cases":
         messages = _fmt(content="x" * 400, kinds=case.get("kinds"),
@@ -562,6 +566,11 @@ _CONTRACT_SECTIONS = {
     "llm_call_cases": (
         lambda c: {"op": "llm_call_heading", "model": c["model"], "attempt": c["attempt"]},
         lambda c: c["expect"],
+    ),
+    "llm_call_gate_cases": (
+        lambda c: {"op": "llm_call_gate", "tool_progress": c["tool_progress"],
+                   "run_current": c["run_current"], "interrupted": c["interrupted"]},
+        lambda c: c["expect_emit"],
     ),
     "spillover_cases": (
         lambda c: {"op": "spilled_stub", c["op"] if c["op"] == "parts" else "text":
