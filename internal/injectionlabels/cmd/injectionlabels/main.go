@@ -23,6 +23,9 @@
 //	 "default": "📦 Large tool result saved to disk"}
 //	 → prints the continuation heading as a JSON string.
 //
+//	{"op": "llm_call_heading", "model": "gpt-5.2", "attempt": 2}
+//	 → prints the per-call progress line as a JSON string.
+//
 //	{"op": "classify", "text": "[Continuing toward your standing goal]…"}
 //	 → prints {"kind": "goal", "detail": ""}.
 //
@@ -87,6 +90,9 @@ func run(request map[string]any, stdout io.Writer) error {
 			stringValues(request["kinds"]), stringMap(request["meta"]),
 			stringValue(request["default"]),
 		))
+	case "llm_call_heading":
+		return encode(injectionlabels.LLMCallHeading(
+			stringValue(request["model"]), intValue(request["attempt"])))
 	case "classify":
 		kind, detail := injectionlabels.ClassifyUserMessage(stringValue(request["text"]))
 		return encode(map[string]string{"kind": kind, "detail": detail})

@@ -46,6 +46,21 @@ func TestRunDecodesEveryOpShape(t *testing.T) {
 			`"📄 Large tool result saved to disk (continued)"`,
 		},
 		{
+			"llm_call_heading_first_attempt",
+			`{"op":"llm_call_heading","model":"gpt-5.2","attempt":1}`,
+			`"📤 Sending to LLM provider (gpt-5.2)"`,
+		},
+		{
+			"llm_call_heading_retry",
+			`{"op":"llm_call_heading","model":"gpt-5.2","attempt":2}`,
+			`"📤 Sending to LLM provider (gpt-5.2, retry 2)"`,
+		},
+		{
+			"llm_call_heading_bare_label",
+			`{"op":"llm_call_heading"}`,
+			`"📤 Sending to LLM provider"`,
+		},
+		{
 			"classify",
 			`{"op":"classify","text":"[Continuing toward your standing goal]\nGoal: x"}`,
 			`{"kind":"goal","detail":""}`,

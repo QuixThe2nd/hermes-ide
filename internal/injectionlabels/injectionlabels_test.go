@@ -21,6 +21,8 @@ type sharedTable struct {
 	SpilloverContinuationLabel string            `json:"spillover_continuation_label"`
 	RecallStartLabel           string            `json:"recall_start_label"`
 	RecallStartCases           []recallStartCase `json:"recall_start_cases"`
+	LLMCallLabel               string            `json:"llm_call_label"`
+	LLMCallCases               []llmCallCase     `json:"llm_call_cases"`
 	Memory                     struct {
 		Plain string `json:"plain"`
 		One   string `json:"one"`
@@ -240,6 +242,114 @@ func TestRecallStartGateTruthTable(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+// llmCallCase is one (model, attempt)→progress-line expectation for
+// LLMCallHeading: the line the gateway renders for one real provider call.
+// The Python contract test (tests/gateway/test_context_injection_labels.py)
+// drives the same cases through the Python twin AND the running
+// cmd/injectionlabels binary, so both runtimes render identical bytes.
+type llmCallCase struct {
+	Name    string `json:"name"`
+	Model   string `json:"model"`
+	Attempt int    `json:"attempt"`
+	Expect  string `json:"expect"`
+}
+
+// TestLLMCallLabelMatchSharedTable pins the per-call progress label against
+// the shared table the Python contract test also reads: the two runtimes
+// must announce the same bytes.
+func TestLLMCallLabelMatchSharedTable(t *testing.T) {
+	table := loadTable(t)
+	if LLMCallLabel != table.LLMCallLabel {
+		t.Errorf("LLMCallLabel = %q, want %q", LLMCallLabel, table.LLMCallLabel)
+	}
+}
+
+// TestLLMCallLabelDistinctFromInjectionHeadings pins the relationship
+// between the per-call progress line and the injection headings the same
+// card renders: the line announces an outbound REQUEST and must never
+// collide with a heading that claims bytes were injected into the context.
+func TestLLMCallLabelDistinctFromInjectionHeadings(t *testing.T) {
+	if LLMCallLabel == GenericLabel {
+		t.Errorf("LLMCallLabel = %q collides with the generic heading", LLMCallLabel)
+	}
+	for kind, label := range KindLabels {
+		if LLMCallLabel == label {
+			t.Errorf("LLMCallLabel = %q collides with the %q kind heading", LLMCallLabel, kind)
+		}
+	}
+	for _, heading := range []string{
+		MemoryHeading(0), MemoryHeading(1), MemoryHeading(3),
+		RecallStartLabel, SpilloverContinuationLabel,
+	} {
+		if LLMCallLabel == heading {
+			t.Errorf("LLMCallLabel = %q collides with lifecycle heading %q", LLMCallLabel, heading)
+		}
+	}
+}
+
+// TestLLMCallHeadingMatchSharedTable drives every shared-table case through
+// the heading: first tries name the model, retries are numbered, unknown
+// models never leave empty parentheses.
+func TestLLMCallHeadingMatchSharedTable(t *testing.T) {
+	for _, tc := range loadTable(t).LLMCallCases {
+		if got := LLMCallHeading(tc.Model, tc.Attempt); got != tc.Expect {
+			t.Errorf("%s: LLMCallHeading(%q, %d) = %q, want %q",
+				tc.Name, tc.Model, tc.Attempt, got, tc.Expect)
+		}
+	}
+}
+
+// TestLLMCallHeadingAttemptTruthTable exhausts the attempt boundary: any
+// attempt ≤ 1 is the first try (no retry marker), every attempt above
+// numbers the retry, with and without a model.
+func TestLLMCallHeadingAttemptTruthTable(t *testing.T) {
+	for _, model := range []string{"", "m", "openrouter/vendor/model"} {
+		for _, attempt := range []int{-2, -1, 0, 1, 2, 3, 10} {
+			got := LLMCallHeading(model, attempt)
+			if !strings.HasPrefix(got, LLMCallLabel) {
+				t.Errorf("LLMCallHeading(%q, %d) = %q lost the label", model, attempt, got)
+			}
+			hasRetry := strings.Contains(got, ", retry ") || strings.Contains(got, "(retry ")
+			if want := attempt > 1; hasRetry != want {
+				t.Errorf("LLMCallHeading(%q, %d) = %q, retry marker = %v, want %v",
+					model, attempt, got, hasRetry, want)
+			}
+			hasModel := model != "" && strings.Contains(got, model)
+			if want := model != ""; hasModel != want {
+				t.Errorf("LLMCallHeading(%q, %d) = %q, model named = %v, want %v",
+					model, attempt, got, hasModel, want)
+			}
+			if model == "" && strings.Contains(got, "()") {
+				t.Errorf("LLMCallHeading(%q, %d) = %q rendered empty parentheses", model, attempt, got)
+			}
+		}
+	}
+}
+
+// TestLLMCallHeadingSubstitutesVerbatim: the model string is display data,
+// never a format directive — percent signs, braces, and parentheses render
+// as-is, and the retry number always trails the model inside one pair of
+// parentheses.
+func TestLLMCallHeadingSubstitutesVerbatim(t *testing.T) {
+	cases := []struct {
+		name    string
+		model   string
+		attempt int
+		expect  string
+	}{
+		{"percent_is_not_a_directive", "vendor/100%", 1, LLMCallLabel + " (vendor/100%)"},
+		{"braces_render_as_is", "vendor/{model}", 2, LLMCallLabel + " (vendor/{model}, retry 2)"},
+		{"nested_parens_render_as_is", "v/m (beta)", 3, LLMCallLabel + " (v/m (beta), retry 3)"},
+		{"whitespace_only_model_is_kept", " ", 1, LLMCallLabel + " ( )"},
+	}
+	for _, c := range cases {
+		if got := LLMCallHeading(c.model, c.attempt); got != c.expect {
+			t.Errorf("%s: LLMCallHeading(%q, %d) = %q, want %q",
+				c.name, c.model, c.attempt, got, c.expect)
 		}
 	}
 }
