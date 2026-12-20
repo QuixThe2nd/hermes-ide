@@ -2,6 +2,7 @@ package injectionlabels
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"reflect"
 	"strings"
@@ -15,12 +16,16 @@ import (
 
 // sharedTable mirrors testdata/labels.json.
 type sharedTable struct {
-	GenericLabel               string            `json:"generic_label"`
-	KindLabels                 map[string]string `json:"kind_labels"`
-	KindDetailTemplates        map[string]string `json:"kind_detail_templates"`
-	SpilloverContinuationLabel string            `json:"spillover_continuation_label"`
-	RecallStartLabel           string            `json:"recall_start_label"`
-	RecallStartCases           []recallStartCase `json:"recall_start_cases"`
+	GenericLabel               string             `json:"generic_label"`
+	KindLabels                 map[string]string  `json:"kind_labels"`
+	KindDetailTemplates        map[string]string  `json:"kind_detail_templates"`
+	SpilloverContinuationLabel string             `json:"spillover_continuation_label"`
+	RecallStartLabel           string             `json:"recall_start_label"`
+	RecallStartCases           []recallStartCase  `json:"recall_start_cases"`
+	LLMCallLabel               string             `json:"llm_call_label"`
+	LLMCallCases               []llmCallCase      `json:"llm_call_cases"`
+	LLMCallGateCases           []llmCallGateCase  `json:"llm_call_gate_cases"`
+	LLMCallRetryCases          []llmCallRetryCase `json:"llm_call_retry_cases"`
 	Memory                     struct {
 		Plain string `json:"plain"`
 		One   string `json:"one"`
@@ -242,6 +247,280 @@ func TestRecallStartGateTruthTable(t *testing.T) {
 			}
 		}
 	}
+}
+
+// llmCallCase is one (model, attempt)→progress-line expectation for
+// LLMCallHeading: the line the gateway renders for one real provider call.
+// The Python contract test (tests/gateway/test_context_injection_labels.py)
+// drives the same cases through the Python twin AND the running
+// cmd/injectionlabels binary, so both runtimes render identical bytes.
+type llmCallCase struct {
+	Name    string `json:"name"`
+	Model   string `json:"model"`
+	Attempt int    `json:"attempt"`
+	Expect  string `json:"expect"`
+}
+
+// TestLLMCallLabelMatchSharedTable pins the per-call progress label against
+// the shared table the Python contract test also reads: the two runtimes
+// must announce the same bytes.
+func TestLLMCallLabelMatchSharedTable(t *testing.T) {
+	table := loadTable(t)
+	if LLMCallLabel != table.LLMCallLabel {
+		t.Errorf("LLMCallLabel = %q, want %q", LLMCallLabel, table.LLMCallLabel)
+	}
+}
+
+// TestLLMCallLabelDistinctFromInjectionHeadings pins the relationship
+// between the per-call progress line and the injection headings the same
+// card renders: the line announces an outbound REQUEST and must never
+// collide with a heading that claims bytes were injected into the context.
+func TestLLMCallLabelDistinctFromInjectionHeadings(t *testing.T) {
+	if LLMCallLabel == GenericLabel {
+		t.Errorf("LLMCallLabel = %q collides with the generic heading", LLMCallLabel)
+	}
+	for kind, label := range KindLabels {
+		if LLMCallLabel == label {
+			t.Errorf("LLMCallLabel = %q collides with the %q kind heading", LLMCallLabel, kind)
+		}
+	}
+	for _, heading := range []string{
+		MemoryHeading(0), MemoryHeading(1), MemoryHeading(3),
+		RecallStartLabel, SpilloverContinuationLabel,
+	} {
+		if LLMCallLabel == heading {
+			t.Errorf("LLMCallLabel = %q collides with lifecycle heading %q", LLMCallLabel, heading)
+		}
+	}
+}
+
+// TestLLMCallHeadingMatchSharedTable drives every shared-table case through
+// the heading: first tries name the model, retries are numbered, unknown
+// models never leave empty parentheses.
+func TestLLMCallHeadingMatchSharedTable(t *testing.T) {
+	for _, tc := range loadTable(t).LLMCallCases {
+		if got := LLMCallHeading(tc.Model, tc.Attempt); got != tc.Expect {
+			t.Errorf("%s: LLMCallHeading(%q, %d) = %q, want %q",
+				tc.Name, tc.Model, tc.Attempt, got, tc.Expect)
+		}
+	}
+}
+
+// TestLLMCallHeadingAttemptTruthTable exhausts the attempt boundary: any
+// attempt ≤ 1 is the first try (no retry marker), every attempt above
+// numbers the retry, with and without a model.
+func TestLLMCallHeadingAttemptTruthTable(t *testing.T) {
+	for _, model := range []string{"", "m", "openrouter/vendor/model"} {
+		for _, attempt := range []int{-2, -1, 0, 1, 2, 3, 10} {
+			got := LLMCallHeading(model, attempt)
+			if !strings.HasPrefix(got, LLMCallLabel) {
+				t.Errorf("LLMCallHeading(%q, %d) = %q lost the label", model, attempt, got)
+			}
+			hasRetry := strings.Contains(got, ", retry ") || strings.Contains(got, "(retry ")
+			if want := attempt > 1; hasRetry != want {
+				t.Errorf("LLMCallHeading(%q, %d) = %q, retry marker = %v, want %v",
+					model, attempt, got, hasRetry, want)
+			}
+			hasModel := model != "" && strings.Contains(got, model)
+			if want := model != ""; hasModel != want {
+				t.Errorf("LLMCallHeading(%q, %d) = %q, model named = %v, want %v",
+					model, attempt, got, hasModel, want)
+			}
+			if model == "" && strings.Contains(got, "()") {
+				t.Errorf("LLMCallHeading(%q, %d) = %q rendered empty parentheses", model, attempt, got)
+			}
+		}
+	}
+}
+
+// TestLLMCallHeadingSubstitutesVerbatim: the model string is display data,
+// never a format directive — percent signs, braces, and parentheses render
+// as-is, and the retry number always trails the model inside one pair of
+// parentheses.
+func TestLLMCallHeadingSubstitutesVerbatim(t *testing.T) {
+	cases := []struct {
+		name    string
+		model   string
+		attempt int
+		expect  string
+	}{
+		{"percent_is_not_a_directive", "vendor/100%", 1, LLMCallLabel + " (vendor/100%)"},
+		{"braces_render_as_is", "vendor/{model}", 2, LLMCallLabel + " (vendor/{model}, retry 2)"},
+		{"nested_parens_render_as_is", "v/m (beta)", 3, LLMCallLabel + " (v/m (beta), retry 3)"},
+		{"whitespace_only_model_is_kept", " ", 1, LLMCallLabel + " ( )"},
+	}
+	for _, c := range cases {
+		if got := LLMCallHeading(c.model, c.attempt); got != c.expect {
+			t.Errorf("%s: LLMCallHeading(%q, %d) = %q, want %q",
+				c.name, c.model, c.attempt, got, c.expect)
+		}
+	}
+}
+
+// llmCallGateCase is one turn-shape → render decision for the per-call
+// line: tool progress on, the run still current, no stop landed. The
+// Python contract test drives the same cases through llm_call_gate and the
+// running cmd/injectionlabels binary, so the twins cannot drift.
+type llmCallGateCase struct {
+	Name         string `json:"name"`
+	ToolProgress bool   `json:"tool_progress"`
+	RunCurrent   bool   `json:"run_current"`
+	Interrupted  bool   `json:"interrupted"`
+	ExpectEmit   bool   `json:"expect_emit"`
+}
+
+// TestLLMCallGateMatchSharedTable drives every shared-table case through
+// the gate: the line renders exactly when the session shows tool progress,
+// the run is still the current one, and no stop has landed.
+func TestLLMCallGateMatchSharedTable(t *testing.T) {
+	for _, tc := range loadTable(t).LLMCallGateCases {
+		if got := LLMCallGate(tc.ToolProgress, tc.RunCurrent, tc.Interrupted); got != tc.ExpectEmit {
+			t.Errorf("%s: LLMCallGate(%v, %v, %v) = %v, want %v",
+				tc.Name, tc.ToolProgress, tc.RunCurrent, tc.Interrupted, got, tc.ExpectEmit)
+		}
+	}
+}
+
+// TestLLMCallGateTruthTable exhausts the three gates: only the one
+// combination with every gate open renders; each single closed gate — and
+// every combination of closed gates — stays silent. This guards the
+// contract "no line when tool progress is off or the turn is over"
+// independent of the shared table's spot cases.
+func TestLLMCallGateTruthTable(t *testing.T) {
+	for _, toolProgress := range []bool{false, true} {
+		for _, runCurrent := range []bool{false, true} {
+			for _, interrupted := range []bool{false, true} {
+				want := toolProgress && runCurrent && !interrupted
+				if got := LLMCallGate(toolProgress, runCurrent, interrupted); got != want {
+					t.Errorf("LLMCallGate(%v, %v, %v) = %v, want %v",
+						toolProgress, runCurrent, interrupted, got, want)
+				}
+			}
+		}
+	}
+}
+
+// llmCallRetryCase is one pinned-base + inner-retry → (attempt, emit)
+// expectation for LLMCallRetryAttempt: the count continues exactly when
+// the retry belongs to the announced request. BaseAttempt and Extra are
+// `any` so the table can pin the boolean-decode rule (a JSON true is not
+// a number on either side); toInt mirrors cmd/injectionlabels intValue.
+// The Python contract test drives the same cases through
+// llm_call_retry_attempt and the running binary, so the twins cannot
+// drift.
+type llmCallRetryCase struct {
+	Name             string `json:"name"`
+	BaseRequestID    string `json:"base_request_id"`
+	CurrentRequestID string `json:"current_request_id"`
+	BaseAttempt      any    `json:"base_attempt"`
+	Extra            any    `json:"extra"`
+	ExpectAttempt    int    `json:"expect_attempt"`
+	ExpectEmit       bool   `json:"expect_emit"`
+}
+
+func toInt(v any) int {
+	if f, ok := v.(float64); ok {
+		return int(f)
+	}
+	return 0
+}
+
+// TestLLMCallRetryAttemptMatchSharedTable drives every shared-table case
+// through the continuation rule: same-request retries count on from the
+// outer row; stale, unpinned, cleared, and non-retry inputs stay silent.
+func TestLLMCallRetryAttemptMatchSharedTable(t *testing.T) {
+	for _, tc := range loadTable(t).LLMCallRetryCases {
+		attempt, emit := LLMCallRetryAttempt(
+			tc.BaseRequestID, tc.CurrentRequestID, toInt(tc.BaseAttempt), toInt(tc.Extra))
+		if emit != tc.ExpectEmit || attempt != tc.ExpectAttempt {
+			t.Errorf("%s: LLMCallRetryAttempt(%q, %q, %v, %v) = (%d, %v), want (%d, %v)",
+				tc.Name, tc.BaseRequestID, tc.CurrentRequestID, tc.BaseAttempt, tc.Extra,
+				attempt, emit, tc.ExpectAttempt, tc.ExpectEmit)
+		}
+	}
+}
+
+// TestLLMCallRetryAttemptTruthTable exhausts the numeric boundary: emit is
+// exactly baseAttempt >= 1 && extra >= 1 && ids match and are non-empty,
+// and every emitted attempt is the strict sum — never a reset, never an
+// off-by-one against the announced row.
+func TestLLMCallRetryAttemptTruthTable(t *testing.T) {
+	for _, baseAttempt := range []int{-1, 0, 1, 2, 7} {
+		for _, extra := range []int{-1, 0, 1, 2, 5} {
+			attempt, emit := LLMCallRetryAttempt("t:api:1", "t:api:1", baseAttempt, extra)
+			wantEmit := baseAttempt >= 1 && extra >= 1
+			if emit != wantEmit {
+				t.Errorf("LLMCallRetryAttempt(ids match, %d, %d) emit = %v, want %v",
+					baseAttempt, extra, emit, wantEmit)
+			}
+			if emit && attempt != baseAttempt+extra {
+				t.Errorf("LLMCallRetryAttempt(ids match, %d, %d) attempt = %d, want %d",
+					baseAttempt, extra, attempt, baseAttempt+extra)
+			}
+			if !emit && attempt != 0 {
+				t.Errorf("LLMCallRetryAttempt(ids match, %d, %d) silent attempt = %d, want 0",
+					baseAttempt, extra, attempt)
+			}
+		}
+	}
+}
+
+// TestLLMCallRetryAttemptRequiresTheAnnouncedRequest: the request id is
+// the whole guard against a stale or auxiliary base speaking — any
+// mismatch, an empty base, or an empty current id silences the row, while
+// equal non-empty ids (verbatim bytes, however unusual) emit.
+func TestLLMCallRetryAttemptRequiresTheAnnouncedRequest(t *testing.T) {
+	cases := []struct {
+		name    string
+		base    string
+		current string
+		emit    bool
+	}{
+		{"equal ids emit", "t:api:9", "t:api:9", true},
+		{"verbatim unusual ids emit", "x%20y (z)", "x%20y (z)", true},
+		{"suffix mismatch silences", "t:api:1", "t:api:1:extra", false},
+		{"prefix mismatch silences", "t:api:1", "turn:t:api:1", false},
+		{"empty base silences", "", "t:api:1", false},
+		{"empty current silences", "t:api:1", "", false},
+		{"both empty silences", "", "", false},
+	}
+	for _, c := range cases {
+		if _, emit := LLMCallRetryAttempt(c.base, c.current, 1, 1); emit != c.emit {
+			t.Errorf("%s: LLMCallRetryAttempt(%q, %q, 1, 1) emit = %v, want %v",
+				c.name, c.base, c.current, emit, c.emit)
+		}
+	}
+}
+
+// TestLLMCallRetryHeadingComposes: an emitted retry attempt feeds straight
+// back into LLMCallHeading — the reconnect row renders with the announced
+// call's model and the counted retry marker, never as a fresh first call.
+func TestLLMCallRetryHeadingComposes(t *testing.T) {
+	attempt, emit := LLMCallRetryAttempt("t:api:3", "t:api:3", 2, 1)
+	if !emit {
+		t.Fatal("a same-request resend must emit")
+	}
+	got := LLMCallHeading("gpt-5.2", attempt)
+	want := LLMCallLabel + " (gpt-5.2, retry 3)"
+	if got != want {
+		t.Errorf("LLMCallHeading(gpt-5.2, %d) = %q, want %q", attempt, got, want)
+	}
+	if _, emit := LLMCallRetryAttempt("t:api:3", "t:api:4", 2, 1); emit {
+		t.Error("a stale base must never reach the heading")
+	}
+}
+
+// ExampleLLMCallRetryAttempt: the outer row announced attempt 2 on request
+// t:api:3; the first reconnect inside that same call rows as attempt 3,
+// while a retry arriving after the turn moved on stays silent.
+func ExampleLLMCallRetryAttempt() {
+	attempt, emit := LLMCallRetryAttempt("t:api:3", "t:api:3", 2, 1)
+	fmt.Println(attempt, emit)
+	attempt, emit = LLMCallRetryAttempt("t:api:3", "", 2, 1)
+	fmt.Println(attempt, emit)
+	// Output:
+	// 3 true
+	// 0 false
 }
 
 // TestKindDetailTemplatesMatchSharedTable pins the per-kind detail templates

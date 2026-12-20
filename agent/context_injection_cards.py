@@ -1,4 +1,5 @@
-"""Shared emitter for ``context.injected`` progress cards (agent side).
+"""Shared emitters for agent-side progress display: ``context.injected``
+cards and the per-provider-call ``llm.calling`` line.
 
 Display plumbing must never block the model call, and sha-gated cards record
 their gate BEFORE the callback fires so a broken presenter cannot re-fire a
@@ -153,6 +154,62 @@ def emit_card(agent: Any, payload: dict) -> bool:
     except Exception:
         logger.debug("injection card progress callback failed", exc_info=True)
         return False
+
+
+def _emit_llm_call_row(agent: Any, attempt: int) -> bool:
+    """Fire one ``llm.calling`` payload; never raises. Subagents stay silent."""
+    if getattr(agent, "platform", None) == "subagent":
+        return False
+    callback = getattr(agent, "tool_progress_callback", None)
+    if not callable(callback):
+        return False
+    try:
+        callback(
+            "llm.calling", "llm", None,
+            {"model": getattr(agent, "model", "") or "", "attempt": attempt},
+        )
+        return True
+    except Exception:
+        logger.debug("llm call progress callback failed", exc_info=True)
+        return False
+
+
+def llm_call_retry_attempt(base_request_id: Any, current_request_id: Any,
+                           base_attempt: Any, extra: Any) -> Optional[int]:
+    """Twin of ``LLMCallRetryAttempt``: the continued attempt number for a
+    transport-level retry inside one announced call, else ``None``. The
+    retry must belong to the request the outer row announced (same,
+    non-empty request id) and be a genuine re-send (``extra`` >= 1)."""
+    for value in (base_attempt, extra):
+        if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+            return None
+    if not base_request_id or base_request_id != current_request_id:
+        return None
+    return base_attempt + extra
+
+
+def emit_llm_call(agent: Any, retry_count: Any) -> bool:
+    """Queue one ``llm.calling`` row (model + 1-based attempt); never raises.
+    Subagents stay silent; auxiliary calls never pass the emit site. Also
+    pins the (request id, attempt) base so transport-level retries inside
+    this call continue the count via ``emit_llm_call_retry``."""
+    attempt = retry_count + 1 if isinstance(retry_count, int) else 1
+    agent._llm_call_progress_base = (
+        getattr(agent, "_current_api_request_id", None), attempt)
+    return _emit_llm_call_row(agent, attempt)
+
+
+def emit_llm_call_retry(agent: Any, extra_attempt: Any) -> bool:
+    """Queue the ``llm.calling`` row for a transport-level retry INSIDE an
+    announced call (a stream reconnect); never raises. Silent unless
+    ``emit_llm_call`` pinned this request's base — auxiliary calls never
+    pin — and the attempt continues from the outer retry count."""
+    base = getattr(agent, "_llm_call_progress_base", None)
+    if not (isinstance(base, tuple) and len(base) == 2):
+        return False
+    attempt = llm_call_retry_attempt(
+        base[0], getattr(agent, "_current_api_request_id", None), base[1], extra_attempt)
+    return _emit_llm_call_row(agent, attempt) if attempt is not None else False
 
 
 def session_inventory_card(

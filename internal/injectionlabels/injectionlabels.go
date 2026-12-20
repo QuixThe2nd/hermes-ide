@@ -137,6 +137,72 @@ func RecallStartGate(hasManager, incognito, continuation, trivial bool) bool {
 	return hasManager && !incognito && !continuation && !trivial
 }
 
+// LLMCallLabel is the progress line announcing one real model API call:
+// the agent's turn loop emits it once per provider request — every
+// iteration and every retry of a failed call — and the gateway renders it
+// through the same progress card as the tool-progress and
+// context-injection lines. Display-only: no request bytes, message
+// ordering, or prompt content change. Auxiliary/side LLM calls
+// (compression, titles, memory) never pass the emit site. Mirrors
+// LLM_CALL_LABEL in gateway/context_injection_labels.py; the shared table
+// (testdata/labels.json, "llm_call_label") pins both byte-for-byte.
+const LLMCallLabel = "📤 Sending to LLM provider"
+
+// LLMCallHeading renders the per-call progress line: the bare label plus a
+// parenthesized detail naming the model, with the attempt number appended
+// when the call is a retry ("(model, retry 2)"). Attempt ≤ 1 is the first
+// try and carries no retry marker; an empty model is omitted rather than
+// leaving empty parentheses, and a retry with no model still numbers.
+// Mirrors llm_call_heading in the Python twin; the shared table
+// ("llm_call_cases") pins both.
+func LLMCallHeading(model string, attempt int) string {
+	var details []string
+	if model != "" {
+		details = append(details, model)
+	}
+	if attempt > 1 {
+		details = append(details, fmt.Sprintf("retry %d", attempt))
+	}
+	if len(details) == 0 {
+		return LLMCallLabel
+	}
+	return LLMCallLabel + " (" + strings.Join(details, ", ") + ")"
+}
+
+// LLMCallGate decides whether the per-call line renders: tool progress is
+// on for the session (display.tool_progress), the owning run is still
+// current (a superseded turn never speaks), and the user has not stopped
+// the agent (a late event from a pre-stop iteration must not appear after
+// the stop lands). Payload validity (a dict of model/attempt) is checked
+// separately by the caller — it is shape, not a display gate. Mirrors
+// llm_call_gate in the Python twin; the shared table
+// (testdata/labels.json, "llm_call_gate_cases") pins both.
+func LLMCallGate(toolProgress, runCurrent, interrupted bool) bool {
+	return toolProgress && runCurrent && !interrupted
+}
+
+// LLMCallRetryAttempt continues the per-call row numbering across a
+// transport-level retry INSIDE one announced call (a stream reconnect on
+// the codex or chat-completions wire): the retry must belong to the
+// request the outer row announced (same, non-empty request id) and be a
+// genuine re-send (extra >= 1 — the announced first pass is extra 0), and
+// the attempt keeps counting from the outer row so one real HTTP request
+// maps to one progress row, never zero and never two. emit is false when
+// no row should render: an auxiliary call never pins a base, and a stale
+// base from an earlier request (or a cleared one at the turn boundary)
+// never speaks. Mirrors llm_call_retry_attempt in
+// agent/context_injection_cards.py; the shared table
+// (testdata/labels.json, "llm_call_retry_cases") pins both.
+func LLMCallRetryAttempt(baseRequestID, currentRequestID string, baseAttempt, extra int) (attempt int, emit bool) {
+	if baseAttempt < 1 || extra < 1 {
+		return 0, false
+	}
+	if baseRequestID == "" || baseRequestID != currentRequestID {
+		return 0, false
+	}
+	return baseAttempt + extra, true
+}
+
 // FormatHeading renders one table label with its optional meta detail:
 // "label (detail)". Blank detail renders the bare label, so a producer
 // without a name never renders empty parentheses.

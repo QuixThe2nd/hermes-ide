@@ -133,6 +133,12 @@ class TurnRunner(_TurnRunnerCore):
             ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             preview_str = f' "{preview}"' if preview else ""
             ctx.log_queue.put(f"{ts}  {tool_name}:{preview_str}".rstrip())
+        # One row per real model API call on the shared progress card; before
+        # the run-current guard because _progress_llm_call owns the display
+        # decision. Direct queue put: identical calls must never collapse (×N).
+        if event_type == "llm.calling":
+            self._progress_llm_call(args)
+            return
         if not ctx.progress_queue or not ctx._run_still_current():
             return
         if event_type == "context.injected":
@@ -280,6 +286,23 @@ class TurnRunner(_TurnRunnerCore):
         ctx._context_cards_queued[0] = True
         ctx.last_was_terminal_block[0] = False
         ctx.last_progress_msg[0] = messages[-1] if messages else None
+        ctx.repeat_count[0] = 0
+
+    def _progress_llm_call(self, args) -> None:
+        """Queue the per-provider-call line when ``llm_call_gate`` opens;
+        resets the tool-row dedup memory so a repeated tool row after it is
+        not mis-counted."""
+        ctx = self._ctx
+        queue = ctx.progress_queue
+        from gateway.context_injection_labels import llm_call_gate, llm_call_heading
+        if queue is None or not isinstance(args, dict) or not llm_call_gate(
+            ctx.tool_progress_enabled, ctx._run_still_current(), self._agent_interrupted()
+        ):
+            return
+        line = llm_call_heading(args.get("model"), args.get("attempt"))
+        queue.put(line)
+        ctx.last_was_terminal_block[0] = False
+        ctx.last_progress_msg[0] = line
         ctx.repeat_count[0] = 0
 
     def _progress_subagent_notice(self, preview, kwargs: dict) -> None:

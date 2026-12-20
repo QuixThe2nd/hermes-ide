@@ -46,6 +46,58 @@ func TestRunDecodesEveryOpShape(t *testing.T) {
 			`"📄 Large tool result saved to disk (continued)"`,
 		},
 		{
+			"llm_call_heading_first_attempt",
+			`{"op":"llm_call_heading","model":"gpt-5.2","attempt":1}`,
+			`"📤 Sending to LLM provider (gpt-5.2)"`,
+		},
+		{
+			"llm_call_heading_retry",
+			`{"op":"llm_call_heading","model":"gpt-5.2","attempt":2}`,
+			`"📤 Sending to LLM provider (gpt-5.2, retry 2)"`,
+		},
+		{
+			"llm_call_heading_bare_label",
+			`{"op":"llm_call_heading"}`,
+			`"📤 Sending to LLM provider"`,
+		},
+		{
+			"llm_call_gate_open",
+			`{"op":"llm_call_gate","tool_progress":true,"run_current":true,"interrupted":false}`,
+			`true`,
+		},
+		{
+			"llm_call_gate_progress_off",
+			`{"op":"llm_call_gate","tool_progress":false,"run_current":true,"interrupted":false}`,
+			`false`,
+		},
+		{
+			"llm_call_gate_interrupted",
+			`{"op":"llm_call_gate","tool_progress":true,"run_current":true,"interrupted":true}`,
+			`false`,
+		},
+		{
+			"llm_call_gate_missing_keys_default_closed",
+			`{"op":"llm_call_gate"}`,
+			`false`,
+		},
+		{
+			"llm_call_retry_continues",
+			`{"op":"llm_call_retry","base_request_id":"t:api:3","current_request_id":"t:api:3",` +
+				`"base_attempt":1,"extra":1}`,
+			`{"attempt":2,"emit":true}`,
+		},
+		{
+			"llm_call_retry_stale_base_silent",
+			`{"op":"llm_call_retry","base_request_id":"t:api:3","current_request_id":"t:api:4",` +
+				`"base_attempt":1,"extra":1}`,
+			`{"attempt":0,"emit":false}`,
+		},
+		{
+			"llm_call_retry_missing_keys_default_closed",
+			`{"op":"llm_call_retry"}`,
+			`{"attempt":0,"emit":false}`,
+		},
+		{
 			"classify",
 			`{"op":"classify","text":"[Continuing toward your standing goal]\nGoal: x"}`,
 			`{"kind":"goal","detail":""}`,

@@ -3152,6 +3152,11 @@ class _StreamingCall(StreamingWaitMonitor):
                 if self.agent._interrupt_requested:
                     self._cancel_current_stream_attempt("interrupt_before_stream_retry")
                     raise InterruptedError("Agent interrupted before stream retry")
+                if _stream_attempt >= 1:
+                    # A stream retry (transient or compat re-send) is another
+                    # real HTTP request inside the announced call: row it.
+                    from agent.context_injection_cards import emit_llm_call_retry
+                    emit_llm_call_retry(self.agent, _stream_attempt)
                 try:
                     self.result["response"] = _with_stream_emitters(
                         self.agent, lambda: self._call_wire(stream_attempt_id))
