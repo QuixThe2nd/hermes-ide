@@ -156,6 +156,51 @@ def test_exhausted_plan_quota_429_names_the_reset_window_not_wait_a_minute():
     assert "Wait a minute" in plain["final_response"] and "resets in" not in plain["final_response"]
 
 
+def test_exhausted_429_copy_tolerates_non_numeric_retry_window_attribute():
+    """Agent-likes (test doubles, delegates) may expose
+    ``_rate_limit_retry_window_seconds`` as a bound method or a non-numeric
+    value: the exhausted-429 copy must never crash on it and must omit the
+    window suffix it cannot name (CI run 50583382359: ``float()`` on a bound
+    method raised ``TypeError`` inside ``max_retries_exhausted_result``)."""
+    error = _Http(429, "HTTP 429: Rate limit exceeded")
+    classified = classify_api_error(error, provider="openrouter", model="m")
+
+    class _CallableWindow(_Agent):
+        def _rate_limit_retry_window_seconds(self):
+            return None  # callable attribute, non-numeric result
+
+    class _StringWindow(_Agent):
+        _rate_limit_retry_window_seconds = "soon"
+
+    for agent in (_CallableWindow(), _StringWindow()):
+        result = max_retries_exhausted_result(
+            agent, error, classified, max_retries=3, is_rate_limited=True,
+            error_msg=str(error).lower(), api_kwargs=None, api_messages=[], messages=[],
+            conversation_history=None, api_call_count=3, approx_tokens=10, provider="openrouter",
+            base_url="https://openrouter.ai/api/v1", model="m",
+        )
+        assert "rate-limit retry window" not in result["final_response"]
+        assert "/retry" in result["final_response"]
+
+
+def test_exhausted_429_copy_names_a_positive_retry_window():
+    """The numeric contract the crash fix must preserve: a positive window is
+    named in the final copy; zero/absent stays silent."""
+    error = _Http(429, "HTTP 429: Rate limit exceeded")
+    classified = classify_api_error(error, provider="openrouter", model="m")
+
+    class _NumericWindow(_Agent):
+        _rate_limit_retry_window_seconds = 3600.0
+
+    result = max_retries_exhausted_result(
+        _NumericWindow(), error, classified, max_retries=3, is_rate_limited=True,
+        error_msg=str(error).lower(), api_kwargs=None, api_messages=[], messages=[],
+        conversation_history=None, api_call_count=3, approx_tokens=10, provider="openrouter",
+        base_url="https://openrouter.ai/api/v1", model="m",
+    )
+    assert "rate-limit retry window: ~1h" in result["final_response"]
+
+
 def test_invalid_response_stamps_reason_from_embedded_provider_code():
     """An HTTP-200 body carrying a 429 is rate limiting for the UI, not 'unknown'."""
     agent = _Agent()

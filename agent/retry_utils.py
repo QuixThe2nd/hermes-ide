@@ -4,6 +4,7 @@ Jittered delays (vs. fixed exponential) prevent thundering-herd retry spikes
 when many sessions hit the same rate-limited provider concurrently.
 """
 
+import math
 import random
 import re
 import threading
@@ -105,6 +106,36 @@ def format_reset_window(seconds: float) -> str:
     """``~9h`` / ``~45 min`` for chat copy naming when a quota window reopens (ceilinged)."""
     seconds = int(seconds)
     return f"~{-(-seconds // 3600)}h" if seconds >= 3600 else f"~{-(-seconds // 60)} min"
+
+
+def retry_window_seconds(agent: Any, attr: str) -> float:
+    """Defensive read of an agent retry-window attribute
+    (``_rate_limit_retry_window_seconds``, ``_transport_retry_window_seconds``).
+
+    ``agent_init`` always sets a float, but agent-likes (test doubles,
+    delegates, future wrappers) may expose the name as a bound method or a
+    non-numeric value; the scheduler and exhausted-copy paths must use the
+    window when they can and never crash when they can't. Callables are
+    invoked; anything that does not coerce to a finite float reads as
+    ``0.0`` (window disabled).
+    """
+    value = getattr(agent, attr, 0.0)
+    if callable(value):
+        try:
+            value = value()
+        except Exception:
+            return 0.0
+    try:
+        window = float(value if value is not None else 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return window if math.isfinite(window) else 0.0
+
+
+def rate_limit_retry_window_seconds(agent: Any) -> float:
+    """Defensive read of ``agent._rate_limit_retry_window_seconds`` — see
+    :func:`retry_window_seconds`."""
+    return retry_window_seconds(agent, "_rate_limit_retry_window_seconds")
 
 
 def reset_delay_from_message(message: str) -> Optional[float]:

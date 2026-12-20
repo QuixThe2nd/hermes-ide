@@ -59,13 +59,21 @@
 //     spent) when the window is disabled or exhausted — the caller then ends
 //     the turn exactly as before (max-retries exhaustion). window <= 0 is
 //     the legacy fast-fail.
-//   - Window bookkeeping (RateLimitNext / TransportNext) mirrors
-//     next_rate_limit_retry / next_transport_retry: the per-turn deadline is
-//     stamped from the FIRST qualifying failure, the attempts counter
-//     increments per scheduled wait, and a closed table answers nil.
-//     ExtendedKind pins the precedence between the two tables: rate-limit
-//     first, transport second. ParseAbsoluteTimestamp / ProviderResetSeconds
-//     mirror the reset_at extraction (epoch s, epoch ms, ISO-8601).
+//   - Window bookkeeping (RateLimitNext / TransportNext /
+//     NoteRateLimitFailure) mirrors next_rate_limit_retry /
+//     next_transport_retry / note_rate_limit_failure: the per-turn
+//     deadline is stamped from the FIRST qualifying failure, the
+//     attempts counter increments per scheduled wait, and a closed
+//     table answers nil. ExtendedKind pins the precedence between the
+//     two tables: rate-limit first, transport second.
+//     ParseAbsoluteTimestamp / ProviderResetSeconds mirror the reset_at
+//     extraction (epoch s, epoch ms, ISO-8601).
+//   - RetryWindowSeconds mirrors retry_utils.retry_window_seconds: the
+//     defensive read of an agent retry-window attribute. A callable is
+//     invoked once; anything that does not coerce to a finite float
+//     reads as 0.0 — a disabled window — so the scheduler and the
+//     exhausted-copy paths name the window when they can and never
+//     crash when they can't.
 package retrybackoff
 
 import (
@@ -476,6 +484,82 @@ func TransportNext(reason string, retryable bool, window float64, deadline *floa
 	newAttempts = attempts + 1
 	w := math.Min(JitteredBase(newAttempts, TransportBaseDelay, TransportMaxDelay), remaining)
 	return &w, newDeadline, newAttempts
+}
+
+// RetryWindowSeconds mirrors retry_utils.retry_window_seconds: the
+// defensive read of an agent retry-window attribute
+// (_rate_limit_retry_window_seconds / _transport_retry_window_seconds).
+// Agent-likes may expose the value as a callable or a non-numeric value; a
+// func is invoked exactly once (a panic reads as disabled, mirroring the
+// Python twin's except-Exception; a callable returning a callable is NOT
+// resolved further, mirroring float() raising TypeError on it), and
+// anything that does not coerce to a finite float reads as 0.0 — a
+// disabled window, which closes the extended-retry table exactly as an
+// explicit window=0 does. Negative values pass through: the callers treat
+// window <= 0 as disabled either way.
+func RetryWindowSeconds(raw any) (window float64) {
+	if f, ok := raw.(func() any); ok {
+		defer func() {
+			if recover() != nil {
+				window = 0
+			}
+		}()
+		return coerceWindowValue(f())
+	}
+	return coerceWindowValue(raw)
+}
+
+// NoteRateLimitFailure mirrors note_rate_limit_failure: the retry prolog
+// stamps the window deadline from the FIRST rate-limit failure of the
+// turn, so earlier regular-retry time counts against the window. A
+// disabled window (<= 0) or an already-stamped deadline leaves the
+// deadline untouched; otherwise the deadline becomes now + window.
+func NoteRateLimitFailure(window float64, deadline *float64, now float64) *float64 {
+	if window <= 0 || deadline != nil {
+		return deadline
+	}
+	d := now + window
+	return &d
+}
+
+// coerceWindowValue is the non-callable coercion core of
+// RetryWindowSeconds: numbers pass through (non-finite reads as disabled,
+// matching the Python twin's math.isfinite guard), bools follow Python's
+// float() coercion (true → 1.0), numeric strings parse, and every other
+// shape — including a func value — reads as a disabled window.
+func coerceWindowValue(raw any) float64 {
+	switch t := raw.(type) {
+	case bool:
+		if t {
+			return 1
+		}
+		return 0
+	case string:
+		v, err := strconv.ParseFloat(strings.TrimSpace(t), 64)
+		if err != nil {
+			return 0
+		}
+		return finiteOrZero(v)
+	case float64:
+		return finiteOrZero(t)
+	case float32:
+		return finiteOrZero(float64(t))
+	case int:
+		return float64(t)
+	case int64:
+		return float64(t)
+	default:
+		return 0
+	}
+}
+
+// finiteOrZero reads a non-finite coercion (NaN, ±Inf) as a disabled
+// window, matching the Python twin's math.isfinite guard.
+func finiteOrZero(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
 }
 
 // ExtendedKind mirrors extended_retry_kind: the rate-limit table answers

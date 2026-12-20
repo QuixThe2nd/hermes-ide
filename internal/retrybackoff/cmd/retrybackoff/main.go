@@ -193,6 +193,9 @@ func answer(c map[string]any) (map[string]any, error) {
 			normalize(c["reset_at"]), valOr(c, "now", 0),
 		)}, nil
 
+	case "retry_window_seconds":
+		return map[string]any{"window": retrybackoff.RetryWindowSeconds(normalize(c["raw"]))}, nil
+
 	case "rate_limit_status":
 		wait, _ := floatOf("wait")
 		return map[string]any{"status": retrybackoff.RateLimitStatus(str("reset_hint"), wait)}, nil

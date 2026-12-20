@@ -3,6 +3,7 @@ package retrybackoff
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -190,6 +191,8 @@ func goAnswer(t *testing.T, c sharedCase) any {
 	case "provider_reset_seconds":
 		return map[string]any{"seconds": ProviderResetSeconds(
 			normalize(c["reset_at"]), numOr(t, c, "now"))}
+	case "retry_window_seconds":
+		return map[string]any{"window": RetryWindowSeconds(normalize(c["raw"]))}
 	default:
 		t.Fatalf("unknown op %q", op)
 		return nil
@@ -566,6 +569,82 @@ func TestTransportNextBookkeeping(t *testing.T) {
 	}
 }
 
+// TestNextRetriesTolerateNonNumericWindow mirrors the Python twin's
+// scheduler tolerance (tests/agent/test_retry_window_read.py): an agent
+// whose window attribute does not coerce — a bound method, a non-numeric
+// value, a panicking accessor — reads as a disabled window, and both
+// extended-retry tables answer exactly as they do for an explicit
+// window=0 instead of raising. The Go twin's window arrives as a plain
+// float64, so this pins the composition: RetryWindowSeconds feeds
+// RateLimitNext / TransportNext, and a coerced 0.0 closes both tables
+// with the same bookkeeping the numeric rows above pin.
+func TestNextRetriesTolerateNonNumericWindow(t *testing.T) {
+	unreadable := []any{
+		"soon",
+		nil,
+		func() any { return nil },
+		func() any { return "soon" },
+		func() any { panic("nope") },
+	}
+	for _, raw := range unreadable {
+		window := RetryWindowSeconds(raw)
+		if window != 0 {
+			t.Fatalf("%v must read as a disabled window, got %v", raw, window)
+		}
+		// The rate-limit table stamps the deadline defensively before the
+		// scheduler refuses (the Python twin does the same on the agent);
+		// the wait is nil and no attempt is consumed.
+		wait, deadline, attempts := RateLimitNext(429, ReasonRateLimit, true, window, nil, 0, nil, 1000)
+		if wait != nil || attempts != 0 {
+			t.Fatalf("a disabled rate-limit window must close the table, got wait=%v attempts=%d", wait, attempts)
+		}
+		if deadline == nil || *deadline != 1000 {
+			t.Fatalf("the rate-limit deadline is stamped defensively as now+window, got %v", deadline)
+		}
+		// The transport table refuses BEFORE stamping anything.
+		wait, deadline, attempts = TransportNext(ReasonTimeout, true, window, nil, 0, 1000)
+		if wait != nil || deadline != nil || attempts != 0 {
+			t.Fatalf("a disabled transport window must refuse without stamping: %v %v %d", wait, deadline, attempts)
+		}
+	}
+	// A callable carrying a real number keeps the table open: the first
+	// consult schedules the base wait and stamps the full window.
+	window := RetryWindowSeconds(func() any { return 120.0 })
+	if window != 120 {
+		t.Fatalf("a numeric callable must be invoked, got %v", window)
+	}
+	wait, deadline, attempts := RateLimitNext(429, ReasonRateLimit, true, window, nil, 0, nil, 1000)
+	if wait == nil || *wait != RateLimitBaseDelay {
+		t.Fatalf("a coerced window must schedule the base wait, got %v", wait)
+	}
+	if deadline == nil || *deadline != 1120 || attempts != 1 {
+		t.Fatalf("bookkeeping = %v/%d, want deadline 1120, attempts 1", deadline, attempts)
+	}
+}
+
+// TestNoteRateLimitFailureStampsOnce mirrors the Python twin's
+// first-failure stamping (test_transport_retry_budget.py): the deadline is
+// set from the first failure and later failures must not move it; a
+// disabled window never stamps.
+func TestNoteRateLimitFailureStampsOnce(t *testing.T) {
+	deadline := NoteRateLimitFailure(100, nil, 1000)
+	if deadline == nil || *deadline != 1100 {
+		t.Fatalf("first failure must stamp now+window, got %v", deadline)
+	}
+	if again := NoteRateLimitFailure(100, deadline, 1050); again != deadline {
+		t.Fatalf("a stamped deadline must not move, got %v", again)
+	}
+	for _, disabled := range []float64{0, -1} {
+		if d := NoteRateLimitFailure(disabled, nil, 1000); d != nil {
+			t.Fatalf("a disabled window must never stamp, got %v", d)
+		}
+	}
+	// An unreadable window coerces to disabled and never stamps.
+	if d := NoteRateLimitFailure(RetryWindowSeconds("soon"), nil, 1000); d != nil {
+		t.Fatalf("a coerced-disabled window must never stamp, got %v", d)
+	}
+}
+
 // TestExtendedKindPrecedence pins the table order: rate-limit first,
 // transport second, "" when both are closed.
 func TestExtendedKindPrecedence(t *testing.T) {
@@ -598,6 +677,59 @@ func TestParseAbsoluteTimestampForms(t *testing.T) {
 		if v := ParseAbsoluteTimestamp(bad); v != nil {
 			t.Fatalf("%v must refuse, got %v", bad, *v)
 		}
+	}
+}
+
+// TestRetryWindowSecondsCoercionMatrix pins every value shape the
+// defensive read accepts or refuses, one row per shape. The shared JSON
+// table covers the JSON-expressible rows (both twins answer those
+// identically); this matrix additionally pins the shapes JSON cannot
+// express — callables, panicking callables, NaN/±Inf, and non-scalar
+// types — plus the exact Python-twin semantics for each: a callable is
+// invoked exactly once, a callable returning a callable is NOT resolved
+// further (the twin's float() raises TypeError on it), and bools follow
+// Python's float() coercion.
+func TestRetryWindowSecondsCoercionMatrix(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  any
+		want float64
+	}{
+		{"nil is disabled", nil, 0},
+		{"float64 passes through", 60.0, 60.0},
+		{"float32 coerces", float32(45.5), 45.5},
+		{"int coerces", 3600, 3600},
+		{"int64 coerces", int64(604800), 604800},
+		{"zero is disabled", 0.0, 0},
+		{"negative passes through", -5.0, -5.0},
+		{"numeric string coerces", "120", 120},
+		{"padded numeric string coerces", " 90.5 ", 90.5},
+		{"empty string is disabled", "", 0},
+		{"blank string is disabled", "   ", 0},
+		{"garbage string is disabled", "soon", 0},
+		{"bool true is one", true, 1},
+		{"bool false is disabled", false, 0},
+		{"NaN is disabled", math.NaN(), 0},
+		{"positive Inf is disabled", math.Inf(1), 0},
+		{"negative Inf is disabled", math.Inf(-1), 0},
+		{"map is disabled", map[string]any{"seconds": 60.0}, 0},
+		{"slice is disabled", []float64{60.0}, 0},
+		{"struct is disabled", struct{ Seconds float64 }{60.0}, 0},
+		{"callable returning a number is invoked", func() any { return 45.0 }, 45.0},
+		{"callable returning a numeric string coerces", func() any { return "30" }, 30},
+		{"callable returning nil is disabled", func() any { return nil }, 0},
+		{"callable returning garbage is disabled", func() any { return "soon" }, 0},
+		{"panicking callable is disabled", func() any { panic("nope") }, 0},
+		{"callable returning a callable is disabled", func() any {
+			return func() any { return 12.0 }
+		}, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := RetryWindowSeconds(c.raw); got != c.want {
+				t.Fatalf("RetryWindowSeconds = %v, want %v", got, c.want)
+			}
+		})
 	}
 }
 
