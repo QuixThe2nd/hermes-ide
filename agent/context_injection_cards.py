@@ -159,13 +159,10 @@ def emit_card(agent: Any, payload: dict) -> bool:
 def emit_llm_call(agent: Any, retry_count: Any) -> bool:
     """Queue one ``llm.calling`` progress row for this provider call; never raises.
 
-    Fires once per real model API call — every turn-loop iteration and every
-    retry of a failed call — carrying the model and the 1-based attempt so the
-    gateway can render ``📤 Sending to LLM provider (<model>[, retry N])``
-    through the same progress card as tool-progress rows. Display-only: no
-    request bytes change. Subagent calls stay silent (children report through
-    the delegation progress channel); auxiliary/side calls (compression,
-    titles, memory) never pass the turn loop's emit site.
+    Carries the model and the 1-based attempt so the gateway renders
+    ``📤 Sending to LLM provider (<model>[, retry N])`` on the tool-progress
+    card. Subagent calls stay silent (children report through the delegation
+    channel); auxiliary/side calls never pass the emit site.
     """
     if getattr(agent, "platform", None) == "subagent":
         return False

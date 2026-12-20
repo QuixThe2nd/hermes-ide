@@ -76,6 +76,11 @@ func TestRunDecodesEveryOpShape(t *testing.T) {
 			`false`,
 		},
 		{
+			"llm_call_gate_missing_keys_default_closed",
+			`{"op":"llm_call_gate"}`,
+			`false`,
+		},
+		{
 			"classify",
 			`{"op":"classify","text":"[Continuing toward your standing goal]\nGoal: x"}`,
 			`{"kind":"goal","detail":""}`,

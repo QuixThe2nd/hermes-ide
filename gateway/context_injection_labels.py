@@ -61,11 +61,9 @@ KIND_MEMORY = "memory"
 CONTEXT_INJECTION_RECALL_START_LABEL = "🧠 Initiating memory recall"
 
 # Per-call LLM progress line: one row per real model API call (every
-# turn-loop iteration and every retry of a failed call), rendered through
-# the same progress card as the tool-progress and context-injection lines.
-# Display-only. Mirrors LLMCallLabel/LLMCallHeading in the Go twin; the
-# shared table (testdata/labels.json, "llm_call_label" / "llm_call_cases")
-# pins both byte-for-byte.
+# iteration and every retry), rendered through the same progress card as
+# the tool-progress rows. Mirrors LLMCallLabel/LLMCallHeading in the Go
+# twin; the shared table pins both byte-for-byte.
 LLM_CALL_LABEL = "📤 Sending to LLM provider"
 
 
@@ -82,11 +80,9 @@ def llm_call_heading(model: Any, attempt: Any) -> str:
 
 
 def llm_call_gate(tool_progress: Any, run_current: Any, interrupted: Any) -> bool:
-    """Whether the per-call line renders: tool progress on for the session
-    (``display.tool_progress``), the owning run still current (a superseded
-    turn never speaks), and no stop landed. Display-only. Mirrors
-    ``LLMCallGate`` in the Go twin; the shared table
-    (``llm_call_gate_cases``) pins both."""
+    """Whether the per-call line renders: tool progress on, the owning run
+    still current, no stop landed. Mirrors ``LLMCallGate`` in the Go twin;
+    the shared table (``llm_call_gate_cases``) pins both."""
     return bool(tool_progress) and bool(run_current) and not interrupted
 
 
