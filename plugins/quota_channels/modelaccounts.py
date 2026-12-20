@@ -175,14 +175,22 @@ def _parse_env_file(path: Path) -> Dict[str, str]:
     return values
 
 
-def _collect_env(hermes_home: Path) -> Tuple[Dict[str, str], Dict[str, str]]:
-    """All HERMES_HOME env values + which relative file each came from.
+def _collect_env(hermes_home: Path) -> Tuple[Dict[str, str], Dict[str, str], Dict[str, List[str]]]:
+    """All HERMES_HOME env values, which relative file each came from, and
+    any name collisions with DIFFERENT values across files.
+
+    The merge is first-wins (``.env``, then ``secrets/*.env`` sorted), but a
+    var name holding different values in different files is recorded in the
+    conflicts map (var → files in collection order): silently picking one
+    file's secret by sort order resolved the LiteLLM admin key to the wrong
+    server once — credentials must resolve unambiguously or not at all.
 
     The bridge only reads the registry's model-credential variables; the
     full map crosses because Go filters by name and nothing is persisted.
     """
     env: Dict[str, str] = {}
     files: Dict[str, str] = {}
+    conflicts: Dict[str, List[str]] = {}
     candidates = [hermes_home / ".env"]
     secrets_dir = hermes_home / "secrets"
     if secrets_dir.is_dir():
@@ -193,7 +201,11 @@ def _collect_env(hermes_home: Path) -> Tuple[Dict[str, str], Dict[str, str]]:
             if key not in env:
                 env[key] = value
                 files[key] = rel
-    return env, files
+            elif env[key] != value:
+                seen = conflicts.setdefault(key, [files[key]])
+                if rel not in seen:
+                    seen.append(rel)
+    return env, files, conflicts
 
 
 def _load_raw_config() -> Mapping[str, Any]:
@@ -209,9 +221,11 @@ def _load_raw_config() -> Mapping[str, Any]:
 def _litellm_settings(raw_config: Mapping[str, Any]) -> Optional[Dict[str, str]]:
     """Admin endpoint + env var NAME for the LiteLLM source, or None.
 
-    ``quota_channels.litellm`` wins (``api`` + ``key_env``/``master_key_env``);
-    ``providers.litellm`` (the chat wiring) is the fallback. Only env var
-    names cross this boundary — the secret itself stays in the env files.
+    ``quota_channels.litellm`` wins (``api`` + ``key_env``/``master_key_env``,
+    optional ``key_file`` pinning the HERMES_HOME-relative env file read
+    with ``key_env``); ``providers.litellm`` (the chat wiring) is the
+    fallback. Only env var names cross this boundary — the secret itself
+    stays in the env files.
     """
     for section_path in (("quota_channels", "litellm"), ("providers", "litellm")):
         section = raw_config.get(section_path[0])
@@ -222,9 +236,47 @@ def _litellm_settings(raw_config: Mapping[str, Any]) -> Optional[Dict[str, str]]
             continue
         api = str(entry.get("api") or "").strip()
         key_env = str(entry.get("key_env") or entry.get("master_key_env") or "").strip()
+        key_file = str(entry.get("key_file") or "").strip()
         if api:
-            return {"api": api.rstrip("/"), "key_env": key_env}
+            return {"api": api.rstrip("/"), "key_env": key_env, "key_file": key_file}
     return None
+
+
+def _resolve_litellm_key(
+    settings: Mapping[str, str],
+    hermes_home: Path,
+    env: Mapping[str, str],
+    conflicts: Mapping[str, Sequence[str]],
+) -> Tuple[str, str]:
+    """The LiteLLM admin key, or an explicit error — never a guess.
+
+    With ``key_file`` the key comes from exactly that HERMES_HOME-relative
+    env file. Without it the merged env is consulted, but a var name that
+    holds DIFFERENT values in different files is ambiguous: silently
+    picking the sort-first file resolved the admin key to the wrong server
+    in production, so the source degrades instead.
+    """
+    key_env = str(settings.get("key_env") or "").strip()
+    key_file = str(settings.get("key_file") or "").strip()
+    if key_file:
+        if not key_env:
+            return "", f"litellm key_file {key_file!r} requires key_env"
+        normalized = os.path.normpath(key_file)
+        if os.path.isabs(key_file) or normalized == ".." or normalized.startswith(f"..{os.sep}"):
+            return "", f"litellm key_file {key_file!r} must stay inside HERMES_HOME"
+        key = _parse_env_file(hermes_home / normalized).get(key_env, "").strip()
+        if not key:
+            return "", f"litellm key_file {key_file!r} does not define {key_env}"
+        return key, ""
+    if not key_env:
+        return "", "litellm admin key env <unset> unreadable"
+    if key_env in conflicts:
+        files = ", ".join(conflicts[key_env])
+        return "", f"ambiguous {key_env} in {files}; set quota_channels.litellm.key_file"
+    key = env.get(key_env, "").strip()
+    if not key:
+        return "", f"litellm admin key env {key_env} unreadable"
+    return key, ""
 
 
 def _fingerprint(secret: str) -> str:
@@ -233,29 +285,31 @@ def _fingerprint(secret: str) -> str:
 
 def _fetch_litellm_inputs(
     raw_config: Mapping[str, Any],
+    hermes_home: Path,
     env: Mapping[str, str],
+    conflicts: Mapping[str, Sequence[str]],
     http_fn: HttpFn,
 ) -> Dict[str, Any]:
     """The LiteLLM source half of the bridge inputs.
 
     401/403 from Admin /model-info means the configured key is not allowed
     there — the source is recorded degraded and native accounts still show;
-    the key's scope is never widened silently.
+    the key's scope is never widened silently. An ambiguous admin key (the
+    same env var name holding different values across env files) degrades
+    the source with an explicit error rather than picking one silently.
     """
     settings = _litellm_settings(raw_config)
     if settings is None:
         return {"configured": False}
     caller_fps: List[str] = []
-    admin_key = ""
-    if settings["key_env"]:
-        admin_key = env.get(settings["key_env"], "").strip()
-        if admin_key:
-            caller_fps.append(_fingerprint(admin_key))
-    if not admin_key:
+    admin_key, key_error = _resolve_litellm_key(settings, hermes_home, env, conflicts)
+    if admin_key:
+        caller_fps.append(_fingerprint(admin_key))
+    else:
         return {
             "configured": True,
             "status": "degraded",
-            "error": f"litellm admin key env {settings['key_env'] or '<unset>'} unreadable",
+            "error": key_error,
             "caller_fingerprints": caller_fps,
         }
     req = urllib.request.Request(
@@ -307,17 +361,22 @@ _REGISTRY_ENV_VARS = frozenset({
 
 
 def _litellm_admin(
-    raw_config: Mapping[str, Any], env: Mapping[str, str]
+    raw_config: Mapping[str, Any],
+    hermes_home: Path,
+    env: Mapping[str, str],
+    conflicts: Mapping[str, Sequence[str]],
 ) -> Optional[Tuple[str, str]]:
     """(api, admin key) for request-time LiteLLM calls, or None.
 
     The key stays adapter-local: it is never forwarded to the Go bridge,
-    never persisted, never logged.
+    never persisted, never logged. Ambiguity and key_file follow the same
+    resolution as the discovery fetch — an unreadable key is a degraded
+    route, never a guessed one.
     """
     settings = _litellm_settings(raw_config)
-    if settings is None or not settings["key_env"]:
+    if settings is None:
         return None
-    key = env.get(settings["key_env"], "").strip()
+    key, _ = _resolve_litellm_key(settings, hermes_home, env, conflicts)
     if not key:
         return None
     return settings["api"], key
@@ -706,9 +765,9 @@ def run_accounts_quota(
     raw_config = _load_raw_config()
     hermes_home = _hermes_home()
     auth_store = _load_auth_store(hermes_home)
-    env, env_files = _collect_env(hermes_home)
-    litellm = _fetch_litellm_inputs(raw_config, env, http_fn)
-    admin = _litellm_admin(raw_config, env)
+    env, env_files, env_conflicts = _collect_env(hermes_home)
+    litellm = _fetch_litellm_inputs(raw_config, hermes_home, env, env_conflicts, http_fn)
+    admin = _litellm_admin(raw_config, hermes_home, env, env_conflicts)
     identities: Dict[str, Any] = dict(state.get("modelaccount_identities") or {})
     legacy_wallets = state.get("zai_wallet_channels")
     legacy_env_fp = ""

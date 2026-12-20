@@ -913,3 +913,202 @@ class TestFullHouseTick:
         ]
         assert world.deletes == []
         assert _state_file_secrets(tmp_path) == []
+# ---------------------------------------------------------------------------
+# LiteLLM admin credential: key_file + ambiguity detection
+# ---------------------------------------------------------------------------
+
+LITELLM_MASTER_KEY_VAR = "LITELLM_MASTER_KEY"
+HEATER_PROXY_KEY = "sk-heater-other-proxy-key"
+
+
+def _master_key_home(tmp_path, *, heater_value, litellm_value, key_file=None):
+    """Live finding: two secrets/*.env files define the same var name with
+    DIFFERENT values (a different server's proxy vs the right one)."""
+    auth = {"credential_pool": {"anthropic": [{"id": "claude-1", "access_token": ANTHROPIC_TOKEN_ONE}]}}
+    (tmp_path / "auth.json").write_text(json.dumps(auth), encoding="utf-8")
+    (tmp_path / ".env").write_text("", encoding="utf-8")
+    secrets = tmp_path / "secrets"
+    secrets.mkdir(exist_ok=True)
+    (secrets / "discord.env").write_text(
+        "DISCORD_BOT_TOKEN=discord-bot-token\n", encoding="utf-8"
+    )
+    (secrets / "heater-litellm.env").write_text(
+        f"{LITELLM_MASTER_KEY_VAR}={heater_value}\n", encoding="utf-8"
+    )
+    (secrets / "litellm.env").write_text(
+        f"{LITELLM_MASTER_KEY_VAR}={litellm_value}\n", encoding="utf-8"
+    )
+    litellm = {"api": "https://litellm.internal", "key_env": LITELLM_MASTER_KEY_VAR}
+    if key_file is not None:
+        litellm["key_file"] = key_file
+    section = {"guild_id": "guild", "category_id": "cat", "litellm": litellm}
+    import yaml
+
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump({"quota_channels": section}), encoding="utf-8"
+    )
+    return section
+
+
+class TestLiteLLMAdminKeyResolution:
+    def test_ambiguous_master_key_degrades_source(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        """The same env var name holding DIFFERENT values across env files
+        must never be resolved by sort order: the LiteLLM source degrades
+        with an explicit ambiguity error and native accounts still render."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        section = _master_key_home(
+            tmp_path, heater_value=HEATER_PROXY_KEY, litellm_value=LITELLM_ADMIN_KEY
+        )
+        world = FakeWorld(litellm_rows=[_litellm_kimi_masked_row()])
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(5 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {ANTHROPIC_TOKEN_ONE: "uuid-one"}
+
+        config = _config(section)
+        result = run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+
+        assert result["success"] is True
+        litellm = result.get("litellm") or {}
+        assert litellm.get("status") == "degraded", result
+        error = litellm.get("error") or ""
+        assert f"ambiguous {LITELLM_MASTER_KEY_VAR}" in error, error
+        assert "secrets/heater-litellm.env" in error, error
+        assert "secrets/litellm.env" in error, error
+        # Never a secret in the error, and the ambiguity is resolved by
+        # nobody silently — no /model/info call may have happened.
+        assert HEATER_PROXY_KEY not in error
+        assert LITELLM_ADMIN_KEY not in error
+        assert world.route_quota_calls == []
+        # The native Claude account still renders.
+        created = [c["name"] for c in world.creates]
+        assert any(n.startswith("Claude") for n in created), created
+
+    def test_key_file_selects_the_right_secret(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        """quota_channels.litellm.key_file pins the exact env file read
+        with key_env, bypassing the ambiguous merge order."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        section = _master_key_home(
+            tmp_path,
+            heater_value=HEATER_PROXY_KEY,
+            litellm_value=LITELLM_ADMIN_KEY,
+            key_file="secrets/litellm.env",
+        )
+        world = FakeWorld(litellm_rows=[_litellm_kimi_masked_row()])
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(5 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {ANTHROPIC_TOKEN_ONE: "uuid-one"}
+        world.route_quota = {
+            "kimi-deploy-1": (200, {"remaining": 92, "reset_seconds": 3600}),
+        }
+
+        config = _config(section)
+        result = run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+
+        assert result["success"] is True
+        assert (result.get("litellm") or {}).get("status") == "ok", result
+        # The admin credential came from the key_file, not the merged env.
+        assert world.route_quota_calls == [
+            ("kimi-deploy-1", f"Bearer {LITELLM_ADMIN_KEY}")
+        ]
+        renamed_names = [name for _, name in world.renames]
+        kimi_names = [n for n in renamed_names if n.startswith("Kimi")]
+        assert len(kimi_names) == 1 and "92%" in kimi_names[0], renamed_names
+        assert _state_file_secrets(tmp_path) == []
+
+    def test_same_value_in_two_files_is_not_ambiguous(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        """Identical duplicates across env files are not a conflict."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        section = _master_key_home(
+            tmp_path, heater_value=LITELLM_ADMIN_KEY, litellm_value=LITELLM_ADMIN_KEY
+        )
+        world = FakeWorld(litellm_rows=[])
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(5 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {ANTHROPIC_TOKEN_ONE: "uuid-one"}
+
+        config = _config(section)
+        result = run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+
+        assert result["success"] is True
+        assert (result.get("litellm") or {}).get("status") == "ok", result
+
+    @pytest.mark.parametrize("key_file", ["../escape.env", "/etc/passwd", "secrets/../../escape.env"])
+    def test_key_file_must_stay_inside_hermes_home(
+        self, monkeypatch, tmp_path, bridge, key_file
+    ):
+        """key_file is relative to HERMES_HOME; escapes degrade the source
+        and the outside file is never read."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        outside = tmp_path.parent / "escape.env"
+        outside.write_text(f"{LITELLM_MASTER_KEY_VAR}={LITELLM_ADMIN_KEY}\n", encoding="utf-8")
+        section = _master_key_home(
+            tmp_path,
+            heater_value=HEATER_PROXY_KEY,
+            litellm_value=HEATER_PROXY_KEY,
+            key_file=key_file,
+        )
+        world = FakeWorld(litellm_rows=[])
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(5 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {ANTHROPIC_TOKEN_ONE: "uuid-one"}
+
+        config = _config(section)
+        result = run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+
+        assert result["success"] is True
+        litellm = result.get("litellm") or {}
+        assert litellm.get("status") == "degraded", result
+        assert "key_file" in (litellm.get("error") or "")
+        # The outside file's secret never drove a request.
+        assert world.route_quota_calls == []
+
+    def test_key_file_missing_key_env_degrades(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        """key_file exists but does not define key_env: explicit degraded
+        error, never a silent fallthrough to the ambiguous merge."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        section = _master_key_home(
+            tmp_path,
+            heater_value=HEATER_PROXY_KEY,
+            litellm_value=LITELLM_ADMIN_KEY,
+            key_file="secrets/discord.env",
+        )
+        world = FakeWorld(litellm_rows=[])
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(5 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {ANTHROPIC_TOKEN_ONE: "uuid-one"}
+
+        config = _config(section)
+        result = run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+
+        assert result["success"] is True
+        litellm = result.get("litellm") or {}
+        assert litellm.get("status") == "degraded", result
+        assert "key_file" in (litellm.get("error") or "")

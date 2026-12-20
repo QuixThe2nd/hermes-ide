@@ -20,12 +20,15 @@ quota_channels:
   # optional: LiteLLM account discovery
   litellm:
     api: "https://litellm.internal"
-    key_env: "LITELLM_ADMIN_KEY"   # env var NAME holding an admin key, never the key itself
+    key_env: "LITELLM_ADMIN_KEY"      # env var NAME holding an admin key, never the key itself
+    key_file: "secrets/litellm.env"   # optional: pin the exact HERMES_HOME-relative env file read with key_env
   enabled_providers:               # optional HIDE list only — never adds accounts
     grok: false
 ```
 
 `channel_ids` entries are honoured once as seed bindings (an existing row adopts the first discovered account of its provider, so upgrades create no duplicates) and are unnecessary afterwards. Secrets never appear in state, logs, snapshots, or Discord.
+
+The admin credential must resolve unambiguously. Without `key_file` the key is read from the merged env (`.env`, then `secrets/*.env` sorted, first wins); if the same `key_env` name holds **different** values in different files, the LiteLLM source degrades with an explicit `ambiguous <VAR> in <files>` error — set `key_file` to choose one — rather than silently using one file's secret. `key_file` must stay inside `HERMES_HOME`.
 
 
 ## What it does
