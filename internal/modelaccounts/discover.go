@@ -16,9 +16,12 @@ const deadPoolStatus = "dead"
 // Merge order:
 //  1. cross-source: same (provider, secret fingerprint) in both surfaces →
 //     one account, native key, source "native+litellm";
-//  2. Anthropic identity: two accounts whose fetched OAuth profiles share an
-//     account UUID → one account (native key when present), both
-//     fingerprints retained;
+//  2. account identity: two accounts proven to be the same upstream account
+//     — Anthropic profile UUID fetched by the adapter, or a JWT account
+//     claim (Codex chatgpt account id, xAI account/sub) derived from the
+//     token itself — fold to one account, both fingerprints retained, and a
+//     dead credential never supplies the row's reading while a live twin
+//     of the same account is known;
 //  3. anything left distinct stays its own row — different fingerprints are
 //     different accounts or a stale copy, and the adapter's probe decides
 //     which one supplies the reading.
@@ -31,7 +34,7 @@ func Discover(in Inputs) Outputs {
 
 	accounts := append(append([]Account{}, native...), litellm...)
 	accounts = mergeCrossSource(accounts)
-	accounts = mergeAnthropicIdentities(accounts, in.Identities)
+	accounts = mergeAccountIdentities(accounts, in.Identities)
 
 	sort.SliceStable(accounts, func(i, j int) bool {
 		if accounts[i].Provider != accounts[j].Provider {
@@ -71,7 +74,11 @@ func mergeCrossSource(accounts []Account) []Account {
 	for _, acct := range accounts {
 		if acct.Source == SourceNative {
 			if acct.Credential.Kind != CredKindStore {
-				// Store slots rotate secrets; they never merge by fingerprint.
+				// A bare store slot never merges with a LiteLLM copy by
+				// fingerprint: store secrets rotate on refresh, so the
+				// fingerprint is not the account identity. (Native twins of
+				// a store slot already merged in nativeAccounts; JWT
+				// providers merge by account identity below.)
 				if _, exists := byFP[acct.Provider+"\x00"+acct.Fingerprint]; !exists {
 					byFP[acct.Provider+"\x00"+acct.Fingerprint] = len(out)
 				}
@@ -97,37 +104,41 @@ func mergeCrossSource(accounts []Account) []Account {
 	return out
 }
 
-// mergeAnthropicIdentities folds accounts whose fetched OAuth profiles share
-// an account UUID — the durable answer to "native OAuth token and the
-// LiteLLM-held sk-ant-oat... are the same Claude account".
-func mergeAnthropicIdentities(accounts []Account, identities []Identity) []Account {
+// mergeAccountIdentities folds accounts proven to be the same upstream
+// account: the Anthropic profile UUID fetched by the adapter, or the
+// JWT-claim identity derived from the token itself (Codex chatgpt account
+// id, xAI account/sub — see identity.go). The durable answer to "the store
+// slot and both pool entries are ONE Grok account" and "the native OAuth
+// token and the LiteLLM-held sk-ant-oat... are the same Claude account".
+func mergeAccountIdentities(accounts []Account, identities []Identity) []Account {
 	uuidByFP := map[string]string{}
 	for _, id := range identities {
 		if id.AccountUUID != "" {
 			uuidByFP[id.Fingerprint] = id.AccountUUID
 		}
 	}
-	indexByUUID := map[string]int{}
-	out := make([]Account, 0, len(accounts))
-	for _, acct := range accounts {
-		if acct.Provider != "anthropic" {
-			out = append(out, acct)
-			continue
+	identityOf := func(acct Account) string {
+		if acct.identity != "" {
+			return acct.identity
 		}
-		uuid := ""
 		for _, fp := range acct.Fingerprints {
-			if u, ok := uuidByFP[fp]; ok {
-				uuid = u
-				break
+			if uuid, ok := uuidByFP[fp]; ok {
+				return uuid
 			}
 		}
-		if uuid == "" {
+		return ""
+	}
+	indexByIdentity := map[string]int{}
+	out := make([]Account, 0, len(accounts))
+	for _, acct := range accounts {
+		identity := identityOf(acct)
+		if identity == "" {
 			out = append(out, acct)
 			continue
 		}
-		idx, dup := indexByUUID[uuid]
+		idx, dup := indexByIdentity[acct.Provider+"\x00"+identity]
 		if !dup {
-			indexByUUID[uuid] = len(out)
+			indexByIdentity[acct.Provider+"\x00"+identity] = len(out)
 			out = append(out, acct)
 			continue
 		}
@@ -137,14 +148,28 @@ func mergeAnthropicIdentities(accounts []Account, identities []Identity) []Accou
 		if survivor.Source == SourceLiteLLM && acct.Source != SourceLiteLLM {
 			fps := unionStrings(acct.Fingerprints, survivor.Fingerprints)
 			source := mergedSource(survivor.Source, acct.Source)
+			identity := survivor.identity
 			*survivor = acct
 			survivor.Fingerprints = fps
 			survivor.Source = source
+			if survivor.identity == "" {
+				survivor.identity = identity
+			}
 		} else {
 			survivor.Fingerprints = unionStrings(survivor.Fingerprints, acct.Fingerprints)
 			survivor.Source = mergedSource(survivor.Source, acct.Source)
-			if survivor.Credential.Kind == "" {
+			if survivor.Credential.Kind == "" ||
+				(survivor.LastStatus == deadPoolStatus && acct.LastStatus != deadPoolStatus) {
+				// A dead credential never supplies the reading while a live
+				// twin of the same account is known.
 				survivor.Credential = acct.Credential
+				survivor.LastStatus = acct.LastStatus
+				if survivor.EntryID == "" {
+					survivor.EntryID = acct.EntryID
+				}
+			}
+			if survivor.identity == "" {
+				survivor.identity = acct.identity
 			}
 		}
 	}

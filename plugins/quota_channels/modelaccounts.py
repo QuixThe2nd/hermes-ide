@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 HttpFn = Callable[[urllib.request.Request, float], Tuple[int, bytes]]
 NowFn = Callable[[], float]
 
-_BINARY_SOURCES = ("types.go", "fingerprint.go", "registry.go", "native.go", "litellm.go", "discover.go", "cmd/modelaccounts/main.go")
+_BINARY_SOURCES = ("types.go", "fingerprint.go", "registry.go", "identity.go", "native.go", "litellm.go", "discover.go", "cmd/modelaccounts/main.go")
 _BUILD_TIMEOUT_SECONDS = 180
 _BRIDGE_TIMEOUT_SECONDS = 30
 _MAX_PROBES_PER_TICK = 8

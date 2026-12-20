@@ -115,6 +115,11 @@ type Account struct {
 	// this account's provider; the adapter renders no row but keeps the
 	// identity, ordinal and channel binding so unhiding re-adopts the row.
 	Hidden bool `json:"hidden,omitempty"`
+
+	// identity is the hashed upstream-account identity derived from JWT
+	// claims at discovery time (see identity.go). It is bridge-internal:
+	// used by the identity merge inside one Discover pass, never emitted.
+	identity string
 }
 
 // Identity is the Anthropic OAuth profile identity for one credential

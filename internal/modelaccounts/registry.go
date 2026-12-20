@@ -29,6 +29,12 @@ type ProviderSpec struct {
 	ModelFamilies []string
 	// DefaultBaseURL backfills BaseURL for native entries that omit it.
 	DefaultBaseURL string
+	// JWTAccountClaims names, in priority order, the JWT payload claims
+	// that identify the upstream ACCOUNT behind an OAuth token (never the
+	// token itself): two tokens whose claim matches are the same account
+	// even after rotation. Empty for providers without a derivable
+	// identity — those never merge by claim.
+	JWTAccountClaims []string
 }
 
 // registry maps every linking surface to a display provider. Order matters
@@ -62,9 +68,10 @@ var registry = []ProviderSpec{
 	},
 	{
 		ID: "codex", Label: "Codex",
-		Slugs:          []string{"openai-codex", "codex"},
-		Hosts:          []string{"chatgpt.com"},
-		DefaultBaseURL: "https://chatgpt.com/backend-api/codex",
+		Slugs:            []string{"openai-codex", "codex"},
+		Hosts:            []string{"chatgpt.com"},
+		DefaultBaseURL:   "https://chatgpt.com/backend-api/codex",
+		JWTAccountClaims: []string{"chatgpt_account_id"},
 	},
 	{
 		ID: "openai", Label: "OpenAI",
@@ -76,11 +83,12 @@ var registry = []ProviderSpec{
 	},
 	{
 		ID: "grok", Label: "Grok",
-		Slugs:          []string{"xai-oauth", "xai", "grok"},
-		Hosts:          []string{"grok.com", "api.x.ai"},
-		EnvVars:        []string{"XAI_API_KEY"},
-		ModelFamilies:  []string{"grok", "xai"},
-		DefaultBaseURL: "https://api.x.ai/v1",
+		Slugs:            []string{"xai-oauth", "xai", "grok"},
+		Hosts:            []string{"grok.com", "api.x.ai"},
+		EnvVars:          []string{"XAI_API_KEY"},
+		ModelFamilies:    []string{"grok", "xai"},
+		DefaultBaseURL:   "https://api.x.ai/v1",
+		JWTAccountClaims: []string{"account", "sub"},
 	},
 	{
 		ID: "openrouter", Label: "OpenRouter",
@@ -141,6 +149,16 @@ func providerBySlug(slug string) *ProviderSpec {
 			if norm == s {
 				return &registry[i]
 			}
+		}
+	}
+	return nil
+}
+
+// providerSpecByID resolves a registry provider by its ID ("codex", "grok").
+func providerSpecByID(id string) *ProviderSpec {
+	for i := range registry {
+		if registry[i].ID == id {
+			return &registry[i]
 		}
 	}
 	return nil

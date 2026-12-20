@@ -87,7 +87,7 @@ func nativeAccounts(in Inputs) ([]Account, []string) {
 		fp := SecretFingerprint(access)
 		// Legacy store slots rotate their OAuth tokens on refresh, so the
 		// stable identity is the slot itself — never the current secret.
-		accounts = append(accounts, Account{
+		acct := Account{
 			Key:          provider + ":" + keyHash("store:"+slug),
 			Provider:     provider,
 			ProviderSlug: slug,
@@ -99,7 +99,20 @@ func nativeAccounts(in Inputs) ([]Account, []string) {
 			Fingerprint:  fp,
 			Fingerprints: []string{fp},
 			Credential:   Credential{Kind: CredKindStore, StoreSlug: slug},
-		})
+		}
+		if spec != nil {
+			acct.identity = jwtAccountIdentity(spec.ID, spec.JWTAccountClaims, access)
+		}
+		// A pool entry holding the SAME token is the same account linked
+		// twice (the live Codex finding: providers.openai-codex.tokens ==
+		// credential_pool.openai-codex entry). The pool row wins: its entry
+		// id is the stable binding identity.
+		if idx, dup := seenFP[provider+"\x00"+fp]; dup {
+			mergeNativeDuplicate(&accounts[idx], &acct)
+			continue
+		}
+		seenFP[provider+"\x00"+fp] = len(accounts)
+		accounts = append(accounts, acct)
 	}
 
 	envVars := make([]string, 0, len(in.Env))
@@ -138,6 +151,7 @@ func nativeAccounts(in Inputs) ([]Account, []string) {
 			Fingerprint:  fp,
 			Fingerprints: []string{fp},
 			Credential:   Credential{Kind: CredKindEnv, Var: name, EnvFile: envFile, Fingerprint: fp},
+			identity:     jwtAccountIdentity(spec.ID, spec.JWTAccountClaims, value),
 		})
 	}
 	return accounts, warnings
@@ -198,7 +212,7 @@ func nativePoolEntry(slug string, entry map[string]any, index int, in Inputs) (*
 		// pool is rebuilt; the fingerprint is the durable identity.
 		keyMaterial = "envsecret:" + fp
 	}
-	return &Account{
+	acct := &Account{
 		Key:          provider + ":" + keyHash(keyMaterial),
 		Provider:     provider,
 		ProviderSlug: slug,
@@ -213,7 +227,11 @@ func nativePoolEntry(slug string, entry map[string]any, index int, in Inputs) (*
 		Fingerprints: []string{fp},
 		Credential:   cred,
 		LastStatus:   strings.TrimSpace(stringField(entry, "last_status")),
-	}, ""
+	}
+	if spec != nil && token != "" {
+		acct.identity = jwtAccountIdentity(spec.ID, spec.JWTAccountClaims, token)
+	}
+	return acct, ""
 }
 
 // mergeNativeDuplicate folds a second native account with the same
@@ -232,6 +250,9 @@ func mergeNativeDuplicate(dst *Account, src *Account) {
 	}
 	if dst.LastStatus == "" {
 		dst.LastStatus = src.LastStatus
+	}
+	if dst.identity == "" {
+		dst.identity = src.identity
 	}
 }
 

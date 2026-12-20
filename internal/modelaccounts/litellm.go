@@ -62,6 +62,12 @@ func litellmAccounts(in Inputs) ([]Account, []string) {
 		}
 		seen[dedupeKey] = len(accounts)
 		readable[provider+"\x00"+fam] = true
+		identity := ""
+		if spec := providerSpecByID(provider); spec != nil {
+			// A LiteLLM-held JWT (e.g. an sk-...-shaped OAuth token) carries
+			// the same account claims as its native twin.
+			identity = jwtAccountIdentity(spec.ID, spec.JWTAccountClaims, secret)
+		}
 		accounts = append(accounts, Account{
 			Key:          provider + ":" + keyHash("llsecret:"+fp+"|"+fam),
 			Provider:     provider,
@@ -74,6 +80,7 @@ func litellmAccounts(in Inputs) ([]Account, []string) {
 			Fingerprints: []string{fp},
 			Credential:   Credential{Kind: CredKindLiteLLM, Fingerprint: fp},
 			ModelHint:    modelName,
+			identity:     identity,
 		})
 	}
 	accounts = append(accounts, maskedRouteAccounts(masked, readable, &warnings)...)
