@@ -90,7 +90,7 @@ func main() {
 		}
 		if c.Cause != "" {
 			out.Notice = cfn.ProviderFailureNotice(
-				c.JobName, c.JobID, c.Reason, c.Cause, out.BackupPhrase, willRunAgain, "hermes login")
+				c.JobName, c.JobID, c.Reason, c.Cause, out.BackupPhrase, willRunAgain, chainExhausted, "hermes login")
 		}
 		outputs[i] = out
 	}

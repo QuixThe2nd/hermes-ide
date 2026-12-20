@@ -17,12 +17,17 @@
 //   - Fallback-chain truth: a body reporting "Fallback to X ... also failed"
 //     or deployments in cooldown means the route AND its fallbacks were all
 //     unavailable; the notice must not claim "no backup provider is
-//     configured" there, nor when a configured chain lost.
+//     configured" there, nor when a configured chain lost. The exhausted
+//     phrase is included whenever the body reports the chain, regardless of
+//     the inner cause's transience (a missing-model verdict that also
+//     exhausted the chain is both facts at once).
 //   - Rerun promise: a one-shot whose schedule is finished (finite repeat
 //     budget consumed — claim_dispatch() pre-consumes the current slot) must
 //     not be promised a "next scheduled time"; a recurring job is terminal
 //     when this run exhausts its budget (mark_job_run increments after the
 //     notice). Unknown schedule shapes fail open to the recurring wording.
+//     The terminal wording applies to EVERY provider failure with no further
+//     firing, not only transient ones; the two wordings never appear together.
 //   - Owner mention: failure notices prepend "<@user_id> " for origins on
 //     mention-capable platforms (discord, slack) — the same convention the
 //     gateway's clarify/starts paths use — and only for a bare alphanumeric

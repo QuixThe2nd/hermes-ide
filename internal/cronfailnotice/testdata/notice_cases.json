@@ -290,6 +290,53 @@
     }
   },
   {
+    "name": "model_not_found with exhausted proxy chain on a finished one-shot",
+    "error": "HTTP 429: litellm.NotFoundError: OpenAIException - {\"error\":{\"message\":\"The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account.\",\"type\":\"invalid_request_error\",\"param\":\"model\",\"code\":\"model_not_found\"}}. Fallback to hermes-fable, hermes-opus, hermes-glm, hermes-kimi also failed. All deployments for selected model are in cooldown",
+    "kind": "once",
+    "times": 1,
+    "completed": 1,
+    "platform": "discord",
+    "user_id": "366829983294816258",
+    "chain_configured": false,
+    "job_id": "5439eadb5ef9",
+    "job_name": "belt reminder",
+    "reason": "model_not_found",
+    "cause": "the model this job uses was not found at the AI model service",
+    "want": {
+      "inner_model_not_found": true,
+      "fallback_chain_exhausted": true,
+      "will_run_again": false,
+      "owner_mention": "<@366829983294816258> ",
+      "http_status": 429,
+      "transient": false,
+      "backup_phrase": "The model route and its fallbacks were all unavailable.",
+      "action": "Pick another model with `hermes model <name>` or `cron.model` in config.yaml.",
+      "notice": "⚠️ Cron 'belt reminder' failed: the model this job uses was not found at the AI model service. The model route and its fallbacks were all unavailable. Pick another model with `hermes model <name>` or `cron.model` in config.yaml. It will not run again — its schedule is finished. Retry it manually with `hermes cron run 5439eadb5ef9`. Run log: `hermes cron runs 5439eadb5ef9`."
+    }
+  },
+  {
+    "name": "non-transient failure on a finished one-shot gets the terminal wording",
+    "error": "HTTP 429: litellm.NotFoundError: OpenAIException - {\"error\":{\"code\":\"model_not_found\"}}",
+    "kind": "once",
+    "times": 1,
+    "completed": 1,
+    "platform": "discord",
+    "user_id": "366829983294816258",
+    "job_id": "5439eadb5ef9",
+    "job_name": "belt reminder",
+    "reason": "model_not_found",
+    "cause": "the model this job uses was not found at the AI model service",
+    "want": {
+      "inner_model_not_found": true,
+      "fallback_chain_exhausted": false,
+      "will_run_again": false,
+      "owner_mention": "<@366829983294816258> ",
+      "http_status": 429,
+      "transient": false,
+      "notice": "⚠️ Cron 'belt reminder' failed: the model this job uses was not found at the AI model service. Pick another model with `hermes model <name>` or `cron.model` in config.yaml. It will not run again — its schedule is finished. Retry it manually with `hermes cron run 5439eadb5ef9`. Run log: `hermes cron runs 5439eadb5ef9`."
+    }
+  },
+  {
     "name": "generic notice composes the profile-aware output dir",
     "error": "[Errno 2] No such file or directory: '/x.py'",
     "kind": "interval",

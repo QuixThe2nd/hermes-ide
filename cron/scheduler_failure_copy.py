@@ -209,13 +209,16 @@ def provider_failure_action(reason: str, job_id: str, provider: Any = None) -> s
 
 def provider_failure_notice(
     job_name: str, job_id: str, reason: str, *, backup_provider_phrase: str, provider: Any = None,
-    will_run_again: bool = True,
+    will_run_again: bool = True, chain_exhausted: bool = False,
 ) -> Optional[str]:
     """The notice for a provider-shaped ``reason``, or None when the reason is not one.
     ``provider`` is the provider slug the run actually used (if known) so the auth action names its
     exact sign-in; per-job provider pins no longer exist, so callers pass the fleet-resolved one.
     ``will_run_again`` is whether another scheduled firing follows THIS run — a one-shot whose
-    schedule is finished must not be promised a "next scheduled time"."""
+    schedule is finished must not be promised a "next scheduled time". ``chain_exhausted`` is
+    whether the error body itself reports the proxy-side fallback chain failing — the exhausted
+    phrase then belongs in EVERY provider notice (a missing-model verdict that also exhausted the
+    chain is both facts at once), not only in the transient branch (PR #965's gap)."""
     cause = _provider_failure_cause(reason)
     if cause is None:
         return None
@@ -223,6 +226,10 @@ def provider_failure_notice(
         action = f"{backup_provider_phrase} {rerun_line(job_id, will_run_again)}"
     else:
         action = provider_failure_action(reason, job_id, provider)
+        if chain_exhausted:
+            action = f"{backup_provider_phrase} {action}"
+        if not will_run_again:
+            action = f"{action} {rerun_line(job_id, will_run_again)}"
     return (
         f"⚠️ Cron '{job_name}' failed: {cause}. {action} "
         f"Run log: `hermes cron runs {job_id}`."

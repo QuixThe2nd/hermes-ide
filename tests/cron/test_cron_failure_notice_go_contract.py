@@ -52,7 +52,7 @@ def _python_outputs(case: dict) -> dict:
     if case.get("cause"):
         notice = sfc.provider_failure_notice(
             job_name, job_id, reason, backup_provider_phrase=backup_phrase,
-            will_run_again=will_run_again) or ""
+            will_run_again=will_run_again, chain_exhausted=chain_exhausted) or ""
     # The output-dir display path is environment-dependent (profile-aware
     # display_hermes_home); the contract pins the composition, so the replay
     # normalizes that slot to the case's home.
