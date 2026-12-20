@@ -1,11 +1,10 @@
 """Read-only per-route quota endpoint for the LiteLLM proxy.
 
 Production LiteLLM omits upstream secrets from Admin ``/model/info``, so the
-quota_channels adapter cannot read a masked deployment's quota directly. This
-module runs INSIDE the LiteLLM proxy process — the parent bind-mounts it onto
-the local proxy and wires :func:`get_router` into the proxy's FastAPI app via
-LiteLLM's custom-endpoint loading — where the deployment keys already live.
-It exposes exactly one route::
+module runs INSIDE the LiteLLM proxy process — the parent bind-mounts it
+onto the local proxy and names :data:`quota_channels_quota_hook` in
+LiteLLM's ``litellm_settings.callbacks`` — where the deployment keys
+already live. It exposes exactly one route::
 
     GET /quota/routes/<route_id>  ->  {"remaining": int, "reset_seconds": float}
 
@@ -30,6 +29,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import math
 import os
 import time
@@ -303,3 +303,112 @@ def get_router(
         return JSONResponse(body, status_code=status)
 
     return router
+
+
+# LiteLLM custom-callback integration (litellm_settings.callbacks)
+
+_MASTER_KEY_ENV = "LITELLM_MASTER_KEY"
+_ROUTE_CACHE_TTL_SECONDS = 30.0
+
+
+def _proxy_server_attr(name: str) -> Any:
+    """Attribute of the live ``proxy_server`` module; None when unavailable."""
+    try:
+        from litellm.proxy import proxy_server
+        return getattr(proxy_server, name, None)
+    except Exception:
+        return None
+
+
+class RefreshingRoutes(Mapping):
+    """Route allowlist rebuilt from the live LiteLLM router behind a bounded
+    cache, so deployments added after boot become routable."""
+
+    def __init__(self, *, environ=None, ttl_seconds=_ROUTE_CACHE_TTL_SECONDS, now_fn=time.time):
+        self._environ = environ
+        self._ttl = float(ttl_seconds)
+        self._now_fn = now_fn
+        self._cache: Optional[Dict[str, Dict[str, str]]] = None
+        self._expires_at = 0.0
+
+    def _current(self) -> Dict[str, Dict[str, str]]:
+        now = self._now_fn()
+        if self._cache is None or now >= self._expires_at:
+            model_list = getattr(_proxy_server_attr("llm_router"), "model_list", None)
+            self._cache = routes_from_deployments(
+                model_list if isinstance(model_list, list) else [], environ=self._environ
+            )
+            self._expires_at = now + self._ttl
+        return self._cache
+
+    def __getitem__(self, key: str) -> Dict[str, str]:
+        return self._current()[key]
+
+    def __iter__(self):
+        return iter(self._current())
+
+    def __len__(self) -> int:
+        return len(self._current())
+
+
+try:
+    from litellm.integrations.custom_logger import CustomLogger as _CustomLogger
+except Exception:  # unit tests run without litellm installed
+    _CustomLogger = object
+
+
+class QuotaChannelsQuotaHook(_CustomLogger):
+    """LiteLLM custom callback mounting the read-only quota endpoint.
+
+    Imported before ``proxy_server.llm_router`` is populated, so nothing
+    upstream resolves at import: the route allowlist rebuilds per request
+    from the live router, and the admin token is the container's
+    ``LITELLM_MASTER_KEY`` (no key, no mount — fail closed).
+    """
+
+    def __init__(self, *, app=None, environ=None, ttl_seconds=_ROUTE_CACHE_TTL_SECONDS,
+                 now_fn: NowFn = time.time, http_get: Optional[HttpGet] = None, router_factory=None):
+        self._app = app
+        self._environ = environ
+        self._ttl = ttl_seconds
+        self._now_fn = now_fn
+        self._http_get = http_get
+        self._router_factory = router_factory or get_router
+        self.mounted = False
+        self._key_warned = False
+        self._ensure_mounted()
+
+    def _ensure_mounted(self) -> None:
+        if self.mounted:
+            return
+        app = self._app if self._app is not None else _proxy_server_attr("app")
+        if app is None:
+            return
+        env = self._environ if self._environ is not None else os.environ
+        master_key = str(env.get(_MASTER_KEY_ENV) or "").strip()
+        if not master_key:
+            if not self._key_warned:  # fail closed, warn once
+                self._key_warned = True
+                logging.getLogger(__name__).warning(
+                    "quota_channels: %s unset; quota endpoint not mounted", _MASTER_KEY_ENV
+                )
+            return
+        routes = RefreshingRoutes(environ=self._environ, ttl_seconds=self._ttl, now_fn=self._now_fn)
+        try:
+            router = self._router_factory(routes, allowed_tokens=[master_key], http_get=self._http_get)
+            app.include_router(router)
+        except Exception:  # never break proxy startup; retried on next event
+            return
+        self._app = app
+        self.mounted = True
+
+    # CustomLogger events: retry mounting if the app was unreachable at import.
+    def log_success_event(self, *args: Any, **kwargs: Any) -> None:
+        self._ensure_mounted()
+
+    async def async_log_success_event(self, *args: Any, **kwargs: Any) -> None:
+        self._ensure_mounted()
+
+
+# Entry point named by ``litellm_settings.callbacks`` in the LiteLLM config.
+quota_channels_quota_hook = QuotaChannelsQuotaHook()

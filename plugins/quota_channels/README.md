@@ -30,6 +30,32 @@ quota_channels:
 
 The admin credential must resolve unambiguously. Without `key_file` the key is read from the merged env (`.env`, then `secrets/*.env` sorted, first wins); if the same `key_env` name holds **different** values in different files, the LiteLLM source degrades with an explicit `ambiguous <VAR> in <files>` error — set `key_file` to choose one — rather than silently using one file's secret. `key_file` must stay inside `HERMES_HOME`.
 
+## LiteLLM quota endpoint (proxy side)
+
+Production LiteLLM omits upstream secrets from Admin `/model/info`, so masked deployments are read through a small read-only endpoint that runs **inside the LiteLLM proxy**, where the deployment keys live (`plugins/quota_channels/litellm_quota_proxy.py`). It exposes exactly `GET /quota/routes/<route_id>` → `{"remaining", "reset_seconds"}`, authenticates with the proxy's master key, and denies everything else — unknown routes, non-GET methods, arbitrary paths, request-steered upstream URLs.
+
+Deploy on the LiteLLM host:
+
+1. **Bind-mount the module** next to the existing custom callbacks, e.g. `./litellm_quota_proxy.py:/app/litellm_quota_proxy.py` in the compose file.
+2. **Add one callbacks entry** to the LiteLLM `config.yaml`:
+
+   ```yaml
+   litellm_settings:
+     callbacks: ["litellm_quota_proxy.quota_channels_quota_hook"]
+   ```
+
+3. **Restart LiteLLM.** The hook mounts the route once during startup, before the router is populated; the route allowlist then rebuilds from the live deployment registry behind a short cache, so deployments added later (DB or file) become routable without another restart.
+
+The route id is the deployment's `model_info.id` (falling back to the model name when no id is set) — DB and file deployments must keep ids that match what Hermes discovered. Upstream secrets never leave the proxy: they authorize the provider request in memory and are never logged, returned, or persisted. If `LITELLM_MASTER_KEY` is unset the endpoint is not mounted at all (fail closed) and every other LiteLLM route is untouched.
+
+Verify after restart (never paste a real key into tickets or docs):
+
+```bash
+curl -fsS -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
+  "https://litellm.internal/quota/routes/<model_info.id>"
+# {"remaining": 92, "reset_seconds": 6120.0, "route_id": "<model_info.id>"}
+```
+
 
 ## What it does
 
