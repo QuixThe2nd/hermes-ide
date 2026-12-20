@@ -46,6 +46,19 @@ def inner_model_not_found(text: str) -> bool:
     return bool(_INNER_MODEL_NOT_FOUND.search(text or ""))
 
 
+_FALLBACK_ALSO_FAILED = re.compile(r"fallback(?:\s+to)?\b[^.\n]{0,300}\balso failed", re.I)
+_DEPLOYMENTS_IN_COOLDOWN = re.compile(r"deployments?\b[^.\n]{0,200}\bcooldown", re.I)
+
+
+def proxy_fallback_chain_exhausted(text: str) -> bool:
+    """True when the body itself reports a proxy-side fallback chain that also
+    failed ("Fallback to X, Y also failed") or every deployment sitting in
+    cooldown. Then "no backup provider is configured" is a lie: the model route
+    AND its fallbacks were all unavailable."""
+    text = text or ""
+    return bool(_FALLBACK_ALSO_FAILED.search(text) or _DEPLOYMENTS_IN_COOLDOWN.search(text))
+
+
 def classify_cron_failure_reason(text: str) -> str:
     """``FailoverReason`` value for a cron failure string (``"unknown"`` when unclassifiable).
 

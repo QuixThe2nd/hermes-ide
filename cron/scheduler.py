@@ -90,11 +90,17 @@ def _set_cron_session_title(session_db, session_id, base_title):
         return deduped
 
 
-def _fallback_chain_phrase() -> str:
+def _fallback_chain_phrase(error_text: str = "") -> str:
     """Backup-provider clause for a provider-failure notice: "the backups failed too" vs "none
     configured" (most installs). Fails open to the former if config can't be read — never crash
-    delivery.
+    delivery. When the error body itself reports a proxy-side fallback chain that also failed,
+    "none configured" is a lie: the route AND its fallbacks were all unavailable
+    (the 2026-12-19 'belt reminder' incident).
     """
+    from cron.scheduler_failure_copy import proxy_fallback_chain_exhausted
+
+    if error_text and proxy_fallback_chain_exhausted(error_text):
+        return "The model route and its fallbacks were all unavailable."
     try:
         cfg = load_config() or {}
         chain = get_fallback_chain(cfg)
@@ -275,7 +281,7 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
     if not job.get("no_agent"):
         notice = provider_failure_notice(
             job_name, job_id, classify_cron_failure_reason(text),
-            backup_provider_phrase=_fallback_chain_phrase())
+            backup_provider_phrase=_fallback_chain_phrase(text))
         if notice is not None:
             return notice
 

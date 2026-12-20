@@ -1,4 +1,5 @@
-"""Failure notices must tell the truth about 429s that wrap a missing-model error.
+"""Failure notices must tell the truth about 429s that wrap a missing-model error
+and about proxy-side fallback chains that failed.
 
 Regression tests for the 2026-12-19 'belt reminder' incident (job 5439eadb5ef9):
 the job's LiteLLM proxy returned HTTP 429 wrapping
@@ -39,3 +40,19 @@ def test_bare_429_still_reports_a_throttle(monkeypatch):
     _no_chain(monkeypatch)
     msg = _summarize_cron_failure_for_delivery(JOB, "HTTP 429: Too Many Requests")
     assert "rate-limited" in msg.lower(), msg
+
+
+def test_proxy_fallback_chain_exhausted_says_so(monkeypatch):
+    """A genuine 429 whose body reports the proxy-side fallback chain failed
+    ("Fallback to X, Y also failed. All deployments ... in cooldown") must say the
+    route AND its fallbacks were all unavailable — never "no backup provider is
+    configured" (the user HAS a fallback chain — it failed too)."""
+    _no_chain(monkeypatch)
+    text = (
+        "HTTP 429: Too Many Requests. Fallback to hermes-fable, hermes-opus also "
+        "failed. All deployments for selected model are in cooldown"
+    )
+    msg = _summarize_cron_failure_for_delivery(JOB, text)
+    assert "rate-limited" in msg.lower(), msg
+    assert "No backup provider is configured" not in msg, msg
+    assert "fallback" in msg.lower(), msg
