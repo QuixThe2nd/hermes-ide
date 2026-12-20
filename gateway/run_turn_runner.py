@@ -133,12 +133,9 @@ class TurnRunner(_TurnRunnerCore):
             ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             preview_str = f' "{preview}"' if preview else ""
             ctx.log_queue.put(f"{ts}  {tool_name}:{preview_str}".rstrip())
-        # One row per real model API call (each loop iteration and each retry
-        # of a failed call), rendered into the same accumulated progress card
-        # as the tool rows. Handled before the run-current guard: the gate
-        # inside _progress_llm_call owns the whole display decision. Direct
-        # queue put, not _progress_emit: identical back-to-back calls must
-        # each render, never collapse into a (×N).
+        # One row per real model API call on the shared progress card; before
+        # the run-current guard because _progress_llm_call owns the display
+        # decision. Direct queue put: identical calls must never collapse (×N).
         if event_type == "llm.calling":
             self._progress_llm_call(args)
             return
@@ -292,14 +289,9 @@ class TurnRunner(_TurnRunnerCore):
         ctx.repeat_count[0] = 0
 
     def _progress_llm_call(self, args) -> None:
-        """Queue the per-provider-call line (``📤 Sending to LLM provider …``).
-
-        Display decision lives in ``llm_call_gate`` (tool progress on, run
-        still current, no stop landed). The row lands on the ordered progress
-        queue so the drain folds it into the same edited bubble — never a
-        separate message per call. Resets the tool-row dedup memory so a
-        repeated tool row after this line is not mis-counted as a repeat.
-        """
+        """Queue the per-provider-call line when ``llm_call_gate`` opens;
+        resets the tool-row dedup memory so a repeated tool row after it is
+        not mis-counted."""
         ctx = self._ctx
         queue = ctx.progress_queue
         from gateway.context_injection_labels import llm_call_gate, llm_call_heading
