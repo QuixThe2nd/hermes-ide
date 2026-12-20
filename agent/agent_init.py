@@ -1340,6 +1340,20 @@ def _apply_agent_section(agent, _agent_cfg):
     # Per-turn budget bookkeeping — reset by the turn prolog (conversation_loop.py).
     agent._transport_retry_deadline = None
     agent._transport_retry_attempts = 0
+    # Extended rate-limit window for 429s once the regular retries are
+    # exhausted (the retry storm fix) — seconds; 0 disables the table
+    # (legacy fast-fail).
+    from agent.transport_retry import DEFAULT_RATE_LIMIT_RETRY_WINDOW_SECONDS
+    try:
+        agent._rate_limit_retry_window_seconds = float(
+            _agent_section.get("rate_limit_retry_window_seconds", DEFAULT_RATE_LIMIT_RETRY_WINDOW_SECONDS))
+    except (TypeError, ValueError):
+        agent._rate_limit_retry_window_seconds = DEFAULT_RATE_LIMIT_RETRY_WINDOW_SECONDS
+    # Per-turn budget bookkeeping — reset by the turn prolog
+    # (conversation_loop.py); the deadline is then stamped from the FIRST
+    # rate-limit failure of the turn (agent/transport_retry.py).
+    agent._rate_limit_retry_deadline = None
+    agent._rate_limit_retry_attempts = 0
 
 
 def _positive_int(raw: Any, *, reject: tuple = ()) -> Optional[int]:

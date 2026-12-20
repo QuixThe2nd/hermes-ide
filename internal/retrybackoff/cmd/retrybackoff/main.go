@@ -133,9 +133,79 @@ func answer(c map[string]any) (map[string]any, error) {
 		)
 		return map[string]any{"wait": wait, "surface": surface}, nil
 
+	case "rate_limit_wait":
+		window, ok := floatOf("window")
+		if !ok {
+			window = 604800
+		}
+		remaining, ok := floatOf("remaining")
+		if !ok {
+			remaining = window
+		}
+		wait, err := retrybackoff.RateLimitWait(
+			intOf("attempt", 1), floatPtr("reset_after"), window, remaining,
+		)
+		if err != nil {
+			return map[string]any{"error": err.Error()}, nil
+		}
+		return map[string]any{"wait": wait}, nil
+
+	case "rate_limit_classified":
+		return map[string]any{"qualifies": retrybackoff.IsRateLimitRetryClassified(
+			intOf("status_code", 0), str("reason"), boolOf("retryable"),
+		)}, nil
+
+	case "transport_classified":
+		return map[string]any{"qualifies": retrybackoff.IsTransportRetryClassified(
+			str("reason"), boolOf("retryable"),
+		)}, nil
+
+	case "rate_limit_next":
+		window, ok := floatOf("window")
+		if !ok {
+			window = retrybackoff.DefaultRateLimitRetryWindowSeconds
+		}
+		wait, deadline, attempts := retrybackoff.RateLimitNext(
+			intOf("status_code", 0), str("reason"), boolOf("retryable"),
+			window, floatPtr("deadline"), intOf("attempts", 0),
+			floatPtr("reset_after"), valOr(c, "now", 0),
+		)
+		return nextAnswer(wait, deadline, attempts), nil
+
+	case "transport_next":
+		window, ok := floatOf("window")
+		if !ok {
+			window = retrybackoff.DefaultTransportRetryWindowSeconds
+		}
+		wait, deadline, attempts := retrybackoff.TransportNext(
+			str("reason"), boolOf("retryable"),
+			window, floatPtr("deadline"), intOf("attempts", 0), valOr(c, "now", 0),
+		)
+		return nextAnswer(wait, deadline, attempts), nil
+
+	case "extended_kind":
+		return map[string]any{"kind": retrybackoff.ExtendedKind(
+			floatPtr("rate_limit_wait"), floatPtr("transport_wait"),
+		)}, nil
+
+	case "provider_reset_seconds":
+		return map[string]any{"seconds": retrybackoff.ProviderResetSeconds(
+			normalize(c["reset_at"]), valOr(c, "now", 0),
+		)}, nil
+
+	case "rate_limit_status":
+		wait, _ := floatOf("wait")
+		return map[string]any{"status": retrybackoff.RateLimitStatus(str("reset_hint"), wait)}, nil
+
 	default:
 		return nil, fmt.Errorf("unknown op %q", op)
 	}
+}
+
+// nextAnswer renders the shared (wait, deadline, attempts) answer shape of
+// the *_next ops: nil pointers as JSON null.
+func nextAnswer(wait, deadline *float64, attempts int) map[string]any {
+	return map[string]any{"wait": wait, "deadline": deadline, "attempts": attempts}
 }
 
 func valOr(c map[string]any, k string, def float64) float64 {

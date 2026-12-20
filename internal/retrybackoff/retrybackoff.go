@@ -46,9 +46,31 @@
 //     (ms|s) beats an explicit "retry after Ns", which beats the
 //     resets_in_seconds field, which beats "resets in 4hr 5min": a body
 //     carrying both describes a short throttle inside a long quota window.
+//   - The rate-limit extended window (the retry storm fix, see
+//     agent/transport_retry.py): once a turn's regular retries end on a 429,
+//     the turn keeps waiting inside agent.rate_limit_retry_window_seconds
+//     (default a week) measured from the FIRST rate-limit failure. A
+//     provider-stated reset time (resets_at − wall-clock now, precomputed by
+//     the caller) IS the wait — never clamped at the regular retry's 600s
+//     Retry-After cap, floored at the 1s base quantum so a sub-second hint
+//     cannot hot-loop the provider — and the doubling schedule 1→2→4→…→600s
+//     applies when the provider stated none; every wait is clamped to the
+//     remaining window. RateLimitWait refuses (no reset table / window
+//     spent) when the window is disabled or exhausted — the caller then ends
+//     the turn exactly as before (max-retries exhaustion). window <= 0 is
+//     the legacy fast-fail.
+//   - Window bookkeeping (RateLimitNext / TransportNext) mirrors
+//     next_rate_limit_retry / next_transport_retry: the per-turn deadline is
+//     stamped from the FIRST qualifying failure, the attempts counter
+//     increments per scheduled wait, and a closed table answers nil.
+//     ExtendedKind pins the precedence between the two tables: rate-limit
+//     first, transport second. ParseAbsoluteTimestamp / ProviderResetSeconds
+//     mirror the reset_at extraction (epoch s, epoch ms, ISO-8601).
 package retrybackoff
 
 import (
+	"errors"
+	"fmt"
 	"math"
 	"regexp"
 	"strconv"
@@ -82,6 +104,22 @@ const (
 const (
 	SurfaceEmit   = "emit"
 	SurfaceBuffer = "buffer"
+)
+
+// RateLimitBaseDelay / RateLimitMaxDelay mirror the extended-window
+// doubling schedule bounds (1→2→4→…→512→600s; the base quantum is also the
+// floor under a provider-stated reset, so a sub-second hint cannot
+// hot-loop the provider).
+const (
+	RateLimitBaseDelay = 1.0
+	RateLimitMaxDelay  = 600.0
+)
+
+// RateLimitWait refusal reasons, mirrored as the ValueError text of the
+// Python twin's schedule_rate_limit_wait.
+var (
+	ErrNoResetTable = errors.New("no reset table")
+	ErrWindowSpent  = errors.New("rate-limit retry window spent")
 )
 
 // ParseRetryAfter mirrors parse_retry_after_seconds against a fixed clock
@@ -299,4 +337,239 @@ func applyRetryAfter(ra *float64) *float64 {
 		return nil
 	}
 	return &v
+}
+
+// RateLimitWait mirrors transport_retry.schedule_rate_limit_wait: the wait
+// for the next extended-window rate-limit retry. resetAfter is the seconds
+// until the provider's stated reset (nil when the error carried none);
+// window is the configured window in seconds and remaining the window time
+// left from the first rate-limit failure. A stated reset IS the wait —
+// never capped at 600s, floored at RateLimitBaseDelay so a sub-second hint
+// cannot hot-loop the provider — and every wait is clamped to the
+// remaining window. attempt is 1-based.
+func RateLimitWait(attempt int, resetAfter *float64, window, remaining float64) (float64, error) {
+	if window <= 0 {
+		return 0, ErrNoResetTable
+	}
+	if remaining <= 0 {
+		return 0, ErrWindowSpent
+	}
+	wait := JitteredBase(attempt, RateLimitBaseDelay, RateLimitMaxDelay)
+	if resetAfter != nil {
+		wait = math.Max(*resetAfter, RateLimitBaseDelay)
+	}
+	return math.Min(wait, remaining), nil
+}
+
+// FormatDurationCompact mirrors usage_pricing.format_duration_compact:
+// "58s" / "58m" / "1h 1m" / "1.5d". Go's %.0f ties-to-even rounding matches
+// the Python twin's f-string formatting.
+func FormatDurationCompact(seconds float64) string {
+	if seconds < 60 {
+		return fmt.Sprintf("%.0fs", seconds)
+	}
+	minutes := seconds / 60
+	if minutes < 60 {
+		return fmt.Sprintf("%.0fm", minutes)
+	}
+	hours := minutes / 60
+	if hours < 24 {
+		remainingMin := int(math.Mod(minutes, 60))
+		if remainingMin != 0 {
+			return fmt.Sprintf("%dh %dm", int(hours), remainingMin)
+		}
+		return fmt.Sprintf("%dh", int(hours))
+	}
+	return fmt.Sprintf("%.1fd", hours/24)
+}
+
+// RateLimitStatus mirrors transport_retry.rate_limit_status_line: the
+// single visible line per extended wait.
+func RateLimitStatus(resetHint string, wait float64) string {
+	suffix := ""
+	if trimmed := strings.TrimSpace(resetHint); trimmed != "" {
+		suffix = " Resets in " + trimmed + "."
+	}
+	return fmt.Sprintf("Rate limited.%s Retrying in %s.", suffix, FormatDurationCompact(wait))
+}
+
+// FailoverReason values the extended windows key on (the Python enum's
+// string values; agent/error_classifier.py).
+const (
+	ReasonRateLimit   = "rate_limit"
+	ReasonOverloaded  = "overloaded"
+	ReasonServerError = "server_error"
+	ReasonTimeout     = "timeout"
+)
+
+// IsRateLimitRetryClassified mirrors is_rate_limit_retry_classified: only a
+// retryable 429 with the rate_limit verdict qualifies — overloaded stays in
+// the transport window; auth and billing verdicts never earn waits.
+func IsRateLimitRetryClassified(statusCode int, reason string, retryable bool) bool {
+	return statusCode == 429 && reason == ReasonRateLimit && retryable
+}
+
+// IsTransportRetryClassified mirrors is_transport_retry_classified:
+// transient infrastructure verdicts only (timeout / server_error /
+// overloaded), and only when retryable.
+func IsTransportRetryClassified(reason string, retryable bool) bool {
+	if !retryable {
+		return false
+	}
+	switch reason {
+	case ReasonTimeout, ReasonServerError, ReasonOverloaded:
+		return true
+	}
+	return false
+}
+
+// TransportBaseDelay / TransportMaxDelay mirror the transport window's
+// capped backoff bounds; the window defaults mirror
+// DEFAULT_TRANSPORT_RETRY_WINDOW_SECONDS / DEFAULT_RATE_LIMIT_RETRY_WINDOW_SECONDS.
+const (
+	TransportBaseDelay = 5.0
+	TransportMaxDelay  = 120.0
+
+	DefaultTransportRetryWindowSeconds = 1500.0
+	DefaultRateLimitRetryWindowSeconds = 604800.0
+)
+
+// RateLimitNext mirrors next_rate_limit_retry: the wait for the turn's next
+// extended rate-limit attempt plus the updated bookkeeping. The deadline is
+// stamped from the first consult that finds it unset — even when the table
+// then refuses, mirroring the Python call order — and attempts increment
+// per scheduled wait. wait is nil when the table is closed.
+func RateLimitNext(statusCode int, reason string, retryable bool, window float64, deadline *float64, attempts int, resetAfter *float64, now float64) (wait *float64, newDeadline *float64, newAttempts int) {
+	newDeadline, newAttempts = deadline, attempts
+	if !IsRateLimitRetryClassified(statusCode, reason, retryable) {
+		return nil, newDeadline, newAttempts
+	}
+	if newDeadline == nil {
+		d := now + window
+		newDeadline = &d
+	}
+	w, err := RateLimitWait(attempts+1, resetAfter, window, *newDeadline-now)
+	if err != nil {
+		return nil, newDeadline, newAttempts
+	}
+	newAttempts = attempts + 1
+	return &w, newDeadline, newAttempts
+}
+
+// TransportNext mirrors next_transport_retry: unlike the rate-limit table,
+// a disabled window (<= 0) refuses BEFORE the deadline is ever stamped, and
+// the attempts counter increments before the wait is computed. wait is nil
+// when the window is closed.
+func TransportNext(reason string, retryable bool, window float64, deadline *float64, attempts int, now float64) (wait *float64, newDeadline *float64, newAttempts int) {
+	newDeadline, newAttempts = deadline, attempts
+	if !IsTransportRetryClassified(reason, retryable) || window <= 0 {
+		return nil, newDeadline, newAttempts
+	}
+	if newDeadline == nil {
+		d := now + window
+		newDeadline = &d
+	}
+	remaining := *newDeadline - now
+	if remaining <= 0 {
+		return nil, newDeadline, newAttempts
+	}
+	newAttempts = attempts + 1
+	w := math.Min(JitteredBase(newAttempts, TransportBaseDelay, TransportMaxDelay), remaining)
+	return &w, newDeadline, newAttempts
+}
+
+// ExtendedKind mirrors extended_retry_kind: the rate-limit table answers
+// first (a 429 is the more specific verdict and its window is the
+// week-scale one), the transport window second; "" when neither is open.
+func ExtendedKind(rateLimitWait, transportWait *float64) string {
+	if rateLimitWait != nil {
+		return "rate_limit"
+	}
+	if transportWait != nil {
+		return "transport"
+	}
+	return ""
+}
+
+// epochMillisCutoff mirrors _parse_absolute_timestamp: a numeric timestamp
+// past this is epoch milliseconds, not seconds.
+const epochMillisCutoff = 1_000_000_000_000
+
+// ParseAbsoluteTimestamp mirrors credential_pool._parse_absolute_timestamp:
+// epoch seconds, epoch milliseconds, or an ISO-8601 string (offset-bearing
+// or naive — naive reads as local time, matching datetime.timestamp()) into
+// epoch seconds. nil for absent/blank/non-positive/unparseable input. The
+// Python twin's isinstance(True, int) sneak-through maps a bool to epoch
+// 1.0 (1970), which every consumer treats as an expired/absent reset; this
+// twin refuses bools outright — the same downstream outcome.
+func ParseAbsoluteTimestamp(value any) *float64 {
+	switch t := value.(type) {
+	case nil:
+		return nil
+	case bool:
+		return nil
+	case float64:
+		return absoluteNumeric(t)
+	case int:
+		return absoluteNumeric(float64(t))
+	case string:
+		raw := strings.TrimSpace(t)
+		if raw == "" {
+			return nil
+		}
+		if f, err := strconv.ParseFloat(raw, 64); err == nil {
+			return absoluteNumeric(f)
+		}
+		return parseISO8601(raw)
+	default:
+		return nil
+	}
+}
+
+func absoluteNumeric(v float64) *float64 {
+	if v <= 0 {
+		return nil
+	}
+	if v > epochMillisCutoff {
+		v /= 1000
+	}
+	return &v
+}
+
+// parseISO8601 covers the forms datetime.fromisoformat accepts that
+// providers actually send: RFC 3339 with sub-second precision, a space
+// separator, and a bare date. "Z" is rewritten to +00:00 first, matching
+// the Python twin's pre-replace.
+func parseISO8601(raw string) *float64 {
+	raw = strings.ReplaceAll(raw, "Z", "+00:00")
+	layouts := []string{
+		time.RFC3339Nano,
+		"2006-01-02T15:04:05",
+		"2006-01-02 15:04:05-07:00",
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+	}
+	for _, layout := range layouts {
+		if when, err := time.ParseInLocation(layout, raw, time.Local); err == nil {
+			v := float64(when.Unix())
+			return &v
+		}
+	}
+	return nil
+}
+
+// ProviderResetSeconds mirrors transport_retry._provider_reset_seconds:
+// seconds until the provider's stated reset (reset_at in any
+// ParseAbsoluteTimestamp form), or nil when absent, unparseable, or in the
+// past — a past reset is never a reason to shorten a wait.
+func ProviderResetSeconds(resetAt any, now float64) *float64 {
+	reset := ParseAbsoluteTimestamp(resetAt)
+	if reset == nil {
+		return nil
+	}
+	remaining := *reset - now
+	if remaining <= 0 {
+		return nil
+	}
+	return &remaining
 }

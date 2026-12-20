@@ -1207,6 +1207,18 @@ agent:
   # legacy fast-fail. Default 1500 (25 minutes).
   # transport_retry_window_seconds: 1500
 
+  # Total per-turn window (seconds) for retrying RATE-LIMIT failures (429 with
+  # no credential rotation left and no fallback model configured) after the
+  # regular retries and fallback chain are exhausted. The wait adapts to the
+  # provider's stated reset time (Retry-After header or a resets_at field in
+  # the error body — the provider reset IS the wait, longer or shorter, and is
+  # NOT capped at the regular 600s Retry-After clamp); without a reset signal
+  # the wait doubles per attempt starting at 30s. Every wait is clamped to the
+  # remaining window and a one-line "Rate limited. Retrying in …" status is
+  # emitted so long waits stay visible. 0 restores the legacy fast-fail.
+  # Default 604800 (7 days), so a daily-quota reset survives the night.
+  # rate_limit_retry_window_seconds: 604800
+
   # After the agent edits code without fresh passing verification, nudge it to
   # verify before finishing. Off by default (false). Set true to force it on
   # everywhere, or "auto" for the surface-aware mode: on for interactive
