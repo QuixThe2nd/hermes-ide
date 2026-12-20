@@ -31,11 +31,17 @@
 //	   (python deleted lines >= 10x python added lines)
 //	1  python added lines > go added lines
 //	2  git or input error
+//
+// --json replaces the text summary with a single-line JSON report
+// (refs, per-language counts, exemption visibility, result "ok"/"fail")
+// so CI can gate on a field instead of scraping the prose; exit codes
+// are unchanged.
 package main
 
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -84,6 +90,7 @@ func run(argv []string, stdout, stderr io.Writer) int {
 	repo := fs.String("repo", ".", "path to the git repository")
 	base := fs.String("base", "", "base ref; the diff starts at its merge-base with head (default: origin's default branch)")
 	head := fs.String("head", "HEAD", "head ref of the change")
+	jsonOut := fs.Bool("json", false, "emit a machine-readable JSON report instead of the text summary")
 	if err := fs.Parse(argv); err != nil {
 		return exitError
 	}
@@ -94,29 +101,78 @@ func run(argv []string, stdout, stderr io.Writer) int {
 		return exitError
 	}
 
-	fmt.Fprintf(stdout, "base: %s\n", counts.Base)
-	fmt.Fprintf(stdout, "head: %s\n", counts.Head)
-	fmt.Fprintf(stdout, "python added lines: %d\n", counts.Python)
-	fmt.Fprintf(stdout, "python deleted lines: %d\n", counts.PythonDeleted)
-	fmt.Fprintf(stdout, "go added lines: %d\n", counts.Go)
-	if counts.ExemptFiles > 0 {
-		fmt.Fprintf(stdout, "excluded (exempt): %d lines across %d files (prefixes: %s)\n",
-			counts.ExemptLines, counts.ExemptFiles, strings.Join(counts.matchedExemptPrefixes(), ", "))
+	netDeletion := counts.Python > counts.Go && counts.netPythonDeletion()
+	violation := counts.Python > counts.Go && !netDeletion
+
+	if *jsonOut {
+		report := jsonReport{
+			Base:                 counts.Base,
+			Head:                 counts.Head,
+			PythonAdded:          counts.Python,
+			PythonDeleted:        counts.PythonDeleted,
+			GoAdded:              counts.Go,
+			NetDeletionExemption: netDeletion,
+			Result:               "ok",
+		}
+		if counts.ExemptFiles > 0 {
+			report.ExemptFiles = counts.ExemptFiles
+			report.ExemptLines = counts.ExemptLines
+			report.ExemptPrefixes = counts.matchedExemptPrefixes()
+		}
+		if violation {
+			report.Result = "fail"
+		}
+		if err := json.NewEncoder(stdout).Encode(report); err != nil {
+			fmt.Fprintf(stderr, "go-line-balance: encoding JSON report: %v\n", err)
+			return exitError
+		}
+	} else {
+		fmt.Fprintf(stdout, "base: %s\n", counts.Base)
+		fmt.Fprintf(stdout, "head: %s\n", counts.Head)
+		fmt.Fprintf(stdout, "python added lines: %d\n", counts.Python)
+		fmt.Fprintf(stdout, "python deleted lines: %d\n", counts.PythonDeleted)
+		fmt.Fprintf(stdout, "go added lines: %d\n", counts.Go)
+		if counts.ExemptFiles > 0 {
+			fmt.Fprintf(stdout, "excluded (exempt): %d lines across %d files (prefixes: %s)\n",
+				counts.ExemptLines, counts.ExemptFiles, strings.Join(counts.matchedExemptPrefixes(), ", "))
+		}
+		if netDeletion {
+			fmt.Fprintf(stdout, "net-deletion exemption: python deleted >= %dx added\n", netDeletionFactor)
+			fmt.Fprintf(stdout, "OK: python deleted lines (%d) >= %d x python added lines (%d)\n",
+				counts.PythonDeleted, netDeletionFactor, counts.Python)
+		} else if violation {
+			fmt.Fprintf(stdout, "FAIL: python added lines (%d) exceed go added lines (%d)\n",
+				counts.Python, counts.Go)
+		} else {
+			fmt.Fprintf(stdout, "OK: go added lines (%d) >= python added lines (%d)\n",
+				counts.Go, counts.Python)
+		}
 	}
-	if counts.Python > counts.Go && counts.netPythonDeletion() {
-		fmt.Fprintf(stdout, "net-deletion exemption: python deleted >= %dx added\n", netDeletionFactor)
-		fmt.Fprintf(stdout, "OK: python deleted lines (%d) >= %d x python added lines (%d)\n",
-			counts.PythonDeleted, netDeletionFactor, counts.Python)
+
+	switch {
+	case netDeletion:
+		return exitBalanced
+	case violation:
+		return exitViolation
+	default:
 		return exitBalanced
 	}
-	if counts.Python > counts.Go {
-		fmt.Fprintf(stdout, "FAIL: python added lines (%d) exceed go added lines (%d)\n",
-			counts.Python, counts.Go)
-		return exitViolation
-	}
-	fmt.Fprintf(stdout, "OK: go added lines (%d) >= python added lines (%d)\n",
-		counts.Go, counts.Python)
-	return exitBalanced
+}
+
+// jsonReport is the --json output shape. Exempt* fields are omitted when no
+// exempt path appeared in the diff, mirroring the text output's visibility
+// line.
+type jsonReport struct {
+	Base                 string   `json:"base"`
+	Head                 string   `json:"head"`
+	PythonAdded          int      `json:"python_added"`
+	PythonDeleted        int      `json:"python_deleted"`
+	GoAdded              int      `json:"go_added"`
+	ExemptFiles          int      `json:"exempt_files,omitempty"`
+	ExemptLines          int      `json:"exempt_lines,omitempty"`
+	ExemptPrefixes       []string `json:"exempt_prefixes,omitempty"`
+	NetDeletionExemption bool     `json:"net_deletion_exemption"`
+	Result               string   `json:"result"` // "ok" or "fail"
 }
 
 // lineCounts holds the resolved refs and added-line totals of one diff.
