@@ -1,0 +1,1298 @@
+"""Discovery-driven Models wall: linked accounts from native Hermes linking
+plus LiteLLM linking, reconciled to one Discord voice row per account.
+
+Contract under test (binding amendment 2026-12-20): with only
+``quota_channels.guild_id`` + ``category_id`` configured, one tick reconciles
+the category to exactly the reachable accounts — here two distinct Claude
+accounts and ONE working Kimi account (native KIMI_API_KEY answers 401, the
+LiteLLM-held Kimi key answers 200 at 92%). No row is ever deleted; a
+credential whose first read fails gets no new channel.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import struct
+import subprocess
+import time
+import urllib.parse
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from plugins.quota_channels import core as core
+from plugins.quota_channels import modelaccounts
+from plugins.quota_channels.core import run_tick, validate_quota_config
+
+
+DAY = 86400
+BULLET = "•"
+
+ANTHROPIC_TOKEN_ONE = "sk-ant-oat01-CLAUDEONE"
+ANTHROPIC_TOKEN_TWO = "sk-ant-oat01-CLAUDETWO"
+KIMI_DEAD_KEY = "sk-kimi-DEADKEY"
+KIMI_LIVE_KEY = "sk-kimi-LIVEKEY"
+ZAI_TOKEN = "zai-token-AAA"
+CODEX_TOKEN = "codex-access-token"
+GROK_TOKEN = "grok-access-token"
+LITELLM_ADMIN_KEY = "sk-litellm-admin-key"
+
+ALL_SECRETS = (
+    ANTHROPIC_TOKEN_ONE,
+    ANTHROPIC_TOKEN_TWO,
+    KIMI_DEAD_KEY,
+    KIMI_LIVE_KEY,
+    ZAI_TOKEN,
+    CODEX_TOKEN,
+    GROK_TOKEN,
+    LITELLM_ADMIN_KEY,
+)
+
+
+def _pb_varint(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def _pb_key(field: int, wire: int) -> bytes:
+    return _pb_varint(field << 3 | wire)
+
+
+def _grok_usage_body(used_pct: float, period_end: int) -> bytes:
+    """Minimal GetGrokCreditsConfig grpc-web frame (mirrors test_parsers)."""
+    timestamp = _pb_key(1, 0) + _pb_varint(period_end)
+    config = _pb_key(1, 5) + struct.pack("<f", used_pct) + _pb_key(5, 2) + _pb_varint(len(timestamp)) + timestamp
+    message = _pb_key(1, 2) + _pb_varint(len(config)) + config
+    return b"\x00" + len(message).to_bytes(4, "big") + message
+
+
+def _fp(secret: str) -> str:
+    return "sha256:" + hashlib.sha256(secret.encode()).hexdigest()[:16]
+
+
+def _iso(in_seconds: float) -> str:
+    dt = datetime.now(timezone.utc) + timedelta(seconds=in_seconds)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@pytest.fixture(scope="session")
+def go_binary(tmp_path_factory):
+    if shutil.which("go") is None:
+        pytest.skip("no Go toolchain available for the modelaccounts bridge")
+    module_dir = Path(__file__).resolve().parents[3] / "internal" / "modelaccounts"
+    dest = tmp_path_factory.mktemp("modelaccounts-bin") / "modelaccounts"
+    build = subprocess.run(
+        ["go", "build", "-o", str(dest), "./cmd/modelaccounts"],
+        cwd=module_dir,
+        capture_output=True,
+        text=True,
+    )
+    assert build.returncode == 0, build.stderr
+    return str(dest)
+
+
+@pytest.fixture
+def bridge(monkeypatch, go_binary):
+    monkeypatch.setattr(modelaccounts, "_go_binary", lambda: go_binary)
+    return go_binary
+
+
+class FakeWorld:
+    """One HTTP fake for Discord + every provider endpoint in a tick."""
+
+    def __init__(self, *, litellm_status=200, litellm_rows=None):
+        self.creates = []
+        self.renames = []
+        self.deletes = []
+        self.probes = []
+        self.channel_names = {}
+        self.channel_ids = set()
+        self.litellm_status = litellm_status
+        self.litellm_rows = litellm_rows if litellm_rows is not None else []
+        self._next_id = 5000
+        self.anthropic_usage = {}  # token -> (status, payload)
+        self.anthropic_profiles = {}  # token -> account uuid
+        self.kimi_usage = {}  # key -> (status, (pct, reset_secs))
+        self.zai_usage = {}  # key -> (status, payload)
+        self.codex_usage = {"rate_limit": {"primary_window": {"used_percent": 5.0, "reset_after_seconds": 3600}}}
+        self.grok_usage = (20.0, 1_700_000_000 + 3 * DAY)  # (used_pct, period_end epoch)
+        self.route_quota = {}        # route_id -> (status, payload); the proxy endpoint
+        self.route_quota_calls = []  # (route_id, authorization) seen by the proxy
+
+    # -- Discord ------------------------------------------------------
+    def _discord(self, method, path, body):
+        if method == "GET" and path.endswith("/channels"):
+            return 200, json.dumps(
+                [{"id": cid, "position": i} for i, cid in enumerate(sorted(self.channel_ids))]
+            ).encode()
+        if method == "POST" and "/guilds/" in path and path.endswith("/channels"):
+            self._next_id += 1
+            cid = str(self._next_id)
+            self.creates.append(body)
+            self.channel_ids.add(cid)
+            self.channel_names[cid] = body.get("name", "")
+            return 201, json.dumps({"id": cid}).encode()
+        if method == "DELETE":
+            cid = path.rsplit("/", 1)[-1]
+            self.deletes.append(cid)
+            return 204, b""
+        if method == "PATCH":
+            if isinstance(body, list):  # guild channel reorder
+                self.reorders = getattr(self, "reorders", [])
+                self.reorders.append(body)
+                return 204, b""
+            cid = path.rsplit("/", 1)[-1]
+            if cid in self.channel_names and body and "name" in body:
+                self.renames.append((cid, body["name"]))
+                self.channel_names[cid] = body["name"]
+            return 200, json.dumps({"name": (body or {}).get("name", "")}).encode()
+        if method == "GET":
+            cid = path.rsplit("/", 1)[-1]
+            if cid in ("guild", "cat") or cid in self.channel_ids:
+                return 200, json.dumps({"name": self.channel_names.get(cid, "old")}).encode()
+            return 404, b'{"message": "Unknown Channel"}'
+        raise AssertionError(("discord", method, path))
+
+    # -- providers ------------------------------------------------------
+    def _anthropic(self, path, auth):
+        token = (auth or "").removeprefix("Bearer ").strip()
+        if path == "/api/oauth/profile":
+            self.probes.append(token)
+            uuid = self.anthropic_profiles.get(token)
+            if uuid is None:
+                return 401, json.dumps({"error": "unknown token"}).encode()
+            return 200, json.dumps({
+                "account": {"uuid": uuid, "email": "redacted@example.com"},
+                "organization": {"uuid": "org-" + uuid},
+            }).encode()
+        if path == "/api/oauth/usage":
+            status, payload = self.anthropic_usage.get(token, (401, {"error": "invalid"}))
+            return status, json.dumps(payload).encode()
+        raise AssertionError(("anthropic", path))
+
+    def __call__(self, req, timeout=25.0):
+        method = (getattr(req, "method", None) or req.get_method()).upper()
+        split = urllib.parse.urlsplit(req.full_url)
+        host, path = split.netloc, split.path
+        try:
+            body = json.loads(req.data.decode()) if req.data else None
+        except (ValueError, UnicodeDecodeError):
+            body = None  # binary frames (grok grpc-web) carry no JSON body
+        auth = req.headers.get("Authorization") or req.headers.get("authorization")
+
+        if host == "discord.com":
+            return self._discord(method, path, body)
+        if host == "api.anthropic.com":
+            return self._anthropic(path, auth)
+        if host == "api.kimi.com":
+            key = (auth or "").removeprefix("Bearer ").strip()
+            status, payload = self.kimi_usage.get(key, (401, {"error": "invalid key"}))
+            if status == 200:
+                pct, reset_secs = payload
+                payload = {"usage": {"remaining": pct, "resetTime": _iso(reset_secs)}}
+            return status, json.dumps(payload).encode()
+        if host == "api.z.ai":
+            if "quota/limit" in path:
+                status, payload = self.zai_usage.get(auth, (401, {"error": "bad key"}))
+                return status, json.dumps(payload).encode()
+            if "customer-package-reset" in path:
+                return 200, json.dumps({"data": {"weekResets": [], "hourResets": []}}).encode()
+            if "model-usage" in path:
+                return 200, json.dumps({"data": []}).encode()
+            raise AssertionError(("zai", path))
+        if host == "litellm.internal":
+            if auth != f"Bearer {LITELLM_ADMIN_KEY}":
+                return 403, json.dumps({"error": "forbidden"}).encode()
+            if path.startswith("/quota/routes/"):
+                route_id = path.rsplit("/", 1)[-1]
+                self.route_quota_calls.append((route_id, auth))
+                status, payload = self.route_quota.get(
+                    route_id, (404, {"error": "unknown route"})
+                )
+                return status, json.dumps(payload).encode()
+            if self.litellm_status != 200:
+                return self.litellm_status, json.dumps({"error": "degraded"}).encode()
+            return 200, json.dumps({"data": self.litellm_rows}).encode()
+        if host == "chatgpt.com":
+            if "wham/usage" in path:
+                if auth != f"Bearer {CODEX_TOKEN}":
+                    return 401, json.dumps({"error": "unauthorized"}).encode()
+                return 200, json.dumps(self.codex_usage).encode()
+            return 200, json.dumps({"data": []}).encode()
+        if host == "grok.com":
+            if auth != f"Bearer {GROK_TOKEN}":
+                return 401, b""
+            if "GetGrokCreditsConfig" in path:
+                used_pct, period_end = self.grok_usage
+                return 200, _grok_usage_body(used_pct, period_end)
+            if "GetRemainingResets" in path:
+                return 200, b"\x00\x00\x00\x00\x00"
+            raise AssertionError(("grok", path))
+        raise AssertionError((method, host, path))
+
+
+def _write_home(tmp_path, *, auth_doc, env_lines, litellm=True):
+    (tmp_path / "auth.json").write_text(json.dumps(auth_doc), encoding="utf-8")
+    (tmp_path / ".env").write_text("\n".join(env_lines) + "\n", encoding="utf-8")
+    secrets = tmp_path / "secrets"
+    secrets.mkdir(exist_ok=True)
+    (secrets / "discord.env").write_text("DISCORD_BOT_TOKEN=discord-bot-token\n", encoding="utf-8")
+    section = {"guild_id": "guild", "category_id": "cat"}
+    if litellm:
+        section["litellm"] = {"api": "https://litellm.internal", "key_env": "LITELLM_ADMIN_KEY"}
+    config = {
+        "quota_channels": section,
+    }
+    import yaml
+
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    return section
+
+
+def _config(section, **overrides):
+    merged = dict(section)
+    merged.update(overrides)
+    return validate_quota_config(merged)
+
+
+def _state_file_secrets(tmp_path) -> list:
+    leaked = []
+    for name in ("quota_channels_state.json", "quota_channels_collector.json"):
+        path = tmp_path / name
+        if not path.exists():
+            continue
+        text = path.read_text(encoding="utf-8")
+        for secret in ALL_SECRETS:
+            if secret in text:
+                leaked.append((name, secret))
+    return leaked
+
+
+def _claude_home(tmp_path, *, second_claude=True, kimi_native=True):
+    """Two native Claude links + one dead native Kimi env key."""
+    pool = {"anthropic": [{"id": "claude-1", "access_token": ANTHROPIC_TOKEN_ONE}]}
+    env = [f"KIMI_API_KEY={KIMI_DEAD_KEY}" if kimi_native else ""]
+    if second_claude:
+        env.append(f"ANTHROPIC_API_KEY={ANTHROPIC_TOKEN_TWO}")
+    auth = {"credential_pool": pool}
+    env = [line for line in env if line]
+    env.append(f"LITELLM_ADMIN_KEY={LITELLM_ADMIN_KEY}")
+    return _write_home(tmp_path, auth_doc=auth, env_lines=env)
+
+
+def _litellm_kimi_row():
+    return {
+        "model_name": "hermes-kimi",
+        "litellm_params": {
+            "model": "kimi/kimi-for-coding",
+            "api_base": "https://api.kimi.com/coding/v1",
+            "api_key": KIMI_LIVE_KEY,
+        },
+    }
+
+
+def _litellm_kimi_masked_row():
+    """Production Admin /model/info shape: every api_key masked/absent, so
+    the only usable identity is the deployment id (route credential)."""
+    return {
+        "model_name": "hermes-kimi",
+        "model_info": {"id": "kimi-deploy-1"},
+        "litellm_params": {
+            "model": "kimi/kimi-for-coding",
+            "api_base": "https://api.kimi.com/coding/v1",
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Headline contract
+# ---------------------------------------------------------------------------
+
+
+class TestHeadlineDiscovery:
+    def test_two_claudes_one_working_kimi(self, monkeypatch, tmp_path, bridge):
+        """Native + LiteLLM merge/dedupe: 2 Claude rows, 1 Kimi row (the
+        working LiteLLM credential; the dead native KIMI_API_KEY gets none).
+        """
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        section = _claude_home(tmp_path)
+        world = FakeWorld(litellm_rows=[_litellm_kimi_row()])
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(5 * 3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(7 * DAY)},
+            }),
+            ANTHROPIC_TOKEN_TWO: (200, {
+                "five_hour": {"utilization_precise": 1.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.25, "resets_at": _iso(6 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {
+            ANTHROPIC_TOKEN_ONE: "uuid-claude-one",
+            ANTHROPIC_TOKEN_TWO: "uuid-claude-two",
+        }
+        world.kimi_usage = {KIMI_LIVE_KEY: (200, (92, 3600))}
+
+        config = _config(section)
+        result = run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+
+        created_names = [c["name"] for c in world.creates]
+        claude_rows = [n for n in created_names if n.startswith("Claude")]
+        kimi_rows = [n for n in created_names if n.startswith("Kimi")]
+        assert len(claude_rows) == 2, created_names
+        assert len(kimi_rows) == 1, created_names
+        assert result["success"] is True
+
+        # The Kimi row is the WORKING LiteLLM credential at 92%.
+        renamed = dict(world.renames)
+        kimi_ids = [
+            cid for cid, name in renamed.items() if name.startswith("Kimi")
+        ]
+        assert len(kimi_ids) == 1
+        assert "92%" in renamed[kimi_ids[0]]
+
+        # Two distinct Claude rows: both readings visible somewhere.
+        claude_names = [n for n in renamed.values() if n.startswith("Claude")]
+        assert len(claude_names) == 2
+        assert len(set(claude_names)) == 2
+
+        # The dead native KIMI_API_KEY never got a row.
+        assert not any("0%" in n and n.startswith("Kimi") for n in created_names)
+
+        # Never a delete, never a secret on disk.
+        assert world.deletes == []
+        assert _state_file_secrets(tmp_path) == []
+
+    def test_guild_category_only_config_validates(self, tmp_path):
+        """The invariant config: guild_id + category_id and NOTHING else."""
+        config = validate_quota_config({"guild_id": "guild", "category_id": "cat"})
+        assert config["guild_id"] == "guild"
+        assert config["providers"] == []
+
+
+# ---------------------------------------------------------------------------
+# Degraded sources and credential traps
+# ---------------------------------------------------------------------------
+
+
+class TestDegradedSources:
+    def test_litellm_403_degraded_native_still_renders(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        section = _claude_home(tmp_path, kimi_native=False, second_claude=False)
+        world = FakeWorld(litellm_status=403)
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.5, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.5, "resets_at": _iso(5 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {ANTHROPIC_TOKEN_ONE: "uuid-one"}
+
+        config = _config(section)
+        result = run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+
+        created = [c["name"] for c in world.creates]
+        assert any(n.startswith("Claude") for n in created), created
+        # The LiteLLM source status surfaces as degraded, never as a crash
+        # and never as silently widening the chat key's scope.
+        assert result.get("litellm", {}).get("status") == "degraded"
+
+    def test_env_fingerprint_mismatch_is_unresolved_and_nondestructive(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        auth = {
+            "credential_pool": {
+                "kimi": [
+                    {
+                        "id": "kimi-1",
+                        "source": "env:KIMI_API_KEY",
+                        "secret_fingerprint": _fp("some-other-key"),
+                    }
+                ]
+            }
+        }
+        _write_home(
+            tmp_path,
+            auth_doc=auth,
+            env_lines=[f"KIMI_API_KEY={KIMI_DEAD_KEY}", f"LITELLM_ADMIN_KEY={LITELLM_ADMIN_KEY}"],
+        )
+        world = FakeWorld(litellm_rows=[])
+        config = _config(
+            {"guild_id": "guild", "category_id": "cat", "litellm": {"api": "https://litellm.internal", "key_env": "LITELLM_ADMIN_KEY"}}
+        )
+        result = run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+        assert result["success"] is True
+        assert world.creates == []  # unreadable credential → no row, no guess
+        assert world.deletes == []
+
+
+class TestFirstReadFailure:
+    def test_no_channel_created_when_first_read_fails(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        """A linked account whose quota read fails on first sight gets no
+        channel (it may be a stale copy); bound channels are never deleted."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        auth = {"credential_pool": {"zai": [{"id": "zai-1", "access_token": ZAI_TOKEN}]}}
+        _write_home(tmp_path, auth_doc=auth, env_lines=[f"LITELLM_ADMIN_KEY={LITELLM_ADMIN_KEY}"])
+        world = FakeWorld(litellm_rows=[])
+        world.zai_usage = {ZAI_TOKEN: (401, {"error": "unauthorized"})}
+        config = _config(
+            {"guild_id": "guild", "category_id": "cat", "litellm": {"api": "https://litellm.internal", "key_env": "LITELLM_ADMIN_KEY"}}
+        )
+        result = run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+        assert result["success"] is True
+        assert world.creates == []
+        assert world.deletes == []
+
+
+# ---------------------------------------------------------------------------
+# Binding adoption and migration
+# ---------------------------------------------------------------------------
+
+
+class TestBindingAdoption:
+    def test_legacy_channel_ids_seed_bindings(self, monkeypatch, tmp_path, bridge):
+        """An existing install's channel_ids.kimi row is adopted by the
+        discovered Kimi account instead of duplicated."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        section = _claude_home(tmp_path, second_claude=False, kimi_native=False)
+        world = FakeWorld(litellm_rows=[_litellm_kimi_row()])
+        world.channel_ids.add("c-legacy-kimi")
+        world.channel_names["c-legacy-kimi"] = "Kimi"
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(5 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {ANTHROPIC_TOKEN_ONE: "uuid-one"}
+        world.kimi_usage = {KIMI_LIVE_KEY: (200, (92, 3600))}
+
+        config = _config(section, channel_ids={"kimi": "c-legacy-kimi"})
+        run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+
+        kimi_creates = [c for c in world.creates if c["name"].startswith("Kimi")]
+        assert kimi_creates == [], world.creates
+        renamed = dict(world.renames)
+        assert renamed.get("c-legacy-kimi", "").startswith("Kimi")
+        assert "92%" in renamed["c-legacy-kimi"]
+
+    def test_zai_wallet_state_migrates_without_duplicate(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        """Existing zai_wallet_channels bindings (keyed by pool entry id) are
+        adopted by the generic account bindings — no duplicate z.ai row."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        auth = {"credential_pool": {"zai": [{"id": "zai-1", "access_token": ZAI_TOKEN}]}}
+        _write_home(tmp_path, auth_doc=auth, env_lines=[f"LITELLM_ADMIN_KEY={LITELLM_ADMIN_KEY}"])
+        core.save_wallet_state({"zai-1": "c-zai-wallet"}, {"zai-1": 3}, 3)
+
+        world = FakeWorld(litellm_rows=[])
+        world.channel_ids.add("c-zai-wallet")
+        world.channel_names["c-zai-wallet"] = "z.ai 3"
+        world.zai_usage = {
+            ZAI_TOKEN: (200, {
+                "code": 0,
+                "data": {
+                    "limits": [
+                        {
+                            "type": "TOKENS_LIMIT",
+                            "unit": 5,
+                            "number": 7,
+                            "usage": 1000000,
+                            "currentValue": 200000,
+                            "remaining": 800000,
+                            "percentage": 20,
+                            "nextResetTime": (time.time() + 6 * DAY) * 1000,
+                        }
+                    ]
+                },
+            })
+        }
+        config = _config(
+            {"guild_id": "guild", "category_id": "cat", "litellm": {"api": "https://litellm.internal", "key_env": "LITELLM_ADMIN_KEY"}}
+        )
+        run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+
+        zai_creates = [c for c in world.creates if c["name"].startswith("z.ai")]
+        assert zai_creates == [], world.creates
+        renamed = dict(world.renames)
+        assert renamed.get("c-zai-wallet", "").startswith("z.ai")
+
+
+# ---------------------------------------------------------------------------
+# Identity probes and merging
+# ---------------------------------------------------------------------------
+
+
+class TestAnthropicIdentity:
+    def test_same_account_uuid_merges_native_and_litellm(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        """The native OAuth token and the LiteLLM-held sk-ant-oat are the
+        same Claude account: one row, both credentials discovered."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        section = _claude_home(tmp_path, second_claude=False, kimi_native=False)
+        litellm_token = "sk-ant-oat01-LITELLMHELD"
+        world = FakeWorld(litellm_rows=[{
+            "model_name": "hermes",
+            "litellm_params": {
+                "model": "anthropic/claude-opus-4-5",
+                "api_base": "https://api.anthropic.com",
+                "api_key": litellm_token,
+            },
+        }])
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(5 * DAY)},
+            }),
+            litellm_token: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(5 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {
+            ANTHROPIC_TOKEN_ONE: "uuid-shared",
+            litellm_token: "uuid-shared",
+        }
+
+        config = _config(section)
+        run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+
+        claude_creates = [c for c in world.creates if c["name"].startswith("Claude")]
+        assert len(claude_creates) == 1, world.creates
+        # Both fingerprints were probed for identity (pre-merge), exactly once.
+        assert sorted(world.probes) == sorted([ANTHROPIC_TOKEN_ONE, litellm_token])
+
+        # Second tick: identities persisted, no re-probe.
+        world.probes.clear()
+        run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0 + 60, http_fn=world)
+        assert world.probes == []
+
+
+# ---------------------------------------------------------------------------
+# Hide list
+# ---------------------------------------------------------------------------
+
+
+class TestEnabledProvidersHideList:
+    def test_hidden_provider_gets_no_row(self, monkeypatch, tmp_path, bridge):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        section = _claude_home(tmp_path)
+        world = FakeWorld(litellm_rows=[_litellm_kimi_row()])
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(5 * DAY)},
+            }),
+            ANTHROPIC_TOKEN_TWO: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(5 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {
+            ANTHROPIC_TOKEN_ONE: "uuid-one",
+            ANTHROPIC_TOKEN_TWO: "uuid-two",
+        }
+        world.kimi_usage = {KIMI_LIVE_KEY: (200, (92, 3600))}
+
+        section["enabled_providers"] = {"anthropic": False}
+        import yaml
+        (tmp_path / "config.yaml").write_text(
+            yaml.safe_dump({"quota_channels": section}), encoding="utf-8"
+        )
+        config = _config(section)
+        run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+
+        created = [c["name"] for c in world.creates]
+        assert not any(n.startswith("Claude") for n in created), created
+        assert any(n.startswith("Kimi") for n in created), created
+
+
+# ---------------------------------------------------------------------------
+# Legacy fallback
+# ---------------------------------------------------------------------------
+
+
+class TestLegacyFallback:
+    def test_bridge_unavailable_keeps_legacy_rows(self, monkeypatch, tmp_path):
+        """No Go toolchain → the legacy 4-provider path runs unchanged."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.setattr(modelaccounts, "_go_binary", lambda: None)
+        section = _write_home(
+            tmp_path,
+            auth_doc={},
+            env_lines=[],
+            litellm=False,
+        )
+        config = _config(
+            section,
+            channel_ids={"kimi": "c-kimi"},
+            enabled_providers=["kimi"],
+        )
+        monkeypatch.setattr(
+            core, "QUOTA_METRICS", {"kimi": lambda http_fn=None, now_fn=None: (60, DAY)}
+        )
+        monkeypatch.setattr(core, "TOKEN_FETCHERS", {})
+        world = FakeWorld(litellm_rows=[])
+        world.channel_ids.add("c-kimi")
+        world.channel_names["c-kimi"] = "Kimi"
+
+        result = run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+        assert result["success"] is True
+        renamed = dict(world.renames)
+        assert renamed.get("c-kimi", "").startswith("Kimi: 60%")
+
+
+# ---------------------------------------------------------------------------
+# Anthropic usage parsing
+# ---------------------------------------------------------------------------
+
+
+class TestAnthropicUsageParsing:
+    def test_weekly_window_is_the_score(self):
+        text = json.dumps({
+            "five_hour": {"utilization_precise": 0.10, "resets_at": _iso(3600)},
+            "seven_day": {"utilization_precise": 0.50, "resets_at": _iso(5 * DAY)},
+        })
+        remaining, reset_secs = core.parse_anthropic_usage(text)
+        assert remaining == 50
+        assert 4 * DAY < reset_secs < 6 * DAY
+
+    def test_five_hour_binding_constraint_wins_the_display(self):
+        text = json.dumps({
+            "five_hour": {"utilization_precise": 0.95, "resets_at": _iso(1800)},
+            "seven_day": {"utilization_precise": 0.10, "resets_at": _iso(5 * DAY)},
+        })
+        remaining, reset_secs = core.parse_anthropic_usage(text)
+        assert remaining == 5
+        assert reset_secs < 3600
+
+    def test_malformed_payload_raises(self):
+        with pytest.raises(core.QuotaChannelsError):
+            core.parse_anthropic_usage("{not json")
+
+
+# ---------------------------------------------------------------------------
+# Immutability boundary
+# ---------------------------------------------------------------------------
+
+
+class TestNeverDeletes:
+    def test_unlinked_account_row_stays(self, monkeypatch, tmp_path, bridge):
+        """Account present on tick 1, gone on tick 2: the row is untouched
+        (no DELETE, no recreate)."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        section = _claude_home(tmp_path, second_claude=False, kimi_native=False)
+        world = FakeWorld(litellm_rows=[])
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(5 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {ANTHROPIC_TOKEN_ONE: "uuid-one"}
+
+        config = _config(section)
+        run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+        assert len(world.creates) == 1
+
+        # Unlink: auth.json loses the pool entry.
+        (tmp_path / "auth.json").write_text(json.dumps({"credential_pool": {}}), encoding="utf-8")
+        run_tick(config, force=True, now_fn=lambda: 1_700_000_100.0, http_fn=world)
+        assert world.deletes == []
+
+
+# ---------------------------------------------------------------------------
+# Masked LiteLLM secrets: quota through the read-only proxy endpoint
+# ---------------------------------------------------------------------------
+
+
+class TestMaskedRouteQuota:
+    def test_masked_kimi_route_reads_via_proxy_endpoint(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        """Masked /model/info: the Kimi deployment has NO api_key, so the
+        bridge emits a litellm_route credential and the adapter reads quota
+        from the proxy's /quota/routes/<id> endpoint with the admin key —
+        the upstream key never touches Hermes."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        section = _claude_home(tmp_path, second_claude=False, kimi_native=True)
+        world = FakeWorld(litellm_rows=[_litellm_kimi_masked_row()])
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(5 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {ANTHROPIC_TOKEN_ONE: "uuid-one"}
+        # Native KIMI_API_KEY is dead; the route's upstream key lives only
+        # inside the proxy. world.kimi_usage stays empty (all direct reads 401).
+        world.route_quota = {
+            "kimi-deploy-1": (200, {"remaining": 92, "reset_seconds": 3600}),
+        }
+
+        config = _config(section)
+        result = run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+
+        assert result["success"] is True
+        # The proxy endpoint was hit exactly once, with the admin credential.
+        assert world.route_quota_calls == [
+            ("kimi-deploy-1", f"Bearer {LITELLM_ADMIN_KEY}")
+        ]
+        # One Kimi row at the proxy-reported 92% (final name from the
+        # rename; the create placeholder is the same channel); the dead
+        # native key got none.
+        renamed_names = [name for _, name in world.renames]
+        kimi_names = [n for n in renamed_names if n.startswith("Kimi")]
+        assert len(kimi_names) == 1, renamed_names
+        assert "92%" in kimi_names[0]
+        assert world.deletes == []
+        assert _state_file_secrets(tmp_path) == []
+
+    def test_proxy_quota_failure_keeps_tick_safe(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        """A failing proxy quota read creates no phantom Kimi row, never
+        deletes, and leaves native accounts rendering."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        section = _claude_home(tmp_path, second_claude=False, kimi_native=True)
+        world = FakeWorld(litellm_rows=[_litellm_kimi_masked_row()])
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(5 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {ANTHROPIC_TOKEN_ONE: "uuid-one"}
+        world.route_quota = {
+            "kimi-deploy-1": (502, {"error": "upstream quota read returned HTTP 500"}),
+        }
+
+        config = _config(section)
+        result = run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+
+        assert result["success"] is True
+        names = [c["name"] for c in world.creates] + [
+            name for _, name in world.renames
+        ]
+        assert not [n for n in names if n.startswith("Kimi")], names
+        assert any(n.startswith("Claude") for n in names), names
+        assert world.deletes == []
+        assert _state_file_secrets(tmp_path) == []
+
+
+# ---------------------------------------------------------------------------
+# Bridge env allowlist
+# ---------------------------------------------------------------------------
+
+
+class TestBridgeEnvAllowlist:
+    def test_unrelated_env_vars_never_reach_the_bridge(self):
+        """Only registry-declared provider vars cross the Go bridge; the
+        LiteLLM admin key, Discord token and any other secret stay out."""
+        env = {
+            "KIMI_API_KEY": "k",
+            "ANTHROPIC_API_KEY": "a",
+            "LITELLM_ADMIN_KEY": LITELLM_ADMIN_KEY,
+            "DISCORD_BOT_TOKEN": "discord-bot-token",
+            "AWS_SECRET_ACCESS_KEY": "aws-secret",
+        }
+        inputs = modelaccounts._bridge_inputs(
+            {}, env, dict(env), {"model_info": {"data": []}}, {}, {}
+        )
+        assert inputs["env"] == {"KIMI_API_KEY": "k", "ANTHROPIC_API_KEY": "a"}
+        assert inputs["env_files"] == {"KIMI_API_KEY": "k", "ANTHROPIC_API_KEY": "a"}
+        assert LITELLM_ADMIN_KEY not in json.dumps(inputs)
+        assert "aws-secret" not in json.dumps(inputs)
+
+
+# ---------------------------------------------------------------------------
+# Full-house tick (TASK acceptance: every linked account, one row each)
+# ---------------------------------------------------------------------------
+
+
+class TestFullHouseTick:
+    def test_every_linked_account_gets_exactly_one_row(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        """2 native Claude + 1 working Kimi reachable ONLY through LiteLLM
+        (native KIMI_API_KEY answers 401) + 1 native z.ai + Codex + Grok
+        store slots — one voice row per distinct account, no duplicate Kimi,
+        no secrets on disk."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        now = 1_700_000_000.0
+        auth = {
+            "credential_pool": {
+                "anthropic": [{"id": "claude-1", "access_token": ANTHROPIC_TOKEN_ONE}],
+                "zai": [{"id": "zai-1", "access_token": ZAI_TOKEN}],
+            },
+            "providers": {
+                "openai-codex": {"tokens": {"access_token": CODEX_TOKEN}},
+                "xai-oauth": {"tokens": {"access_token": GROK_TOKEN}},
+            },
+        }
+        env = [
+            f"ANTHROPIC_API_KEY={ANTHROPIC_TOKEN_TWO}",
+            f"KIMI_API_KEY={KIMI_DEAD_KEY}",
+            f"LITELLM_ADMIN_KEY={LITELLM_ADMIN_KEY}",
+        ]
+        section = _write_home(tmp_path, auth_doc=auth, env_lines=env)
+        world = FakeWorld(litellm_rows=[_litellm_kimi_masked_row()])
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(5 * 3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(7 * DAY)},
+            }),
+            ANTHROPIC_TOKEN_TWO: (200, {
+                "five_hour": {"utilization_precise": 0.5, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.25, "resets_at": _iso(6 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {
+            ANTHROPIC_TOKEN_ONE: "uuid-claude-one",
+            ANTHROPIC_TOKEN_TWO: "uuid-claude-two",
+        }
+        # Kimi: masked LiteLLM deployment → quota via the proxy endpoint.
+        # The native KIMI_API_KEY is dead (world.kimi_usage empty → 401).
+        world.route_quota = {
+            "kimi-deploy-1": (200, {"remaining": 92, "reset_seconds": 3600}),
+        }
+        world.zai_usage = {
+            ZAI_TOKEN: (200, {
+                "code": 0,
+                "data": {
+                    "limits": [
+                        {
+                            "type": "TOKENS_LIMIT",
+                            "unit": 5,
+                            "number": 7,
+                            "usage": 1000000,
+                            "currentValue": 200000,
+                            "remaining": 800000,
+                            "percentage": 20,
+                            "nextResetTime": (now + 6 * DAY) * 1000,
+                        }
+                    ]
+                },
+            })
+        }
+        world.grok_usage = (20.0, int(now) + 3 * DAY)
+
+        config = _config(section)
+        result = run_tick(config, force=True, now_fn=lambda: now, http_fn=world)
+
+        assert result["success"] is True
+        final_names = sorted(world.channel_names.values())
+        assert len(final_names) == 6, final_names
+        assert len([n for n in final_names if n.startswith("Claude")]) == 2, final_names
+        kimi = [n for n in final_names if n.startswith("Kimi")]
+        assert len(kimi) == 1 and "92%" in kimi[0], final_names
+        assert len([n for n in final_names if n.startswith("z.ai")]) == 1, final_names
+        assert len([n for n in final_names if n.startswith("Codex")]) == 1, final_names
+        assert len([n for n in final_names if n.startswith("Grok")]) == 1, final_names
+        # The masked route's quota came through the proxy with the admin
+        # credential — no upstream Kimi key ever touched Hermes.
+        assert world.route_quota_calls == [
+            ("kimi-deploy-1", f"Bearer {LITELLM_ADMIN_KEY}")
+        ]
+        assert world.deletes == []
+        assert _state_file_secrets(tmp_path) == []
+# ---------------------------------------------------------------------------
+# LiteLLM admin credential: key_file + ambiguity detection
+# ---------------------------------------------------------------------------
+
+LITELLM_MASTER_KEY_VAR = "LITELLM_MASTER_KEY"
+HEATER_PROXY_KEY = "sk-heater-other-proxy-key"
+
+
+def _master_key_home(tmp_path, *, heater_value, litellm_value, key_file=None):
+    """Live finding: two secrets/*.env files define the same var name with
+    DIFFERENT values (a different server's proxy vs the right one)."""
+    auth = {"credential_pool": {"anthropic": [{"id": "claude-1", "access_token": ANTHROPIC_TOKEN_ONE}]}}
+    (tmp_path / "auth.json").write_text(json.dumps(auth), encoding="utf-8")
+    (tmp_path / ".env").write_text("", encoding="utf-8")
+    secrets = tmp_path / "secrets"
+    secrets.mkdir(exist_ok=True)
+    (secrets / "discord.env").write_text(
+        "DISCORD_BOT_TOKEN=discord-bot-token\n", encoding="utf-8"
+    )
+    (secrets / "heater-litellm.env").write_text(
+        f"{LITELLM_MASTER_KEY_VAR}={heater_value}\n", encoding="utf-8"
+    )
+    (secrets / "litellm.env").write_text(
+        f"{LITELLM_MASTER_KEY_VAR}={litellm_value}\n", encoding="utf-8"
+    )
+    litellm = {"api": "https://litellm.internal", "key_env": LITELLM_MASTER_KEY_VAR}
+    if key_file is not None:
+        litellm["key_file"] = key_file
+    section = {"guild_id": "guild", "category_id": "cat", "litellm": litellm}
+    import yaml
+
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump({"quota_channels": section}), encoding="utf-8"
+    )
+    return section
+
+
+class TestLiteLLMAdminKeyResolution:
+    def test_ambiguous_master_key_degrades_source(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        """The same env var name holding DIFFERENT values across env files
+        must never be resolved by sort order: the LiteLLM source degrades
+        with an explicit ambiguity error and native accounts still render."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        section = _master_key_home(
+            tmp_path, heater_value=HEATER_PROXY_KEY, litellm_value=LITELLM_ADMIN_KEY
+        )
+        world = FakeWorld(litellm_rows=[_litellm_kimi_masked_row()])
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(5 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {ANTHROPIC_TOKEN_ONE: "uuid-one"}
+
+        config = _config(section)
+        result = run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+
+        assert result["success"] is True
+        litellm = result.get("litellm") or {}
+        assert litellm.get("status") == "degraded", result
+        error = litellm.get("error") or ""
+        assert f"ambiguous {LITELLM_MASTER_KEY_VAR}" in error, error
+        assert "secrets/heater-litellm.env" in error, error
+        assert "secrets/litellm.env" in error, error
+        # Never a secret in the error, and the ambiguity is resolved by
+        # nobody silently — no /model/info call may have happened.
+        assert HEATER_PROXY_KEY not in error
+        assert LITELLM_ADMIN_KEY not in error
+        assert world.route_quota_calls == []
+        # The native Claude account still renders.
+        created = [c["name"] for c in world.creates]
+        assert any(n.startswith("Claude") for n in created), created
+
+    def test_key_file_selects_the_right_secret(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        """quota_channels.litellm.key_file pins the exact env file read
+        with key_env, bypassing the ambiguous merge order."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        section = _master_key_home(
+            tmp_path,
+            heater_value=HEATER_PROXY_KEY,
+            litellm_value=LITELLM_ADMIN_KEY,
+            key_file="secrets/litellm.env",
+        )
+        world = FakeWorld(litellm_rows=[_litellm_kimi_masked_row()])
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(5 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {ANTHROPIC_TOKEN_ONE: "uuid-one"}
+        world.route_quota = {
+            "kimi-deploy-1": (200, {"remaining": 92, "reset_seconds": 3600}),
+        }
+
+        config = _config(section)
+        result = run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+
+        assert result["success"] is True
+        assert (result.get("litellm") or {}).get("status") == "ok", result
+        # The admin credential came from the key_file, not the merged env.
+        assert world.route_quota_calls == [
+            ("kimi-deploy-1", f"Bearer {LITELLM_ADMIN_KEY}")
+        ]
+        renamed_names = [name for _, name in world.renames]
+        kimi_names = [n for n in renamed_names if n.startswith("Kimi")]
+        assert len(kimi_names) == 1 and "92%" in kimi_names[0], renamed_names
+        assert _state_file_secrets(tmp_path) == []
+
+    def test_same_value_in_two_files_is_not_ambiguous(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        """Identical duplicates across env files are not a conflict."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        section = _master_key_home(
+            tmp_path, heater_value=LITELLM_ADMIN_KEY, litellm_value=LITELLM_ADMIN_KEY
+        )
+        world = FakeWorld(litellm_rows=[])
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(5 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {ANTHROPIC_TOKEN_ONE: "uuid-one"}
+
+        config = _config(section)
+        result = run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+
+        assert result["success"] is True
+        assert (result.get("litellm") or {}).get("status") == "ok", result
+
+    @pytest.mark.parametrize("key_file", ["../escape.env", "/etc/passwd", "secrets/../../escape.env"])
+    def test_key_file_must_stay_inside_hermes_home(
+        self, monkeypatch, tmp_path, bridge, key_file
+    ):
+        """key_file is relative to HERMES_HOME; escapes degrade the source
+        and the outside file is never read."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        outside = tmp_path.parent / "escape.env"
+        outside.write_text(f"{LITELLM_MASTER_KEY_VAR}={LITELLM_ADMIN_KEY}\n", encoding="utf-8")
+        section = _master_key_home(
+            tmp_path,
+            heater_value=HEATER_PROXY_KEY,
+            litellm_value=HEATER_PROXY_KEY,
+            key_file=key_file,
+        )
+        world = FakeWorld(litellm_rows=[])
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(5 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {ANTHROPIC_TOKEN_ONE: "uuid-one"}
+
+        config = _config(section)
+        result = run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+
+        assert result["success"] is True
+        litellm = result.get("litellm") or {}
+        assert litellm.get("status") == "degraded", result
+        assert "key_file" in (litellm.get("error") or "")
+        # The outside file's secret never drove a request.
+        assert world.route_quota_calls == []
+
+    def test_key_file_missing_key_env_degrades(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        """key_file exists but does not define key_env: explicit degraded
+        error, never a silent fallthrough to the ambiguous merge."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        section = _master_key_home(
+            tmp_path,
+            heater_value=HEATER_PROXY_KEY,
+            litellm_value=LITELLM_ADMIN_KEY,
+            key_file="secrets/discord.env",
+        )
+        world = FakeWorld(litellm_rows=[])
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(5 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {ANTHROPIC_TOKEN_ONE: "uuid-one"}
+
+        config = _config(section)
+        result = run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+
+        assert result["success"] is True
+        litellm = result.get("litellm") or {}
+        assert litellm.get("status") == "degraded", result
+        assert "key_file" in (litellm.get("error") or "")
+
+
+# ---------------------------------------------------------------------------
+# Discovery state survives legacy ticks
+# ---------------------------------------------------------------------------
+
+
+class TestDiscoveryStateCarryForward:
+    def test_legacy_save_state_preserves_discovery_bindings(self, monkeypatch, tmp_path):
+        """A legacy-path save_state (bridge unavailable for a tick) must not
+        drop the discovery-owned modelaccount_* keys — losing the channel
+        bindings would recreate duplicate rows on the next discovery tick."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        modelaccounts.save_modelaccount_state(
+            {"kimi:abc": "chan-1"}, {"kimi:abc": 1}, {"kimi": 1}, {}
+        )
+        core.save_state({"kimi": {"pct": 60, "reset_seconds": 100.0, "label": "Kimi"}}, now_fn=lambda: 1_700_000_000.0)
+        state = core.load_state()
+        assert state.get("modelaccount_channels") == {"kimi:abc": "chan-1"}
+        assert state.get("modelaccount_ordinals") == {"kimi:abc": 1}
+        assert state.get("modelaccount_ordinal_high_water") == {"kimi": 1}
+        assert state.get("modelaccount_identities") == {}
+
+
+def _litellm_anthropic_phantom_row(model="anthropic/claude-opus-4-8", route_id="file-route-1"):
+    """Production file-config direct Anthropic route: NO api_base, NO
+    api_key, no extra_headers, model_info.db_model False — a model alias,
+    never an account (the live phantom 4th Claude row)."""
+    return {
+        "model_name": model,
+        "model_info": {"id": route_id, "db_model": False},
+        "litellm_params": {"model": model},
+    }
+
+
+class TestPhantomRouteRows:
+    def test_masked_anthropic_rows_never_add_a_phantom_claude(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        """Native discovery owns 2 Claude accounts; masked LiteLLM anthropic
+        rows — one with no api_base at all, one with the upstream base but
+        no credential — must degrade to warnings, never rows."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        section = _claude_home(tmp_path, kimi_native=False)
+        world = FakeWorld(litellm_rows=[
+            _litellm_anthropic_phantom_row(),
+            _litellm_anthropic_phantom_row("anthropic/claude-sonnet-4-8", "file-route-2"),
+            {
+                "model_name": "claude-via-litellm",
+                "model_info": {"id": "deploy-claude"},
+                "litellm_params": {
+                    "model": "anthropic/claude-opus-4-5",
+                    "api_base": "https://api.anthropic.com",
+                },
+            },
+        ])
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(5 * 3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(7 * DAY)},
+            }),
+            ANTHROPIC_TOKEN_TWO: (200, {
+                "five_hour": {"utilization_precise": 0.5, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.25, "resets_at": _iso(6 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {
+            ANTHROPIC_TOKEN_ONE: "uuid-claude-one",
+            ANTHROPIC_TOKEN_TWO: "uuid-claude-two",
+        }
+
+        config = _config(section)
+        result = run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+
+        assert result["success"] is True
+        created = [c["name"] for c in world.creates]
+        claude_rows = [n for n in created if n.startswith("Claude")]
+        assert len(claude_rows) == 2, created
+        # Only the two native Claude rows render — the masked rows degraded
+        # to warnings (asserted at the Go layer), never to channels.
+        assert len(created) == 2, created
+        assert world.deletes == []
+        assert _state_file_secrets(tmp_path) == []
+
+
+class TestAuthDeadSupersede:
+    def test_dead_native_row_stops_rendering_once_litellm_route_works(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        """Tick 1: native Kimi key works, its row binds a channel. Tick 2:
+        the native key answers 401 while the masked LiteLLM Kimi deployment
+        reads 200 via the proxy — the native row keeps its channel binding
+        and last name in state but stops rendering; the working LiteLLM row
+        supplies the reading. No channel is ever deleted."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        section = _claude_home(tmp_path, second_claude=False, kimi_native=True)
+        world = FakeWorld(litellm_rows=[_litellm_kimi_masked_row()])
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(5 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {ANTHROPIC_TOKEN_ONE: "uuid-one"}
+        world.kimi_usage = {KIMI_DEAD_KEY: (200, (50, 3600))}
+
+        config = _config(section)
+        first = run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+        assert first["success"] is True
+        kimi_channels = [
+            cid for cid, name in world.channel_names.items() if name.startswith("Kimi")
+        ]
+        assert len(kimi_channels) == 1, world.channel_names
+        native_channel = kimi_channels[0]
+        native_name_tick1 = world.channel_names[native_channel]
+        assert "50%" in native_name_tick1
+
+        # Tick 2: native key dies (401); the LiteLLM route reads 92%.
+        world.kimi_usage = {}
+        world.route_quota = {
+            "kimi-deploy-1": (200, {"remaining": 92, "reset_seconds": 3600}),
+        }
+        second = run_tick(
+            config, force=True, now_fn=lambda: 1_700_000_000.0 + 60, http_fn=world
+        )
+        assert second["success"] is True
+
+        # The native row's channel was neither deleted nor renamed — it is
+        # frozen at its last good name while the route row takes over.
+        assert world.deletes == []
+        assert world.channel_names[native_channel] == native_name_tick1
+        kimi_names = [n for n in world.channel_names.values() if n.startswith("Kimi")]
+        assert len(kimi_names) == 2, world.channel_names
+        assert any("92%" in n for n in kimi_names), kimi_names
+
+        # State: binding + liveness persisted; the native credential is
+        # recorded auth_dead, the route row ok. No secret touches disk.
+        state = json.loads(
+            (tmp_path / "quota_channels_state.json").read_text(encoding="utf-8")
+        )
+        native_key = "kimi:" + hashlib.sha256(
+            ("envsecret:" + _fp(KIMI_DEAD_KEY)).encode()
+        ).hexdigest()[:16]
+        assert state["modelaccount_channels"].get(native_key) == native_channel
+        assert state["modelaccount_status"].get(native_key) == "auth_dead"
+        assert _state_file_secrets(tmp_path) == []
+
+    def test_dead_native_row_stays_when_litellm_route_also_fails(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        """Nothing is hidden while nothing works: the auth-dead native row
+        is NOT superseded when the LiteLLM route read fails too."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        section = _claude_home(tmp_path, second_claude=False, kimi_native=True)
+        world = FakeWorld(litellm_rows=[_litellm_kimi_masked_row()])
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(5 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {ANTHROPIC_TOKEN_ONE: "uuid-one"}
+        world.kimi_usage = {KIMI_DEAD_KEY: (200, (50, 3600))}
+
+        config = _config(section)
+        first = run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+        assert first["success"] is True
+        native_channel = [
+            cid for cid, name in world.channel_names.items() if name.startswith("Kimi")
+        ][0]
+
+        world.kimi_usage = {}
+        world.route_quota = {
+            "kimi-deploy-1": (502, {"error": "upstream quota read returned HTTP 500"}),
+        }
+        second = run_tick(
+            config, force=True, now_fn=lambda: 1_700_000_000.0 + 60, http_fn=world
+        )
+        assert second["success"] is True
+        assert world.deletes == []
+        # No working alternative → no new route row, native row untouched.
+        kimi_names = [n for n in world.channel_names.values() if n.startswith("Kimi")]
+        assert len(kimi_names) == 1, world.channel_names
+        assert "92%" not in " ".join(kimi_names)
