@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import struct
 import subprocess
 import time
 import urllib.parse
@@ -49,6 +50,30 @@ ALL_SECRETS = (
     GROK_TOKEN,
     LITELLM_ADMIN_KEY,
 )
+
+
+def _pb_varint(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def _pb_key(field: int, wire: int) -> bytes:
+    return _pb_varint(field << 3 | wire)
+
+
+def _grok_usage_body(used_pct: float, period_end: int) -> bytes:
+    """Minimal GetGrokCreditsConfig grpc-web frame (mirrors test_parsers)."""
+    timestamp = _pb_key(1, 0) + _pb_varint(period_end)
+    config = _pb_key(1, 5) + struct.pack("<f", used_pct) + _pb_key(5, 2) + _pb_varint(len(timestamp)) + timestamp
+    message = _pb_key(1, 2) + _pb_varint(len(config)) + config
+    return b"\x00" + len(message).to_bytes(4, "big") + message
 
 
 def _fp(secret: str) -> str:
@@ -100,7 +125,7 @@ class FakeWorld:
         self.kimi_usage = {}  # key -> (status, (pct, reset_secs))
         self.zai_usage = {}  # key -> (status, payload)
         self.codex_usage = {"rate_limit": {"primary_window": {"used_percent": 5.0, "reset_after_seconds": 3600}}}
-        self.grok_usage = (80, 3 * DAY)
+        self.grok_usage = (20.0, 1_700_000_000 + 3 * DAY)  # (used_pct, period_end epoch)
         self.route_quota = {}        # route_id -> (status, payload); the proxy endpoint
         self.route_quota_calls = []  # (route_id, authorization) seen by the proxy
 
@@ -159,7 +184,10 @@ class FakeWorld:
         method = (getattr(req, "method", None) or req.get_method()).upper()
         split = urllib.parse.urlsplit(req.full_url)
         host, path = split.netloc, split.path
-        body = json.loads(req.data.decode()) if req.data else None
+        try:
+            body = json.loads(req.data.decode()) if req.data else None
+        except (ValueError, UnicodeDecodeError):
+            body = None  # binary frames (grok grpc-web) carry no JSON body
         auth = req.headers.get("Authorization") or req.headers.get("authorization")
 
         if host == "discord.com":
@@ -195,6 +223,21 @@ class FakeWorld:
             if self.litellm_status != 200:
                 return self.litellm_status, json.dumps({"error": "degraded"}).encode()
             return 200, json.dumps({"data": self.litellm_rows}).encode()
+        if host == "chatgpt.com":
+            if "wham/usage" in path:
+                if auth != f"Bearer {CODEX_TOKEN}":
+                    return 401, json.dumps({"error": "unauthorized"}).encode()
+                return 200, json.dumps(self.codex_usage).encode()
+            return 200, json.dumps({"data": []}).encode()
+        if host == "grok.com":
+            if auth != f"Bearer {GROK_TOKEN}":
+                return 401, b""
+            if "GetGrokCreditsConfig" in path:
+                used_pct, period_end = self.grok_usage
+                return 200, _grok_usage_body(used_pct, period_end)
+            if "GetRemainingResets" in path:
+                return 200, b"\x00\x00\x00\x00\x00"
+            raise AssertionError(("grok", path))
         raise AssertionError((method, host, path))
 
 
@@ -777,3 +820,96 @@ class TestBridgeEnvAllowlist:
         assert inputs["env_files"] == {"KIMI_API_KEY": "k", "ANTHROPIC_API_KEY": "a"}
         assert LITELLM_ADMIN_KEY not in json.dumps(inputs)
         assert "aws-secret" not in json.dumps(inputs)
+
+
+# ---------------------------------------------------------------------------
+# Full-house tick (TASK acceptance: every linked account, one row each)
+# ---------------------------------------------------------------------------
+
+
+class TestFullHouseTick:
+    def test_every_linked_account_gets_exactly_one_row(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        """2 native Claude + 1 working Kimi reachable ONLY through LiteLLM
+        (native KIMI_API_KEY answers 401) + 1 native z.ai + Codex + Grok
+        store slots — one voice row per distinct account, no duplicate Kimi,
+        no secrets on disk."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        now = 1_700_000_000.0
+        auth = {
+            "credential_pool": {
+                "anthropic": [{"id": "claude-1", "access_token": ANTHROPIC_TOKEN_ONE}],
+                "zai": [{"id": "zai-1", "access_token": ZAI_TOKEN}],
+            },
+            "providers": {
+                "openai-codex": {"tokens": {"access_token": CODEX_TOKEN}},
+                "xai-oauth": {"tokens": {"access_token": GROK_TOKEN}},
+            },
+        }
+        env = [
+            f"ANTHROPIC_API_KEY={ANTHROPIC_TOKEN_TWO}",
+            f"KIMI_API_KEY={KIMI_DEAD_KEY}",
+            f"LITELLM_ADMIN_KEY={LITELLM_ADMIN_KEY}",
+        ]
+        section = _write_home(tmp_path, auth_doc=auth, env_lines=env)
+        world = FakeWorld(litellm_rows=[_litellm_kimi_masked_row()])
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(5 * 3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(7 * DAY)},
+            }),
+            ANTHROPIC_TOKEN_TWO: (200, {
+                "five_hour": {"utilization_precise": 0.5, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.25, "resets_at": _iso(6 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {
+            ANTHROPIC_TOKEN_ONE: "uuid-claude-one",
+            ANTHROPIC_TOKEN_TWO: "uuid-claude-two",
+        }
+        # Kimi: masked LiteLLM deployment → quota via the proxy endpoint.
+        # The native KIMI_API_KEY is dead (world.kimi_usage empty → 401).
+        world.route_quota = {
+            "kimi-deploy-1": (200, {"remaining": 92, "reset_seconds": 3600}),
+        }
+        world.zai_usage = {
+            ZAI_TOKEN: (200, {
+                "code": 0,
+                "data": {
+                    "limits": [
+                        {
+                            "type": "TOKENS_LIMIT",
+                            "unit": 5,
+                            "number": 7,
+                            "usage": 1000000,
+                            "currentValue": 200000,
+                            "remaining": 800000,
+                            "percentage": 20,
+                            "nextResetTime": (now + 6 * DAY) * 1000,
+                        }
+                    ]
+                },
+            })
+        }
+        world.grok_usage = (20.0, int(now) + 3 * DAY)
+
+        config = _config(section)
+        result = run_tick(config, force=True, now_fn=lambda: now, http_fn=world)
+
+        assert result["success"] is True
+        final_names = sorted(world.channel_names.values())
+        assert len(final_names) == 6, final_names
+        assert len([n for n in final_names if n.startswith("Claude")]) == 2, final_names
+        kimi = [n for n in final_names if n.startswith("Kimi")]
+        assert len(kimi) == 1 and "92%" in kimi[0], final_names
+        assert len([n for n in final_names if n.startswith("z.ai")]) == 1, final_names
+        assert len([n for n in final_names if n.startswith("Codex")]) == 1, final_names
+        assert len([n for n in final_names if n.startswith("Grok")]) == 1, final_names
+        # The masked route's quota came through the proxy with the admin
+        # credential — no upstream Kimi key ever touched Hermes.
+        assert world.route_quota_calls == [
+            ("kimi-deploy-1", f"Bearer {LITELLM_ADMIN_KEY}")
+        ]
+        assert world.deletes == []
+        assert _state_file_secrets(tmp_path) == []
