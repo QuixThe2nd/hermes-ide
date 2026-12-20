@@ -73,7 +73,9 @@ def next_transport_retry(agent: Any, _retry: Any, classified: Any, now: Optional
     counter increments on every scheduled wait."""
     if not is_transport_retry_classified(classified):
         return None
-    window = float(getattr(agent, "_transport_retry_window_seconds", 0.0) or 0.0)
+    from agent.retry_utils import retry_window_seconds
+
+    window = retry_window_seconds(agent, "_transport_retry_window_seconds")
     if window <= 0:
         return None
     now = time.monotonic() if now is None else now
@@ -178,7 +180,9 @@ def next_rate_limit_retry(agent: Any, _retry: Any, classified: Any, api_error: E
     not run) and the attempts counter increments on every scheduled wait."""
     if not is_rate_limit_retry_classified(classified):
         return None
-    window = float(getattr(agent, "_rate_limit_retry_window_seconds", 0.0) or 0.0)
+    from agent.retry_utils import rate_limit_retry_window_seconds
+
+    window = rate_limit_retry_window_seconds(agent)
     now = time.monotonic() if now is None else now
     deadline = getattr(agent, "_rate_limit_retry_deadline", None)
     if deadline is None:
@@ -201,7 +205,9 @@ def note_rate_limit_failure(agent: Any, now: Optional[float] = None) -> None:
     """Stamp the window deadline from the FIRST rate-limit failure of the
     turn, so earlier regular-retry time counts against the window. Called
     from the retry prolog, before the extended window is ever consulted."""
-    window = float(getattr(agent, "_rate_limit_retry_window_seconds", 0.0) or 0.0)
+    from agent.retry_utils import rate_limit_retry_window_seconds
+
+    window = rate_limit_retry_window_seconds(agent)
     if window <= 0 or getattr(agent, "_rate_limit_retry_deadline", None) is not None:
         return
     now = time.monotonic() if now is None else now
@@ -285,7 +291,9 @@ def run_extended_retry(
         if callable(_emit):
             _emit(rate_limit_status_line(reset_hint(api_error), wait))
     _attempts = getattr(agent, "_rate_limit_retry_attempts" if kind == "rate_limit" else "_transport_retry_attempts", 0)
-    _window = float(getattr(agent, f"_{kind}_retry_window_seconds", 0.0) or 0.0)
+    from agent.retry_utils import retry_window_seconds
+
+    _window = retry_window_seconds(agent, f"_{kind}_retry_window_seconds")
     _label = "Rate-limit window wait" if kind == "rate_limit" else "Transport-retry window wait"
     logger.info(
         "%s%s: retries exhausted but the window is open — extended attempt %d (waiting %.0fs; window %.0fs)",
