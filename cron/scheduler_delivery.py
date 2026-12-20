@@ -1676,6 +1676,18 @@ def _unresolved_delivery_outcome(
     return msg
 
 
+def _failure_owner_mention(job: dict) -> str:
+    """``"<@user_id> "`` prefix pinging the job's owner when the ORIGIN platform supports
+    user mentions (discord/slack) and the origin carries a user_id — the same ``<@id>``
+    convention the gateway's clarify/starts paths use. Failure notices were the only cron
+    message that never pinged the owner, so a failed run sat unread in the origin thread
+    (the 2026-12-19 'belt reminder' incident, job 5439eadb5ef9)."""
+    origin = _resolve_origin(job) or {}
+    from cron.scheduler_failure_copy import owner_mention_prefix
+
+    return owner_mention_prefix(origin.get("platform"), origin.get("user_id"))
+
+
 def _deliver_result(
     job: dict, content: str, adapters=None, loop=None, *, for_failure: bool = False
 ) -> Optional[str]:
@@ -1743,6 +1755,13 @@ def _deliver_result(
         )
     else:
         delivery_content = content
+    # Failure notices ping the job's owner: the mention must be the FIRST token of the
+    # sent text (a platform ping only reliably fires at message start), so it is prepended
+    # AFTER the wrap header. The session mirror keeps the clean, unwrapped content.
+    if for_failure:
+        mention = _failure_owner_mention(job)
+        if mention and not delivery_content.lstrip().startswith(mention.strip()):
+            delivery_content = f"{mention}{delivery_content}"
 
     from gateway.platforms.base import BasePlatformAdapter
     # Bridge media-policy config into the env vars the path validator reads. The gateway does this
