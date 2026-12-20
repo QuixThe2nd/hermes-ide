@@ -3345,6 +3345,11 @@ def _run_conversation_inlined(
                 elif _model_request_active is not None:
                     _model_request_active.set()
                 _redirect_crossed_response = False
+                # Announce the real provider call on the progress rail (one row
+                # per iteration and per retry); display-only, best-effort.
+                from agent.context_injection_cards import emit_llm_call
+                emit_llm_call(agent, retry_count)
+
                 try:
                     response = run_llm_execution_middleware(
                         api_kwargs,

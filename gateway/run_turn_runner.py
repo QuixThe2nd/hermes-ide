@@ -138,6 +138,13 @@ class TurnRunner(_TurnRunnerCore):
         if event_type == "context.injected":
             self._progress_context_injection(args)
             return
+        # One row per real model API call (each loop iteration and each retry
+        # of a failed call), rendered into the same accumulated progress card
+        # as the tool rows. Direct queue put, not _progress_emit: identical
+        # back-to-back calls must each render, never collapse into a (×N).
+        if event_type == "llm.calling":
+            self._progress_llm_call(args)
+            return
         if event_type == "tool.completed" and not ctx.long_tool_hint_fired[0]:
             self._progress_onboarding_hint(kwargs)
             return
@@ -280,6 +287,25 @@ class TurnRunner(_TurnRunnerCore):
         ctx._context_cards_queued[0] = True
         ctx.last_was_terminal_block[0] = False
         ctx.last_progress_msg[0] = messages[-1] if messages else None
+        ctx.repeat_count[0] = 0
+
+    def _progress_llm_call(self, args) -> None:
+        """Queue the per-provider-call line (``📤 Sending to LLM provider …``).
+
+        Same rail and gate as the context-injection cards: ``tool_progress``
+        off stays silent, and the row lands on the ordered progress queue so
+        the drain folds it into the same edited bubble — never a separate
+        message per call. Resets the tool-row dedup memory so a repeated tool
+        row after this line is not mis-counted as a repeat of an earlier one.
+        """
+        ctx = self._ctx
+        if not ctx.tool_progress_enabled or not isinstance(args, dict):
+            return
+        from gateway.context_injection_labels import llm_call_heading
+        line = llm_call_heading(args.get("model"), args.get("attempt"))
+        ctx.progress_queue.put(line)
+        ctx.last_was_terminal_block[0] = False
+        ctx.last_progress_msg[0] = line
         ctx.repeat_count[0] = 0
 
     def _progress_subagent_notice(self, preview, kwargs: dict) -> None:
