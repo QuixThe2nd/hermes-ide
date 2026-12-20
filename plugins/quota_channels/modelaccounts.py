@@ -628,23 +628,6 @@ def _format_account_name(
     return name[:_DISCORD_NAME_LIMIT]
 
 
-def _provider_visible(provider: str, raw_config: Mapping[str, Any]) -> bool:
-    """Hide-list semantics for ``quota_channels.enabled_providers`` under
-    discovery: absent entries are visible; only explicit ``False`` (or, for
-    a legacy list, absence from the list) hides a provider."""
-    section = raw_config.get("quota_channels") if isinstance(raw_config, Mapping) else None
-    raw = section.get("enabled_providers") if isinstance(section, Mapping) else None
-    if raw is None:
-        return True
-    if isinstance(raw, Mapping):
-        return bool(raw.get(provider, True))
-    if isinstance(raw, list):
-        return provider in {
-            str(item).strip().lower() for item in raw if isinstance(item, str)
-        }
-    return True
-
-
 # ---------------------------------------------------------------------------
 # The tick
 # ---------------------------------------------------------------------------
@@ -660,6 +643,7 @@ def _bridge_inputs(
     *,
     channel_ids: Any = None,
     legacy_zai_env_fingerprint: str = "",
+    enabled_providers: Any = None,
 ) -> Dict[str, Any]:
     identity_list = [
         {
@@ -697,6 +681,8 @@ def _bridge_inputs(
             else {}
         ),
         "legacy_zai_env_fingerprint": legacy_zai_env_fingerprint,
+        # raw operator HIDE list; the bridge flags accounts, never adds them
+        "enabled_providers": enabled_providers,
     }
 
 
@@ -731,9 +717,14 @@ def run_accounts_quota(
         if secret:
             legacy_env_fp = _fingerprint(secret)
     channel_ids = config.get("channel_ids")
+    raw_section = raw_config.get("quota_channels")
+    enabled_providers = (
+        raw_section.get("enabled_providers") if isinstance(raw_section, Mapping) else None
+    )
     inputs = _bridge_inputs(
         auth_store, env, env_files, litellm, identities, state,
         channel_ids=channel_ids, legacy_zai_env_fingerprint=legacy_env_fp,
+        enabled_providers=enabled_providers,
     )
     verdict = _run_bridge(binary, inputs)
     if verdict is None:
@@ -754,6 +745,7 @@ def run_accounts_quota(
         inputs = _bridge_inputs(
             auth_store, env, env_files, litellm, identities, state,
             channel_ids=channel_ids, legacy_zai_env_fingerprint=legacy_env_fp,
+            enabled_providers=enabled_providers,
         )
         verdict = _run_bridge(binary, inputs)
         if verdict is None:
@@ -766,14 +758,8 @@ def run_accounts_quota(
     high_water = {str(k): int(v) for k, v in (verdict.get("high_water") or {}).items()}
 
     # TASK contract: enabled_providers is an operator HIDE list under
-    # discovery — accounts are never added by config, only hidden. The raw
-    # section is consulted (the validated map applies whitelist semantics
-    # for the legacy path).
-    visible = [
-        account
-        for account in accounts
-        if _provider_visible(str(account.get("provider") or ""), raw_config)
-    ]
+    # discovery — the bridge flags hidden accounts; config never adds one.
+    visible = [account for account in accounts if not account.get("hidden")]
 
     # The bridge's channel plan: prior bindings + legacy z.ai wallet
     # adoptions + config channel_ids seeds. The adapter only adds Discord

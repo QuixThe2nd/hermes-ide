@@ -111,6 +111,10 @@ type Account struct {
 	LastStatus string `json:"last_status,omitempty"`
 	// ModelHint is one upstream model the account serves (LiteLLM routes).
 	ModelHint string `json:"model_hint,omitempty"`
+	// Hidden is set when the operator hide-list (enabled_providers) hides
+	// this account's provider; the adapter renders no row but keeps the
+	// identity, ordinal and channel binding so unhiding re-adopts the row.
+	Hidden bool `json:"hidden,omitempty"`
 }
 
 // Identity is the Anthropic OAuth profile identity for one credential
@@ -167,6 +171,9 @@ type Inputs struct {
 	// LegacyZaiEnvFingerprint is the sha256 fingerprint of the legacy
 	// secrets/zai.env ZAI_API_KEY, or "" when unreadable. Never the secret.
 	LegacyZaiEnvFingerprint string `json:"legacy_zai_env_fingerprint,omitempty"`
+	// EnabledProviders is the raw quota_channels.enabled_providers value
+	// (map or legacy list) — an operator HIDE list only, never additive.
+	EnabledProviders any `json:"enabled_providers,omitempty"`
 }
 
 // ProbeRequest asks the adapter to fetch an Anthropic OAuth profile for one

@@ -45,6 +45,7 @@ func Discover(in Inputs) Outputs {
 		accounts[i].Ordinal = ordinals[accounts[i].Key]
 	}
 	assignLabels(accounts, ordinals)
+	applyHideList(accounts, in)
 
 	litellmEcho := in.LiteLLM
 	litellmEcho.ModelInfo = nil
