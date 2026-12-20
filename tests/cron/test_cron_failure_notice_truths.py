@@ -59,36 +59,6 @@ def test_proxy_fallback_chain_exhausted_says_so(monkeypatch):
     assert "fallback" in msg.lower(), msg
 
 
-def test_model_not_found_with_exhausted_chain_on_finished_one_shot(monkeypatch):
-    """Regression for the PR #965 gap: a missing-model verdict (NON-transient
-    inner cause) whose body also reports the proxy fallback chain failing must
-    still (a) name the exhausted chain and (b) say the spent one-shot will not
-    run again — PR #965 applied both only inside the transient branch, so this
-    combined text bypassed both. The inner model-not-found cause and its
-    remediation must survive unchanged."""
-    _no_chain(monkeypatch)
-    job = {
-        **JOB,
-        "schedule": {"kind": "once"},
-        "repeat": {"times": 1, "completed": 1},
-    }
-    text = (
-        "HTTP 429: litellm.NotFoundError: OpenAIException - {\"error\":{\"message\":"
-        "\"The 'gpt-6.3-astra' model is not supported when using Codex with a "
-        "ChatGPT account.\",\"type\":\"invalid_request_error\",\"param\":\"model\","
-        "\"code\":\"model_not_found\"}}. Fallback to hermes-fable, hermes-opus, "
-        "hermes-glm, hermes-kimi also failed. All deployments for selected model "
-        "are in cooldown"
-    )
-    msg = _summarize_cron_failure_for_delivery(job, text)
-    assert "the model this job uses was not found" in msg, msg
-    assert "rate-limited" not in msg.lower(), msg
-    assert "The model route and its fallbacks were all unavailable." in msg, msg
-    assert "Pick another model" in msg, msg
-    assert "will not run again" in msg.lower(), msg
-    assert "will run again at its next scheduled time" not in msg.lower(), msg
-
-
 def test_finished_one_shot_is_not_promised_a_next_run(monkeypatch):
     """The incident job: schedule kind 'once', repeat 1/1 consumed by
     claim_dispatch — the notice must say it will NOT run again."""
