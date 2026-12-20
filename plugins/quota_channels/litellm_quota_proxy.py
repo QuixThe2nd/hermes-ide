@@ -290,8 +290,7 @@ def get_router(
 
     router = APIRouter()
 
-    @router.get("/quota/routes/{route_id}")
-    async def quota_route(route_id: str, request: Request):  # pragma: no cover - wiring
+    async def quota_route(route_id: str, request: Request):
         status, body = handle_quota_request(
             "GET",
             f"{ROUTE_PREFIX}{route_id}",
@@ -301,6 +300,14 @@ def get_router(
             http_get=http_get,
         )
         return JSONResponse(body, status_code=status)
+
+    # ``from __future__ import annotations`` stores the annotations above as
+    # strings, and FastAPI resolves string annotations against the module
+    # globals — where the lazy ``Request`` import is absent — so it treats
+    # ``request`` as a required query parameter and every call answers 422.
+    # Bind the real classes before the route is registered.
+    quota_route.__annotations__ = {"route_id": str, "request": Request}
+    router.get("/quota/routes/{route_id}")(quota_route)
 
     return router
 
