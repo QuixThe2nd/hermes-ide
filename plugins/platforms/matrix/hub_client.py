@@ -19,7 +19,7 @@ from gateway.platforms.base import SendResult
 from gateway.platforms.event import MessageEvent
 from hermes_constants import get_hermes_home
 from plugins.platforms.discord.hub import default_socket_path
-from plugins.platforms.discord.hub_client import DiscordHubClientAdapter
+from plugins.platforms.discord.hub_client import DiscordHubClientAdapter, ack_hub_delivery
 from plugins.platforms.matrix.adapter import MatrixAdapter
 
 logger = logging.getLogger(__name__)
@@ -290,6 +290,9 @@ class MatrixHubClientAdapter(MatrixAdapter):
     async def _receive_event(self, message: Dict[str, Any]) -> None:
         from gateway.run_drain_queue import deserialize_drain_event
 
+        accepted = False
+        session_key = ""
+        version = None
         try:
             record = message["record"]
             session_key = str(message.get("session_key") or record.get("session_key") or "")
@@ -297,6 +300,9 @@ class MatrixHubClientAdapter(MatrixAdapter):
             if session_key and version is not None:
                 self._session_versions[session_key] = int(version)
             _session_key, event = deserialize_drain_event(record)
+            # The version stamped on THIS event's delivery: the handoff fence
+            # keys on it so a stale session-version cache cannot wedge routing.
+            event._hub_version = int(version) if version is not None else None
             event._hub_delivered = True
             event._hub_handoffs = list(record.get("_matrix_hub_version_handoffs") or [])
             # Restart-resume (router-set, owner-change turn only): the gateway
@@ -309,8 +315,14 @@ class MatrixHubClientAdapter(MatrixAdapter):
                     "pid": os.getpid(),
                 }
             await self.handle_message(event)
+            accepted = bool(getattr(event, "_gateway_accepted", False))
         except Exception:
             logger.exception("[%s] Could not admit Matrix hub event", self.name)
+        # Same admission receipt as the Discord hub client: the hub's own
+        # write result is ambiguous on a failed write/drain, so a retained
+        # copy must be dropped once this generation took the event.
+        if accepted and version is not None:
+            await ack_hub_delivery(self, "Matrix hub", session_key, version)
 
     async def _receive_control(self, message: Dict[str, Any]) -> None:
         try:
@@ -417,6 +429,7 @@ class MatrixHubClientAdapter(MatrixAdapter):
             accepted = await self._call("handoff", {
                 "session_key": session_key,
                 "version": self._session_versions.get(session_key, 0),
+                "event_version": getattr(event, "_hub_version", None),
                 "record": record,
                 "target_pid": target_pid,
             })
