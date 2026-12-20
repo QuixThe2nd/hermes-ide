@@ -187,6 +187,66 @@ class TestKimiQuotaRead:
         assert ROUTE_KEY not in json.dumps(body)
 
 
+class TestKimiHostClassification:
+    """Production Kimi deployments use wire-protocol prefixes
+    (``openai/k3``, ``anthropic/k3``) — the model prefix is the wire
+    protocol, not the account provider. Provider classification must come
+    from the api_base host, matching the Go registry's Kimi host set."""
+
+    KIMI_UPSTREAM_BODY = json.dumps(
+        {"usage": {"remaining": 41, "resetTime": "2030-01-01T00:00:00+00:00"}}
+    ).encode()
+
+    @staticmethod
+    def _deployment(model, api_base):
+        return {
+            "model_name": "prod-kimi",
+            "model_info": {"id": "prod-kimi-1"},
+            "litellm_params": {
+                "model": model,
+                "api_base": api_base,
+                "api_key": ROUTE_KEY,
+            },
+        }
+
+    @pytest.mark.parametrize(
+        "model,api_base",
+        [
+            ("openai/k3", "https://api.kimi.com/coding/v1"),
+            ("openai/k3.1-pro", "https://api.kimi.com/coding/v1"),
+            ("anthropic/k3", "https://api.kimi.com/coding"),
+            ("openai/k3", "https://api.moonshot.cn/coding/v1"),
+        ],
+    )
+    def test_wire_prefix_deployments_classify_as_kimi(self, model, api_base):
+        def upstream(host, path, auth):
+            assert host in {"api.kimi.com", "api.moonshot.cn"}
+            assert path == "/coding/v1/usages"
+            assert auth == f"Bearer {ROUTE_KEY}"
+            return 200, self.KIMI_UPSTREAM_BODY
+
+        routes = routes_from_deployments([self._deployment(model, api_base)])
+        assert routes["prod-kimi-1"]["provider"] == "kimi"
+        status, body = _handle(
+            "GET", f"{ROUTE_PREFIX}prod-kimi-1", routes=routes, http_get=_http_get(upstream)
+        )
+        assert status == 200
+        assert body["remaining"] == 41
+        assert body["reset_seconds"] > 0
+
+    def test_non_kimi_host_keeps_wire_prefix_provider(self):
+        routes = routes_from_deployments(
+            [self._deployment("openai/gpt-x", "https://api.openai.com/v1")]
+        )
+        assert routes["prod-kimi-1"]["provider"] == "openai"
+        status, body = _handle(
+            "GET", f"{ROUTE_PREFIX}prod-kimi-1", routes=routes,
+            http_get=_http_get(lambda *a: (500, b"")),
+        )
+        assert status == 501
+        assert "openai" in body["error"]
+
+
 class TestKimiParserAgreement:
     """The bind-mounted proxy keeps its own copy of the Kimi usage parser so
     it needs nothing from the Hermes tree. Both parsers must agree on every

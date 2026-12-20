@@ -98,11 +98,18 @@ def routes_from_deployments(
         if not route_id:
             continue
         model = str(params.get("model") or "")
-        family = model.split("/", 1)[0].strip().lower()
+        api_base = str(params.get("api_base") or "").strip()
+        # The model prefix is the wire protocol (openai/k3, anthropic/k3
+        # both talk to Kimi); the account provider comes from the api_base
+        # host, mirroring the Go registry's host-based classification.
+        # Fall back to the prefix when the host is unknown.
+        family = _PROVIDER_KIMI if _api_base_host(api_base) in _KIMI_USAGE_HOSTS else ""
+        if not family:
+            family = model.split("/", 1)[0].strip().lower()
         routes[route_id] = {
             "provider": family,
             "api_key": api_key,
-            "api_base": str(params.get("api_base") or "").strip(),
+            "api_base": api_base,
         }
     return routes
 
@@ -112,14 +119,17 @@ def routes_from_deployments(
 # ---------------------------------------------------------------------------
 
 
-def _kimi_usage_url(api_base: str) -> str:
-    host = _KIMI_DEFAULT_HOST
+def _api_base_host(api_base: str) -> str:
     raw = api_base.strip()
-    if raw:
-        if "://" not in raw:
-            raw = "https://" + raw
-        parsed = urllib.request.urlparse(raw)  # type: ignore[attr-defined]
-        host = (parsed.hostname or "").lower()
+    if not raw:
+        return ""
+    if "://" not in raw:
+        raw = "https://" + raw
+    return (urllib.request.urlparse(raw).hostname or "").lower()  # type: ignore[attr-defined]
+
+
+def _kimi_usage_url(api_base: str) -> str:
+    host = _api_base_host(api_base) or _KIMI_DEFAULT_HOST
     if host not in _KIMI_USAGE_HOSTS:
         raise QuotaProxyError("route host is not a Kimi quota host")
     return f"https://{host}{_KIMI_USAGE_PATH}"
