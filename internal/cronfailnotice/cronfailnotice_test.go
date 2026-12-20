@@ -81,7 +81,7 @@ func TestNoticeCasesTable(t *testing.T) {
 				ProviderFailureAction(c.Reason, c.JobID, "hermes login"))
 			if c.Want.Notice != nil {
 				got := ProviderFailureNotice(
-					c.JobName, c.JobID, c.Reason, c.Cause, backupPhrase, willRunAgain, "hermes login")
+					c.JobName, c.JobID, c.Reason, c.Cause, backupPhrase, willRunAgain, chainExhausted, "hermes login")
 				if got != *c.Want.Notice {
 					t.Errorf("ProviderFailureNotice = %q, want %q", got, *c.Want.Notice)
 				}

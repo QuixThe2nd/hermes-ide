@@ -261,7 +261,7 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
     ``classify_api_error`` verdict and the copy table in ``scheduler_failure_copy``."""
     from cron.scheduler_failure_copy import (
         classify_cron_failure_reason, generic_failure_notice, inactivity_notice,
-        provider_failure_notice, script_timeout_notice)
+        provider_failure_notice, proxy_fallback_chain_exhausted, script_timeout_notice)
 
     job_name = job.get("name") or job.get("id") or "cron job"
     job_id = job.get("id") or job_name
@@ -288,7 +288,8 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
         notice = provider_failure_notice(
             job_name, job_id, classify_cron_failure_reason(text),
             backup_provider_phrase=_fallback_chain_phrase(text),
-            will_run_again=_job_will_run_again(job))
+            will_run_again=_job_will_run_again(job),
+            chain_exhausted=proxy_fallback_chain_exhausted(text))
         if notice is not None:
             return notice
 

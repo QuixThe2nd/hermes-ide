@@ -147,16 +147,28 @@ func ProviderFailureAction(reason, jobID, relogin string) string {
 // ProviderFailureNotice assembles the full provider-failure notice. The cause
 // gloss is an INPUT: it is owned by the shared turn-failure copy (Go twin
 // internal/turnfailure), so both cron twins take it pre-composed and the
-// shared table pins the assembled result.
+// shared table pins the assembled result. chainExhausted reports that the
+// error body itself names the proxy-side fallback chain failing: the
+// exhausted phrase then belongs in EVERY provider notice (a missing-model
+// verdict that also exhausted the chain is both facts at once), not only in
+// the transient branch. A finished one-shot (willRunAgain=false) gets the
+// terminal rerun wording for non-transient reasons too — never both
+// contradictory lines.
 //
 // Python twin: cron/scheduler_failure_copy.py::provider_failure_notice (for
 // reasons whose cause is not None).
-func ProviderFailureNotice(jobName, jobID, reason, cause, backupPhrase string, willRunAgain bool, relogin string) string {
+func ProviderFailureNotice(jobName, jobID, reason, cause, backupPhrase string, willRunAgain, chainExhausted bool, relogin string) string {
 	var action string
 	if TransientReason(reason) {
 		action = backupPhrase + " " + RerunLine(jobID, willRunAgain)
 	} else {
 		action = ProviderFailureAction(reason, jobID, relogin)
+		if chainExhausted {
+			action = backupPhrase + " " + action
+		}
+		if !willRunAgain {
+			action = action + " " + RerunLine(jobID, willRunAgain)
+		}
 	}
 	return fmt.Sprintf("⚠️ Cron '%s' failed: %s. %s "+
 		"Run log: `hermes cron runs %s`.", jobName, cause, action, jobID)
