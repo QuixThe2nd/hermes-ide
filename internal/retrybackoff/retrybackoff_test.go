@@ -622,6 +622,29 @@ func TestNextRetriesTolerateNonNumericWindow(t *testing.T) {
 	}
 }
 
+// TestNoteRateLimitFailureStampsOnce mirrors the Python twin's
+// first-failure stamping (test_transport_retry_budget.py): the deadline is
+// set from the first failure and later failures must not move it; a
+// disabled window never stamps.
+func TestNoteRateLimitFailureStampsOnce(t *testing.T) {
+	deadline := NoteRateLimitFailure(100, nil, 1000)
+	if deadline == nil || *deadline != 1100 {
+		t.Fatalf("first failure must stamp now+window, got %v", deadline)
+	}
+	if again := NoteRateLimitFailure(100, deadline, 1050); again != deadline {
+		t.Fatalf("a stamped deadline must not move, got %v", again)
+	}
+	for _, disabled := range []float64{0, -1} {
+		if d := NoteRateLimitFailure(disabled, nil, 1000); d != nil {
+			t.Fatalf("a disabled window must never stamp, got %v", d)
+		}
+	}
+	// An unreadable window coerces to disabled and never stamps.
+	if d := NoteRateLimitFailure(RetryWindowSeconds("soon"), nil, 1000); d != nil {
+		t.Fatalf("a coerced-disabled window must never stamp, got %v", d)
+	}
+}
+
 // TestExtendedKindPrecedence pins the table order: rate-limit first,
 // transport second, "" when both are closed.
 func TestExtendedKindPrecedence(t *testing.T) {

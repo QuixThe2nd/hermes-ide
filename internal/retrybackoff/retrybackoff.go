@@ -59,13 +59,21 @@
 //     spent) when the window is disabled or exhausted — the caller then ends
 //     the turn exactly as before (max-retries exhaustion). window <= 0 is
 //     the legacy fast-fail.
-//   - Window bookkeeping (RateLimitNext / TransportNext) mirrors
-//     next_rate_limit_retry / next_transport_retry: the per-turn deadline is
-//     stamped from the FIRST qualifying failure, the attempts counter
-//     increments per scheduled wait, and a closed table answers nil.
-//     ExtendedKind pins the precedence between the two tables: rate-limit
-//     first, transport second. ParseAbsoluteTimestamp / ProviderResetSeconds
-//     mirror the reset_at extraction (epoch s, epoch ms, ISO-8601).
+//   - Window bookkeeping (RateLimitNext / TransportNext /
+//     NoteRateLimitFailure) mirrors next_rate_limit_retry /
+//     next_transport_retry / note_rate_limit_failure: the per-turn
+//     deadline is stamped from the FIRST qualifying failure, the
+//     attempts counter increments per scheduled wait, and a closed
+//     table answers nil. ExtendedKind pins the precedence between the
+//     two tables: rate-limit first, transport second.
+//     ParseAbsoluteTimestamp / ProviderResetSeconds mirror the reset_at
+//     extraction (epoch s, epoch ms, ISO-8601).
+//   - RetryWindowSeconds mirrors retry_utils.retry_window_seconds: the
+//     defensive read of an agent retry-window attribute. A callable is
+//     invoked once; anything that does not coerce to a finite float
+//     reads as 0.0 — a disabled window — so the scheduler and the
+//     exhausted-copy paths name the window when they can and never
+//     crash when they can't.
 package retrybackoff
 
 import (
@@ -499,6 +507,19 @@ func RetryWindowSeconds(raw any) (window float64) {
 		return coerceWindowValue(f())
 	}
 	return coerceWindowValue(raw)
+}
+
+// NoteRateLimitFailure mirrors note_rate_limit_failure: the retry prolog
+// stamps the window deadline from the FIRST rate-limit failure of the
+// turn, so earlier regular-retry time counts against the window. A
+// disabled window (<= 0) or an already-stamped deadline leaves the
+// deadline untouched; otherwise the deadline becomes now + window.
+func NoteRateLimitFailure(window float64, deadline *float64, now float64) *float64 {
+	if window <= 0 || deadline != nil {
+		return deadline
+	}
+	d := now + window
+	return &d
 }
 
 // coerceWindowValue is the non-callable coercion core of
