@@ -224,7 +224,7 @@ def save_state(
     # Discovery-owned keys (channel bindings + per-account rate cache) ride
     # forward untouched; only the modelaccounts module writes them.
     for key, value in prior.items():
-        if key.startswith("modelaccounts_"):
+        if key.startswith("modelaccount_"):
             state[key] = value
     path = state_path()
     path.parent.mkdir(parents=True, exist_ok=True)

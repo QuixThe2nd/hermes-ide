@@ -1112,3 +1112,25 @@ class TestLiteLLMAdminKeyResolution:
         litellm = result.get("litellm") or {}
         assert litellm.get("status") == "degraded", result
         assert "key_file" in (litellm.get("error") or "")
+
+
+# ---------------------------------------------------------------------------
+# Discovery state survives legacy ticks
+# ---------------------------------------------------------------------------
+
+
+class TestDiscoveryStateCarryForward:
+    def test_legacy_save_state_preserves_discovery_bindings(self, monkeypatch, tmp_path):
+        """A legacy-path save_state (bridge unavailable for a tick) must not
+        drop the discovery-owned modelaccount_* keys — losing the channel
+        bindings would recreate duplicate rows on the next discovery tick."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        modelaccounts.save_modelaccount_state(
+            {"kimi:abc": "chan-1"}, {"kimi:abc": 1}, {"kimi": 1}, {}
+        )
+        core.save_state({"kimi": {"pct": 60, "reset_seconds": 100.0, "label": "Kimi"}}, now_fn=lambda: 1_700_000_000.0)
+        state = core.load_state()
+        assert state.get("modelaccount_channels") == {"kimi:abc": "chan-1"}
+        assert state.get("modelaccount_ordinals") == {"kimi:abc": 1}
+        assert state.get("modelaccount_ordinal_high_water") == {"kimi": 1}
+        assert state.get("modelaccount_identities") == {}
