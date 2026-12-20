@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -18,6 +19,8 @@ type sharedTable struct {
 	KindLabels                 map[string]string `json:"kind_labels"`
 	KindDetailTemplates        map[string]string `json:"kind_detail_templates"`
 	SpilloverContinuationLabel string            `json:"spillover_continuation_label"`
+	RecallStartLabel           string            `json:"recall_start_label"`
+	RecallStartCases           []recallStartCase `json:"recall_start_cases"`
 	Memory                     struct {
 		Plain string `json:"plain"`
 		One   string `json:"one"`
@@ -156,6 +159,88 @@ func TestLabelsMatchSharedTable(t *testing.T) {
 	}
 	if got := MemoryHeading(3); got != table.Memory.Many {
 		t.Errorf("MemoryHeading(3) = %q, want %q", got, table.Memory.Many)
+	}
+}
+
+// recallStartCase is one turn-shape → emit decision expectation for the
+// recall-start status line: given the turn's gates, does the "recall is
+// starting" line fire? The Python behavior test
+// (tests/agent/test_turn_context.py) drives the same cases through the
+// real turn prologue, so both twins prove the same gate.
+type recallStartCase struct {
+	Name         string `json:"name"`
+	HasManager   bool   `json:"has_manager"`
+	Incognito    bool   `json:"incognito"`
+	Continuation bool   `json:"continuation"`
+	Trivial      bool   `json:"trivial"`
+	ExpectEmit   bool   `json:"expect_emit"`
+}
+
+// TestRecallStartLabelMatchSharedTable pins the recall-start lifecycle
+// line against the shared table the Python contract test also reads: the
+// two runtimes must announce the same bytes.
+func TestRecallStartLabelMatchSharedTable(t *testing.T) {
+	table := loadTable(t)
+	if RecallStartLabel != table.RecallStartLabel {
+		t.Errorf("RecallStartLabel = %q, want %q", RecallStartLabel, table.RecallStartLabel)
+	}
+}
+
+// TestRecallStartLabelDistinctFromInjectionHeadings pins the relationship
+// between the recall-start lifecycle line and the after-the-fact injection
+// headings: the start line announces WORK IN PROGRESS and must never
+// collide with a heading that claims bytes were injected, while sharing
+// the 🧠 memory family prefix so the card reads as one surface.
+func TestRecallStartLabelDistinctFromInjectionHeadings(t *testing.T) {
+	if RecallStartLabel == GenericLabel {
+		t.Errorf("RecallStartLabel = %q collides with the generic heading", RecallStartLabel)
+	}
+	for kind, label := range KindLabels {
+		if RecallStartLabel == label {
+			t.Errorf("RecallStartLabel = %q collides with the %q kind heading", RecallStartLabel, kind)
+		}
+	}
+	for _, heading := range []string{MemoryHeading(0), MemoryHeading(1), MemoryHeading(3)} {
+		if RecallStartLabel == heading {
+			t.Errorf("RecallStartLabel = %q collides with memory heading %q", RecallStartLabel, heading)
+		}
+		if !strings.HasPrefix(RecallStartLabel, "🧠 ") || !strings.HasPrefix(heading, "🧠 ") {
+			t.Errorf("recall-start line and memory heading %q left the 🧠 family", heading)
+		}
+	}
+}
+
+// TestRecallStartGateMatchSharedTable drives every shared-table case
+// through the gate: a turn emits the line exactly when the recall prefetch
+// will actually run.
+func TestRecallStartGateMatchSharedTable(t *testing.T) {
+	for _, tc := range loadTable(t).RecallStartCases {
+		got := RecallStartGate(tc.HasManager, tc.Incognito, tc.Continuation, tc.Trivial)
+		if got != tc.ExpectEmit {
+			t.Errorf("%s: RecallStartGate(%v, %v, %v, %v) = %v, want %v",
+				tc.Name, tc.HasManager, tc.Incognito, tc.Continuation, tc.Trivial, got, tc.ExpectEmit)
+		}
+	}
+}
+
+// TestRecallStartGateTruthTable exhausts the four gates: only the one
+// combination with every gate open emits; each single closed gate — and
+// every combination of closed gates — stays silent. This guards the
+// contract "no line when the recall is skipped" independent of the shared
+// table's spot cases.
+func TestRecallStartGateTruthTable(t *testing.T) {
+	for _, hasManager := range []bool{false, true} {
+		for _, incognito := range []bool{false, true} {
+			for _, continuation := range []bool{false, true} {
+				for _, trivial := range []bool{false, true} {
+					want := hasManager && !incognito && !continuation && !trivial
+					if got := RecallStartGate(hasManager, incognito, continuation, trivial); got != want {
+						t.Errorf("RecallStartGate(%v, %v, %v, %v) = %v, want %v",
+							hasManager, incognito, continuation, trivial, got, want)
+					}
+				}
+			}
+		}
 	}
 }
 
