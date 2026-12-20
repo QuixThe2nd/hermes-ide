@@ -30,7 +30,7 @@ import agent.retry_utils as retry_utils
 from agent.retry_utils import (
     adaptive_rate_limit_backoff, format_reset_window, is_zai_coding_overload_error,
     jittered_backoff, parse_retry_after_seconds, reset_delay_from_message,
-    zai_coding_overload_retry_ceiling,
+    retry_window_seconds, zai_coding_overload_retry_ceiling,
 )
 from agent.turn_recovery import compute_error_backoff
 
@@ -220,6 +220,9 @@ def _python_answer(case, monkeypatch) -> object:
         error = _FakeAPIError(body={"error": {"resets_at": case.get("reset_at")}})
         return {"seconds": transport_retry._provider_reset_seconds(
             error, now=float(case.get("now", 0.0)))}
+    if op == "retry_window_seconds":
+        agent = SimpleNamespace(_rate_limit_retry_window_seconds=case.get("raw"))
+        return {"window": retry_window_seconds(agent, "_rate_limit_retry_window_seconds")}
     if op == "format_duration_compact":
         from agent.usage_pricing import format_duration_compact
 

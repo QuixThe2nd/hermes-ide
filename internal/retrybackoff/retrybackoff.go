@@ -478,6 +478,59 @@ func TransportNext(reason string, retryable bool, window float64, deadline *floa
 	return &w, newDeadline, newAttempts
 }
 
+// RetryWindowSeconds mirrors retry_utils.retry_window_seconds: the
+// defensive read of an agent retry-window attribute
+// (_rate_limit_retry_window_seconds / _transport_retry_window_seconds).
+// Agent-likes may expose the value as a callable or a non-numeric value; a
+// func is invoked (a panic reads as disabled, mirroring the Python twin's
+// except-Exception), and anything that does not coerce to a finite float
+// reads as 0.0 — a disabled window, which closes the extended-retry table
+// exactly as an explicit window=0 does. Negative values pass through: the
+// callers treat window <= 0 as disabled either way.
+func RetryWindowSeconds(raw any) (window float64) {
+	switch t := raw.(type) {
+	case nil:
+		return 0
+	case func() any:
+		defer func() {
+			if recover() != nil {
+				window = 0
+			}
+		}()
+		return RetryWindowSeconds(t())
+	case bool:
+		if t {
+			return 1
+		}
+		return 0
+	case string:
+		v, err := strconv.ParseFloat(strings.TrimSpace(t), 64)
+		if err != nil {
+			return 0
+		}
+		return finiteOrZero(v)
+	case float64:
+		return finiteOrZero(t)
+	case float32:
+		return finiteOrZero(float64(t))
+	case int:
+		return float64(t)
+	case int64:
+		return float64(t)
+	default:
+		return 0
+	}
+}
+
+// finiteOrZero reads a non-finite coercion (NaN, ±Inf) as a disabled
+// window, matching the Python twin's math.isfinite guard.
+func finiteOrZero(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
+}
+
 // ExtendedKind mirrors extended_retry_kind: the rate-limit table answers
 // first (a 429 is the more specific verdict and its window is the
 // week-scale one), the transport window second; "" when neither is open.

@@ -3,6 +3,7 @@ package retrybackoff
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -190,6 +191,8 @@ func goAnswer(t *testing.T, c sharedCase) any {
 	case "provider_reset_seconds":
 		return map[string]any{"seconds": ProviderResetSeconds(
 			normalize(c["reset_at"]), numOr(t, c, "now"))}
+	case "retry_window_seconds":
+		return map[string]any{"window": RetryWindowSeconds(normalize(c["raw"]))}
 	default:
 		t.Fatalf("unknown op %q", op)
 		return nil
@@ -597,6 +600,28 @@ func TestParseAbsoluteTimestampForms(t *testing.T) {
 	for _, bad := range []any{"", "  ", "not-a-time", 0.0, -5.0, true, nil} {
 		if v := ParseAbsoluteTimestamp(bad); v != nil {
 			t.Fatalf("%v must refuse, got %v", bad, *v)
+		}
+	}
+}
+
+// TestRetryWindowSecondsCallableAndNonFinite pins the cases the shared JSON
+// table cannot express: a callable attribute is invoked (the Python twin's
+// test-double shape), a panicking callable reads as disabled (the twin's
+// except-Exception), and NaN/±Inf read as disabled.
+func TestRetryWindowSecondsCallableAndNonFinite(t *testing.T) {
+	if w := RetryWindowSeconds(func() any { return 45.0 }); w != 45.0 {
+		t.Fatalf("callable returning a number must be invoked, got %v", w)
+	}
+	for _, bad := range []any{
+		func() any { return nil },
+		func() any { return "soon" },
+		func() any { panic("nope") },
+		math.NaN(),
+		math.Inf(1),
+		math.Inf(-1),
+	} {
+		if w := RetryWindowSeconds(bad); w != 0 {
+			t.Fatalf("%v must read as a disabled window, got %v", bad, w)
 		}
 	}
 }

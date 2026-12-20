@@ -1,6 +1,53 @@
 {
  "cases": [
   {
+   "name": "window_missing_is_disabled",
+   "op": "retry_window_seconds",
+   "expect": {"window": 0.0}
+  },
+  {
+   "name": "window_null_is_disabled",
+   "op": "retry_window_seconds",
+   "raw": null,
+   "expect": {"window": 0.0}
+  },
+  {
+   "name": "window_float_passes_through",
+   "op": "retry_window_seconds",
+   "raw": 60.0,
+   "expect": {"window": 60.0}
+  },
+  {
+   "name": "window_int_coerces",
+   "op": "retry_window_seconds",
+   "raw": 3600,
+   "expect": {"window": 3600.0}
+  },
+  {
+   "name": "window_numeric_string_coerces",
+   "op": "retry_window_seconds",
+   "raw": "120",
+   "expect": {"window": 120.0}
+  },
+  {
+   "name": "window_non_numeric_string_is_disabled",
+   "op": "retry_window_seconds",
+   "raw": "soon",
+   "expect": {"window": 0.0}
+  },
+  {
+   "name": "window_bool_true_is_one",
+   "op": "retry_window_seconds",
+   "raw": true,
+   "expect": {"window": 1.0}
+  },
+  {
+   "name": "window_negative_passes_through",
+   "op": "retry_window_seconds",
+   "raw": -5.0,
+   "expect": {"window": -5.0}
+  },
+  {
    "name": "ra_numeric_string",
    "op": "parse_retry_after",
    "raw": "30",
