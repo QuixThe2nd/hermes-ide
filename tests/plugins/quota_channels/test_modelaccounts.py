@@ -1134,3 +1134,165 @@ class TestDiscoveryStateCarryForward:
         assert state.get("modelaccount_ordinals") == {"kimi:abc": 1}
         assert state.get("modelaccount_ordinal_high_water") == {"kimi": 1}
         assert state.get("modelaccount_identities") == {}
+
+
+def _litellm_anthropic_phantom_row(model="anthropic/claude-opus-4-8", route_id="file-route-1"):
+    """Production file-config direct Anthropic route: NO api_base, NO
+    api_key, no extra_headers, model_info.db_model False — a model alias,
+    never an account (the live phantom 4th Claude row)."""
+    return {
+        "model_name": model,
+        "model_info": {"id": route_id, "db_model": False},
+        "litellm_params": {"model": model},
+    }
+
+
+class TestPhantomRouteRows:
+    def test_masked_anthropic_rows_never_add_a_phantom_claude(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        """Native discovery owns 2 Claude accounts; masked LiteLLM anthropic
+        rows — one with no api_base at all, one with the upstream base but
+        no credential — must degrade to warnings, never rows."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        section = _claude_home(tmp_path, kimi_native=False)
+        world = FakeWorld(litellm_rows=[
+            _litellm_anthropic_phantom_row(),
+            _litellm_anthropic_phantom_row("anthropic/claude-sonnet-4-8", "file-route-2"),
+            {
+                "model_name": "claude-via-litellm",
+                "model_info": {"id": "deploy-claude"},
+                "litellm_params": {
+                    "model": "anthropic/claude-opus-4-5",
+                    "api_base": "https://api.anthropic.com",
+                },
+            },
+        ])
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(5 * 3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(7 * DAY)},
+            }),
+            ANTHROPIC_TOKEN_TWO: (200, {
+                "five_hour": {"utilization_precise": 0.5, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.25, "resets_at": _iso(6 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {
+            ANTHROPIC_TOKEN_ONE: "uuid-claude-one",
+            ANTHROPIC_TOKEN_TWO: "uuid-claude-two",
+        }
+
+        config = _config(section)
+        result = run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+
+        assert result["success"] is True
+        created = [c["name"] for c in world.creates]
+        claude_rows = [n for n in created if n.startswith("Claude")]
+        assert len(claude_rows) == 2, created
+        # Only the two native Claude rows render — the masked rows degraded
+        # to warnings (asserted at the Go layer), never to channels.
+        assert len(created) == 2, created
+        assert world.deletes == []
+        assert _state_file_secrets(tmp_path) == []
+
+
+class TestAuthDeadSupersede:
+    def test_dead_native_row_stops_rendering_once_litellm_route_works(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        """Tick 1: native Kimi key works, its row binds a channel. Tick 2:
+        the native key answers 401 while the masked LiteLLM Kimi deployment
+        reads 200 via the proxy — the native row keeps its channel binding
+        and last name in state but stops rendering; the working LiteLLM row
+        supplies the reading. No channel is ever deleted."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        section = _claude_home(tmp_path, second_claude=False, kimi_native=True)
+        world = FakeWorld(litellm_rows=[_litellm_kimi_masked_row()])
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(5 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {ANTHROPIC_TOKEN_ONE: "uuid-one"}
+        world.kimi_usage = {KIMI_DEAD_KEY: (200, (50, 3600))}
+
+        config = _config(section)
+        first = run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+        assert first["success"] is True
+        kimi_channels = [
+            cid for cid, name in world.channel_names.items() if name.startswith("Kimi")
+        ]
+        assert len(kimi_channels) == 1, world.channel_names
+        native_channel = kimi_channels[0]
+        native_name_tick1 = world.channel_names[native_channel]
+        assert "50%" in native_name_tick1
+
+        # Tick 2: native key dies (401); the LiteLLM route reads 92%.
+        world.kimi_usage = {}
+        world.route_quota = {
+            "kimi-deploy-1": (200, {"remaining": 92, "reset_seconds": 3600}),
+        }
+        second = run_tick(
+            config, force=True, now_fn=lambda: 1_700_000_000.0 + 60, http_fn=world
+        )
+        assert second["success"] is True
+
+        # The native row's channel was neither deleted nor renamed — it is
+        # frozen at its last good name while the route row takes over.
+        assert world.deletes == []
+        assert world.channel_names[native_channel] == native_name_tick1
+        kimi_names = [n for n in world.channel_names.values() if n.startswith("Kimi")]
+        assert len(kimi_names) == 2, world.channel_names
+        assert any("92%" in n for n in kimi_names), kimi_names
+
+        # State: binding + liveness persisted; the native credential is
+        # recorded auth_dead, the route row ok. No secret touches disk.
+        state = json.loads(
+            (tmp_path / "quota_channels_state.json").read_text(encoding="utf-8")
+        )
+        native_key = "kimi:" + hashlib.sha256(
+            ("envsecret:" + _fp(KIMI_DEAD_KEY)).encode()
+        ).hexdigest()[:16]
+        assert state["modelaccount_channels"].get(native_key) == native_channel
+        assert state["modelaccount_status"].get(native_key) == "auth_dead"
+        assert _state_file_secrets(tmp_path) == []
+
+    def test_dead_native_row_stays_when_litellm_route_also_fails(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        """Nothing is hidden while nothing works: the auth-dead native row
+        is NOT superseded when the LiteLLM route read fails too."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        section = _claude_home(tmp_path, second_claude=False, kimi_native=True)
+        world = FakeWorld(litellm_rows=[_litellm_kimi_masked_row()])
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(5 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {ANTHROPIC_TOKEN_ONE: "uuid-one"}
+        world.kimi_usage = {KIMI_DEAD_KEY: (200, (50, 3600))}
+
+        config = _config(section)
+        first = run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+        assert first["success"] is True
+        native_channel = [
+            cid for cid, name in world.channel_names.items() if name.startswith("Kimi")
+        ][0]
+
+        world.kimi_usage = {}
+        world.route_quota = {
+            "kimi-deploy-1": (502, {"error": "upstream quota read returned HTTP 500"}),
+        }
+        second = run_tick(
+            config, force=True, now_fn=lambda: 1_700_000_000.0 + 60, http_fn=world
+        )
+        assert second["success"] is True
+        assert world.deletes == []
+        # No working alternative → no new route row, native row untouched.
+        kimi_names = [n for n in world.channel_names.values() if n.startswith("Kimi")]
+        assert len(kimi_names) == 1, world.channel_names
+        assert "92%" not in " ".join(kimi_names)

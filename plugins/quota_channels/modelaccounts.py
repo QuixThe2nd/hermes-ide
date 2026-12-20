@@ -12,6 +12,15 @@ their stored fingerprint), fetches Anthropic profile identities the bridge
 asked for, reconciles Discord voice rows (create missing only — rows are
 never deleted), refreshes each row's quota name, and persists bindings.
 
+Quota-read liveness feeds back through the bridge in the same tick (the
+probe-rerun pattern): a native credential whose read was rejected
+(401/403) is reported ``auth_dead``, stops covering its provider (a masked
+LiteLLM route may appear), and is superseded once a LiteLLM-served row for
+the provider reads ok — it keeps its channel binding and last-good reading
+in state but stops rendering, and returns if the replacement ever fails.
+Statuses persist as ``modelaccount_status`` so later ticks converge in one
+pass.
+
 Bridge unavailable (no Go toolchain, no module, bad verdict) → ``None``
 propagates and ``run_tick`` keeps the legacy 4-provider behavior for the
 tick. A degraded LiteLLM source (admin /model/info 403/timeout) never
@@ -43,6 +52,9 @@ _BINARY_SOURCES = ("types.go", "fingerprint.go", "registry.go", "identity.go", "
 _BUILD_TIMEOUT_SECONDS = 180
 _BRIDGE_TIMEOUT_SECONDS = 30
 _MAX_PROBES_PER_TICK = 8
+# Bridge re-runs per tick for liveness convergence: auth-dead native → its
+# masked LiteLLM route appears → route reads ok → native superseded.
+_MAX_LIVENESS_PASSES = 4
 _DISCORD_NAME_LIMIT = 100
 
 _binary_lock = threading.Lock()
@@ -568,6 +580,7 @@ def save_modelaccount_state(
     ordinals: Mapping[str, int],
     high_water: Mapping[str, int],
     identities: Mapping[str, Any],
+    statuses: Any = None,
 ) -> None:
     """Persist account bindings without advancing quota success or readings."""
     from plugins.quota_channels.core import QuotaChannelsError, load_state
@@ -577,6 +590,8 @@ def save_modelaccount_state(
     state["modelaccount_ordinals"] = dict(ordinals)
     state["modelaccount_ordinal_high_water"] = dict(high_water)
     state["modelaccount_identities"] = dict(identities)
+    if statuses is not None:
+        state["modelaccount_status"] = dict(statuses)
     path = _state_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".quota-state.", suffix=".tmp")
@@ -669,6 +684,70 @@ def _route_quota_metrics(
     return remaining, reset_secs, None, None
 
 
+_AUTH_DEAD_STATUSES = frozenset({401, 403})
+
+
+class _StatusRecorder:
+    """http_fn wrapper capturing the response statuses of one account's
+    quota read, so a failure can be classified as auth-dead (the credential
+    itself was rejected) vs transient — without parsing error strings."""
+
+    def __init__(self, http_fn: HttpFn):
+        self._http_fn = http_fn
+        self.statuses: List[int] = []
+
+    def __call__(self, req, timeout=25.0):
+        status, body = self._http_fn(req, timeout)
+        self.statuses.append(status)
+        return status, body
+
+
+def _read_account_quota(
+    account: Mapping[str, Any],
+    auth_store: Mapping[str, Any],
+    env: Mapping[str, str],
+    litellm_payload: Any,
+    admin: Optional[Tuple[str, str]],
+    *,
+    http_fn: HttpFn,
+    now_fn: NowFn,
+) -> Tuple[str, Any, bool]:
+    """One account's quota read: (kind, payload, auth_dead).
+
+    kind is "ok" (payload=(remaining, reset_secs, resets, reset_error)),
+    "error" (payload=redacted error text), "unreadable" (credential did not
+    resolve) or "noreader" (provider has no quota reader). auth_dead is True
+    only when the read failed AND a 401/403 was seen during it — OAuth
+    refresh-on-401 that recovered is a success, never auth-dead.
+    """
+    from plugins.quota_channels import core as core
+
+    provider = str(account.get("provider") or "")
+    if provider not in _QUOTA_READERS:
+        return "noreader", None, False
+    cred = account.get("credential") or {}
+    cred_kind = str(cred.get("kind") or "")
+    if cred_kind in ("store", "litellm_route"):
+        # Store slots resolve through the store readers themselves; route
+        # accounts read through the LiteLLM quota endpoint.
+        secret = None
+    else:
+        secret = resolve_credential(cred, auth_store, env, litellm_payload)
+    if not secret and cred_kind not in ("store", "litellm_route"):
+        return "unreadable", None, False
+    recorder = _StatusRecorder(http_fn)
+    try:
+        result = _account_metrics(
+            account, secret, http_fn=recorder, now_fn=now_fn, admin=admin
+        )
+    except KeyError:
+        return "noreader", None, False
+    except Exception as exc:
+        text = core.redact_secrets(core._error_text(exc), (secret,))
+        return "error", text, any(s in _AUTH_DEAD_STATUSES for s in recorder.statuses)
+    return "ok", result, False
+
+
 _QUOTA_READERS = frozenset({"anthropic", "kimi", "zai", "codex", "grok"})
 
 
@@ -703,6 +782,7 @@ def _bridge_inputs(
     channel_ids: Any = None,
     legacy_zai_env_fingerprint: str = "",
     enabled_providers: Any = None,
+    account_status: Any = None,
 ) -> Dict[str, Any]:
     identity_list = [
         {
@@ -742,6 +822,9 @@ def _bridge_inputs(
         "legacy_zai_env_fingerprint": legacy_zai_env_fingerprint,
         # raw operator HIDE list; the bridge flags accounts, never adds them
         "enabled_providers": enabled_providers,
+        # per-account-key quota liveness ("ok" / "auth_dead"); the bridge
+        # owns the coverage + supersede decisions that consume it
+        "account_status": dict(account_status or {}),
     }
 
 
@@ -780,10 +863,17 @@ def run_accounts_quota(
     enabled_providers = (
         raw_section.get("enabled_providers") if isinstance(raw_section, Mapping) else None
     )
+    # Per-account-key quota liveness persisted from prior ticks ("ok" /
+    # "auth_dead"); refreshed within this tick by the liveness loop below.
+    statuses: Dict[str, str] = {
+        str(k): str(v)
+        for k, v in (state.get("modelaccount_status") or {}).items()
+        if str(v) in ("ok", "auth_dead")
+    }
     inputs = _bridge_inputs(
         auth_store, env, env_files, litellm, identities, state,
         channel_ids=channel_ids, legacy_zai_env_fingerprint=legacy_env_fp,
-        enabled_providers=enabled_providers,
+        enabled_providers=enabled_providers, account_status=statuses,
     )
     verdict = _run_bridge(binary, inputs)
     if verdict is None:
@@ -804,21 +894,71 @@ def run_accounts_quota(
         inputs = _bridge_inputs(
             auth_store, env, env_files, litellm, identities, state,
             channel_ids=channel_ids, legacy_zai_env_fingerprint=legacy_env_fp,
-            enabled_providers=enabled_providers,
+            enabled_providers=enabled_providers, account_status=statuses,
         )
         verdict = _run_bridge(binary, inputs)
         if verdict is None:
             return None
 
-    accounts: List[Mapping[str, Any]] = [
-        account for account in verdict.get("accounts") or [] if isinstance(account, Mapping)
-    ]
+    litellm_payload = litellm.get("model_info")
+
+    def _visible_rows(
+        current: Mapping[str, Any],
+    ) -> Tuple[List[Mapping[str, Any]], List[Mapping[str, Any]]]:
+        rows = [
+            account
+            for account in current.get("accounts") or []
+            if isinstance(account, Mapping)
+        ]
+        # hidden: operator hide-list; superseded: auth-dead native row a
+        # working LiteLLM row replaced — both keep state, neither renders.
+        return rows, [
+            account
+            for account in rows
+            if not account.get("hidden") and not account.get("superseded")
+        ]
+
+    # Liveness feedback (the probe-rerun pattern): read quotas, feed
+    # auth-dead/ok outcomes back through the bridge until the row set is
+    # stable. An auth-dead native credential stops covering its provider (a
+    # masked LiteLLM route may appear) and is superseded once a
+    # LiteLLM-served row for the provider reads ok.
+    outcomes: Dict[str, Tuple[str, Any]] = {}
+    for _ in range(_MAX_LIVENESS_PASSES):
+        fed = dict(statuses)
+        _, visible_now = _visible_rows(verdict)
+        for account in visible_now:
+            account_key = str(account.get("key") or "")
+            if not account_key or account_key in outcomes:
+                continue
+            kind, payload, auth_dead = _read_account_quota(
+                account,
+                auth_store,
+                env,
+                litellm_payload,
+                admin,
+                http_fn=http_fn,
+                now_fn=now_fn,
+            )
+            outcomes[account_key] = (kind, payload)
+            if kind == "ok":
+                statuses[account_key] = "ok"
+            elif kind == "error" and auth_dead:
+                statuses[account_key] = "auth_dead"
+        if statuses == fed:
+            break
+        inputs = _bridge_inputs(
+            auth_store, env, env_files, litellm, identities, state,
+            channel_ids=channel_ids, legacy_zai_env_fingerprint=legacy_env_fp,
+            enabled_providers=enabled_providers, account_status=statuses,
+        )
+        verdict = _run_bridge(binary, inputs)
+        if verdict is None:
+            return None
+
+    accounts, visible = _visible_rows(verdict)
     ordinals = {str(k): int(v) for k, v in (verdict.get("ordinals") or {}).items()}
     high_water = {str(k): int(v) for k, v in (verdict.get("high_water") or {}).items()}
-
-    # TASK contract: enabled_providers is an operator HIDE list under
-    # discovery — the bridge flags hidden accounts; config never adds one.
-    visible = [account for account in accounts if not account.get("hidden")]
 
     # The bridge's channel plan: prior bindings + legacy z.ai wallet
     # adoptions + config channel_ids seeds. The adapter only adds Discord
@@ -831,7 +971,6 @@ def run_accounts_quota(
     readings: Dict[str, Dict[str, Any]] = {}
     provider_results: Dict[str, Any] = {}
     participants: List[Tuple[str, str, str]] = []
-    litellm_payload = litellm.get("model_info")
     channels_changed = False
 
     def _ensure_channel(account: Mapping[str, Any]) -> Optional[str]:
@@ -851,43 +990,30 @@ def run_accounts_quota(
         channels_changed = True
         return channel_id
 
+    def _carry_prior_reading(label: str, key: str) -> None:
+        """A failed read keeps the last-good reading and the bound channel's
+        place in the sort, exactly like the legacy per-provider isolation."""
+        if key in prior_readings and isinstance(prior_readings.get(key), Mapping):
+            readings[key] = dict(prior_readings[key])
+            if channels.get(key):
+                participants.append((label, channels[key], key))
+
     for account in visible:
         label = str(account.get("label") or account.get("base_label") or "account")
         key = str(account.get("key") or "")
-        provider = str(account.get("provider") or "")
-        if provider not in _QUOTA_READERS:
+        kind, payload = outcomes.get(key, ("noreader", None))
+        if kind == "noreader":
             continue
-        cred = account.get("credential") or {}
-        cred_kind = str(cred.get("kind") or "")
-        if cred_kind in ("store", "litellm_route"):
-            # Store slots resolve through the store readers themselves;
-            # route accounts read through the LiteLLM quota endpoint.
-            secret = None
-        else:
-            secret = resolve_credential(cred, auth_store, env, litellm_payload)
-        if not secret and cred_kind not in ("store", "litellm_route"):
+        if kind == "unreadable":
             provider_results[label] = {"error": "credential unreadable"}
-            if key in prior_readings and isinstance(prior_readings.get(key), Mapping):
-                readings[key] = dict(prior_readings[key])
-                if channels.get(key):
-                    participants.append((label, channels[key], key))
+            _carry_prior_reading(label, key)
             continue
-        try:
-            remaining, reset_secs, resets, reset_error = _account_metrics(
-                account, secret, http_fn=http_fn, now_fn=now_fn, admin=admin
-            )
-        except KeyError:
-            continue
-        except Exception as exc:
-            provider_results[label] = {
-                "error": core.redact_secrets(core._error_text(exc), (secret,))
-            }
-            if key in prior_readings and isinstance(prior_readings.get(key), Mapping):
-                readings[key] = dict(prior_readings[key])
-                if channels.get(key):
-                    participants.append((label, channels[key], key))
+        if kind == "error":
+            provider_results[label] = {"error": payload}
+            _carry_prior_reading(label, key)
             continue
 
+        remaining, reset_secs, resets, reset_error = payload
         channel_id = _ensure_channel(account)
         if channel_id is None:
             continue
@@ -895,7 +1021,7 @@ def run_accounts_quota(
         try:
             rename = core.rename_channel(channel_id, name, headers, http_fn=http_fn)
         except Exception as exc:
-            rename = f"rename failed: {core.redact_secrets(core._error_text(exc), (secret,))}"
+            rename = f"rename failed: {core.redact_secrets(core._error_text(exc), ())}"
 
         provider_info: Dict[str, Any] = {"rename": rename, "account_key": key}
         if reset_error:
@@ -922,6 +1048,16 @@ def run_accounts_quota(
         readings[key] = reading
         participants.append((label, channel_id, key))
 
+    # A superseded row keeps its last-good reading in state so it returns
+    # intact if the LiteLLM row that replaced it ever stops working; it is
+    # never renamed, resorted or deleted.
+    for account in accounts:
+        if not account.get("superseded"):
+            continue
+        key = str(account.get("key") or "")
+        if key in prior_readings and isinstance(prior_readings.get(key), Mapping):
+            readings.setdefault(key, dict(prior_readings[key]))
+
     # Provider aliases keep the legacy readings keys ("zai", "kimi", ...)
     # pointing at the best current reading of that provider.
     reliability = rates_for_providers(
@@ -946,7 +1082,7 @@ def run_accounts_quota(
     last = float(state.get("last_quota_success") or 0)
     if readings:
         last = core.save_state(readings, now_fn=now_fn)
-    save_modelaccount_state(channels, ordinals, high_water, identities)
+    save_modelaccount_state(channels, ordinals, high_water, identities, statuses)
 
     return {
         "providers": provider_results,
