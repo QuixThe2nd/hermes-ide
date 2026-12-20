@@ -7,13 +7,21 @@
 //
 // Exit codes: 0 verdict delivered; 2 unreadable or malformed request — the
 // adapter treats that as "keep the legacy 4-provider behaviour this tick".
+//
+// Auxiliary mode: `-check-quota-endpoint -base-url URL -route-id ID
+// -key-env VAR` smoke-tests the proxy's mounted read-only quota endpoint
+// after a deploy (0 ok; 2 usage/transport; 3 auth rejected; 4 unknown
+// route; 5 mounted but not serving the GET contract).
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/QuixThe2nd/hermes-ide/internal/modelaccounts"
 )
@@ -22,10 +30,14 @@ func main() {
 	os.Exit(dispatch(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
-// dispatch serves the one auxiliary mode before the bridge: the adapter
-// calls `-print-env-vars` to learn the registry .env allowlist it filters
-// bridge inputs by, so unrelated secrets never enter this process.
+// dispatch serves the auxiliary modes before the bridge: the adapter calls
+// `-print-env-vars` to learn the registry .env allowlist it filters bridge
+// inputs by, so unrelated secrets never enter this process; deploy tooling
+// calls `-check-quota-endpoint` to smoke-test the mounted quota endpoint.
 func dispatch(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) >= 1 && args[0] == "-check-quota-endpoint" {
+		return runQuotaProbe(args[1:], stdout, stderr)
+	}
 	if len(args) == 1 && args[0] == "-print-env-vars" {
 		out, err := json.Marshal(modelaccounts.RegistryEnvVars())
 		if err != nil {
@@ -39,6 +51,45 @@ func dispatch(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 0
 	}
 	return run(stdin, stdout, stderr)
+}
+
+// runQuotaProbe smoke-tests the LiteLLM proxy's read-only quota endpoint the
+// way the adapter queries it at tick time. The admin key is read from the
+// named environment variable — the value never appears on argv.
+func runQuotaProbe(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("check-quota-endpoint", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	baseURL := fs.String("base-url", "", "LiteLLM proxy base URL (required)")
+	routeID := fs.String("route-id", "", "deployment route id to probe (required)")
+	keyEnv := fs.String("key-env", "", "name of the environment variable holding the LiteLLM admin key (required)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *baseURL == "" || *routeID == "" || *keyEnv == "" {
+		fmt.Fprintln(stderr, "modelaccounts: -check-quota-endpoint requires -base-url, -route-id and -key-env")
+		return 2
+	}
+	key := strings.TrimSpace(os.Getenv(*keyEnv))
+	if key == "" {
+		fmt.Fprintf(stderr, "modelaccounts: env var %s is unset or empty\n", *keyEnv)
+		return 2
+	}
+	probe := modelaccounts.CheckQuotaEndpoint(context.Background(), nil, *baseURL, *routeID, key)
+	if probe.Verdict == modelaccounts.ProbeOK {
+		fmt.Fprintf(stdout, "quota probe ok: route=%s remaining=%d reset_seconds=%g\n", *routeID, probe.Remaining, probe.ResetSeconds)
+		return 0
+	}
+	fmt.Fprintf(stderr, "quota probe %s: %s\n", probe.Verdict, probe.Detail)
+	switch probe.Verdict {
+	case modelaccounts.ProbeAuthRejected:
+		return 3
+	case modelaccounts.ProbeUnknownRoute:
+		return 4
+	case modelaccounts.ProbeWiringBroken, modelaccounts.ProbeBadPayload:
+		return 5
+	default: // ProbeTransportError
+		return 2
+	}
 }
 
 func run(stdin io.Reader, stdout, stderr io.Writer) int {

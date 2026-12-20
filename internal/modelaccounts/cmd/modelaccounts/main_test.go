@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -83,6 +86,71 @@ func TestDispatchPrintEnvVars(t *testing.T) {
 	// The allowlist mode must never echo bridge material back out.
 	if strings.Contains(stdout.String(), "sk-") {
 		t.Fatal("allowlist output contains secret-shaped material")
+	}
+}
+
+// The deploy-probe mode: one authenticated GET against the mounted quota
+// endpoint, verdict line on stdout, exit code classifying the outcome.
+func TestDispatchCheckQuotaEndpoint(t *testing.T) {
+	t.Setenv("TEST_LITELLM_ADMIN_KEY", "sk-litellm-admin-TESTKEY")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"remaining": 92, "reset_seconds": 3600, "route_id": "dep-kimi-1"}`)
+	}))
+	defer srv.Close()
+
+	var stdout, stderr bytes.Buffer
+	code := dispatch([]string{"-check-quota-endpoint", "-base-url", srv.URL,
+		"-route-id", "dep-kimi-1", "-key-env", "TEST_LITELLM_ADMIN_KEY"},
+		strings.NewReader(""), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "remaining=92") {
+		t.Fatalf("stdout = %q, want the quota reading", stdout.String())
+	}
+}
+
+// The live regression shape: FastAPI answered 422 to every request while the
+// module reported itself mounted — the probe must fail loudly, exit 5.
+func TestDispatchCheckQuotaEndpointWiringBroken(t *testing.T) {
+	t.Setenv("TEST_LITELLM_ADMIN_KEY", "sk-litellm-admin-TESTKEY")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(422)
+		fmt.Fprint(w, `{"detail":[{"type":"missing","loc":["query","request"],"msg":"Field required"}]}`)
+	}))
+	defer srv.Close()
+
+	var stdout, stderr bytes.Buffer
+	code := dispatch([]string{"-check-quota-endpoint", "-base-url", srv.URL,
+		"-route-id", "dep-kimi-1", "-key-env", "TEST_LITELLM_ADMIN_KEY"},
+		strings.NewReader(""), &stdout, &stderr)
+	if code != 5 {
+		t.Fatalf("exit = %d, want 5 (stderr = %s)", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "wiring-broken") {
+		t.Fatalf("stderr = %q, want the wiring-broken verdict", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "sk-litellm-admin-TESTKEY") {
+		t.Fatal("stderr leaks the admin key")
+	}
+}
+
+// Missing flags or an unset key variable are usage errors, exit 2, and the
+// probe mode never falls through to reading the bridge's stdin.
+func TestDispatchCheckQuotaEndpointUsageErrors(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := dispatch([]string{"-check-quota-endpoint"}, strings.NewReader(""), &stdout, &stderr); code != 2 {
+		t.Fatalf("missing flags: exit = %d, want 2", code)
+	}
+	if code := dispatch([]string{"-check-quota-endpoint", "-base-url", "http://127.0.0.1:1",
+		"-route-id", "dep-kimi-1", "-key-env", "MODELACCOUNTS_TEST_UNSET_KEY"},
+		strings.NewReader(""), &stdout, &stderr); code != 2 {
+		t.Fatalf("unset key env: exit = %d, want 2", code)
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("usage errors must not emit a verdict line, got %q", stdout.String())
 	}
 }
 
