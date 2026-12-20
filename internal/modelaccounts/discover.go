@@ -58,8 +58,8 @@ func Discover(in Inputs) Outputs {
 	for i := range accounts {
 		accounts[i].Ordinal = ordinals[accounts[i].Key]
 	}
-	assignLabels(accounts, ordinals)
 	applyHideList(accounts, in)
+	assignLabels(accounts, ordinals)
 
 	litellmEcho := in.LiteLLM
 	litellmEcho.ModelInfo = nil
@@ -306,24 +306,41 @@ func assignOrdinals(accounts []Account, in Inputs) (map[string]int, map[string]i
 	return ordinals, highWater
 }
 
-// assignLabels applies the z.ai wallet display rule to every provider: a
-// single account is unnumbered ("Claude"), several carry their stable
-// ordinal ("Claude 1", "Claude 2").
+// assignLabels applies the z.ai wallet display rule to every provider,
+// numbering only rows that are actually rendered: a single rendered row is
+// unnumbered ("Kimi"), several number 1..N in stable ordinal order
+// ("Claude 1", "Claude 2", "Claude 3"). Superseded and hidden accounts keep
+// their key, ordinal and channel binding in state but render no row, so
+// they never consume a display number.
 func assignLabels(accounts []Account, ordinals map[string]int) {
-	counts := map[string]int{}
-	for _, acct := range accounts {
-		counts[acct.Provider]++
-	}
 	for i := range accounts {
 		base := accounts[i].BaseLabel
 		if base == "" {
 			base = baseLabelFor(accounts[i].Provider, accounts[i].HostFamily)
 			accounts[i].BaseLabel = base
 		}
-		if counts[accounts[i].Provider] > 1 {
-			accounts[i].Label = base + " " + itoa(ordinals[accounts[i].Key])
-		} else {
-			accounts[i].Label = base
+		accounts[i].Label = base
+	}
+	rendered := map[string][]int{}
+	for i := range accounts {
+		if accounts[i].Superseded || accounts[i].Hidden {
+			continue
+		}
+		rendered[accounts[i].Provider] = append(rendered[accounts[i].Provider], i)
+	}
+	for _, indexes := range rendered {
+		if len(indexes) < 2 {
+			continue
+		}
+		sort.Slice(indexes, func(a, b int) bool {
+			oa, ob := ordinals[accounts[indexes[a]].Key], ordinals[accounts[indexes[b]].Key]
+			if oa != ob {
+				return oa < ob
+			}
+			return accounts[indexes[a]].Key < accounts[indexes[b]].Key
+		})
+		for n, i := range indexes {
+			accounts[i].Label = accounts[i].BaseLabel + " " + itoa(n+1)
 		}
 	}
 }

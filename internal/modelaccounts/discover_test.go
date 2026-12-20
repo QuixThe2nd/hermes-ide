@@ -566,6 +566,93 @@ func TestAuthDeadNativeStaysRenderedWhenLiteLLMRowNotWorking(t *testing.T) {
 	}
 }
 
+// --- display labels -----------------------------------------------------------
+
+// Display numbers count only rendered rows: a superseded (auth-dead) native
+// account keeps its key, ordinal and channel binding in state but never
+// consumes a number, so the single working Kimi row shows the bare provider
+// name while three rendered Claude rows number 1..3 in stable order.
+func TestLabelsNumberOnlyRenderedRows(t *testing.T) {
+	deadKey := "sk-kimi-DEADKEY"
+	nativeKimiKey := "kimi:" + keyHash("pool:kimi:k-dead")
+	routeKey := routeAccountKey("kimi", hostFamily("https://api.kimi.com/coding/v1"), "kimi-deploy-1")
+	out := Discover(Inputs{
+		AuthStore: authStore(map[string]any{
+			"kimi": []any{poolEntry(map[string]any{"id": "k-dead", "access_token": deadKey})},
+			"anthropic": []any{
+				poolEntry(map[string]any{"id": "c1", "access_token": "sk-ant-one"}),
+				poolEntry(map[string]any{"id": "c2", "access_token": "sk-ant-two"}),
+				poolEntry(map[string]any{"id": "c3", "access_token": "sk-ant-three"}),
+			},
+			"openai-codex": []any{poolEntry(map[string]any{"id": "cx1", "access_token": "codex-tok"})},
+		}, nil),
+		Env: map[string]string{},
+		AccountStatus: map[string]string{
+			nativeKimiKey: accountStatusAuthDead,
+			routeKey:      accountStatusOK,
+		},
+		LiteLLM: LiteLLMInputs{
+			Configured: true,
+			Status:     liteLLMStatusOK,
+			ModelInfo: map[string]any{"data": []any{
+				map[string]any{
+					"model_name": "hermes-kimi",
+					"model_info": map[string]any{"id": "kimi-deploy-1"},
+					"litellm_params": map[string]any{
+						"model":    "kimi/kimi-for-coding",
+						"api_base": "https://api.kimi.com/coding/v1",
+					},
+				},
+			}},
+		},
+	})
+
+	// Kimi: the auth-dead native row is superseded and never consumes a
+	// number, so the single rendered row is the bare provider name.
+	nativeKimi := accountByKey(out, nativeKimiKey)
+	if nativeKimi == nil || !nativeKimi.Superseded {
+		t.Fatalf("auth-dead native kimi must stay in state as superseded, got %+v", nativeKimi)
+	}
+	route := accountByKey(out, routeKey)
+	if route == nil || route.Superseded {
+		t.Fatalf("working litellm kimi row must stay rendered, got %+v", route)
+	}
+	if route.Label != "Kimi" {
+		t.Fatalf("single rendered kimi row must be unnumbered, got %q", route.Label)
+	}
+
+	// Claude: three rendered rows number 1..3 — no gaps, no duplicates.
+	claude := accountsForProvider(out, "anthropic")
+	if len(claude) != 3 {
+		t.Fatalf("expected 3 claude accounts, got %d: %+v", len(claude), out.Accounts)
+	}
+	seen := map[string]bool{}
+	for _, acct := range claude {
+		if !strings.HasPrefix(acct.Label, "Claude ") {
+			t.Fatalf("three rendered claude rows must be numbered, got %q", acct.Label)
+		}
+		if seen[acct.Label] {
+			t.Fatalf("duplicate claude label %q", acct.Label)
+		}
+		seen[acct.Label] = true
+	}
+	for _, want := range []string{"Claude 1", "Claude 2", "Claude 3"} {
+		if !seen[want] {
+			t.Fatalf("missing label %q, got %v", want, seen)
+		}
+	}
+
+	// Codex: a single rendered row shows the bare provider name.
+	codex := accountsForProvider(out, "codex")
+	if len(codex) != 1 {
+		t.Fatalf("expected 1 codex account, got %d", len(codex))
+	}
+	if codex[0].Label != "Codex" {
+		t.Fatalf("single codex row must be unnumbered, got %q", codex[0].Label)
+	}
+}
+
+
 // A broker route holds the caller token in extra_headers.Authorization; the
 // upstream provider comes from the path hint when host and family miss.
 func TestLiteLLMBrokerRoute(t *testing.T) {

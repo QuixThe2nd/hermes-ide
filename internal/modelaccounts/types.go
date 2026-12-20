@@ -82,11 +82,14 @@ type Account struct {
 	Provider string `json:"provider"`
 	// ProviderSlug is the native credential_pool slug the account came from.
 	ProviderSlug string `json:"provider_slug,omitempty"`
-	// Label is the display label including the ordinal ("Claude 2");
-	// BaseLabel strips it ("Claude").
+	// Label is the display label including the per-rendered-set number
+	// ("Claude 2"); BaseLabel strips it ("Claude"). Numbers count only
+	// rendered rows — superseded/hidden accounts never consume one.
 	Label     string `json:"label"`
 	BaseLabel string `json:"base_label"`
-	// Ordinal is the stable per-provider display number; 0 when unassigned.
+	// Ordinal is the stable per-provider identity number (persisted,
+	// retired numbers never reclaimed); 0 when unassigned. Display labels
+	// renumber over rendered rows, so Ordinal is not the displayed number.
 	Ordinal int `json:"ordinal"`
 	// PoolLabel is the operator-facing label from the pool entry.
 	PoolLabel string `json:"pool_label,omitempty"`
