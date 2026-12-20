@@ -604,25 +604,56 @@ func TestParseAbsoluteTimestampForms(t *testing.T) {
 	}
 }
 
-// TestRetryWindowSecondsCallableAndNonFinite pins the cases the shared JSON
-// table cannot express: a callable attribute is invoked (the Python twin's
-// test-double shape), a panicking callable reads as disabled (the twin's
-// except-Exception), and NaN/±Inf read as disabled.
-func TestRetryWindowSecondsCallableAndNonFinite(t *testing.T) {
-	if w := RetryWindowSeconds(func() any { return 45.0 }); w != 45.0 {
-		t.Fatalf("callable returning a number must be invoked, got %v", w)
+// TestRetryWindowSecondsCoercionMatrix pins every value shape the
+// defensive read accepts or refuses, one row per shape. The shared JSON
+// table covers the JSON-expressible rows (both twins answer those
+// identically); this matrix additionally pins the shapes JSON cannot
+// express — callables, panicking callables, NaN/±Inf, and non-scalar
+// types — plus the exact Python-twin semantics for each: a callable is
+// invoked exactly once, a callable returning a callable is NOT resolved
+// further (the twin's float() raises TypeError on it), and bools follow
+// Python's float() coercion.
+func TestRetryWindowSecondsCoercionMatrix(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  any
+		want float64
+	}{
+		{"nil is disabled", nil, 0},
+		{"float64 passes through", 60.0, 60.0},
+		{"float32 coerces", float32(45.5), 45.5},
+		{"int coerces", 3600, 3600},
+		{"int64 coerces", int64(604800), 604800},
+		{"zero is disabled", 0.0, 0},
+		{"negative passes through", -5.0, -5.0},
+		{"numeric string coerces", "120", 120},
+		{"padded numeric string coerces", " 90.5 ", 90.5},
+		{"empty string is disabled", "", 0},
+		{"blank string is disabled", "   ", 0},
+		{"garbage string is disabled", "soon", 0},
+		{"bool true is one", true, 1},
+		{"bool false is disabled", false, 0},
+		{"NaN is disabled", math.NaN(), 0},
+		{"positive Inf is disabled", math.Inf(1), 0},
+		{"negative Inf is disabled", math.Inf(-1), 0},
+		{"map is disabled", map[string]any{"seconds": 60.0}, 0},
+		{"slice is disabled", []float64{60.0}, 0},
+		{"struct is disabled", struct{ Seconds float64 }{60.0}, 0},
+		{"callable returning a number is invoked", func() any { return 45.0 }, 45.0},
+		{"callable returning a numeric string coerces", func() any { return "30" }, 30},
+		{"callable returning nil is disabled", func() any { return nil }, 0},
+		{"callable returning garbage is disabled", func() any { return "soon" }, 0},
+		{"panicking callable is disabled", func() any { panic("nope") }, 0},
+		{"callable returning a callable is disabled", func() any {
+			return func() any { return 12.0 }
+		}, 0},
 	}
-	for _, bad := range []any{
-		func() any { return nil },
-		func() any { return "soon" },
-		func() any { panic("nope") },
-		math.NaN(),
-		math.Inf(1),
-		math.Inf(-1),
-	} {
-		if w := RetryWindowSeconds(bad); w != 0 {
-			t.Fatalf("%v must read as a disabled window, got %v", bad, w)
-		}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := RetryWindowSeconds(c.raw); got != c.want {
+				t.Fatalf("RetryWindowSeconds = %v, want %v", got, c.want)
+			}
+		})
 	}
 }
 

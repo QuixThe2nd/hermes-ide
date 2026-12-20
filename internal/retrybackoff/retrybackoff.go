@@ -482,22 +482,32 @@ func TransportNext(reason string, retryable bool, window float64, deadline *floa
 // defensive read of an agent retry-window attribute
 // (_rate_limit_retry_window_seconds / _transport_retry_window_seconds).
 // Agent-likes may expose the value as a callable or a non-numeric value; a
-// func is invoked (a panic reads as disabled, mirroring the Python twin's
-// except-Exception), and anything that does not coerce to a finite float
-// reads as 0.0 — a disabled window, which closes the extended-retry table
-// exactly as an explicit window=0 does. Negative values pass through: the
-// callers treat window <= 0 as disabled either way.
+// func is invoked exactly once (a panic reads as disabled, mirroring the
+// Python twin's except-Exception; a callable returning a callable is NOT
+// resolved further, mirroring float() raising TypeError on it), and
+// anything that does not coerce to a finite float reads as 0.0 — a
+// disabled window, which closes the extended-retry table exactly as an
+// explicit window=0 does. Negative values pass through: the callers treat
+// window <= 0 as disabled either way.
 func RetryWindowSeconds(raw any) (window float64) {
-	switch t := raw.(type) {
-	case nil:
-		return 0
-	case func() any:
+	if f, ok := raw.(func() any); ok {
 		defer func() {
 			if recover() != nil {
 				window = 0
 			}
 		}()
-		return RetryWindowSeconds(t())
+		return coerceWindowValue(f())
+	}
+	return coerceWindowValue(raw)
+}
+
+// coerceWindowValue is the non-callable coercion core of
+// RetryWindowSeconds: numbers pass through (non-finite reads as disabled,
+// matching the Python twin's math.isfinite guard), bools follow Python's
+// float() coercion (true → 1.0), numeric strings parse, and every other
+// shape — including a func value — reads as a disabled window.
+func coerceWindowValue(raw any) float64 {
+	switch t := raw.(type) {
 	case bool:
 		if t {
 			return 1

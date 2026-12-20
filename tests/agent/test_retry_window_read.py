@@ -52,7 +52,7 @@ def test_callable_attribute_is_invoked():
     assert rate_limit_retry_window_seconds(_CallableAttr(45.0)) == 45.0
 
 
-@pytest.mark.parametrize("result", [None, "soon"])
+@pytest.mark.parametrize("result", [None, "soon", lambda: 1.0])  # a callable result is NOT resolved further
 def test_callable_returning_non_numeric_reads_as_disabled(result):
     assert rate_limit_retry_window_seconds(_CallableAttr(result)) == 0.0
 
