@@ -530,70 +530,6 @@ def save_modelaccount_state(
 
 
 # ---------------------------------------------------------------------------
-# Binding reconciliation (create missing only; never delete, never recreate)
-# ---------------------------------------------------------------------------
-
-
-def _account_key_for_pool_entry(provider: str, entry_id: str) -> str:
-    material = f"pool:{provider}:{entry_id}"
-    return f"{provider}:{hashlib.sha256(material.encode()).hexdigest()[:16]}"
-
-
-def _account_key_for_env_secret(provider: str, secret: str) -> str:
-    material = f"envsecret:{_fingerprint(secret)}"
-    return f"{provider}:{hashlib.sha256(material.encode()).hexdigest()[:16]}"
-
-
-def _migrate_zai_wallet_bindings(
-    channels: Dict[str, str],
-    state: Mapping[str, Any],
-    hermes_home: Path,
-) -> None:
-    """Adopt legacy zai_wallet_channels (keyed by pool entry id) into the
-    generic account bindings so existing installs keep their rows."""
-    legacy = state.get("zai_wallet_channels")
-    if not isinstance(legacy, Mapping):
-        return
-    for entry_id, channel_id in legacy.items():
-        entry_id = str(entry_id)
-        if entry_id == "legacy-env":
-            secret = _parse_env_file(hermes_home / "secrets" / "zai.env").get("ZAI_API_KEY", "")
-            if not secret:
-                continue
-            key = _account_key_for_env_secret("zai", secret)
-        else:
-            key = _account_key_for_pool_entry("zai", entry_id)
-        if key not in channels:
-            channels[key] = str(channel_id)
-
-
-def _seed_legacy_channel_ids(
-    channels: Dict[str, str],
-    accounts: Sequence[Mapping[str, Any]],
-    config: Mapping[str, Any],
-) -> None:
-    """Existing ``quota_channels.channel_ids`` entries bind the first
-    discovered account of their provider — seeds, never duplicates."""
-    legacy_ids = config.get("channel_ids")
-    if not isinstance(legacy_ids, Mapping):
-        return
-    for quota_key, channel_id in legacy_ids.items():
-        channel_id = str(channel_id or "").strip()
-        if not channel_id:
-            continue
-        # Legacy quota keys ("kimi", "zai", "codex", "grok") are the Go
-        # bridge's provider IDs already — map nothing.
-        provider = str(quota_key)
-        for account in accounts:
-            if account.get("provider") != provider:
-                continue
-            key = str(account.get("key") or "")
-            if key and key not in channels:
-                channels[key] = channel_id
-            break
-
-
-# ---------------------------------------------------------------------------
 # Quota fetch per account
 # ---------------------------------------------------------------------------
 
@@ -721,6 +657,9 @@ def _bridge_inputs(
     litellm: Mapping[str, Any],
     identities: Mapping[str, Any],
     state: Mapping[str, Any],
+    *,
+    channel_ids: Any = None,
+    legacy_zai_env_fingerprint: str = "",
 ) -> Dict[str, Any]:
     identity_list = [
         {
@@ -731,6 +670,12 @@ def _bridge_inputs(
         for fp, entry in identities.items()
         if isinstance(entry, Mapping) and entry.get("account_uuid")
     ]
+    legacy_ids = (
+        {str(k): str(v) for k, v in channel_ids.items()}
+        if isinstance(channel_ids, Mapping)
+        else {}
+    )
+    legacy_wallets = state.get("zai_wallet_channels")
     return {
         "auth_store": dict(auth_store),
         "env": {k: v for k, v in env.items() if k in _REGISTRY_ENV_VARS},
@@ -741,6 +686,17 @@ def _bridge_inputs(
         # legacy z.ai wallet ordinals were keyed by pool entry id
         "prior_ordinals_by_entry": dict(state.get("zai_wallet_ordinals") or {}),
         "prior_high_water": dict(state.get("modelaccount_ordinal_high_water") or {}),
+        # channel binding plan inputs: persisted bindings, config seeds,
+        # legacy z.ai wallet adoptions (entry-id keyed; "legacy-env" binds
+        # via fingerprint only — the secret never crosses the bridge)
+        "prior_channels": dict(state.get("modelaccount_channels") or {}),
+        "legacy_channel_ids": legacy_ids,
+        "legacy_zai_wallets": (
+            {str(k): str(v) for k, v in legacy_wallets.items()}
+            if isinstance(legacy_wallets, Mapping)
+            else {}
+        ),
+        "legacy_zai_env_fingerprint": legacy_zai_env_fingerprint,
     }
 
 
@@ -768,7 +724,17 @@ def run_accounts_quota(
     litellm = _fetch_litellm_inputs(raw_config, env, http_fn)
     admin = _litellm_admin(raw_config, env)
     identities: Dict[str, Any] = dict(state.get("modelaccount_identities") or {})
-    inputs = _bridge_inputs(auth_store, env, env_files, litellm, identities, state)
+    legacy_wallets = state.get("zai_wallet_channels")
+    legacy_env_fp = ""
+    if isinstance(legacy_wallets, Mapping) and "legacy-env" in legacy_wallets:
+        secret = _parse_env_file(hermes_home / "secrets" / "zai.env").get("ZAI_API_KEY", "")
+        if secret:
+            legacy_env_fp = _fingerprint(secret)
+    channel_ids = config.get("channel_ids")
+    inputs = _bridge_inputs(
+        auth_store, env, env_files, litellm, identities, state,
+        channel_ids=channel_ids, legacy_zai_env_fingerprint=legacy_env_fp,
+    )
     verdict = _run_bridge(binary, inputs)
     if verdict is None:
         return None
@@ -785,7 +751,10 @@ def run_accounts_quota(
     )
     if fetched:
         identities.update(fetched)
-        inputs = _bridge_inputs(auth_store, env, env_files, litellm, identities, state)
+        inputs = _bridge_inputs(
+            auth_store, env, env_files, litellm, identities, state,
+            channel_ids=channel_ids, legacy_zai_env_fingerprint=legacy_env_fp,
+        )
         verdict = _run_bridge(binary, inputs)
         if verdict is None:
             return None
@@ -806,9 +775,12 @@ def run_accounts_quota(
         if _provider_visible(str(account.get("provider") or ""), raw_config)
     ]
 
-    channels: Dict[str, str] = dict(state.get("modelaccount_channels") or {})
-    _migrate_zai_wallet_bindings(channels, state, hermes_home)
-    _seed_legacy_channel_ids(channels, visible, config)
+    # The bridge's channel plan: prior bindings + legacy z.ai wallet
+    # adoptions + config channel_ids seeds. The adapter only adds Discord
+    # creates for rendered accounts missing from it.
+    channels: Dict[str, str] = {
+        str(k): str(v) for k, v in (verdict.get("channels") or {}).items()
+    }
 
     prior_readings = state.get("readings") if isinstance(state.get("readings"), Mapping) else {}
     readings: Dict[str, Dict[str, Any]] = {}

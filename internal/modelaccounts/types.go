@@ -156,6 +156,17 @@ type Inputs struct {
 	// which was keyed by pool entry id rather than account key.
 	PriorOrdinalsByEntry map[string]int `json:"prior_ordinals_by_entry,omitempty"`
 	PriorHighWater       map[string]int `json:"prior_high_water,omitempty"`
+	// PriorChannels carries the persisted account-key → channel-id bindings.
+	PriorChannels map[string]string `json:"prior_channels,omitempty"`
+	// LegacyChannelIDs carries config channel_ids (provider → channel id);
+	// they seed the first discovered account of their provider.
+	LegacyChannelIDs map[string]string `json:"legacy_channel_ids,omitempty"`
+	// LegacyZaiWallets carries state zai_wallet_channels (pool entry id →
+	// channel id); "legacy-env" binds via LegacyZaiEnvFingerprint.
+	LegacyZaiWallets map[string]string `json:"legacy_zai_wallets,omitempty"`
+	// LegacyZaiEnvFingerprint is the sha256 fingerprint of the legacy
+	// secrets/zai.env ZAI_API_KEY, or "" when unreadable. Never the secret.
+	LegacyZaiEnvFingerprint string `json:"legacy_zai_env_fingerprint,omitempty"`
 }
 
 // ProbeRequest asks the adapter to fetch an Anthropic OAuth profile for one
@@ -173,6 +184,11 @@ type Outputs struct {
 	// Ordinals / HighWater are the bindings the adapter persists verbatim.
 	Ordinals  map[string]int `json:"ordinals"`
 	HighWater map[string]int `json:"high_water"`
+	// Channels is the account-key → Discord channel-id plan for this tick
+	// (prior bindings + legacy adoptions + config channel_ids seeds). The
+	// adapter persists it verbatim and creates channels only for rendered
+	// accounts missing from it.
+	Channels map[string]string `json:"channels,omitempty"`
 	// LiteLLM echoes the source status (ModelInfo stripped) so the adapter
 	// can record degraded sources without re-deriving them.
 	LiteLLM  LiteLLMInputs `json:"litellm"`

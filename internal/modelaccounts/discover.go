@@ -53,6 +53,7 @@ func Discover(in Inputs) Outputs {
 		ProbeRequests: probeRequests,
 		Ordinals:      ordinals,
 		HighWater:     highWater,
+		Channels:      planChannels(accounts, in),
 		LiteLLM:       litellmEcho,
 		Warnings:      warnings,
 	}
