@@ -1,5 +1,6 @@
 """Failure notices must tell the truth about 429s that wrap a missing-model error
-and about proxy-side fallback chains that failed.
+and about proxy-side fallback chains that failed, and must not promise a
+finished one-shot a "next scheduled time" it does not have.
 
 Regression tests for the 2026-12-19 'belt reminder' incident (job 5439eadb5ef9):
 the job's LiteLLM proxy returned HTTP 429 wrapping
@@ -56,3 +57,50 @@ def test_proxy_fallback_chain_exhausted_says_so(monkeypatch):
     assert "rate-limited" in msg.lower(), msg
     assert "No backup provider is configured" not in msg, msg
     assert "fallback" in msg.lower(), msg
+
+
+def test_finished_one_shot_is_not_promised_a_next_run(monkeypatch):
+    """The incident job: schedule kind 'once', repeat 1/1 consumed by
+    claim_dispatch — the notice must say it will NOT run again."""
+    _no_chain(monkeypatch)
+    job = {
+        **JOB,
+        "schedule": {"kind": "once"},
+        "repeat": {"times": 1, "completed": 1},
+    }
+    msg = _summarize_cron_failure_for_delivery(job, "HTTP 429: Too Many Requests")
+    assert "will run again at its next scheduled time" not in msg.lower(), msg
+    assert "will not run again" in msg.lower(), msg
+    assert "`hermes cron run 5439eadb5ef9`" in msg, msg
+
+
+def test_recurring_job_still_promised_its_next_run(monkeypatch):
+    """No repeat budget or budget left: the rerun promise stands."""
+    _no_chain(monkeypatch)
+    job = {**JOB, "schedule": {"kind": "interval"}}
+    msg = _summarize_cron_failure_for_delivery(job, "HTTP 429: Too Many Requests")
+    assert "will run again at its next scheduled time" in msg.lower(), msg
+
+
+def test_recurring_job_with_exhausted_repeat_budget_is_not_promised_a_rerun(monkeypatch):
+    """A cron job whose repeat budget is consumed by THIS run is terminal too."""
+    _no_chain(monkeypatch)
+    job = {
+        **JOB,
+        "schedule": {"kind": "cron"},
+        "repeat": {"times": 3, "completed": 2},
+    }
+    msg = _summarize_cron_failure_for_delivery(job, "HTTP 429: Too Many Requests")
+    assert "will run again at its next scheduled time" not in msg.lower(), msg
+    assert "will not run again" in msg.lower(), msg
+
+
+def test_recurring_job_with_repeat_budget_left_is_promised_a_rerun(monkeypatch):
+    _no_chain(monkeypatch)
+    job = {
+        **JOB,
+        "schedule": {"kind": "interval"},
+        "repeat": {"times": 3, "completed": 1},
+    }
+    msg = _summarize_cron_failure_for_delivery(job, "HTTP 429: Too Many Requests")
+    assert "will run again at its next scheduled time" in msg.lower(), msg

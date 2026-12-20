@@ -114,6 +114,16 @@ def _fallback_chain_phrase(error_text: str = "") -> str:
     )
 
 
+def _job_will_run_again(job: dict) -> bool:
+    """Whether another scheduled firing follows THIS run — the rerun promise in the failure
+    notice must not lie to one-shots whose schedule is finished (#5439eadb5ef9 incident)."""
+    from cron.scheduler_failure_copy import will_run_again
+
+    schedule = job.get("schedule") if isinstance(job.get("schedule"), dict) else {}
+    repeat = job.get("repeat") if isinstance(job.get("repeat"), dict) else {}
+    return will_run_again(schedule.get("kind"), repeat.get("times"), repeat.get("completed"))
+
+
 def _failure_streak_nudge(job: dict) -> str:
     """Review nudge when a recurring job keeps failing, else "". The failure message is delivered
     BEFORE mark_job_run records this run, hence stored ``failure_streak`` + 1. Threshold:
@@ -281,7 +291,8 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
     if not job.get("no_agent"):
         notice = provider_failure_notice(
             job_name, job_id, classify_cron_failure_reason(text),
-            backup_provider_phrase=_fallback_chain_phrase(text))
+            backup_provider_phrase=_fallback_chain_phrase(text),
+            will_run_again=_job_will_run_again(job))
         if notice is not None:
             return notice
 

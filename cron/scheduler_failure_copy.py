@@ -120,20 +120,56 @@ _PROVIDER_FAILURE_ACTION["content_policy_blocked"] = (
 _DEFAULT_FAILURE_ACTION = "Run it again with `hermes cron run {job_id}`, or edit it with `hermes cron edit {job_id}`."
 
 
+def will_run_again(schedule_kind: Any, repeat_times: Any, completed: Any) -> bool:
+    """Whether another scheduled firing follows THIS run.
+
+    A one-shot is terminal after this run unless a finite repeat budget still has
+    firings left — ``claim_dispatch()`` pre-consumes the current slot, so
+    ``completed`` already counts it. A recurring job's budget is incremented by
+    ``mark_job_run`` AFTER the notice is composed, so this run is the last when the
+    budget is exhausted by it (``jobs.py::_advance_after_run`` retires the job).
+    Unknown schedule shapes fail open to the recurring wording."""
+    kind = str(schedule_kind or "").lower()
+    try:
+        times = int(repeat_times) if repeat_times is not None else None
+    except (TypeError, ValueError):
+        times = None
+    try:
+        done = int(completed or 0)
+    except (TypeError, ValueError):
+        done = 0
+    finite = times is not None and times > 0
+    if kind == "once":
+        return finite and done < (times or 0)
+    if kind in ("cron", "interval"):
+        return not finite or done + 1 < (times or 0)
+    return True
+
+
 def provider_failure_notice(
     job_name: str, job_id: str, reason: str, *, backup_provider_phrase: str, provider: Any = None,
+    will_run_again: bool = True,
 ) -> Optional[str]:
     """The notice for a provider-shaped ``reason``, or None when the reason is not one.
     ``provider`` is the provider slug the run actually used (if known) so the auth action names its
-    exact sign-in; per-job provider pins no longer exist, so callers pass the fleet-resolved one."""
+    exact sign-in; per-job provider pins no longer exist, so callers pass the fleet-resolved one.
+    ``will_run_again`` is whether another scheduled firing follows THIS run — a one-shot whose
+    schedule is finished must not be promised a "next scheduled time"."""
     cause = _provider_failure_cause(reason)
     if cause is None:
         return None
     if reason in _TRANSIENT_REASONS:
-        action = (
-            f"{backup_provider_phrase} It will run again at its next scheduled time; "
-            f"`hermes cron run {job_id}` tries now."
-        )
+        if will_run_again:
+            rerun = (
+                f"It will run again at its next scheduled time; "
+                f"`hermes cron run {job_id}` tries now."
+            )
+        else:
+            rerun = (
+                f"It will not run again — its schedule is finished. "
+                f"Retry it manually with `hermes cron run {job_id}`."
+            )
+        action = f"{backup_provider_phrase} {rerun}"
     else:
         from agent.turn_failure_copy import relogin_command_hint
 
