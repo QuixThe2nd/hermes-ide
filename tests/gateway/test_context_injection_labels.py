@@ -500,6 +500,13 @@ def _python_twin(section, case):
     if section == "llm_call_gate_cases":
         return llm_call_gate(case["tool_progress"], case["run_current"], case["interrupted"])
 
+    if section == "llm_call_retry_cases":
+        from agent.context_injection_cards import llm_call_retry_attempt
+        attempt = llm_call_retry_attempt(
+            case["base_request_id"], case["current_request_id"],
+            case["base_attempt"], case["extra"])
+        return {"attempt": attempt or 0, "emit": attempt is not None}
+
     if section == "continuation_cases":
         messages = _fmt(content="x" * 400, kinds=case.get("kinds"),
                         meta=case.get("meta"), message_limit=160)
@@ -571,6 +578,12 @@ _CONTRACT_SECTIONS = {
         lambda c: {"op": "llm_call_gate", "tool_progress": c["tool_progress"],
                    "run_current": c["run_current"], "interrupted": c["interrupted"]},
         lambda c: c["expect_emit"],
+    ),
+    "llm_call_retry_cases": (
+        lambda c: {"op": "llm_call_retry", "base_request_id": c["base_request_id"],
+                   "current_request_id": c["current_request_id"],
+                   "base_attempt": c["base_attempt"], "extra": c["extra"]},
+        lambda c: {"attempt": c["expect_attempt"], "emit": c["expect_emit"]},
     ),
     "spillover_cases": (
         lambda c: {"op": "spilled_stub", c["op"] if c["op"] == "parts" else "text":

@@ -181,6 +181,28 @@ func LLMCallGate(toolProgress, runCurrent, interrupted bool) bool {
 	return toolProgress && runCurrent && !interrupted
 }
 
+// LLMCallRetryAttempt continues the per-call row numbering across a
+// transport-level retry INSIDE one announced call (a stream reconnect on
+// the codex or chat-completions wire): the retry must belong to the
+// request the outer row announced (same, non-empty request id) and be a
+// genuine re-send (extra >= 1 — the announced first pass is extra 0), and
+// the attempt keeps counting from the outer row so one real HTTP request
+// maps to one progress row, never zero and never two. emit is false when
+// no row should render: an auxiliary call never pins a base, and a stale
+// base from an earlier request (or a cleared one at the turn boundary)
+// never speaks. Mirrors llm_call_retry_attempt in
+// agent/context_injection_cards.py; the shared table
+// (testdata/labels.json, "llm_call_retry_cases") pins both.
+func LLMCallRetryAttempt(baseRequestID, currentRequestID string, baseAttempt, extra int) (attempt int, emit bool) {
+	if baseAttempt < 1 || extra < 1 {
+		return 0, false
+	}
+	if baseRequestID == "" || baseRequestID != currentRequestID {
+		return 0, false
+	}
+	return baseAttempt + extra, true
+}
+
 // FormatHeading renders one table label with its optional meta detail:
 // "label (detail)". Blank detail renders the bare label, so a producer
 // without a name never renders empty parentheses.

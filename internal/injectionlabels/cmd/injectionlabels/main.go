@@ -29,6 +29,10 @@
 //	{"op": "llm_call_gate", "tool_progress": true, "run_current": true,
 //	 "interrupted": false}
 //	 → prints the render decision as a JSON bool.
+//	{"op": "llm_call_retry", "base_request_id": "t:api:3",
+//	 "current_request_id": "t:api:3", "base_attempt": 1, "extra": 1}
+//	 → prints {"attempt": 2, "emit": true} — the continued row number
+//	   for a transport retry inside the announced call.
 //
 //	{"op": "classify", "text": "[Continuing toward your standing goal]…"}
 //	 → prints {"kind": "goal", "detail": ""}.
@@ -101,6 +105,11 @@ func run(request map[string]any, stdout io.Writer) error {
 		return encode(injectionlabels.LLMCallGate(
 			boolValue(request["tool_progress"]), boolValue(request["run_current"]),
 			boolValue(request["interrupted"])))
+	case "llm_call_retry":
+		attempt, emit := injectionlabels.LLMCallRetryAttempt(
+			stringValue(request["base_request_id"]), stringValue(request["current_request_id"]),
+			intValue(request["base_attempt"]), intValue(request["extra"]))
+		return encode(map[string]any{"attempt": attempt, "emit": emit})
 	case "classify":
 		kind, detail := injectionlabels.ClassifyUserMessage(stringValue(request["text"]))
 		return encode(map[string]string{"kind": kind, "detail": detail})

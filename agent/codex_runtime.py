@@ -1102,6 +1102,11 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
             with watchdog_state.lock:
                 watchdog_state.retry_started_ts = time.time()
         intercepted_events: list = []
+        if attempt > 0:
+            # A reconnect is a second real HTTP request inside the
+            # announced call: number its row on from the outer count.
+            from agent.context_injection_cards import emit_llm_call_retry
+            emit_llm_call_retry(agent, attempt)
         writer_token["value"] = writer_token["raw_stream"] = event_stream = None
         try:
             try:

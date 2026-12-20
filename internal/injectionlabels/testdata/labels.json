@@ -51,6 +51,18 @@
     {"name": "a stopped turn never renders late calls", "tool_progress": true, "run_current": true, "interrupted": true, "expect_emit": false},
     {"name": "every gate closed stays silent", "tool_progress": false, "run_current": false, "interrupted": true, "expect_emit": false}
   ],
+  "llm_call_retry_cases": [
+    {"name": "first inner retry continues the count", "base_request_id": "t:api:3", "current_request_id": "t:api:3", "base_attempt": 1, "extra": 1, "expect_attempt": 2, "expect_emit": true},
+    {"name": "later inner retries keep counting", "base_request_id": "t:api:3", "current_request_id": "t:api:3", "base_attempt": 2, "extra": 2, "expect_attempt": 4, "expect_emit": true},
+    {"name": "an outer-retry base shifts the inner count", "base_request_id": "t:api:4", "current_request_id": "t:api:4", "base_attempt": 3, "extra": 1, "expect_attempt": 4, "expect_emit": true},
+    {"name": "a stale base from an earlier request stays silent", "base_request_id": "t:api:3", "current_request_id": "t:api:4", "base_attempt": 1, "extra": 1, "expect_attempt": 0, "expect_emit": false},
+    {"name": "no pinned request stays silent", "base_request_id": "", "current_request_id": "", "base_attempt": 1, "extra": 1, "expect_attempt": 0, "expect_emit": false},
+    {"name": "the turn boundary clears the pinned request", "base_request_id": "t:api:3", "current_request_id": "", "base_attempt": 1, "extra": 1, "expect_attempt": 0, "expect_emit": false},
+    {"name": "the announced first pass is not a retry", "base_request_id": "t:api:3", "current_request_id": "t:api:3", "base_attempt": 1, "extra": 0, "expect_attempt": 0, "expect_emit": false},
+    {"name": "an invalid base never counts", "base_request_id": "t:api:3", "current_request_id": "t:api:3", "base_attempt": 0, "extra": 1, "expect_attempt": 0, "expect_emit": false},
+    {"name": "a boolean base is not a number", "base_request_id": "t:api:3", "current_request_id": "t:api:3", "base_attempt": true, "extra": 1, "expect_attempt": 0, "expect_emit": false},
+    {"name": "a boolean extra is not a resend", "base_request_id": "t:api:3", "current_request_id": "t:api:3", "base_attempt": 1, "extra": true, "expect_attempt": 0, "expect_emit": false}
+  ],
   "section_row_labels": {
     "rows": {
       "identity:soul": "🪪 SOUL.md",
