@@ -569,6 +569,59 @@ func TestTransportNextBookkeeping(t *testing.T) {
 	}
 }
 
+// TestNextRetriesTolerateNonNumericWindow mirrors the Python twin's
+// scheduler tolerance (tests/agent/test_retry_window_read.py): an agent
+// whose window attribute does not coerce — a bound method, a non-numeric
+// value, a panicking accessor — reads as a disabled window, and both
+// extended-retry tables answer exactly as they do for an explicit
+// window=0 instead of raising. The Go twin's window arrives as a plain
+// float64, so this pins the composition: RetryWindowSeconds feeds
+// RateLimitNext / TransportNext, and a coerced 0.0 closes both tables
+// with the same bookkeeping the numeric rows above pin.
+func TestNextRetriesTolerateNonNumericWindow(t *testing.T) {
+	unreadable := []any{
+		"soon",
+		nil,
+		func() any { return nil },
+		func() any { return "soon" },
+		func() any { panic("nope") },
+	}
+	for _, raw := range unreadable {
+		window := RetryWindowSeconds(raw)
+		if window != 0 {
+			t.Fatalf("%v must read as a disabled window, got %v", raw, window)
+		}
+		// The rate-limit table stamps the deadline defensively before the
+		// scheduler refuses (the Python twin does the same on the agent);
+		// the wait is nil and no attempt is consumed.
+		wait, deadline, attempts := RateLimitNext(429, ReasonRateLimit, true, window, nil, 0, nil, 1000)
+		if wait != nil || attempts != 0 {
+			t.Fatalf("a disabled rate-limit window must close the table, got wait=%v attempts=%d", wait, attempts)
+		}
+		if deadline == nil || *deadline != 1000 {
+			t.Fatalf("the rate-limit deadline is stamped defensively as now+window, got %v", deadline)
+		}
+		// The transport table refuses BEFORE stamping anything.
+		wait, deadline, attempts = TransportNext(ReasonTimeout, true, window, nil, 0, 1000)
+		if wait != nil || deadline != nil || attempts != 0 {
+			t.Fatalf("a disabled transport window must refuse without stamping: %v %v %d", wait, deadline, attempts)
+		}
+	}
+	// A callable carrying a real number keeps the table open: the first
+	// consult schedules the base wait and stamps the full window.
+	window := RetryWindowSeconds(func() any { return 120.0 })
+	if window != 120 {
+		t.Fatalf("a numeric callable must be invoked, got %v", window)
+	}
+	wait, deadline, attempts := RateLimitNext(429, ReasonRateLimit, true, window, nil, 0, nil, 1000)
+	if wait == nil || *wait != RateLimitBaseDelay {
+		t.Fatalf("a coerced window must schedule the base wait, got %v", wait)
+	}
+	if deadline == nil || *deadline != 1120 || attempts != 1 {
+		t.Fatalf("bookkeeping = %v/%d, want deadline 1120, attempts 1", deadline, attempts)
+	}
+}
+
 // TestExtendedKindPrecedence pins the table order: rate-limit first,
 // transport second, "" when both are closed.
 func TestExtendedKindPrecedence(t *testing.T) {
