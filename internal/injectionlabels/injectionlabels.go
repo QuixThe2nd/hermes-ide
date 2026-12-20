@@ -169,6 +169,18 @@ func LLMCallHeading(model string, attempt int) string {
 	return LLMCallLabel + " (" + strings.Join(details, ", ") + ")"
 }
 
+// LLMCallGate decides whether the per-call line renders: tool progress is
+// on for the session (display.tool_progress), the owning run is still
+// current (a superseded turn never speaks), and the user has not stopped
+// the agent (a late event from a pre-stop iteration must not appear after
+// the stop lands). Payload validity (a dict of model/attempt) is checked
+// separately by the caller — it is shape, not a display gate. Mirrors
+// llm_call_gate in the Python twin; the shared table
+// (testdata/labels.json, "llm_call_gate_cases") pins both.
+func LLMCallGate(toolProgress, runCurrent, interrupted bool) bool {
+	return toolProgress && runCurrent && !interrupted
+}
+
 // FormatHeading renders one table label with its optional meta detail:
 // "label (detail)". Blank detail renders the bare label, so a producer
 // without a name never renders empty parentheses.

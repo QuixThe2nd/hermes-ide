@@ -61,6 +61,21 @@ func TestRunDecodesEveryOpShape(t *testing.T) {
 			`"📤 Sending to LLM provider"`,
 		},
 		{
+			"llm_call_gate_open",
+			`{"op":"llm_call_gate","tool_progress":true,"run_current":true,"interrupted":false}`,
+			`true`,
+		},
+		{
+			"llm_call_gate_progress_off",
+			`{"op":"llm_call_gate","tool_progress":false,"run_current":true,"interrupted":false}`,
+			`false`,
+		},
+		{
+			"llm_call_gate_interrupted",
+			`{"op":"llm_call_gate","tool_progress":true,"run_current":true,"interrupted":true}`,
+			`false`,
+		},
+		{
 			"classify",
 			`{"op":"classify","text":"[Continuing toward your standing goal]\nGoal: x"}`,
 			`{"kind":"goal","detail":""}`,

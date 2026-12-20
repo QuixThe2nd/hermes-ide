@@ -44,6 +44,13 @@
     {"name": "attempt zero renders as the first call", "model": "m", "attempt": 0, "expect": "📤 Sending to LLM provider (m)"},
     {"name": "model bytes substitute verbatim", "model": "openrouter/a%20b (x)", "attempt": 1, "expect": "📤 Sending to LLM provider (openrouter/a%20b (x))"}
   ],
+  "llm_call_gate_cases": [
+    {"name": "progress on, run current, no interrupt renders", "tool_progress": true, "run_current": true, "interrupted": false, "expect_emit": true},
+    {"name": "display.tool_progress off silences the line", "tool_progress": false, "run_current": true, "interrupted": false, "expect_emit": false},
+    {"name": "a superseded run never speaks", "tool_progress": true, "run_current": false, "interrupted": false, "expect_emit": false},
+    {"name": "a stopped turn never renders late calls", "tool_progress": true, "run_current": true, "interrupted": true, "expect_emit": false},
+    {"name": "every gate closed stays silent", "tool_progress": false, "run_current": false, "interrupted": true, "expect_emit": false}
+  ],
   "section_row_labels": {
     "rows": {
       "identity:soul": "🪪 SOUL.md",

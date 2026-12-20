@@ -23,6 +23,7 @@ type sharedTable struct {
 	RecallStartCases           []recallStartCase `json:"recall_start_cases"`
 	LLMCallLabel               string            `json:"llm_call_label"`
 	LLMCallCases               []llmCallCase     `json:"llm_call_cases"`
+	LLMCallGateCases           []llmCallGateCase `json:"llm_call_gate_cases"`
 	Memory                     struct {
 		Plain string `json:"plain"`
 		One   string `json:"one"`
@@ -350,6 +351,49 @@ func TestLLMCallHeadingSubstitutesVerbatim(t *testing.T) {
 		if got := LLMCallHeading(c.model, c.attempt); got != c.expect {
 			t.Errorf("%s: LLMCallHeading(%q, %d) = %q, want %q",
 				c.name, c.model, c.attempt, got, c.expect)
+		}
+	}
+}
+
+// llmCallGateCase is one turn-shape → render decision for the per-call
+// line: tool progress on, the run still current, no stop landed. The
+// Python contract test drives the same cases through llm_call_gate and the
+// running cmd/injectionlabels binary, so the twins cannot drift.
+type llmCallGateCase struct {
+	Name         string `json:"name"`
+	ToolProgress bool   `json:"tool_progress"`
+	RunCurrent   bool   `json:"run_current"`
+	Interrupted  bool   `json:"interrupted"`
+	ExpectEmit   bool   `json:"expect_emit"`
+}
+
+// TestLLMCallGateMatchSharedTable drives every shared-table case through
+// the gate: the line renders exactly when the session shows tool progress,
+// the run is still the current one, and no stop has landed.
+func TestLLMCallGateMatchSharedTable(t *testing.T) {
+	for _, tc := range loadTable(t).LLMCallGateCases {
+		if got := LLMCallGate(tc.ToolProgress, tc.RunCurrent, tc.Interrupted); got != tc.ExpectEmit {
+			t.Errorf("%s: LLMCallGate(%v, %v, %v) = %v, want %v",
+				tc.Name, tc.ToolProgress, tc.RunCurrent, tc.Interrupted, got, tc.ExpectEmit)
+		}
+	}
+}
+
+// TestLLMCallGateTruthTable exhausts the three gates: only the one
+// combination with every gate open renders; each single closed gate — and
+// every combination of closed gates — stays silent. This guards the
+// contract "no line when tool progress is off or the turn is over"
+// independent of the shared table's spot cases.
+func TestLLMCallGateTruthTable(t *testing.T) {
+	for _, toolProgress := range []bool{false, true} {
+		for _, runCurrent := range []bool{false, true} {
+			for _, interrupted := range []bool{false, true} {
+				want := toolProgress && runCurrent && !interrupted
+				if got := LLMCallGate(toolProgress, runCurrent, interrupted); got != want {
+					t.Errorf("LLMCallGate(%v, %v, %v) = %v, want %v",
+						toolProgress, runCurrent, interrupted, got, want)
+				}
+			}
 		}
 	}
 }
