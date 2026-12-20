@@ -167,3 +167,47 @@ func TestDispatchFallsThroughToBridge(t *testing.T) {
 		t.Fatalf("stdout is not the verdict: %v", err)
 	}
 }
+
+// The Python adapter consumes display_order to keep one provider's rows
+// contiguous in label-number order; the bridge must emit it over the wire.
+func TestBridgeVerdictEmitsDisplayOrder(t *testing.T) {
+	request := modelaccounts.Inputs{
+		AuthStore: map[string]any{
+			"credential_pool": map[string]any{
+				"anthropic": []any{
+					map[string]any{"id": "c1", "access_token": "sk-ant-one"},
+					map[string]any{"id": "c2", "access_token": "sk-ant-two"},
+				},
+			},
+		},
+		Env: map[string]string{},
+	}
+	raw, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run(bytes.NewReader(raw), &stdout, &stderr); code != 0 {
+		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
+	}
+	var verdict struct {
+		Accounts     []modelaccounts.Account `json:"accounts"`
+		DisplayOrder []string                `json:"display_order"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &verdict); err != nil {
+		t.Fatalf("stdout is not the verdict: %v", err)
+	}
+	if len(verdict.DisplayOrder) != len(verdict.Accounts) || len(verdict.DisplayOrder) == 0 {
+		t.Fatalf("display_order must cover every rendered row, got %v (accounts %+v)",
+			verdict.DisplayOrder, verdict.Accounts)
+	}
+	keys := map[string]bool{}
+	for _, acct := range verdict.Accounts {
+		keys[acct.Key] = true
+	}
+	for _, key := range verdict.DisplayOrder {
+		if !keys[key] {
+			t.Fatalf("display_order carries unknown key %q", key)
+		}
+	}
+}

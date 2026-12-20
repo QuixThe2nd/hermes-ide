@@ -771,6 +771,54 @@ def _format_account_name(
 # ---------------------------------------------------------------------------
 
 
+def _header_secrets(headers: Mapping[str, Any]) -> Tuple[str, ...]:
+    """Header values worth scrubbing from logs, plus the bare bot token."""
+    secrets: List[str] = []
+    for value in headers.values():
+        text = str(value).strip()
+        if not text:
+            continue
+        secrets.append(text)
+        if text.lower().startswith("bot "):
+            secrets.append(text[4:].strip())
+    return tuple(secrets)
+
+
+def _grouped_entries(
+    participants: Sequence[Tuple[str, str, str]],
+    ranks: Mapping[str, float],
+    display_order: Sequence[str],
+    providers: Mapping[str, str],
+) -> List[Tuple[str, str, float]]:
+    """Sort entries for plan_position_moves into wall order.
+
+    One provider's rows stay contiguous in the bridge's display order
+    (label-number order); provider groups are ordered by the best quota
+    rank any row in the group earns, so one low-quota row never sinks its
+    group — and ties keep the bridge's stable provider order. The
+    synthetic ranks are consecutive so plan_position_moves reproduces this
+    order exactly.
+    """
+    order_index = {str(key): index for index, key in enumerate(display_order)}
+    best: Dict[str, float] = {}
+    for _, _, key in participants:
+        provider = providers.get(key, "")
+        rank = ranks.get(key, 2 * 1e9)
+        if rank < best.get(provider, 2 * 1e9):
+            best[provider] = rank
+    ordered = sorted(
+        participants,
+        key=lambda item: (
+            best.get(providers.get(item[2], ""), 2 * 1e9),
+            order_index.get(item[2], len(order_index)),
+        ),
+    )
+    return [
+        (label, channel_id, float(index))
+        for index, (label, channel_id, _) in enumerate(ordered)
+    ]
+
+
 def _bridge_inputs(
     auth_store: Mapping[str, Any],
     env: Mapping[str, str],
@@ -1073,11 +1121,22 @@ def run_accounts_quota(
     sorted_channels = False
     if participants:
         ranks = core.quota_display_ranks(readings, reliability)
-        entries = [
-            (label, channel_id, ranks.get(key, 2 * 1e9))
-            for label, channel_id, key in participants
-        ]
-        sorted_channels = core.sort_voice_channels(config, entries, headers, http_fn=http_fn)
+        providers = {
+            str(account.get("key") or ""): str(account.get("provider") or "")
+            for account in visible
+        }
+        entries = _grouped_entries(
+            participants, ranks, verdict.get("display_order") or [], providers
+        )
+        try:
+            sorted_channels = core.sort_voice_channels(
+                config, entries, headers, http_fn=http_fn
+            )
+        except Exception as exc:  # a failed reorder must not fail the tick
+            logger.warning(
+                "quota_channels: row reorder skipped: %s",
+                core.redact_secrets(core._error_text(exc), _header_secrets(headers)),
+            )
 
     last = float(state.get("last_quota_success") or 0)
     if readings:
