@@ -101,6 +101,8 @@ class FakeWorld:
         self.zai_usage = {}  # key -> (status, payload)
         self.codex_usage = {"rate_limit": {"primary_window": {"used_percent": 5.0, "reset_after_seconds": 3600}}}
         self.grok_usage = (80, 3 * DAY)
+        self.route_quota = {}        # route_id -> (status, payload); the proxy endpoint
+        self.route_quota_calls = []  # (route_id, authorization) seen by the proxy
 
     # -- Discord ------------------------------------------------------
     def _discord(self, method, path, body):
@@ -183,6 +185,13 @@ class FakeWorld:
         if host == "litellm.internal":
             if auth != f"Bearer {LITELLM_ADMIN_KEY}":
                 return 403, json.dumps({"error": "forbidden"}).encode()
+            if path.startswith("/quota/routes/"):
+                route_id = path.rsplit("/", 1)[-1]
+                self.route_quota_calls.append((route_id, auth))
+                status, payload = self.route_quota.get(
+                    route_id, (404, {"error": "unknown route"})
+                )
+                return status, json.dumps(payload).encode()
             if self.litellm_status != 200:
                 return self.litellm_status, json.dumps({"error": "degraded"}).encode()
             return 200, json.dumps({"data": self.litellm_rows}).encode()
@@ -245,6 +254,19 @@ def _litellm_kimi_row():
             "model": "kimi/kimi-for-coding",
             "api_base": "https://api.kimi.com/coding/v1",
             "api_key": KIMI_LIVE_KEY,
+        },
+    }
+
+
+def _litellm_kimi_masked_row():
+    """Production Admin /model/info shape: every api_key masked/absent, so
+    the only usable identity is the deployment id (route credential)."""
+    return {
+        "model_name": "hermes-kimi",
+        "model_info": {"id": "kimi-deploy-1"},
+        "litellm_params": {
+            "model": "kimi/kimi-for-coding",
+            "api_base": "https://api.kimi.com/coding/v1",
         },
     }
 
@@ -651,3 +673,107 @@ class TestNeverDeletes:
         (tmp_path / "auth.json").write_text(json.dumps({"credential_pool": {}}), encoding="utf-8")
         run_tick(config, force=True, now_fn=lambda: 1_700_000_100.0, http_fn=world)
         assert world.deletes == []
+
+
+# ---------------------------------------------------------------------------
+# Masked LiteLLM secrets: quota through the read-only proxy endpoint
+# ---------------------------------------------------------------------------
+
+
+class TestMaskedRouteQuota:
+    def test_masked_kimi_route_reads_via_proxy_endpoint(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        """Masked /model/info: the Kimi deployment has NO api_key, so the
+        bridge emits a litellm_route credential and the adapter reads quota
+        from the proxy's /quota/routes/<id> endpoint with the admin key —
+        the upstream key never touches Hermes."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        section = _claude_home(tmp_path, second_claude=False, kimi_native=True)
+        world = FakeWorld(litellm_rows=[_litellm_kimi_masked_row()])
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(5 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {ANTHROPIC_TOKEN_ONE: "uuid-one"}
+        # Native KIMI_API_KEY is dead; the route's upstream key lives only
+        # inside the proxy. world.kimi_usage stays empty (all direct reads 401).
+        world.route_quota = {
+            "kimi-deploy-1": (200, {"remaining": 92, "reset_seconds": 3600}),
+        }
+
+        config = _config(section)
+        result = run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+
+        assert result["success"] is True
+        # The proxy endpoint was hit exactly once, with the admin credential.
+        assert world.route_quota_calls == [
+            ("kimi-deploy-1", f"Bearer {LITELLM_ADMIN_KEY}")
+        ]
+        # One Kimi row at the proxy-reported 92% (final name from the
+        # rename; the create placeholder is the same channel); the dead
+        # native key got none.
+        renamed_names = [name for _, name in world.renames]
+        kimi_names = [n for n in renamed_names if n.startswith("Kimi")]
+        assert len(kimi_names) == 1, renamed_names
+        assert "92%" in kimi_names[0]
+        assert world.deletes == []
+        assert _state_file_secrets(tmp_path) == []
+
+    def test_proxy_quota_failure_keeps_tick_safe(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        """A failing proxy quota read creates no phantom Kimi row, never
+        deletes, and leaves native accounts rendering."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        section = _claude_home(tmp_path, second_claude=False, kimi_native=True)
+        world = FakeWorld(litellm_rows=[_litellm_kimi_masked_row()])
+        world.anthropic_usage = {
+            ANTHROPIC_TOKEN_ONE: (200, {
+                "five_hour": {"utilization_precise": 0.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(5 * DAY)},
+            }),
+        }
+        world.anthropic_profiles = {ANTHROPIC_TOKEN_ONE: "uuid-one"}
+        world.route_quota = {
+            "kimi-deploy-1": (502, {"error": "upstream quota read returned HTTP 500"}),
+        }
+
+        config = _config(section)
+        result = run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+
+        assert result["success"] is True
+        names = [c["name"] for c in world.creates] + [
+            name for _, name in world.renames
+        ]
+        assert not [n for n in names if n.startswith("Kimi")], names
+        assert any(n.startswith("Claude") for n in names), names
+        assert world.deletes == []
+        assert _state_file_secrets(tmp_path) == []
+
+
+# ---------------------------------------------------------------------------
+# Bridge env allowlist
+# ---------------------------------------------------------------------------
+
+
+class TestBridgeEnvAllowlist:
+    def test_unrelated_env_vars_never_reach_the_bridge(self):
+        """Only registry-declared provider vars cross the Go bridge; the
+        LiteLLM admin key, Discord token and any other secret stay out."""
+        env = {
+            "KIMI_API_KEY": "k",
+            "ANTHROPIC_API_KEY": "a",
+            "LITELLM_ADMIN_KEY": LITELLM_ADMIN_KEY,
+            "DISCORD_BOT_TOKEN": "discord-bot-token",
+            "AWS_SECRET_ACCESS_KEY": "aws-secret",
+        }
+        inputs = modelaccounts._bridge_inputs(
+            {}, env, dict(env), {"model_info": {"data": []}}, {}, {}
+        )
+        assert inputs["env"] == {"KIMI_API_KEY": "k", "ANTHROPIC_API_KEY": "a"}
+        assert inputs["env_files"] == {"KIMI_API_KEY": "k", "ANTHROPIC_API_KEY": "a"}
+        assert LITELLM_ADMIN_KEY not in json.dumps(inputs)
+        assert "aws-secret" not in json.dumps(inputs)

@@ -296,6 +296,32 @@ def _fetch_litellm_inputs(
     }
 
 
+# Env var names the Go registry can consume (mirror of registry.go EnvVars).
+# The bridge receives only these — never unrelated secrets or admin keys.
+_REGISTRY_ENV_VARS = frozenset({
+    "ANTHROPIC_API_KEY", "ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+    "KIMI_API_KEY", "MOONSHOT_API_KEY", "ZAI_API_KEY", "OPENAI_API_KEY",
+    "XAI_API_KEY", "OPENROUTER_API_KEY", "MINIMAX_API_KEY", "MINIMAX_CN_API_KEY",
+    "ALIBABA_CODING_PLAN_API_KEY", "DASHSCOPE_API_KEY", "ACTUAL_API_KEY",
+})
+
+
+def _litellm_admin(
+    raw_config: Mapping[str, Any], env: Mapping[str, str]
+) -> Optional[Tuple[str, str]]:
+    """(api, admin key) for request-time LiteLLM calls, or None.
+
+    The key stays adapter-local: it is never forwarded to the Go bridge,
+    never persisted, never logged.
+    """
+    settings = _litellm_settings(raw_config)
+    if settings is None or not settings["key_env"]:
+        return None
+    key = env.get(settings["key_env"], "").strip()
+    if not key:
+        return None
+    return settings["api"], key
+
 # ---------------------------------------------------------------------------
 # Credential resolution (request-time, reference in -> secret out)
 # ---------------------------------------------------------------------------
@@ -578,15 +604,24 @@ def _account_metrics(
     *,
     http_fn: HttpFn,
     now_fn: NowFn,
+    admin: Optional[Tuple[str, str]] = None,
 ) -> Tuple[int, float, Any, Optional[str]]:
     """(remaining, reset_secs, resets, reset_error) for one account.
 
     Store-slot accounts (Codex/Grok) drive the existing store readers so
     OAuth refresh-on-401 keeps working; keyed accounts use their resolved
-    secret. Providers without a quota reader raise KeyError — the account
-    is skipped, never rendered as a phantom row.
+    secret. ``litellm_route`` accounts read through the proxy's read-only
+    quota endpoint (the upstream key never leaves LiteLLM). Providers
+    without a quota reader raise KeyError — the account is skipped, never
+    rendered as a phantom row.
     """
     from plugins.quota_channels import core as core
+
+    cred = account.get("credential") or {}
+    if str(cred.get("kind") or "") == "litellm_route":
+        return _route_quota_metrics(
+            str(cred.get("route_id") or ""), admin, http_fn=http_fn, now_fn=now_fn
+        )
 
     provider = str(account.get("provider") or "")
     if provider == "anthropic":
@@ -604,6 +639,39 @@ def _account_metrics(
         resets, reset_error = core.grok_reset_credits(http_fn=http_fn, now_fn=now_fn)
         return remaining, reset_secs, resets, reset_error
     raise KeyError(f"no quota reader for provider {provider!r}")
+
+
+def _route_quota_metrics(
+    route_id: str,
+    admin: Optional[Tuple[str, str]],
+    *,
+    http_fn: HttpFn,
+    now_fn: NowFn,
+) -> Tuple[int, float, Any, Optional[str]]:
+    """Quota for a masked LiteLLM deployment via the proxy's read-only
+    route endpoint; the upstream key never leaves the LiteLLM process."""
+    from plugins.quota_channels.core import QuotaChannelsError
+
+    if admin is None:
+        raise QuotaChannelsError("litellm admin credential unreadable")
+    if not route_id:
+        raise QuotaChannelsError("litellm route credential carries no route id")
+    api, key = admin
+    req = urllib.request.Request(
+        f"{api}/quota/routes/{route_id}",
+        headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
+    )
+    status, body = http_fn(req, 25.0)
+    if status != 200:
+        raise QuotaChannelsError(f"litellm route quota: HTTP {status}")
+    text = body.decode(errors="replace") if isinstance(body, (bytes, bytearray)) else str(body)
+    try:
+        payload = json.loads(text)
+        remaining = int(payload["remaining"])
+        reset_secs = float(payload["reset_seconds"])
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        raise QuotaChannelsError("litellm route quota: invalid payload") from exc
+    return remaining, reset_secs, None, None
 
 
 _QUOTA_READERS = frozenset({"anthropic", "kimi", "zai", "codex", "grok"})
@@ -665,8 +733,8 @@ def _bridge_inputs(
     ]
     return {
         "auth_store": dict(auth_store),
-        "env": dict(env),
-        "env_files": dict(env_files),
+        "env": {k: v for k, v in env.items() if k in _REGISTRY_ENV_VARS},
+        "env_files": {k: v for k, v in env_files.items() if k in _REGISTRY_ENV_VARS},
         "litellm": dict(litellm),
         "identities": identity_list,
         "prior_ordinals": dict(state.get("modelaccount_ordinals") or {}),
@@ -698,6 +766,7 @@ def run_accounts_quota(
     auth_store = _load_auth_store(hermes_home)
     env, env_files = _collect_env(hermes_home)
     litellm = _fetch_litellm_inputs(raw_config, env, http_fn)
+    admin = _litellm_admin(raw_config, env)
     identities: Dict[str, Any] = dict(state.get("modelaccount_identities") or {})
     inputs = _bridge_inputs(auth_store, env, env_files, litellm, identities, state)
     verdict = _run_bridge(binary, inputs)
@@ -771,21 +840,24 @@ def run_accounts_quota(
         provider = str(account.get("provider") or "")
         if provider not in _QUOTA_READERS:
             continue
-        secret = resolve_credential(
-            account.get("credential") or {}, auth_store, env, litellm_payload
-        )
-        if not secret:
-            # Store slots resolve through the store readers themselves.
-            if str((account.get("credential") or {}).get("kind") or "") != "store":
-                provider_results[label] = {"error": "credential unreadable"}
-                if key in prior_readings and isinstance(prior_readings.get(key), Mapping):
-                    readings[key] = dict(prior_readings[key])
-                    if channels.get(key):
-                        participants.append((label, channels[key], key))
-                continue
+        cred = account.get("credential") or {}
+        cred_kind = str(cred.get("kind") or "")
+        if cred_kind in ("store", "litellm_route"):
+            # Store slots resolve through the store readers themselves;
+            # route accounts read through the LiteLLM quota endpoint.
+            secret = None
+        else:
+            secret = resolve_credential(cred, auth_store, env, litellm_payload)
+        if not secret and cred_kind not in ("store", "litellm_route"):
+            provider_results[label] = {"error": "credential unreadable"}
+            if key in prior_readings and isinstance(prior_readings.get(key), Mapping):
+                readings[key] = dict(prior_readings[key])
+                if channels.get(key):
+                    participants.append((label, channels[key], key))
+            continue
         try:
             remaining, reset_secs, resets, reset_error = _account_metrics(
-                account, secret, http_fn=http_fn, now_fn=now_fn
+                account, secret, http_fn=http_fn, now_fn=now_fn, admin=admin
             )
         except KeyError:
             continue
