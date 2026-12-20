@@ -797,6 +797,350 @@
     "wait": 60.0,
     "surface": "emit"
    }
+  },
+  {
+   "name": "rl_window_disabled_refuses",
+   "op": "rate_limit_wait",
+   "attempt": 1,
+   "reset_after": null,
+   "window": 0.0,
+   "remaining": 0.0,
+   "expect": {"error": "no reset table"}
+  },
+  {
+   "name": "rl_window_spent_refuses",
+   "op": "rate_limit_wait",
+   "attempt": 1,
+   "reset_after": null,
+   "remaining": 0.0,
+   "expect": {"error": "rate-limit retry window spent"}
+  },
+  {
+   "name": "rl_doubling_schedule_attempt1",
+   "op": "rate_limit_wait",
+   "attempt": 1,
+   "reset_after": null,
+   "remaining": 604800.0,
+   "expect": {"wait": 1.0}
+  },
+  {
+   "name": "rl_doubling_schedule_attempt4",
+   "op": "rate_limit_wait",
+   "attempt": 4,
+   "reset_after": null,
+   "remaining": 604800.0,
+   "expect": {"wait": 8.0}
+  },
+  {
+   "name": "rl_doubling_schedule_attempt10",
+   "op": "rate_limit_wait",
+   "attempt": 10,
+   "reset_after": null,
+   "remaining": 604800.0,
+   "expect": {"wait": 512.0}
+  },
+  {
+   "name": "rl_doubling_schedule_attempt11_saturates",
+   "op": "rate_limit_wait",
+   "attempt": 11,
+   "reset_after": null,
+   "remaining": 604800.0,
+   "expect": {"wait": 600.0}
+  },
+  {
+   "name": "rl_reset_time_wins_over_doubling",
+   "op": "rate_limit_wait",
+   "attempt": 1,
+   "reset_after": 3480.0,
+   "remaining": 604800.0,
+   "expect": {"wait": 3480.0}
+  },
+  {
+   "name": "rl_reset_time_wins_when_shorter",
+   "op": "rate_limit_wait",
+   "attempt": 6,
+   "reset_after": 45.0,
+   "remaining": 604800.0,
+   "expect": {"wait": 45.0}
+  },
+  {
+   "name": "rl_sub_second_reset_floored",
+   "op": "rate_limit_wait",
+   "attempt": 1,
+   "reset_after": 0.2,
+   "remaining": 604800.0,
+   "expect": {"wait": 1.0}
+  },
+  {
+   "name": "rl_wait_clamps_to_remaining_window",
+   "op": "rate_limit_wait",
+   "attempt": 1,
+   "reset_after": 3480.0,
+   "remaining": 100.0,
+   "expect": {"wait": 100.0}
+  },
+  {
+   "name": "rl_status_with_reset_hint",
+   "op": "rate_limit_status",
+   "reset_hint": "58m",
+   "wait": 3480.0,
+   "expect": {"status": "Rate limited. Resets in 58m. Retrying in 58m."}
+  },
+  {
+   "name": "rl_status_without_reset_hint",
+   "op": "rate_limit_status",
+   "reset_hint": "",
+   "wait": 30.0,
+   "expect": {"status": "Rate limited. Retrying in 30s."}
+  },
+  {
+   "name": "rl_status_blank_hint_is_absent",
+   "op": "rate_limit_status",
+   "reset_hint": "   ",
+   "wait": 61.0,
+   "expect": {"status": "Rate limited. Retrying in 1m."}
+  },
+  {
+   "name": "rl_status_hours_and_days",
+   "op": "rate_limit_status",
+   "reset_hint": "",
+   "wait": 129600.0,
+   "expect": {"status": "Rate limited. Retrying in 1.5d."}
+  },
+  {
+   "name": "rl_classified_plain_429",
+   "op": "rate_limit_classified",
+   "status_code": 429,
+   "reason": "rate_limit",
+   "retryable": true,
+   "expect": {"qualifies": true}
+  },
+  {
+   "name": "rl_classified_overloaded_stays_transport",
+   "op": "rate_limit_classified",
+   "status_code": 503,
+   "reason": "overloaded",
+   "retryable": true,
+   "expect": {"qualifies": false}
+  },
+  {
+   "name": "rl_classified_upstream_rate_limit_excluded",
+   "op": "rate_limit_classified",
+   "status_code": 429,
+   "reason": "upstream_rate_limit",
+   "retryable": true,
+   "expect": {"qualifies": false}
+  },
+  {
+   "name": "rl_classified_billing_never_waits",
+   "op": "rate_limit_classified",
+   "status_code": 402,
+   "reason": "billing",
+   "retryable": false,
+   "expect": {"qualifies": false}
+  },
+  {
+   "name": "rl_classified_non_retryable_429",
+   "op": "rate_limit_classified",
+   "status_code": 429,
+   "reason": "rate_limit",
+   "retryable": false,
+   "expect": {"qualifies": false}
+  },
+  {
+   "name": "tr_classified_timeout",
+   "op": "transport_classified",
+   "reason": "timeout",
+   "retryable": true,
+   "expect": {"qualifies": true}
+  },
+  {
+   "name": "tr_classified_rate_limit_excluded",
+   "op": "transport_classified",
+   "reason": "rate_limit",
+   "retryable": true,
+   "expect": {"qualifies": false}
+  },
+  {
+   "name": "tr_classified_non_retryable_timeout",
+   "op": "transport_classified",
+   "reason": "timeout",
+   "retryable": false,
+   "expect": {"qualifies": false}
+  },
+  {
+   "name": "rl_next_first_failure_stamps_deadline",
+   "op": "rate_limit_next",
+   "status_code": 429,
+   "reason": "rate_limit",
+   "retryable": true,
+   "window": 604800.0,
+   "deadline": null,
+   "attempts": 0,
+   "reset_after": null,
+   "now": 1000.0,
+   "expect": {"wait": 1.0, "deadline": 605800.0, "attempts": 1}
+  },
+  {
+   "name": "rl_next_keeps_first_failure_deadline",
+   "op": "rate_limit_next",
+   "status_code": 429,
+   "reason": "rate_limit",
+   "retryable": true,
+   "window": 604800.0,
+   "deadline": 605800.0,
+   "attempts": 2,
+   "reset_after": null,
+   "now": 1300.0,
+   "expect": {"wait": 4.0, "deadline": 605800.0, "attempts": 3}
+  },
+  {
+   "name": "rl_next_window_spent_refuses",
+   "op": "rate_limit_next",
+   "status_code": 429,
+   "reason": "rate_limit",
+   "retryable": true,
+   "window": 604800.0,
+   "deadline": 1500.0,
+   "attempts": 7,
+   "reset_after": null,
+   "now": 1500.5,
+   "expect": {"wait": null, "deadline": 1500.0, "attempts": 7}
+  },
+  {
+   "name": "rl_next_disabled_window_refuses_but_stamps",
+   "op": "rate_limit_next",
+   "status_code": 429,
+   "reason": "rate_limit",
+   "retryable": true,
+   "window": 0.0,
+   "deadline": null,
+   "attempts": 0,
+   "reset_after": null,
+   "now": 1000.0,
+   "expect": {"wait": null, "deadline": 1000.0, "attempts": 0}
+  },
+  {
+   "name": "rl_next_non_429_leaves_state_untouched",
+   "op": "rate_limit_next",
+   "status_code": 401,
+   "reason": "auth",
+   "retryable": false,
+   "window": 604800.0,
+   "deadline": null,
+   "attempts": 0,
+   "reset_after": null,
+   "now": 1000.0,
+   "expect": {"wait": null, "deadline": null, "attempts": 0}
+  },
+  {
+   "name": "rl_next_reset_wait_clamps_to_window",
+   "op": "rate_limit_next",
+   "status_code": 429,
+   "reason": "rate_limit",
+   "retryable": true,
+   "window": 604800.0,
+   "deadline": 1100.0,
+   "attempts": 4,
+   "reset_after": 3480.0,
+   "now": 1000.0,
+   "expect": {"wait": 100.0, "deadline": 1100.0, "attempts": 5}
+  },
+  {
+   "name": "tr_next_first_failure_stamps_deadline",
+   "op": "transport_next",
+   "reason": "timeout",
+   "retryable": true,
+   "window": 1500.0,
+   "deadline": null,
+   "attempts": 0,
+   "now": 1000.0,
+   "expect": {"wait": 5.0, "deadline": 2500.0, "attempts": 1}
+  },
+  {
+   "name": "tr_next_disabled_window_stamps_nothing",
+   "op": "transport_next",
+   "reason": "timeout",
+   "retryable": true,
+   "window": 0.0,
+   "deadline": null,
+   "attempts": 0,
+   "now": 1000.0,
+   "expect": {"wait": null, "deadline": null, "attempts": 0}
+  },
+  {
+   "name": "tr_next_wait_clamps_to_remaining",
+   "op": "transport_next",
+   "reason": "server_error",
+   "retryable": true,
+   "window": 1500.0,
+   "deadline": 2500.0,
+   "attempts": 9,
+   "now": 2499.0,
+   "expect": {"wait": 1.0, "deadline": 2500.0, "attempts": 10}
+  },
+  {
+   "name": "extended_kind_rate_limit_first",
+   "op": "extended_kind",
+   "rate_limit_wait": 5.0,
+   "transport_wait": 9.0,
+   "expect": {"kind": "rate_limit"}
+  },
+  {
+   "name": "extended_kind_transport_second",
+   "op": "extended_kind",
+   "rate_limit_wait": null,
+   "transport_wait": 9.0,
+   "expect": {"kind": "transport"}
+  },
+  {
+   "name": "extended_kind_both_closed",
+   "op": "extended_kind",
+   "rate_limit_wait": null,
+   "transport_wait": null,
+   "expect": {"kind": ""}
+  },
+  {
+   "name": "reset_seconds_epoch_s",
+   "op": "provider_reset_seconds",
+   "reset_at": 1700000100.0,
+   "now": 1700000000.0,
+   "expect": {"seconds": 100.0}
+  },
+  {
+   "name": "reset_seconds_epoch_ms",
+   "op": "provider_reset_seconds",
+   "reset_at": 1700000100000.0,
+   "now": 1700000000.0,
+   "expect": {"seconds": 100.0}
+  },
+  {
+   "name": "reset_seconds_iso8601_z",
+   "op": "provider_reset_seconds",
+   "reset_at": "2023-11-14T22:15:00Z",
+   "now": 1700000000.0,
+   "expect": {"seconds": 100.0}
+  },
+  {
+   "name": "reset_seconds_past_is_absent",
+   "op": "provider_reset_seconds",
+   "reset_at": 1699999900.0,
+   "now": 1700000000.0,
+   "expect": {"seconds": null}
+  },
+  {
+   "name": "reset_seconds_garbage_is_absent",
+   "op": "provider_reset_seconds",
+   "reset_at": "not-a-time",
+   "now": 1700000000.0,
+   "expect": {"seconds": null}
+  },
+  {
+   "name": "reset_seconds_missing_is_absent",
+   "op": "provider_reset_seconds",
+   "reset_at": null,
+   "now": 1700000000.0,
+   "expect": {"seconds": null}
   }
  ]
 }

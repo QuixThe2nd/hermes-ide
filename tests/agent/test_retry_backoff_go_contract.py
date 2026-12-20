@@ -103,9 +103,52 @@ def _surface_error(case):
     )
 
 
+def _classified_stub(case):
+    """A classified-error stand-in carrying exactly the fields the extended
+    windows key on."""
+    from agent.error_classifier import FailoverReason
+
+    return SimpleNamespace(
+        status_code=int(case.get("status_code", 0)),
+        reason=FailoverReason(case["reason"]),
+        retryable=bool(case.get("retryable", False)),
+    )
+
+
+def _next_answer(case, monkeypatch):
+    """Drive the Python twin's ``next_*_retry`` bookkeeping with a stub
+    agent and return the (wait, deadline, attempts) state after the call."""
+    from agent import transport_retry
+
+    kind = case["op"].removesuffix("_next")  # rate_limit | transport
+    agent = SimpleNamespace(**{
+        f"_{kind}_retry_window_seconds": float(
+            case.get("window", 604800.0 if kind == "rate_limit" else 1500.0)),
+        f"_{kind}_retry_deadline": case.get("deadline"),
+        f"_{kind}_retry_attempts": int(case.get("attempts", 0)),
+    })
+    classified = _classified_stub(case)
+    now = float(case.get("now", 0.0))
+    if kind == "rate_limit":
+        # The table provides reset_after directly; the extraction layer has
+        # its own op (provider_reset_seconds) with a pinned wall clock.
+        monkeypatch.setattr(
+            transport_retry, "_provider_reset_seconds", lambda _e: case.get("reset_after"))
+        wait = transport_retry.next_rate_limit_retry(agent, None, classified, Exception("rl"), now=now)
+    else:
+        wait = transport_retry.next_transport_retry(agent, None, classified, now=now)
+    return {
+        "wait": wait,
+        "deadline": getattr(agent, f"_{kind}_retry_deadline"),
+        "attempts": getattr(agent, f"_{kind}_retry_attempts"),
+    }
+
+
 @pytest.fixture
 def pinned_retry_utils(monkeypatch):
     """Patch points the deterministic rows depend on, restored per test."""
+    # transport_retry's schedulers resolve jittered_backoff through
+    # agent.retry_utils at call time, so the pin below covers them too.
     monkeypatch.setattr(retry_utils, "datetime", _FixedDatetime)
     monkeypatch.setattr(retry_utils, "jittered_backoff", _fake_jittered)
     yield monkeypatch
@@ -145,6 +188,46 @@ def _python_answer(case, monkeypatch) -> object:
         return {"window": format_reset_window(case["seconds"])}
     if op == "reset_delay_from_message":
         return {"seconds": reset_delay_from_message(case["message"])}
+    if op == "rate_limit_wait":
+        from agent import transport_retry
+
+        try:
+            wait = transport_retry.schedule_rate_limit_wait(
+                int(case.get("attempt", 1)), case.get("reset_after"),
+                window=float(case.get("window", 604800.0)),
+                remaining=float(case["remaining"]) if case.get("remaining") is not None else None,
+            )
+        except ValueError as exc:
+            return {"error": str(exc)}
+        return {"wait": wait}
+    if op in ("rate_limit_classified", "transport_classified"):
+        from agent import transport_retry
+
+        classified = _classified_stub(case)
+        if op == "rate_limit_classified":
+            return {"qualifies": transport_retry.is_rate_limit_retry_classified(classified)}
+        return {"qualifies": transport_retry.is_transport_retry_classified(classified)}
+    if op in ("rate_limit_next", "transport_next"):
+        return _next_answer(case, monkeypatch)
+    if op == "extended_kind":
+        from agent import transport_retry
+
+        return {"kind": transport_retry.extended_retry_kind(
+            case.get("rate_limit_wait"), case.get("transport_wait")) or ""}
+    if op == "provider_reset_seconds":
+        from agent import transport_retry
+
+        error = _FakeAPIError(body={"error": {"resets_at": case.get("reset_at")}})
+        return {"seconds": transport_retry._provider_reset_seconds(
+            error, now=float(case.get("now", 0.0)))}
+    if op == "format_duration_compact":
+        from agent.usage_pricing import format_duration_compact
+
+        return {"duration": format_duration_compact(case["seconds"])}
+    if op == "rate_limit_status":
+        from agent import transport_retry
+
+        return {"status": transport_retry.rate_limit_status_line(case.get("reset_hint", ""), case["wait"])}
     if op == "surface":
         agent = _FakeAgent()
         wait = compute_error_backoff(
@@ -176,6 +259,31 @@ def test_go_binary_answers_the_shared_table(case, go_retrybackoff):
     )
     assert run.returncode == 0, run.stderr
     assert json.loads(run.stdout) == case["expect"]
+
+
+# Rows where the PYTHON side decides the extended-window kind (rate-limit vs
+# transport vs none) and formats the status line. ``transport_extended`` rows
+# are excluded: the Go status line for those still renders through the
+# rate-limit helper, so byte-parity there is asserted against the table
+# expectation instead.
+_STATUS_LINE_CASES = [
+    c for c in _TABLE_CASES
+    if c["op"] == "rate_limit_status" and "transport_extended" not in c["name"]
+]
+
+
+@pytest.mark.parametrize("case", _STATUS_LINE_CASES, ids=lambda c: c["name"])
+def test_go_and_python_status_lines_match(case, pinned_retry_utils, go_retrybackoff):
+    """The user sees ONE status string regardless of which runtime computed
+    it — pin Go's renderer byte-identical to Python's for those rows."""
+    if go_retrybackoff is None:
+        pytest.skip("no Go toolchain")
+    run = subprocess.run(
+        [go_retrybackoff], input=json.dumps(case), capture_output=True, text=True, timeout=60,
+    )
+    assert run.returncode == 0, run.stderr
+    python_status = _python_answer(case, pinned_retry_utils)["status"]
+    assert json.loads(run.stdout)["status"] == python_status
 
 
 def _build_retrybackoff(binary_dir: Path) -> str | None:

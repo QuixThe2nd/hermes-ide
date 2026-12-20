@@ -47,6 +47,7 @@ We keep the parts that work until their replacement is ready. We don't need a fu
 - **Code is delegated, not written in chat.** Coding lanes (Claude Code and friends) do the work; the agent plans, verifies, and publishes.
 - **Delegated coding agents own the codebase.** They merge duplicates, fix related bugs, and keep adjacent cleanups in separate tested commits.
 - **Quiet checks stay quiet.** A no-change cron reply is still suppressed when the sign-off emoji shares the marker's line; a report that merely ends in the token still delivers.
+- **Turns wait out the weather.** A provider rate-limit storm no longer kills the turn: once regular retries end on a 429, the turn keeps waiting inside a week-scale rate-limit window (`agent.rate_limit_retry_window_seconds`) — provider reset-time first, one visible status line per wait, `/stop` still aborts instantly — and a rate-limited goal judge fails open instead of pausing the goal. `0` restores the legacy fast-fail.
 - **Batteries included.** Tooling, pipelines and integrations live in this tree. Upstream ships slim; we ship ready.
 - **No upstream sync.** NousResearch/hermes-agent is ancestry, not an update source. Differences are intentional.
 

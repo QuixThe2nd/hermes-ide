@@ -136,10 +136,79 @@ func goAnswer(t *testing.T, c sharedCase) any {
 		}
 		wait, surface := ComputeWaitSurface(intOf(t, c["retry_count"], 1), ra, boolOf(c["is_rate_limited"]), boolOf(c["zai"]))
 		return map[string]any{"wait": wait, "surface": surface}
+	case "rate_limit_wait":
+		var ra *float64
+		if v, ok := floatOf(t, c["reset_after"]); ok {
+			ra = &v
+		}
+		window, ok := floatOf(t, c["window"])
+		if !ok {
+			window = 604800
+		}
+		remaining, ok := floatOf(t, c["remaining"])
+		if !ok {
+			remaining = window
+		}
+		wait, err := RateLimitWait(intOf(t, c["attempt"], 1), ra, window, remaining)
+		if err != nil {
+			return map[string]any{"error": err.Error()}
+		}
+		return map[string]any{"wait": wait}
+	case "rate_limit_status":
+		wait, _ := floatOf(t, c["wait"])
+		return map[string]any{"status": RateLimitStatus(str(c["reset_hint"]), wait)}
+	case "rate_limit_classified":
+		return map[string]any{"qualifies": IsRateLimitRetryClassified(
+			intOf(t, c["status_code"], 0), str(c["reason"]), boolOf(c["retryable"]))}
+	case "transport_classified":
+		return map[string]any{"qualifies": IsTransportRetryClassified(
+			str(c["reason"]), boolOf(c["retryable"]))}
+	case "rate_limit_next":
+		window, ok := floatOf(t, c["window"])
+		if !ok {
+			window = DefaultRateLimitRetryWindowSeconds
+		}
+		wait, deadline, attempts := RateLimitNext(
+			intOf(t, c["status_code"], 0), str(c["reason"]), boolOf(c["retryable"]),
+			window, floatPtrOf(t, c["deadline"]), intOf(t, c["attempts"], 0),
+			floatPtrOf(t, c["reset_after"]), numOr(t, c, "now"),
+		)
+		return nextAnswer(wait, deadline, attempts)
+	case "transport_next":
+		window, ok := floatOf(t, c["window"])
+		if !ok {
+			window = DefaultTransportRetryWindowSeconds
+		}
+		wait, deadline, attempts := TransportNext(
+			str(c["reason"]), boolOf(c["retryable"]),
+			window, floatPtrOf(t, c["deadline"]), intOf(t, c["attempts"], 0), numOr(t, c, "now"),
+		)
+		return nextAnswer(wait, deadline, attempts)
+	case "extended_kind":
+		return map[string]any{"kind": ExtendedKind(
+			floatPtrOf(t, c["rate_limit_wait"]), floatPtrOf(t, c["transport_wait"]))}
+	case "provider_reset_seconds":
+		return map[string]any{"seconds": ProviderResetSeconds(
+			normalize(c["reset_at"]), numOr(t, c, "now"))}
 	default:
 		t.Fatalf("unknown op %q", op)
 		return nil
 	}
+}
+
+// floatPtrOf reads an optional JSON number as *float64 (nil when absent).
+func floatPtrOf(t *testing.T, v any) *float64 {
+	t.Helper()
+	if f, ok := floatOf(t, v); ok {
+		return &f
+	}
+	return nil
+}
+
+// nextAnswer renders the shared (wait, deadline, attempts) answer shape of
+// the *_next ops: nil pointers as JSON null.
+func nextAnswer(wait, deadline *float64, attempts int) map[string]any {
+	return map[string]any{"wait": wait, "deadline": deadline, "attempts": attempts}
 }
 
 func numOr(t *testing.T, c sharedCase, k string) float64 {
@@ -269,6 +338,177 @@ func TestBoolAndGarbageRetryAfterRefuse(t *testing.T) {
 	}
 	if v := ParseRetryAfter("Wed, 21 Oct 2015 07:28:00 GMT", fixedNow); v == nil || *v != 0 {
 		t.Fatalf("past HTTP-date must clamp to 0, got %v", v)
+	}
+}
+
+// TestRateLimitWaitResetTimeFirstAndClamped pins the extended-window laws:
+// a stated provider reset IS the wait — whether longer OR shorter than the
+// doubling schedule, never capped at 600s, floored at the 1s base quantum —
+// and no wait exceeds the remaining window.
+func TestRateLimitWaitResetTimeFirstAndClamped(t *testing.T) {
+	long := 3480.0
+	short := 45.0
+	subSecond := 0.2
+	window := 604800.0
+	for attempt := 1; attempt <= 12; attempt++ {
+		doubling, err := RateLimitWait(attempt, nil, window, window)
+		if err != nil {
+			t.Fatalf("attempt %d without reset refused: %v", attempt, err)
+		}
+		if withLong, err := RateLimitWait(attempt, &long, window, window); err != nil || withLong != long {
+			t.Errorf("attempt %d: the stated reset is the wait regardless of the schedule (%v): %v, %v", attempt, doubling, withLong, err)
+		}
+		if withShort, err := RateLimitWait(attempt, &short, window, window); err != nil || withShort != short {
+			t.Errorf("attempt %d: a short stated reset must shorten the wait (%v): %v, %v", attempt, doubling, withShort, err)
+		}
+		if withSub, err := RateLimitWait(attempt, &subSecond, window, window); err != nil || withSub != RateLimitBaseDelay {
+			t.Errorf("attempt %d: a sub-second reset must floor at the base quantum: %v, %v", attempt, withSub, err)
+		}
+	}
+	remaining := 100.0
+	got, err := RateLimitWait(6, &long, window, remaining)
+	if err != nil {
+		t.Fatalf("clamped wait refused: %v", err)
+	}
+	if got != remaining {
+		t.Errorf("wait must clamp to the remaining window: got %v, want %v", got, remaining)
+	}
+	if _, err := RateLimitWait(1, nil, 0, 0); err != ErrNoResetTable {
+		t.Errorf("window 0 must refuse as legacy fast-fail, got %v", err)
+	}
+	if _, err := RateLimitWait(1, nil, window, 0); err != ErrWindowSpent {
+		t.Errorf("spent window must refuse, got %v", err)
+	}
+}
+
+// TestRateLimitNextBookkeeping pins the per-turn state machine: the first
+// qualifying consult stamps deadline = now + window (and stamps it even
+// when a disabled table then refuses — the Python call order), later
+// consults keep it, and attempts increment per scheduled wait only.
+func TestRateLimitNextBookkeeping(t *testing.T) {
+	wait, deadline, attempts := RateLimitNext(429, ReasonRateLimit, true, 604800, nil, 0, nil, 1000)
+	if wait == nil || *wait != RateLimitBaseDelay {
+		t.Fatalf("first consult must schedule the base-quantum wait, got %v", wait)
+	}
+	if deadline == nil || *deadline != 1000+604800 {
+		t.Fatalf("first consult must stamp deadline = now + window, got %v", deadline)
+	}
+	if attempts != 1 {
+		t.Fatalf("a scheduled wait must increment attempts, got %d", attempts)
+	}
+	// A non-429 verdict leaves every field untouched.
+	wait, deadline, attempts = RateLimitNext(401, "auth", false, 604800, deadline, attempts, nil, 1000)
+	if wait != nil || deadline == nil || *deadline != 1000+604800 || attempts != 1 {
+		t.Fatalf("a non-qualifying verdict must not touch the bookkeeping: %v %v %d", wait, deadline, attempts)
+	}
+	// A disabled window refuses but the consult still stamps the deadline
+	// (bug-compatible with next_rate_limit_retry's call order).
+	wait, deadline, attempts = RateLimitNext(429, ReasonRateLimit, true, 0, nil, 0, nil, 1000)
+	if wait != nil || deadline == nil || *deadline != 1000 {
+		t.Fatalf("disabled window: wait nil, deadline stamped at now+window: %v %v", wait, deadline)
+	}
+	if attempts != 0 {
+		t.Fatalf("a refused consult must not increment attempts, got %d", attempts)
+	}
+	// Window spent: past deadline refuses without moving attempts.
+	past := 999.0
+	wait, _, attempts = RateLimitNext(429, ReasonRateLimit, true, 604800, &past, 3, nil, 1000)
+	if wait != nil || attempts != 3 {
+		t.Fatalf("a spent window must refuse in place: %v %d", wait, attempts)
+	}
+}
+
+// TestTransportNextBookkeeping pins the transport window's asymmetries: a
+// disabled window refuses BEFORE any deadline is stamped, and the wait is
+// the capped backoff clamped to the remaining window.
+func TestTransportNextBookkeeping(t *testing.T) {
+	wait, deadline, _ := TransportNext(ReasonTimeout, true, 0, nil, 0, 1000)
+	if wait != nil || deadline != nil {
+		t.Fatalf("a disabled transport window must refuse without stamping: %v %v", wait, deadline)
+	}
+	wait, deadline, attempts := TransportNext(ReasonTimeout, true, 1500, nil, 0, 1000)
+	if wait == nil || *wait != TransportBaseDelay {
+		t.Fatalf("first transport consult must schedule the base wait, got %v", wait)
+	}
+	if deadline == nil || *deadline != 2500 || attempts != 1 {
+		t.Fatalf("bookkeeping = %v/%d, want deadline 2500, attempts 1", deadline, attempts)
+	}
+	// 1s from the deadline the scheduled wait clamps to what is left.
+	wait, _, _ = TransportNext(ReasonTimeout, true, 1500, deadline, attempts, 2499)
+	if wait == nil || *wait != 1 {
+		t.Fatalf("the wait must clamp to the remaining window, got %v", wait)
+	}
+	if wait, _, _ := TransportNext(ReasonRateLimit, true, 1500, nil, 0, 1000); wait != nil {
+		t.Fatalf("rate-limit verdicts belong to the other table, got %v", wait)
+	}
+}
+
+// TestExtendedKindPrecedence pins the table order: rate-limit first,
+// transport second, "" when both are closed.
+func TestExtendedKindPrecedence(t *testing.T) {
+	w := 5.0
+	if kind := ExtendedKind(&w, &w); kind != "rate_limit" {
+		t.Fatalf("both tables open must answer rate_limit, got %q", kind)
+	}
+	if kind := ExtendedKind(nil, &w); kind != "transport" {
+		t.Fatalf("only transport open must answer transport, got %q", kind)
+	}
+	if kind := ExtendedKind(nil, nil); kind != "" {
+		t.Fatalf("both closed must answer \"\", got %q", kind)
+	}
+}
+
+// TestParseAbsoluteTimestampForms pins the accepted reset_at shapes: epoch
+// seconds, epoch milliseconds, offset-bearing ISO-8601; refusals for
+// blank, garbage, non-positive, and bool input.
+func TestParseAbsoluteTimestampForms(t *testing.T) {
+	if v := ParseAbsoluteTimestamp(1_700_000_000.0); v == nil || *v != 1_700_000_000 {
+		t.Fatalf("epoch seconds must pass through, got %v", v)
+	}
+	if v := ParseAbsoluteTimestamp(1_700_000_000_000.0); v == nil || *v != 1_700_000_000 {
+		t.Fatalf("epoch milliseconds must scale down, got %v", v)
+	}
+	if v := ParseAbsoluteTimestamp("2026-12-20T10:00:00Z"); v == nil || *v != float64(time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC).Unix()) {
+		t.Fatalf("ISO-8601 Z must parse, got %v", v)
+	}
+	for _, bad := range []any{"", "  ", "not-a-time", 0.0, -5.0, true, nil} {
+		if v := ParseAbsoluteTimestamp(bad); v != nil {
+			t.Fatalf("%v must refuse, got %v", bad, *v)
+		}
+	}
+}
+
+// TestProviderResetSecondsPastIsAbsent pins that a reset at or before now
+// never shortens a wait — it reads as no reset at all.
+func TestProviderResetSecondsPastIsAbsent(t *testing.T) {
+	if v := ProviderResetSeconds(1_700_000_000.0, 1_700_000_100.0); v != nil {
+		t.Fatalf("a past reset must be absent, got %v", *v)
+	}
+	if v := ProviderResetSeconds(1_700_000_100.0, 1_700_000_000.0); v == nil || *v != 100 {
+		t.Fatalf("a future reset must answer the delta, got %v", v)
+	}
+}
+
+// TestFormatDurationCompactTwin pins the twin of
+// usage_pricing.format_duration_compact, including the shared %.0f
+// ties-to-even rounding.
+func TestFormatDurationCompactTwin(t *testing.T) {
+	for _, tc := range []struct {
+		seconds float64
+		want    string
+	}{
+		{45, "45s"},
+		{57.98, "58s"},
+		{59.5, "60s"},
+		{90, "2m"},
+		{3479.9, "58m"},
+		{3660, "1h 1m"},
+		{3600, "1h"},
+		{129600, "1.5d"},
+	} {
+		if got := FormatDurationCompact(tc.seconds); got != tc.want {
+			t.Errorf("FormatDurationCompact(%v) = %q, want %q", tc.seconds, got, tc.want)
+		}
 	}
 }
 

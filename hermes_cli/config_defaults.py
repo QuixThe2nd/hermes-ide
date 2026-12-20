@@ -152,6 +152,13 @@ DEFAULT_CONFIG = {
         # regular retries are exhausted, with capped exponential backoff. Default
         # 25 min rides out WAN outages; 0 restores the fast-fail behavior.
         "transport_retry_window_seconds": 1500,
+        # Total seconds a user turn may keep waiting on rate limits (HTTP 429)
+        # after the regular retries are exhausted — a provider-stated reset
+        # time is the wait (never clamped at the regular 600s Retry-After
+        # cap), the doubling schedule 1→2→4→…→600s applies otherwise, every
+        # wait clamped to the remaining window. Default one week rides out
+        # provider storms; 0 restores the legacy fast-fail.
+        "rate_limit_retry_window_seconds": 604800,
         # Empty-response retry guard (NS-503).  The empty-retry loop
         # re-sends the full conversation input at full price on every
         # attempt; these settings stop it from re-billing *deterministic*

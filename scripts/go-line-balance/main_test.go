@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -132,6 +133,103 @@ func TestEqualCountsPasses(t *testing.T) {
 	}
 	assertContains(t, out, "python added lines: 3")
 	assertContains(t, out, "go added lines: 3")
+}
+
+// checkJSON runs the checker with --json and returns (exit code, decoded
+// report).
+func checkJSON(t *testing.T, repo, base, head string) (int, jsonReport) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"--repo", repo, "--base", base, "--head", head, "--json"}, &stdout, &stderr)
+	var report jsonReport
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatalf("--json output is not a single JSON report: %v\n%s", err, stdout.String())
+	}
+	return code, report
+}
+
+func TestJSONViolation(t *testing.T) {
+	repo := newRepo(t)
+	base := commit(t, repo, "base")
+	writeFile(t, repo, "app.py", lines(5, "p"))
+	writeFile(t, repo, "app.go", lines(1, "g"))
+	commit(t, repo, "add")
+
+	code, report := checkJSON(t, repo, base, "HEAD")
+	if code != 1 {
+		t.Fatalf("exit = %d, want 1", code)
+	}
+	if report.PythonAdded != 5 || report.GoAdded != 1 {
+		t.Fatalf("counts = python %d / go %d, want 5/1", report.PythonAdded, report.GoAdded)
+	}
+	if report.Result != "fail" {
+		t.Fatalf("result = %q, want %q", report.Result, "fail")
+	}
+	if report.NetDeletionExemption {
+		t.Fatal("net_deletion_exemption must be false for an additions-only diff")
+	}
+	if report.Base == "" || report.Head == "" {
+		t.Fatal("report must carry the resolved base/head refs")
+	}
+}
+
+func TestJSONBalanced(t *testing.T) {
+	repo := newRepo(t)
+	base := commit(t, repo, "base")
+	writeFile(t, repo, "a.py", lines(3, "p"))
+	writeFile(t, repo, "a.go", lines(3, "g"))
+	commit(t, repo, "add")
+
+	code, report := checkJSON(t, repo, base, "HEAD")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	if report.Result != "ok" {
+		t.Fatalf("result = %q, want %q", report.Result, "ok")
+	}
+}
+
+// TestJSONNetDeletionExemption pins that the exemption surfaces in the
+// machine-readable report, not only in the prose lines.
+func TestJSONNetDeletionExemption(t *testing.T) {
+	repo := newRepo(t)
+	writeFile(t, repo, "big.py", lines(100, "p"))
+	base := commit(t, repo, "base")
+	if err := os.Remove(filepath.Join(repo, "big.py")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, repo, "new.py", lines(5, "n"))
+	commit(t, repo, "replace")
+
+	code, report := checkJSON(t, repo, base, "HEAD")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	if !report.NetDeletionExemption {
+		t.Fatal("net_deletion_exemption must be true when deletions dominate >= 10x")
+	}
+	if report.Result != "ok" {
+		t.Fatalf("result = %q, want %q", report.Result, "ok")
+	}
+}
+
+// TestJSONOmitsExemptFieldsWhenNoExemptPath pins that exempt_* keys stay
+// absent (omitempty) when the diff touches no exempt prefix, matching the
+// text output's no-visibility-line behavior.
+func TestJSONOmitsExemptFieldsWhenNoExemptPath(t *testing.T) {
+	repo := newRepo(t)
+	base := commit(t, repo, "base")
+	writeFile(t, repo, "a.go", lines(2, "g"))
+	commit(t, repo, "add")
+
+	var stdout bytes.Buffer
+	code := run([]string{"--repo", repo, "--base", base, "--head", "HEAD", "--json"}, &stdout, &bytes.Buffer{})
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	if bytes.Contains(stdout.Bytes(), []byte("exempt_")) {
+		t.Fatalf("exempt_* keys must be omitted without an exempt path:\n%s", stdout.String())
+	}
 }
 
 func TestGoExceedsPythonPasses(t *testing.T) {

@@ -45,7 +45,8 @@ _JUDGE_RESPONSE_SNIPPET_CHARS = 4000
 # user instead of quietly burning model budget.
 DEFAULT_MAX_CONSECUTIVE_PARSE_FAILURES = 2
 # Consecutive transport failures (401, timeout, DNS) before auto-pause: a broken API key returns
-# 401 every call and must not spend every turn on an unreachable judge.
+# 401 every call and must not spend every turn on an unreachable judge. Rate limits (429) do NOT
+# count: the provider answered and asked us to wait, so the judge is simply retried next turn.
 DEFAULT_MAX_CONSECUTIVE_TRANSPORT_FAILURES = 2
 
 # Quality gates: deterministic shell commands that must pass before the judge may declare DONE. A
@@ -820,7 +821,8 @@ def judge_goal(
 
     Returns ``(verdict, reason, parse_failed, wait_directive, transport_failed)``; verdict is done /
     blocked / continue / wait / skipped. ``parse_failed`` means unusable output; transport errors
-    set ``transport_failed`` instead and fail-open to ``continue``.
+    set ``transport_failed`` instead and fail-open to ``continue`` — EXCEPT a rate limit (429):
+    the provider answered and asked us to wait, so those fail open without counting.
     """
     if not goal.strip():
         return "skipped", "empty goal", False, None, False
@@ -866,7 +868,14 @@ def judge_goal(
         return "continue", f"goal_judge auxiliary client unavailable: {exc}", False, None, True
     except Exception as exc:
         logger.info("goal judge: API call failed (%s) — falling through to continue", exc)
-        return "continue", f"judge error: {type(exc).__name__}", False, None, True
+        # A 429 is not the broken-judge-config signal the transport auto-pause exists for:
+        # the provider answered and asked us to wait, so the judge fails open WITHOUT
+        # counting toward the auto-pause and is retried next turn. Auth/DNS/etc. still count.
+        from agent.error_classifier import FailoverReason, classify_api_error
+
+        _classified = classify_api_error(exc, provider="", model="")
+        _counted = _classified.reason is not FailoverReason.rate_limit
+        return "continue", f"judge error: {type(exc).__name__}", False, None, _counted
 
     verdict, reason, parse_failed, wait_directive = _parse_judge_response(raw)
     logger.info("goal judge: verdict=%s reason=%s%s", verdict, _truncate(reason, 120),

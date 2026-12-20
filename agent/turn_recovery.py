@@ -840,6 +840,14 @@ def max_retries_exhausted_result(
             classified.reason.value, label=provider_label_for(provider), attempts=max_retries,
             summary=_final_summary, reset_seconds=_reset_at - time.time() if _reset_at else None,
         )
+        if classified.reason is FailoverReason.rate_limit:
+            # The retry-storm fix held the turn inside the configured window
+            # before giving up — the final copy names how long it held on.
+            _rl_window = float(getattr(agent, "_rate_limit_retry_window_seconds", 0.0) or 0.0)
+            if _rl_window > 0:
+                from agent.retry_utils import format_reset_window
+
+                _final_response += f" (rate-limit retry window: {format_reset_window(_rl_window)})"
     if _is_thinking_timeout:
         # Thinking-timeout guidance overrides stream-drop guidance, which would wrongly
         # suggest splitting large file writes.

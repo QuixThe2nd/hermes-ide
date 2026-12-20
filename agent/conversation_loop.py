@@ -1550,6 +1550,10 @@ def _run_conversation_turn(
     agent._transient_reconnect_notice_sent = False
     agent._transport_retry_deadline = None
     agent._transport_retry_attempts = 0
+    # Rate-limit window: same per-turn reset; the deadline is then stamped
+    # from the FIRST 429 of the turn (agent/transport_retry.py).
+    agent._rate_limit_retry_deadline = None
+    agent._rate_limit_retry_attempts = 0
 
     s = _LoopState(
         system_message=system_message, moa_config=moa_config,
@@ -1851,6 +1855,10 @@ def _run_conversation_inlined(
     agent._transient_reconnect_notice_sent = False
     agent._transport_retry_deadline = None
     agent._transport_retry_attempts = 0
+    # Rate-limit window: same per-turn reset; the deadline is then stamped
+    # from the FIRST 429 of the turn (agent/transport_retry.py).
+    agent._rate_limit_retry_deadline = None
+    agent._rate_limit_retry_attempts = 0
 
     # Main conversation loop counters (pure locals consumed by the loop below).
     api_call_count = 0
@@ -5010,6 +5018,14 @@ def _run_conversation_inlined(
                     classified.retryable, classified.should_compress,
                     classified.should_rotate_credential, classified.should_fallback,
                 )
+                # Stamp the rate-limit window from the FIRST 429 of the turn
+                # so regular-retry time counts against the extended window
+                # (the retry storm fix — see agent/transport_retry.py).
+                if classified.reason is FailoverReason.rate_limit:
+                    from agent.transport_retry import note_rate_limit_failure
+
+                    note_rate_limit_failure(agent)
+
                 agent._invoke_api_request_error_hook(
                     task_id=effective_task_id,
                     turn_id=turn_id,
@@ -6622,28 +6638,21 @@ def _run_conversation_inlined(
                         _retry.primary_recovery_attempted = False
                         _retry.restart_with_rebuilt_messages = True
                         break
-                    # Extended transport-retry budget (2026-11-12 incident, mirrors
-                    # settle_unrecovered_error): a transient transport failure with
-                    # no fallback left buys one more attempt inside the configurable
-                    # window, with capped exponential backoff. Raising max_retries by
-                    # exactly one keeps every later failure flowing back here.
-                    from agent.transport_retry import next_transport_retry as _next_transport_retry
-                    from agent.turn_recovery import interruptible_backoff_sleep as _interruptible_backoff_sleep
+                    # Extended retry budget (2026-11-12 transport incident;
+                    # 2026-12 rate-limit storm; mirrors settle_unrecovered_error):
+                    # with no fallback left, a transient transport failure or a
+                    # 429 keeps waiting inside its own window — the rate-limit
+                    # table answers first, the transport window second.
+                    from agent.transport_retry import run_extended_retry as _run_extended_retry
 
-                    _transport_wait = _next_transport_retry(agent, _retry, classified)
-                    if _transport_wait is not None:
-                        _interrupted = _interruptible_backoff_sleep(
-                            agent, _transport_wait, _retry, messages=messages,
-                            conversation_history=conversation_history, api_call_count=api_call_count,
-                            abort_message="Interrupt detected during extended transport retry wait, aborting.",
-                            interrupt_text=(
-                                f"Operation interrupted: extended transport retry after error "
-                                f"({type(api_error).__name__}: {agent._clean_error_message(str(api_error))})."
-                            ),
-                            activity_label=f"extended transport retry (wait {int(_transport_wait)}s)",
-                        )
-                        if _interrupted is not None:
-                            return _interrupted
+                    _outcome = _run_extended_retry(
+                        agent, api_error, _retry, classified,
+                        messages=messages, conversation_history=conversation_history,
+                        api_call_count=api_call_count, status=agent._emit_diagnostic_status,
+                    )
+                    if _outcome is not None:
+                        if _outcome.interrupted is not None:
+                            return _outcome.interrupted
                         if _retry.restart_with_redirected_messages:
                             break
                         max_retries += 1
