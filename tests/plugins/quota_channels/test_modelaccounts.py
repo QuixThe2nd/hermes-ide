@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import shutil
 import struct
 import subprocess
@@ -33,6 +34,7 @@ BULLET = "•"
 
 ANTHROPIC_TOKEN_ONE = "sk-ant-oat01-CLAUDEONE"
 ANTHROPIC_TOKEN_TWO = "sk-ant-oat01-CLAUDETWO"
+ANTHROPIC_TOKEN_THREE = "sk-ant-oat01-CLAUDETHREE"
 KIMI_DEAD_KEY = "sk-kimi-DEADKEY"
 KIMI_LIVE_KEY = "sk-kimi-LIVEKEY"
 ZAI_TOKEN = "zai-token-AAA"
@@ -43,6 +45,7 @@ LITELLM_ADMIN_KEY = "sk-litellm-admin-key"
 ALL_SECRETS = (
     ANTHROPIC_TOKEN_ONE,
     ANTHROPIC_TOKEN_TWO,
+    ANTHROPIC_TOKEN_THREE,
     KIMI_DEAD_KEY,
     KIMI_LIVE_KEY,
     ZAI_TOKEN,
@@ -113,6 +116,7 @@ class FakeWorld:
     def __init__(self, *, litellm_status=200, litellm_rows=None):
         self.creates = []
         self.renames = []
+        self.reorders = []
         self.deletes = []
         self.probes = []
         self.channel_names = {}
@@ -128,18 +132,29 @@ class FakeWorld:
         self.grok_usage = (20.0, 1_700_000_000 + 3 * DAY)  # (used_pct, period_end epoch)
         self.route_quota = {}        # route_id -> (status, payload); the proxy endpoint
         self.route_quota_calls = []  # (route_id, authorization) seen by the proxy
+        # Voice-channel positions, materialized from creation order on the
+        # first guild-channels GET and kept in sync by reorder PATCHes.
+        self.positions = {}
+        # (status, body) a reorder PATCH should fail with; None = apply it.
+        self.reorder_response = None
 
     # -- Discord ------------------------------------------------------
     def _discord(self, method, path, body):
         if method == "GET" and path.endswith("/channels"):
+            if not self.positions:
+                self.positions = {
+                    cid: i for i, cid in enumerate(sorted(self.channel_ids))
+                }
             return 200, json.dumps(
-                [{"id": cid, "position": i} for i, cid in enumerate(sorted(self.channel_ids))]
+                [{"id": cid, "position": pos} for cid, pos in self.positions.items()]
             ).encode()
         if method == "POST" and "/guilds/" in path and path.endswith("/channels"):
             self._next_id += 1
             cid = str(self._next_id)
             self.creates.append(body)
             self.channel_ids.add(cid)
+            if self.positions:
+                self.positions[cid] = max(self.positions.values()) + 1
             self.channel_names[cid] = body.get("name", "")
             return 201, json.dumps({"id": cid}).encode()
         if method == "DELETE":
@@ -148,8 +163,11 @@ class FakeWorld:
             return 204, b""
         if method == "PATCH":
             if isinstance(body, list):  # guild channel reorder
-                self.reorders = getattr(self, "reorders", [])
                 self.reorders.append(body)
+                if self.reorder_response is not None:
+                    return self.reorder_response
+                for move in body:
+                    self.positions[str(move["id"])] = move["position"]
                 return 204, b""
             cid = path.rsplit("/", 1)[-1]
             if cid in self.channel_names and body and "name" in body:
@@ -241,7 +259,7 @@ class FakeWorld:
         raise AssertionError((method, host, path))
 
 
-def _write_home(tmp_path, *, auth_doc, env_lines, litellm=True):
+def _write_home(tmp_path, *, auth_doc, env_lines, litellm=True, section_extra=None):
     (tmp_path / "auth.json").write_text(json.dumps(auth_doc), encoding="utf-8")
     (tmp_path / ".env").write_text("\n".join(env_lines) + "\n", encoding="utf-8")
     secrets = tmp_path / "secrets"
@@ -250,6 +268,8 @@ def _write_home(tmp_path, *, auth_doc, env_lines, litellm=True):
     section = {"guild_id": "guild", "category_id": "cat"}
     if litellm:
         section["litellm"] = {"api": "https://litellm.internal", "key_env": "LITELLM_ADMIN_KEY"}
+    if section_extra:
+        section.update(section_extra)
     config = {
         "quota_channels": section,
     }
@@ -1296,3 +1316,208 @@ class TestAuthDeadSupersede:
         kimi_names = [n for n in world.channel_names.values() if n.startswith("Kimi")]
         assert len(kimi_names) == 1, world.channel_names
         assert "92%" not in " ".join(kimi_names)
+
+
+# ---------------------------------------------------------------------------
+# Deterministic row order: provider groups by best rank, rows by label number
+# ---------------------------------------------------------------------------
+
+
+class TestRowOrdering:
+    """Live symptom: Grok, Claude 1, Claude 3, Codex, Kimi, Claude 2 — the
+    per-row quota rank interleaved providers and sank the low-quota Claude 2
+    to the bottom. The wall must keep one provider's rows contiguous in
+    label-number order and order the GROUPS by the best rank any row in the
+    group earns."""
+
+    LABELS = ("Claude 1", "Claude 2", "Claude 3", "Codex", "Grok", "Kimi")
+
+    def _order_home(self, tmp_path):
+        """3 native Claude links + Codex/Grok store slots, a dead native
+        Kimi env key (a masked LiteLLM deployment covers the provider, so
+        the native row is superseded with no channel) and a hidden z.ai
+        pool entry (no row at all)."""
+        auth = {
+            "credential_pool": {
+                "anthropic": [
+                    {"id": "claude-1", "access_token": ANTHROPIC_TOKEN_ONE},
+                    {"id": "claude-2", "access_token": ANTHROPIC_TOKEN_TWO},
+                    {"id": "claude-3", "access_token": ANTHROPIC_TOKEN_THREE},
+                ],
+                "zai": [{"id": "zai-1", "access_token": ZAI_TOKEN}],
+            },
+            "providers": {
+                "openai-codex": {"tokens": {"access_token": CODEX_TOKEN}},
+                "xai-oauth": {"tokens": {"access_token": GROK_TOKEN}},
+            },
+        }
+        env = [
+            f"KIMI_API_KEY={KIMI_DEAD_KEY}",
+            f"LITELLM_ADMIN_KEY={LITELLM_ADMIN_KEY}",
+        ]
+        return _write_home(
+            tmp_path,
+            auth_doc=auth,
+            env_lines=env,
+            section_extra={"enabled_providers": {"zai": False}},
+        )
+
+    def _order_world(self, now):
+        """Quota outcomes with clear group separation: Grok 95% resetting
+        in 2h > Claude (50% of the binding 5h window) > Codex 50% in 24h
+        > Kimi 30% in 48h — while Claude 2 sits at 1% (the low-quota
+        sink)."""
+        world = FakeWorld(litellm_rows=[_litellm_kimi_masked_row()])
+        world.anthropic_usage = {
+            token: (200, {
+                "five_hour": {"utilization_precise": used, "resets_at": _iso(5 * 3600)},
+                "seven_day": {"utilization_precise": 20.0, "resets_at": _iso(7 * DAY)},
+            })
+            for token, used in (
+                (ANTHROPIC_TOKEN_ONE, 50.0),
+                (ANTHROPIC_TOKEN_TWO, 99.0),
+                (ANTHROPIC_TOKEN_THREE, 50.0),
+            )
+        }
+        world.anthropic_profiles = {
+            ANTHROPIC_TOKEN_ONE: "uuid-claude-one",
+            ANTHROPIC_TOKEN_TWO: "uuid-claude-two",
+            ANTHROPIC_TOKEN_THREE: "uuid-claude-three",
+        }
+        world.codex_usage = {"rate_limit": {"primary_window": {
+            "used_percent": 50.0, "reset_after_seconds": DAY,
+        }}}
+        world.grok_usage = (5.0, int(now) + 2 * 3600)
+        world.route_quota = {
+            "kimi-deploy-1": (200, {"remaining": 30, "reset_seconds": 2 * DAY}),
+        }
+        return world
+
+    def _run_tick(self, config, state, world, now):
+        result = modelaccounts.run_accounts_quota(
+            config,
+            state,
+            headers={"Authorization": "Bot discord-bot-token"},
+            http_fn=world,
+            now_fn=lambda: now,
+        )
+        assert result is not None
+        return result
+
+    def _saved_state(self, tmp_path):
+        return json.loads(
+            (tmp_path / "quota_channels_state.json").read_text(encoding="utf-8")
+        )
+
+    def _labels_by_cid(self, world):
+        labeled = {}
+        for cid, name in world.channel_names.items():
+            for label in self.LABELS:
+                if name.startswith(label + ":"):
+                    labeled[cid] = label
+        return labeled
+
+    def test_provider_groups_by_best_rank_rows_by_label_number(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        now = time.time()
+        section = self._order_home(tmp_path)
+        world = self._order_world(now)
+        config = _config(section)
+
+        # Tick 0 discovers and binds every rendered row; the hidden z.ai
+        # account and the superseded native Kimi account get no channel.
+        self._run_tick(config, {}, world, now)
+        created = [body["name"] for body in world.creates]
+        assert len(created) == 6, created
+        assert not any(name.startswith("z.ai") for name in created), created
+        labels_by_cid = self._labels_by_cid(world)
+        assert sorted(labels_by_cid.values()) == sorted(self.LABELS), labels_by_cid
+
+        # Recreate the live symptom layout: Claude 2's channel was created
+        # last, so it sits at the bottom, providers interleaved.
+        symptom = ["Grok", "Claude 1", "Claude 3", "Codex", "Kimi", "Claude 2"]
+        cid_of = {label: cid for cid, label in labels_by_cid.items()}
+        world.positions = {
+            cid_of[label]: slot for slot, label in enumerate(symptom)
+        }
+        world.reorders.clear()
+
+        state = self._saved_state(tmp_path)
+        second = self._run_tick(config, state, world, now)
+
+        # Exactly one reorder PATCH; it touches only these channels and
+        # only reuses their existing slots (never other channels, never a
+        # category, never a create/delete).
+        assert second["sorted"] is True
+        assert len(world.reorders) == 1, world.reorders
+        moves = world.reorders[0]
+        assert all(move["id"] in cid_of.values() for move in moves), moves
+        assert all(move["position"] in range(len(symptom)) for move in moves), moves
+        assert len(world.creates) == 6
+        assert world.deletes == []
+
+        # Claude rows contiguous and in label-number order; groups ordered
+        # by the best rank any row in the group earns (Claude 2's 1% must
+        # NOT sink the group — it rides between Claude 1 and Claude 3).
+        final = [
+            labels_by_cid[cid]
+            for cid, _ in sorted(world.positions.items(), key=lambda item: item[1])
+        ]
+        assert final == ["Grok", "Claude 1", "Claude 2", "Claude 3", "Codex", "Kimi"]
+
+        # Hidden/superseded rows without channels stay without channels.
+        native_kimi_key = "kimi:" + hashlib.sha256(
+            ("envsecret:" + _fp(KIMI_DEAD_KEY)).encode()
+        ).hexdigest()[:16]
+        state_after = self._saved_state(tmp_path)
+        assert native_kimi_key not in state_after["modelaccount_channels"]
+        assert len(state_after["modelaccount_channels"]) == 6
+
+        # A tick over an already-ordered wall sends no PATCH at all.
+        third = self._run_tick(config, state_after, world, now)
+        assert third["sorted"] is False
+        assert len(world.reorders) == 1, world.reorders
+        assert _state_file_secrets(tmp_path) == []
+
+    @pytest.mark.parametrize("status", [429, 500])
+    def test_reorder_failure_warns_and_continues(
+        self, monkeypatch, tmp_path, bridge, caplog, status
+    ):
+        """A rate-limited or failing reorder PATCH must not fail the tick:
+        renames and state persistence still land, and the logged warning
+        never carries the bot token."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        now = time.time()
+        section = self._order_home(tmp_path)
+        world = self._order_world(now)
+        config = _config(section)
+        self._run_tick(config, {}, world, now)
+        state = self._saved_state(tmp_path)
+
+        # Scramble the wall so the reorder PATCH fires, then fail it.
+        world.positions = {
+            cid: slot for slot, cid in enumerate(sorted(world.channel_ids, reverse=True))
+        }
+        world.reorders.clear()
+        world.reorder_response = (
+            status,
+            b'{"retry_after": 0.1, "token": "discord-bot-token"}',
+        )
+
+        with caplog.at_level(logging.WARNING, logger=modelaccounts.__name__):
+            result = self._run_tick(config, state, world, now)
+
+        assert result["sorted"] is False
+        assert result["providers"], result
+        assert len(world.reorders) == 1
+        messages = [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno >= logging.WARNING
+        ]
+        assert any("reorder" in message for message in messages), messages
+        assert all("discord-bot-token" not in message for message in messages), messages
+        assert self._saved_state(tmp_path)["modelaccount_channels"]
+        assert _state_file_secrets(tmp_path) == []

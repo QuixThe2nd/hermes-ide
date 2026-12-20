@@ -69,6 +69,7 @@ func Discover(in Inputs) Outputs {
 		Ordinals:      ordinals,
 		HighWater:     highWater,
 		Channels:      planChannels(accounts, in),
+		DisplayOrder:  displayOrder(accounts, ordinals),
 		LiteLLM:       litellmEcho,
 		Warnings:      warnings,
 	}
@@ -306,6 +307,18 @@ func assignOrdinals(accounts []Account, in Inputs) (map[string]int, map[string]i
 	return ordinals, highWater
 }
 
+// ordinalLess orders rendered rows of one provider by stable ordinal
+// (label-number order), the account key breaking ties.
+func ordinalLess(accounts []Account, ordinals map[string]int) func(a, b int) bool {
+	return func(a, b int) bool {
+		oa, ob := ordinals[accounts[a].Key], ordinals[accounts[b].Key]
+		if oa != ob {
+			return oa < ob
+		}
+		return accounts[a].Key < accounts[b].Key
+	}
+}
+
 // assignLabels applies the z.ai wallet display rule to every provider,
 // numbering only rows that are actually rendered: a single rendered row is
 // unnumbered ("Kimi"), several number 1..N in stable ordinal order
@@ -328,21 +341,46 @@ func assignLabels(accounts []Account, ordinals map[string]int) {
 		}
 		rendered[accounts[i].Provider] = append(rendered[accounts[i].Provider], i)
 	}
+	less := ordinalLess(accounts, ordinals)
 	for _, indexes := range rendered {
 		if len(indexes) < 2 {
 			continue
 		}
-		sort.Slice(indexes, func(a, b int) bool {
-			oa, ob := ordinals[accounts[indexes[a]].Key], ordinals[accounts[indexes[b]].Key]
-			if oa != ob {
-				return oa < ob
-			}
-			return accounts[indexes[a]].Key < accounts[indexes[b]].Key
-		})
+		sort.Slice(indexes, func(a, b int) bool { return less(indexes[a], indexes[b]) })
 		for n, i := range indexes {
 			accounts[i].Label = accounts[i].BaseLabel + " " + itoa(n+1)
 		}
 	}
+}
+
+// displayOrder lists the rendered rows' account keys in within-group wall
+// order: provider groups contiguous in the (provider-sorted) account
+// order, rows within a group in label-number order — the same ordinal
+// order assignLabels numbers in. Hidden and superseded rows render
+// nothing, so they take no slot. The adapter reorders the GROUPS by quota
+// rank; the order inside a group is final here.
+func displayOrder(accounts []Account, ordinals map[string]int) []string {
+	groups := []string{}
+	byProvider := map[string][]int{}
+	for i := range accounts {
+		if accounts[i].Superseded || accounts[i].Hidden {
+			continue
+		}
+		if _, seen := byProvider[accounts[i].Provider]; !seen {
+			groups = append(groups, accounts[i].Provider)
+		}
+		byProvider[accounts[i].Provider] = append(byProvider[accounts[i].Provider], i)
+	}
+	less := ordinalLess(accounts, ordinals)
+	order := []string{}
+	for _, provider := range groups {
+		indexes := byProvider[provider]
+		sort.Slice(indexes, func(a, b int) bool { return less(indexes[a], indexes[b]) })
+		for _, i := range indexes {
+			order = append(order, accounts[i].Key)
+		}
+	}
+	return order
 }
 
 // itoa avoids strconv for the tiny ordinal range; ordinals never exceed the

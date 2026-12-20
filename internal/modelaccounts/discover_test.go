@@ -1084,3 +1084,216 @@ func TestRegistryEnvVars(t *testing.T) {
 		}
 	}
 }
+
+// --- display order ----------------------------------------------------------
+
+// The bridge's DisplayOrder is the wall's within-group order: provider
+// groups contiguous in provider-sorted order, rows within a group in
+// label-number order, hidden/superseded rows absent. The adapter reorders
+// the GROUPS by quota rank; it never re-sorts inside a group.
+func TestDisplayOrderGroupsRenderedRowsInLabelNumberOrder(t *testing.T) {
+	nativeKimiKey := "kimi:" + keyHash("pool:kimi:k-dead")
+	routeKey := routeAccountKey("kimi", hostFamily("https://api.kimi.com/coding/v1"), "kimi-deploy-1")
+	out := Discover(Inputs{
+		AuthStore: authStore(map[string]any{
+			"anthropic": []any{
+				poolEntry(map[string]any{"id": "c1", "access_token": "sk-ant-one"}),
+				poolEntry(map[string]any{"id": "c2", "access_token": "sk-ant-two"}),
+				poolEntry(map[string]any{"id": "c3", "access_token": "sk-ant-three"}),
+			},
+			"kimi": []any{poolEntry(map[string]any{"id": "k-dead", "access_token": "sk-kimi-DEAD"})},
+			"zai":  []any{poolEntry(map[string]any{"id": "z1", "access_token": "zai-tok"})},
+			"openai-codex": []any{
+				poolEntry(map[string]any{"id": "cx1", "access_token": "codex-tok"}),
+			},
+		}, nil),
+		Env:              map[string]string{},
+		EnabledProviders: map[string]any{"zai": false},
+		AccountStatus: map[string]string{
+			nativeKimiKey: accountStatusAuthDead,
+			routeKey:      accountStatusOK,
+		},
+		LiteLLM: LiteLLMInputs{
+			Configured: true,
+			Status:     liteLLMStatusOK,
+			ModelInfo: map[string]any{"data": []any{
+				map[string]any{
+					"model_name": "hermes-kimi",
+					"model_info": map[string]any{"id": "kimi-deploy-1"},
+					"litellm_params": map[string]any{
+						"model":    "kimi/kimi-for-coding",
+						"api_base": "https://api.kimi.com/coding/v1",
+					},
+				},
+			}},
+		},
+	})
+
+	// Exactly the rendered rows take a slot: the hidden z.ai account and
+	// the superseded native Kimi account never appear.
+	rendered := map[string]Account{}
+	for _, acct := range out.Accounts {
+		if !acct.Hidden && !acct.Superseded {
+			rendered[acct.Key] = acct
+		}
+	}
+	if len(out.DisplayOrder) != len(rendered) {
+		t.Fatalf("display order must cover exactly the rendered rows, got %v", out.DisplayOrder)
+	}
+	seen := map[string]bool{}
+	for _, key := range out.DisplayOrder {
+		if _, ok := rendered[key]; !ok {
+			t.Fatalf("display order carries a non-rendered row %q", key)
+		}
+		if seen[key] {
+			t.Fatalf("display order repeats %q", key)
+		}
+		seen[key] = true
+	}
+
+	// Provider groups are contiguous and provider-sorted.
+	var groups []string
+	for _, key := range out.DisplayOrder {
+		provider := rendered[key].Provider
+		if len(groups) == 0 || groups[len(groups)-1] != provider {
+			groups = append(groups, provider)
+		}
+	}
+	wantGroups := []string{"anthropic", "codex", "kimi"}
+	if strings.Join(groups, ",") != strings.Join(wantGroups, ",") {
+		t.Fatalf("groups must be contiguous and provider-sorted, got %v (order %v)", groups, out.DisplayOrder)
+	}
+
+	// Within the Claude group the keys walk the labels 1, 2, 3 — the
+	// label-number order the adapter must never re-sort.
+	var claudeLabels []string
+	for _, key := range out.DisplayOrder {
+		if rendered[key].Provider == "anthropic" {
+			claudeLabels = append(claudeLabels, rendered[key].Label)
+		}
+	}
+	wantLabels := []string{"Claude 1", "Claude 2", "Claude 3"}
+	if strings.Join(claudeLabels, ",") != strings.Join(wantLabels, ",") {
+		t.Fatalf("claude group must walk the labels in order, got %v", claudeLabels)
+	}
+}
+
+// Display order follows the persisted ordinal bindings, not the account
+// key: when the third-linked Claude holds ordinal 1, its row leads the
+// group and wears "Claude 1".
+func TestDisplayOrderFollowsOrdinalsNotKeys(t *testing.T) {
+	seeded := "anthropic:" + keyHash("pool:anthropic:c3")
+	out := Discover(Inputs{
+		AuthStore: authStore(map[string]any{
+			"anthropic": []any{
+				poolEntry(map[string]any{"id": "c1", "access_token": "sk-ant-one"}),
+				poolEntry(map[string]any{"id": "c2", "access_token": "sk-ant-two"}),
+				poolEntry(map[string]any{"id": "c3", "access_token": "sk-ant-three"}),
+			},
+		}, nil),
+		Env:            map[string]string{},
+		PriorOrdinals:  map[string]int{seeded: 1},
+		PriorHighWater: map[string]int{"anthropic": 1},
+	})
+
+	if len(out.DisplayOrder) != 3 || out.DisplayOrder[0] != seeded {
+		t.Fatalf("the ordinal-1 row must lead the group, got %v", out.DisplayOrder)
+	}
+	leader := accountByKey(out, seeded)
+	if leader == nil || leader.Label != "Claude 1" {
+		t.Fatalf("the ordinal-1 row must wear Claude 1, got %+v", leader)
+	}
+	for n, key := range out.DisplayOrder {
+		acct := accountByKey(out, key)
+		want := "Claude " + itoa(n+1)
+		if acct == nil || acct.Label != want {
+			t.Fatalf("position %d must wear %q, got %+v", n, want, acct)
+		}
+	}
+}
+
+// Nothing rendered (no accounts, or every account hidden) means an empty
+// display order — never a nil-vs-empty surprise for the adapter.
+func TestDisplayOrderEmptyWhenNothingRenders(t *testing.T) {
+	out := Discover(Inputs{Env: map[string]string{}})
+	if len(out.DisplayOrder) != 0 {
+		t.Fatalf("no accounts must mean no display order, got %v", out.DisplayOrder)
+	}
+
+	hidden := Discover(Inputs{
+		AuthStore: authStore(map[string]any{
+			"kimi": []any{poolEntry(map[string]any{"id": "k1", "access_token": "sk-kimi-x"})},
+		}, nil),
+		Env:              map[string]string{},
+		EnabledProviders: map[string]any{"kimi": false},
+	})
+	if len(hidden.Accounts) != 1 || !hidden.Accounts[0].Hidden {
+		t.Fatalf("the hide-list must flag the account, got %+v", hidden.Accounts)
+	}
+	if len(hidden.DisplayOrder) != 0 {
+		t.Fatalf("a hidden row takes no display slot, got %v", hidden.DisplayOrder)
+	}
+}
+
+// A retired ordinal leaves a gap; the display order follows the surviving
+// ordinals while the labels renumber gap-free over the rendered rows.
+func TestDisplayOrderKeepsOrdinalGaps(t *testing.T) {
+	c1 := "anthropic:" + keyHash("pool:anthropic:c1")
+	c2 := "anthropic:" + keyHash("pool:anthropic:c2")
+	c3 := "anthropic:" + keyHash("pool:anthropic:c3")
+	out := Discover(Inputs{
+		AuthStore: authStore(map[string]any{
+			"anthropic": []any{
+				poolEntry(map[string]any{"id": "c1", "access_token": "sk-ant-one"}),
+				poolEntry(map[string]any{"id": "c2", "access_token": "sk-ant-two"}),
+				poolEntry(map[string]any{"id": "c3", "access_token": "sk-ant-three"}),
+			},
+		}, nil),
+		Env:            map[string]string{},
+		PriorOrdinals:  map[string]int{c1: 1, c3: 3}, // ordinal 2 retired
+		PriorHighWater: map[string]int{"anthropic": 3},
+	})
+
+	// The new account takes the next high-water number (4), never the
+	// retired 2, so the wall walks ordinals 1, 3, 4.
+	want := []string{c1, c3, c2}
+	if strings.Join(out.DisplayOrder, ",") != strings.Join(want, ",") {
+		t.Fatalf("display order must follow the surviving ordinals, got %v want %v", out.DisplayOrder, want)
+	}
+	for n, key := range out.DisplayOrder {
+		acct := accountByKey(out, key)
+		wantLabel := "Claude " + itoa(n+1)
+		if acct == nil || acct.Label != wantLabel {
+			t.Fatalf("position %d must wear %q, got %+v", n, wantLabel, acct)
+		}
+	}
+}
+
+// Two accounts holding the same ordinal (a corrupted prior binding) order
+// by account key — deterministic, never a coin flip between ticks.
+func TestDisplayOrderTiesBreakByKey(t *testing.T) {
+	c1 := "anthropic:" + keyHash("pool:anthropic:c1")
+	c2 := "anthropic:" + keyHash("pool:anthropic:c2")
+	c3 := "anthropic:" + keyHash("pool:anthropic:c3")
+	out := Discover(Inputs{
+		AuthStore: authStore(map[string]any{
+			"anthropic": []any{
+				poolEntry(map[string]any{"id": "c1", "access_token": "sk-ant-one"}),
+				poolEntry(map[string]any{"id": "c2", "access_token": "sk-ant-two"}),
+				poolEntry(map[string]any{"id": "c3", "access_token": "sk-ant-three"}),
+			},
+		}, nil),
+		Env:            map[string]string{},
+		PriorOrdinals:  map[string]int{c1: 1, c2: 1},
+		PriorHighWater: map[string]int{"anthropic": 1},
+	})
+
+	first, second := c1, c2
+	if second < first {
+		first, second = second, first
+	}
+	want := []string{first, second, c3}
+	if strings.Join(out.DisplayOrder, ",") != strings.Join(want, ",") {
+		t.Fatalf("ordinal ties must break by account key, got %v want %v", out.DisplayOrder, want)
+	}
+}
