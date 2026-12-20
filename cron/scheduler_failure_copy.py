@@ -23,15 +23,41 @@ _HTTP_STATUS_IN_TEXT = re.compile(r"(?:\bHTTP\b|\bError code\b|\bstatus(?: code)
 _LEADING_EXC_TYPE = re.compile(r"^(?:[\w.]+\.)?([A-Z]\w*(?:Error|Timeout|Exception))\s*:")
 
 
+# --- notice-decision predicates -------------------------------------------------
+# The pure decisions behind the failure notice are stated here once and mirrored by
+# the Go contract twin in internal/cronfailnotice; both sides replay
+# internal/cronfailnotice/testdata/notice_cases.json.
+
+# Provider-side missing-model verdicts only: the litellm/provider wrapper type or
+# the JSON error code. A bare ``notfounderror`` substring would false-positive on
+# Python's own ModuleNotFoundError / FileNotFoundError (import skew, missing files),
+# which are NOT missing models and have their own notices.
+_INNER_MODEL_NOT_FOUND = re.compile(
+    r"(?:litellm|openai|anthropic)\.notfounderror|\bmodel_not_found\b", re.I)
+
+
+def inner_model_not_found(text: str) -> bool:
+    """True when the failure text wraps a missing-model verdict.
+
+    A proxy status code is the OUTER envelope: a 429 whose body carries
+    ``litellm.NotFoundError`` / ``model_not_found`` is a missing model wearing a
+    throttle's status code (the 2026-12-19 'belt reminder' incident). Status-first
+    classification would call it a rate limit and prescribe the wrong fix."""
+    return bool(_INNER_MODEL_NOT_FOUND.search(text or ""))
+
+
 def classify_cron_failure_reason(text: str) -> str:
     """``FailoverReason`` value for a cron failure string (``"unknown"`` when unclassifiable).
 
     The scheduler only has ``str(exc)``, so the status code and exception type the classifier
     keys on are rebuilt from the text: a whole-token HTTP code after ``HTTP`` / ``Error code`` /
     ``status`` (a bare ``429`` inside a job id or hash never counts, #83188) and a leading
-    ``ReadTimeout:``-style type prefix."""
+    ``ReadTimeout:``-style type prefix. A status that WRAPS a missing-model verdict
+    (``inner_model_not_found``) classifies as the inner error, not the envelope's."""
     from agent.error_classifier import classify_api_error
 
+    if inner_model_not_found(text):
+        return "model_not_found"
     status = _HTTP_STATUS_IN_TEXT.search(text)
     type_name = _LEADING_EXC_TYPE.match(text)
     exc_cls = type(type_name.group(1), (Exception,), {}) if type_name else Exception
