@@ -95,23 +95,19 @@ def _fallback_chain_phrase(error_text: str = "") -> str:
     configured" (most installs). Fails open to the former if config can't be read — never crash
     delivery. When the error body itself reports a proxy-side fallback chain that also failed,
     "none configured" is a lie: the route AND its fallbacks were all unavailable
-    (the 2026-12-19 'belt reminder' incident).
+    (the 2026-12-19 'belt reminder' incident). The 3-way decision lives in
+    ``scheduler_failure_copy.backup_phrase`` (Go-twin contract); this is the IO wrapper.
     """
-    from cron.scheduler_failure_copy import proxy_fallback_chain_exhausted
+    from cron.scheduler_failure_copy import backup_phrase, proxy_fallback_chain_exhausted
 
     if error_text and proxy_fallback_chain_exhausted(error_text):
-        return "The model route and its fallbacks were all unavailable."
+        return backup_phrase(True, True)
     try:
         cfg = load_config() or {}
-        chain = get_fallback_chain(cfg)
+        chain_configured = bool(get_fallback_chain(cfg))
     except Exception:
-        return "No backup provider succeeded either."
-    if chain:
-        return "No backup provider succeeded either."
-    return (
-        "No backup provider is configured — add one with `hermes fallback add`, "
-        "or set a cron-wide default via `cron.model` + `cron.model_provider` in config.yaml."
-    )
+        chain_configured = True
+    return backup_phrase(False, chain_configured)
 
 
 def _job_will_run_again(job: dict) -> bool:

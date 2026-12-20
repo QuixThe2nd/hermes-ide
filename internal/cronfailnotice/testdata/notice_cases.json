@@ -1,0 +1,364 @@
+[
+  {
+    "name": "incident: 429 wrapping litellm.NotFoundError is the inner error",
+    "error": "HTTP 429: litellm.NotFoundError: OpenAIException - {\"error\":{\"message\":\"The 'gpt-6.3-astra' model is not supported\",\"type\":\"invalid_request_error\",\"code\":\"model_not_found\"}}",
+    "kind": "once",
+    "times": 1,
+    "completed": 1,
+    "platform": "discord",
+    "user_id": "366829983294816258",
+    "want": {
+      "inner_model_not_found": true,
+      "fallback_chain_exhausted": false,
+      "will_run_again": false,
+      "owner_mention": "<@366829983294816258> "
+    }
+  },
+  {
+    "name": "genuine 429 with exhausted proxy fallback chain",
+    "error": "HTTP 429: Too Many Requests. Fallback to hermes-fable, hermes-opus also failed. All deployments for selected model are in cooldown",
+    "kind": "interval",
+    "completed": 0,
+    "platform": "discord",
+    "user_id": "366829983294816258",
+    "want": {
+      "inner_model_not_found": false,
+      "fallback_chain_exhausted": true,
+      "will_run_again": true,
+      "owner_mention": "<@366829983294816258> "
+    }
+  },
+  {
+    "name": "bare 429 without not-found or chain markers stays a plain throttle",
+    "error": "HTTP 429: Too Many Requests",
+    "kind": "interval",
+    "completed": 0,
+    "platform": "discord",
+    "user_id": "366829983294816258",
+    "want": {
+      "inner_model_not_found": false,
+      "fallback_chain_exhausted": false,
+      "will_run_again": true,
+      "owner_mention": "<@366829983294816258> "
+    }
+  },
+  {
+    "name": "model_not_found code alone (no 429 envelope) is the inner error",
+    "error": "OpenAIException - {\"error\":{\"code\":\"model_not_found\"}}",
+    "kind": "cron",
+    "completed": 0,
+    "platform": "slack",
+    "user_id": "U0123ABCD",
+    "want": {
+      "inner_model_not_found": true,
+      "fallback_chain_exhausted": false,
+      "will_run_again": true,
+      "owner_mention": "<@U0123ABCD> "
+    }
+  },
+  {
+    "name": "also-failed phrasing alone flags the chain",
+    "error": "Fallback to hermes-fable also failed.",
+    "kind": "interval",
+    "completed": 0,
+    "platform": "slack",
+    "user_id": "U0123ABCD",
+    "want": {
+      "inner_model_not_found": false,
+      "fallback_chain_exhausted": true,
+      "will_run_again": true,
+      "owner_mention": "<@U0123ABCD> "
+    }
+  },
+  {
+    "name": "cooldown phrasing alone flags the chain",
+    "error": "All deployments for selected model are in cooldown",
+    "kind": "cron",
+    "completed": 0,
+    "platform": "telegram",
+    "user_id": "99887766",
+    "want": {
+      "inner_model_not_found": false,
+      "fallback_chain_exhausted": true,
+      "will_run_again": true,
+      "owner_mention": ""
+    }
+  },
+  {
+    "name": "one-shot with repeat budget left runs again",
+    "error": "HTTP 429: Too Many Requests",
+    "kind": "once",
+    "times": 3,
+    "completed": 1,
+    "platform": "discord",
+    "user_id": "366829983294816258",
+    "want": {
+      "inner_model_not_found": false,
+      "fallback_chain_exhausted": false,
+      "will_run_again": true,
+      "owner_mention": "<@366829983294816258> "
+    }
+  },
+  {
+    "name": "recurring job with exhausted repeat budget does not run again",
+    "error": "HTTP 500: Internal Server Error",
+    "kind": "cron",
+    "times": 3,
+    "completed": 2,
+    "platform": "discord",
+    "user_id": "366829983294816258",
+    "want": {
+      "inner_model_not_found": false,
+      "fallback_chain_exhausted": false,
+      "will_run_again": false,
+      "owner_mention": "<@366829983294816258> "
+    }
+  },
+  {
+    "name": "recurring job with repeat budget left runs again",
+    "error": "HTTP 429: Too Many Requests",
+    "kind": "interval",
+    "times": 3,
+    "completed": 1,
+    "platform": "discord",
+    "user_id": "366829983294816258",
+    "want": {
+      "inner_model_not_found": false,
+      "fallback_chain_exhausted": false,
+      "will_run_again": true,
+      "owner_mention": "<@366829983294816258> "
+    }
+  },
+  {
+    "name": "unknown schedule shape fails open to the recurring wording",
+    "error": "HTTP 429: Too Many Requests",
+    "kind": "",
+    "completed": 7,
+    "platform": "discord",
+    "user_id": "366829983294816258",
+    "want": {
+      "inner_model_not_found": false,
+      "fallback_chain_exhausted": false,
+      "will_run_again": true,
+      "owner_mention": "<@366829983294816258> "
+    }
+  },
+  {
+    "name": "origin without user_id mentions nobody",
+    "error": "HTTP 429: Too Many Requests",
+    "kind": "interval",
+    "completed": 0,
+    "platform": "discord",
+    "user_id": "",
+    "want": {
+      "inner_model_not_found": false,
+      "fallback_chain_exhausted": false,
+      "will_run_again": true,
+      "owner_mention": ""
+    }
+  },
+  {
+    "name": "hand-edited hostile user_id cannot break out of the mention markup",
+    "error": "HTTP 429: Too Many Requests",
+    "kind": "interval",
+    "completed": 0,
+    "platform": "discord",
+    "user_id": "123> @everyone <@!",
+    "want": {
+      "inner_model_not_found": false,
+      "fallback_chain_exhausted": false,
+      "will_run_again": true,
+      "owner_mention": ""
+    }
+  },
+  {
+    "name": "whitespace-padded user_id is trimmed before mention",
+    "error": "HTTP 429: Too Many Requests",
+    "kind": "interval",
+    "completed": 0,
+    "platform": "discord",
+    "user_id": "  366829983294816258 ",
+    "want": {
+      "inner_model_not_found": false,
+      "fallback_chain_exhausted": false,
+      "will_run_again": true,
+      "owner_mention": "<@366829983294816258> "
+    }
+  },
+  {
+    "name": "ModuleNotFoundError import skew is not a missing model",
+    "error": "ModuleNotFoundError: No module named 'agent.turn_context'",
+    "kind": "cron",
+    "completed": 0,
+    "platform": "discord",
+    "user_id": "366829983294816258",
+    "want": {
+      "inner_model_not_found": false,
+      "fallback_chain_exhausted": false,
+      "will_run_again": true,
+      "owner_mention": "<@366829983294816258> ",
+      "http_status": null,
+      "leading_exc": "ModuleNotFoundError"
+    }
+  },
+  {
+    "name": "transient notice with exhausted chain names route+fallbacks and no false rerun",
+    "error": "HTTP 429: Too Many Requests. Fallback to hermes-fable, hermes-opus also failed. All deployments for selected model are in cooldown",
+    "kind": "once",
+    "times": 1,
+    "completed": 1,
+    "platform": "discord",
+    "user_id": "366829983294816258",
+    "chain_configured": true,
+    "job_id": "5439eadb5ef9",
+    "job_name": "belt reminder",
+    "reason": "rate_limit",
+    "cause": "the AI model service was rate-limited (too many requests)",
+    "want": {
+      "inner_model_not_found": false,
+      "fallback_chain_exhausted": true,
+      "will_run_again": false,
+      "owner_mention": "<@366829983294816258> ",
+      "http_status": 429,
+      "leading_exc": "",
+      "backup_phrase": "The model route and its fallbacks were all unavailable.",
+      "rerun_line": "It will not run again — its schedule is finished. Retry it manually with `hermes cron run 5439eadb5ef9`.",
+      "transient": true,
+      "notice": "⚠️ Cron 'belt reminder' failed: the AI model service was rate-limited (too many requests). The model route and its fallbacks were all unavailable. It will not run again — its schedule is finished. Retry it manually with `hermes cron run 5439eadb5ef9`. Run log: `hermes cron runs 5439eadb5ef9`."
+    }
+  },
+  {
+    "name": "backup phrase when a configured chain lost",
+    "error": "HTTP 429: Too Many Requests",
+    "kind": "interval",
+    "completed": 0,
+    "platform": "discord",
+    "user_id": "366829983294816258",
+    "chain_configured": true,
+    "job_id": "ab12cd34",
+    "reason": "rate_limit",
+    "cause": "the AI model service was rate-limited (too many requests)",
+    "want": {
+      "inner_model_not_found": false,
+      "fallback_chain_exhausted": false,
+      "will_run_again": true,
+      "owner_mention": "<@366829983294816258> ",
+      "http_status": 429,
+      "backup_phrase": "No backup provider succeeded either.",
+      "rerun_line": "It will run again at its next scheduled time; `hermes cron run ab12cd34` tries now.",
+      "transient": true,
+      "notice": "⚠️ Cron 'Morning brief' failed: the AI model service was rate-limited (too many requests). No backup provider succeeded either. It will run again at its next scheduled time; `hermes cron run ab12cd34` tries now. Run log: `hermes cron runs ab12cd34`."
+    },
+    "job_name": "Morning brief"
+  },
+  {
+    "name": "backup phrase when no chain is configured",
+    "error": "HTTP 429: Too Many Requests",
+    "kind": "interval",
+    "completed": 0,
+    "platform": "discord",
+    "user_id": "366829983294816258",
+    "chain_configured": false,
+    "want": {
+      "inner_model_not_found": false,
+      "fallback_chain_exhausted": false,
+      "will_run_again": true,
+      "owner_mention": "<@366829983294816258> ",
+      "backup_phrase": "No backup provider is configured — add one with `hermes fallback add`, or set a cron-wide default via `cron.model` + `cron.model_provider` in config.yaml."
+    }
+  },
+  {
+    "name": "model_not_found action names the fix, not a rerun",
+    "error": "HTTP 429: litellm.NotFoundError: OpenAIException - {\"error\":{\"code\":\"model_not_found\"}}",
+    "kind": "cron",
+    "completed": 0,
+    "platform": "slack",
+    "user_id": "U0123ABCD",
+    "job_id": "ab12cd34",
+    "job_name": "Morning brief",
+    "reason": "model_not_found",
+    "cause": "the model this job uses was not found at the AI model service",
+    "want": {
+      "inner_model_not_found": true,
+      "fallback_chain_exhausted": false,
+      "will_run_again": true,
+      "owner_mention": "<@U0123ABCD> ",
+      "http_status": 429,
+      "transient": false,
+      "action": "Pick another model with `hermes model <name>` or `cron.model` in config.yaml.",
+      "notice": "⚠️ Cron 'Morning brief' failed: the model this job uses was not found at the AI model service. Pick another model with `hermes model <name>` or `cron.model` in config.yaml. Run log: `hermes cron runs ab12cd34`."
+    }
+  },
+  {
+    "name": "generic notice composes the profile-aware output dir",
+    "error": "[Errno 2] No such file or directory: '/x.py'",
+    "kind": "interval",
+    "completed": 0,
+    "platform": "discord",
+    "user_id": "366829983294816258",
+    "job_id": "ab12cd34",
+    "job_name": "Morning brief",
+    "home": "~/.hermes",
+    "cleaned_error": "[Errno 2] No such file or directory: '/x.py'",
+    "want": {
+      "inner_model_not_found": false,
+      "fallback_chain_exhausted": false,
+      "will_run_again": true,
+      "owner_mention": "<@366829983294816258> ",
+      "generic_notice": "⚠️ Cron 'Morning brief' failed: [Errno 2] No such file or directory: '/x.py'. See the full run with `hermes cron runs ab12cd34` (output saved under ~/.hermes/cron/output/ab12cd34/); run it again with `hermes cron run ab12cd34`, edit it with `hermes cron edit ab12cd34`, or pause it with `hermes cron pause ab12cd34`."
+    }
+  },
+  {
+    "name": "script timeout and inactivity notices",
+    "error": "script timed out",
+    "kind": "interval",
+    "completed": 0,
+    "platform": "discord",
+    "user_id": "366829983294816258",
+    "job_id": "ab12cd34",
+    "job_name": "Morning brief",
+    "home": "~/.hermes",
+    "want": {
+      "inner_model_not_found": false,
+      "fallback_chain_exhausted": false,
+      "will_run_again": true,
+      "owner_mention": "<@366829983294816258> ",
+      "script_timeout_notice": "⚠️ Cron 'Morning brief' failed: its script timed out. No model was invoked. Check the script's output under ~/.hermes/cron/output/ab12cd34/ or `hermes cron runs ab12cd34`, then run it again with `hermes cron run ab12cd34`.",
+      "inactivity_notice": "⚠️ Cron 'Morning brief' failed: the job stalled — it stopped doing anything for too long and was cut off. Check what it was doing in the saved output under ~/.hermes/cron/output/ab12cd34/ (`hermes cron runs ab12cd34`), then run it again with `hermes cron run ab12cd34`."
+    }
+  },
+  {
+    "name": "blocked config completes missing punctuation",
+    "error": "[blocked_config] provider credential missing: no key",
+    "kind": "interval",
+    "completed": 0,
+    "platform": "discord",
+    "user_id": "366829983294816258",
+    "job_name": "Morning brief",
+    "block_reason": "provider credential missing: no key",
+    "want": {
+      "inner_model_not_found": false,
+      "fallback_chain_exhausted": false,
+      "will_run_again": true,
+      "owner_mention": "<@366829983294816258> ",
+      "blocked_config_notice": "⛔ Cron 'Morning brief' did not run: provider credential missing: no key. Nothing was charged. Hermes will try again at the next scheduled time and will not repeat this alert; check with `hermes cron doctor`."
+    }
+  },
+  {
+    "name": "blocked config keeps existing terminal punctuation",
+    "error": "[blocked_config] mcp server is down!",
+    "kind": "interval",
+    "completed": 0,
+    "platform": "discord",
+    "user_id": "366829983294816258",
+    "job_name": "Morning brief",
+    "block_reason": "mcp server is down!",
+    "want": {
+      "inner_model_not_found": false,
+      "fallback_chain_exhausted": false,
+      "will_run_again": true,
+      "owner_mention": "<@366829983294816258> ",
+      "blocked_config_notice": "⛔ Cron 'Morning brief' did not run: mcp server is down! Nothing was charged. Hermes will try again at the next scheduled time and will not repeat this alert; check with `hermes cron doctor`."
+    }
+  }
+]
