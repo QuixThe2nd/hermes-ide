@@ -381,6 +381,129 @@ func TestRateLimitWaitResetTimeFirstAndClamped(t *testing.T) {
 	}
 }
 
+// TestRateLimitWaitSchedulePinnedUnderFakeClock mirrors
+// tests/agent/test_rate_limit_schedule.py: the exact doubling schedule and
+// the full 7-day window walk, driven by a simulated clock (now advances by
+// exactly each scheduled wait) so no real sleeping is involved. The Python
+// pin patches jittered_backoff to its jitter-free core; here JitteredBase
+// IS that core, so the pin is exact in both twins.
+func TestRateLimitWaitSchedulePinnedUnderFakeClock(t *testing.T) {
+	const sevenDays = 7 * 24 * 60 * 60
+	if DefaultRateLimitRetryWindowSeconds != sevenDays {
+		t.Fatalf("the extended window is a week: got %v, want %v",
+			DefaultRateLimitRetryWindowSeconds, float64(sevenDays))
+	}
+	window := DefaultRateLimitRetryWindowSeconds
+
+	// 1. No reset hint: the schedule doubles 1, 2, 4, … and sits at the
+	// 600s per-attempt cap once the doubling crosses it.
+	wantSchedule := []float64{1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 600, 600, 600}
+	for attempt := 1; attempt <= len(wantSchedule); attempt++ {
+		got, err := RateLimitWait(attempt, nil, window, window)
+		if err != nil {
+			t.Fatalf("attempt %d refused inside a fresh window: %v", attempt, err)
+		}
+		if got != wantSchedule[attempt-1] {
+			t.Errorf("attempt %d: got wait %v, want %v", attempt, got, wantSchedule[attempt-1])
+		}
+	}
+
+	// 2. The window walk: a fake clock starts at the first rate-limit
+	// failure and advances by exactly each scheduled wait, deriving
+	// remaining = window − now exactly as the turn loop derives it from
+	// the first-failure deadline.
+	now := 0.0
+	var waits []float64
+	var walkErr error
+	for attempt := 1; ; attempt++ {
+		wait, err := RateLimitWait(attempt, nil, window, window-now)
+		if err != nil {
+			walkErr = err
+			break
+		}
+		waits = append(waits, wait)
+		now += wait
+	}
+	if walkErr != ErrWindowSpent {
+		t.Fatalf("a spent window must refuse with ErrWindowSpent, got %v", walkErr)
+	}
+	// The walk length is exact: the doubling prefix sums to 1623s
+	// (1+2+…+512+600), then 1005 waits at the 600s cap spend 603000s, and
+	// the final wait is clamped to the 177s still remaining — 1017 waits in
+	// all. Every wait is an integer, so float64 pins all of this exactly.
+	if len(waits) != 1017 {
+		t.Fatalf("the 7-day window fits exactly 1017 waits: got %d", len(waits))
+	}
+	doublingPrefix := []float64{1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 600}
+	for i, want := range doublingPrefix {
+		if waits[i] != want {
+			t.Errorf("walk wait %d: got %v, want %v", i+1, waits[i], want)
+		}
+	}
+	for i := len(doublingPrefix); i < len(waits)-1; i++ {
+		if waits[i] != RateLimitMaxDelay {
+			t.Errorf("walk wait %d: capped stretch must sit at %v, got %v", i+1, RateLimitMaxDelay, waits[i])
+		}
+	}
+	if last := waits[len(waits)-1]; last != 177.0 {
+		t.Errorf("the final wait is clamped to exactly the 177s remaining: got %v", last)
+	}
+	sum := 0.0
+	for _, w := range waits {
+		sum += w
+	}
+	if sum != window {
+		t.Errorf("the walk spends the whole 7-day window exactly: got %v, want %v", sum, window)
+	}
+
+	// 3. A provider reset hint is the wait, unclamped by the 600s schedule
+	// cap — but still clamped to the remaining window.
+	long := 3600.0
+	if got, err := RateLimitWait(12, &long, window, window); err != nil || got != long {
+		t.Errorf("a hint past the schedule cap is honoured verbatim: got %v, %v", got, err)
+	}
+	short := 45.0
+	if got, err := RateLimitWait(8, &short, window, window); err != nil || got != short {
+		t.Errorf("a short hint shortens the wait below the schedule: got %v, %v", got, err)
+	}
+	subSecond := 0.2
+	if got, err := RateLimitWait(1, &subSecond, window, window); err != nil || got != RateLimitBaseDelay {
+		t.Errorf("a sub-second hint floors at the base quantum: got %v, %v", got, err)
+	}
+	if got, err := RateLimitWait(1, &long, window, 100.0); err != nil || got != 100.0 {
+		t.Errorf("a hint still clamps to the remaining window: got %v, %v", got, err)
+	}
+
+	// 4. A disabled window refuses as the legacy fast-fail — a reset hint
+	// does not reopen it — and a spent window refuses even with a hint.
+	for _, disabled := range []float64{0, -1} {
+		if _, err := RateLimitWait(1, nil, disabled, disabled); err != ErrNoResetTable {
+			t.Errorf("window %v must refuse as no reset table, got %v", disabled, err)
+		}
+		if _, err := RateLimitWait(1, &long, disabled, disabled); err != ErrNoResetTable {
+			t.Errorf("window %v with a hint must still refuse as no reset table, got %v", disabled, err)
+		}
+	}
+	if _, err := RateLimitWait(1, &long, window, 0); err != ErrWindowSpent {
+		t.Errorf("a spent window refuses even with a reset hint, got %v", err)
+	}
+
+	// 5. A window smaller than one base wait still schedules: the single
+	// wait clamps to the whole window, and the next consult finds the
+	// window spent.
+	tiny := 0.5
+	got, err := RateLimitWait(1, nil, tiny, tiny)
+	if err != nil {
+		t.Fatalf("a sub-quantum window must still schedule: %v", err)
+	}
+	if got != tiny {
+		t.Errorf("the only wait clamps to the whole sub-quantum window: got %v, want %v", got, tiny)
+	}
+	if _, err := RateLimitWait(2, nil, tiny, tiny-got); err != ErrWindowSpent {
+		t.Errorf("after the clamped wait the window is spent, got %v", err)
+	}
+}
+
 // TestRateLimitNextBookkeeping pins the per-turn state machine: the first
 // qualifying consult stamps deadline = now + window (and stamps it even
 // when a disabled table then refuses — the Python call order), later
