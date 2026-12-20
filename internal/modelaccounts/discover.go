@@ -1,6 +1,7 @@
 package modelaccounts
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 )
@@ -9,6 +10,15 @@ import (
 // permanently failed; a working LiteLLM-held copy of the same account is
 // preferred for the row's reading, though both entries stay in the output.
 const deadPoolStatus = "dead"
+
+// Adapter-reported quota-read liveness values carried in
+// Inputs.AccountStatus, keyed by account key. "auth_dead" means the
+// credential itself was rejected (HTTP 401/403) — never a transient
+// failure, which leaves the prior status untouched.
+const (
+	accountStatusOK       = "ok"
+	accountStatusAuthDead = "auth_dead"
+)
 
 // Discover unions native and LiteLLM accounts into the stable, de-duplicated
 // row set for the Models wall.
@@ -27,7 +37,7 @@ const deadPoolStatus = "dead"
 //     which one supplies the reading.
 func Discover(in Inputs) Outputs {
 	native, warnNative := nativeAccounts(in)
-	litellm, warnLite := litellmAccounts(in)
+	litellm, warnLite := litellmAccounts(in, native)
 	warnings := append(append([]string{}, warnNative...), warnLite...)
 
 	probeRequests := anthropicProbeRequests(native, litellm, in.Identities)
@@ -35,6 +45,7 @@ func Discover(in Inputs) Outputs {
 	accounts := append(append([]Account{}, native...), litellm...)
 	accounts = mergeCrossSource(accounts)
 	accounts = mergeAccountIdentities(accounts, in.Identities)
+	applySupersede(accounts, in, &warnings)
 
 	sort.SliceStable(accounts, func(i, j int) bool {
 		if accounts[i].Provider != accounts[j].Provider {
@@ -60,6 +71,36 @@ func Discover(in Inputs) Outputs {
 		Channels:      planChannels(accounts, in),
 		LiteLLM:       litellmEcho,
 		Warnings:      warnings,
+	}
+}
+
+// applySupersede retires the rendering of a native account whose credential
+// the adapter's quota read proved auth-dead (HTTP 401/403) when a WORKING
+// LiteLLM-served account covers the same provider. The row is never deleted:
+// the account keeps its key, ordinal and channel binding (like a hidden one)
+// and the adapter simply stops rendering it; if the LiteLLM row later fails,
+// the native row returns with its own error — nothing is hidden while
+// nothing works.
+func applySupersede(accounts []Account, in Inputs, warnings *[]string) {
+	workingLiteLLM := map[string]bool{}
+	for _, acct := range accounts {
+		if acct.Source == SourceLiteLLM && in.AccountStatus[acct.Key] == accountStatusOK {
+			workingLiteLLM[acct.Provider] = true
+		}
+	}
+	for i := range accounts {
+		acct := &accounts[i]
+		if acct.Source != SourceNative || acct.Superseded {
+			continue
+		}
+		if in.AccountStatus[acct.Key] != accountStatusAuthDead {
+			continue
+		}
+		if !workingLiteLLM[acct.Provider] {
+			continue
+		}
+		acct.Superseded = true
+		*warnings = append(*warnings, fmt.Sprintf("native %s account %s is auth-dead; superseded by the working litellm-served row (kept in state, not rendered)", acct.Provider, acct.Key))
 	}
 }
 

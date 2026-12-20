@@ -377,6 +377,195 @@ func TestLiteLLMReadableAccountShadowsMaskedRoutes(t *testing.T) {
 	}
 }
 
+// --- masked-row account anchors + auth-dead supersede (live finding 2026-12-20) ---
+
+// Production file-config direct routes carry NO api_base, NO api_key and no
+// extra_headers: there is no upstream account identity at all. Such a row is
+// a model alias, never an account — this is the live phantom 4th Claude row.
+func TestMaskedRowWithoutUpstreamAnchorNeverAnAccount(t *testing.T) {
+	out := Discover(Inputs{
+		Env: map[string]string{},
+		LiteLLM: LiteLLMInputs{
+			Configured: true,
+			Status:     liteLLMStatusOK,
+			ModelInfo: map[string]any{"data": []any{
+				map[string]any{
+					"model_name": "anthropic/claude-opus-4-8",
+					"model_info": map[string]any{"id": "file-route-1", "db_model": false},
+					"litellm_params": map[string]any{
+						"model": "anthropic/claude-opus-4-8",
+					},
+				},
+				map[string]any{
+					"model_name": "anthropic/claude-sonnet-4-8",
+					"model_info": map[string]any{"id": "file-route-2", "db_model": false},
+					"litellm_params": map[string]any{
+						"model": "anthropic/claude-sonnet-4-8",
+					},
+				},
+			}},
+		},
+	})
+	if len(out.Accounts) != 0 {
+		t.Fatalf("credential-less rows without api_base are model aliases, not accounts, got %+v", out.Accounts)
+	}
+	found := false
+	for _, w := range out.Warnings {
+		if strings.Contains(w, "model alias") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("alias rows must degrade with a warning, got %v", out.Warnings)
+	}
+}
+
+// A masked LiteLLM route for a provider whose accounts native discovery
+// already covers can only double-count them; it degrades to a warning.
+func TestMaskedRouteDegradesWhenNativeDiscoveryCoversProvider(t *testing.T) {
+	out := Discover(Inputs{
+		Env: map[string]string{"ANTHROPIC_API_KEY": "sk-ant-native-one"},
+		LiteLLM: LiteLLMInputs{
+			Configured: true,
+			Status:     liteLLMStatusOK,
+			ModelInfo: map[string]any{"data": []any{
+				map[string]any{
+					"model_name": "claude-via-litellm",
+					"model_info": map[string]any{"id": "deploy-claude"},
+					"litellm_params": map[string]any{
+						"model":    "anthropic/claude-opus-4-5",
+						"api_base": "https://api.anthropic.com",
+					},
+				},
+			}},
+		},
+	})
+	if len(out.Accounts) != 1 || out.Accounts[0].Source != SourceNative {
+		t.Fatalf("native-covered masked route must not add a row, got %+v", out.Accounts)
+	}
+	found := false
+	for _, w := range out.Warnings {
+		if strings.Contains(w, "native discovery owns") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("covered masked route must surface a warning, got %v", out.Warnings)
+	}
+}
+
+// ...unless the native credential is proven auth-dead: then the LiteLLM
+// route is the only working path to the provider and keeps its row.
+func TestMaskedRouteKeptWhenNativeCredentialAuthDead(t *testing.T) {
+	deadKey := "sk-kimi-DEADKEY"
+	nativeKey := "kimi:" + keyHash("envsecret:"+SecretFingerprint(deadKey))
+	out := Discover(Inputs{
+		Env:           map[string]string{"KIMI_API_KEY": deadKey},
+		AccountStatus: map[string]string{nativeKey: accountStatusAuthDead},
+		LiteLLM: LiteLLMInputs{
+			Configured: true,
+			Status:     liteLLMStatusOK,
+			ModelInfo: map[string]any{"data": []any{
+				map[string]any{
+					"model_name": "hermes-kimi",
+					"model_info": map[string]any{"id": "kimi-deploy-1"},
+					"litellm_params": map[string]any{
+						"model":    "kimi/kimi-for-coding",
+						"api_base": "https://api.kimi.com/coding/v1",
+					},
+				},
+			}},
+		},
+	})
+	kimi := accountsForProvider(out, "kimi")
+	if len(kimi) != 2 {
+		t.Fatalf("auth-dead native + masked route = 2 kimi accounts, got %+v", kimi)
+	}
+	native := accountByKey(out, nativeKey)
+	if native == nil {
+		t.Fatalf("native kimi account missing from %+v", out.Accounts)
+	}
+	if native.Superseded {
+		t.Fatal("native account is superseded only once the litellm row is proven working")
+	}
+}
+
+// The auth-dead native row stops rendering once a LiteLLM-served row for the
+// same provider reads OK: the account keeps key, ordinal and channel binding
+// in state but is flagged superseded (no channel deletion, no duplicate row).
+func TestAuthDeadNativeSupersededByWorkingLiteLLMRoute(t *testing.T) {
+	deadKey := "sk-kimi-DEADKEY"
+	nativeKey := "kimi:" + keyHash("envsecret:"+SecretFingerprint(deadKey))
+	routeKey := routeAccountKey("kimi", hostFamily("https://api.kimi.com/coding/v1"), "kimi-deploy-1")
+	out := Discover(Inputs{
+		Env: map[string]string{"KIMI_API_KEY": deadKey},
+		AccountStatus: map[string]string{
+			nativeKey: accountStatusAuthDead,
+			routeKey:  accountStatusOK,
+		},
+		LiteLLM: LiteLLMInputs{
+			Configured: true,
+			Status:     liteLLMStatusOK,
+			ModelInfo: map[string]any{"data": []any{
+				map[string]any{
+					"model_name": "hermes-kimi",
+					"model_info": map[string]any{"id": "kimi-deploy-1"},
+					"litellm_params": map[string]any{
+						"model":    "kimi/kimi-for-coding",
+						"api_base": "https://api.kimi.com/coding/v1",
+					},
+				},
+			}},
+		},
+	})
+	native := accountByKey(out, nativeKey)
+	if native == nil || !native.Superseded {
+		t.Fatalf("auth-dead native account must be superseded by the working litellm row, got %+v", native)
+	}
+	route := accountByKey(out, routeKey)
+	if route == nil || route.Superseded {
+		t.Fatalf("working litellm route keeps its row, got %+v", route)
+	}
+	found := false
+	for _, w := range out.Warnings {
+		if strings.Contains(w, "superseded") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("supersede must surface a warning, got %v", out.Warnings)
+	}
+}
+
+// If the LiteLLM row is not proven working, the auth-dead native row keeps
+// rendering with its own error — nothing is hidden when nothing works.
+func TestAuthDeadNativeStaysRenderedWhenLiteLLMRowNotWorking(t *testing.T) {
+	deadKey := "sk-kimi-DEADKEY"
+	nativeKey := "kimi:" + keyHash("envsecret:"+SecretFingerprint(deadKey))
+	out := Discover(Inputs{
+		Env:           map[string]string{"KIMI_API_KEY": deadKey},
+		AccountStatus: map[string]string{nativeKey: accountStatusAuthDead},
+		LiteLLM: LiteLLMInputs{
+			Configured: true,
+			Status:     liteLLMStatusOK,
+			ModelInfo: map[string]any{"data": []any{
+				map[string]any{
+					"model_name": "hermes-kimi",
+					"model_info": map[string]any{"id": "kimi-deploy-1"},
+					"litellm_params": map[string]any{
+						"model":    "kimi/kimi-for-coding",
+						"api_base": "https://api.kimi.com/coding/v1",
+					},
+				},
+			}},
+		},
+	})
+	native := accountByKey(out, nativeKey)
+	if native == nil || native.Superseded {
+		t.Fatalf("native row must stay rendered while no working litellm row exists, got %+v", native)
+	}
+}
+
 // A broker route holds the caller token in extra_headers.Authorization; the
 // upstream provider comes from the path hint when host and family miss.
 func TestLiteLLMBrokerRoute(t *testing.T) {

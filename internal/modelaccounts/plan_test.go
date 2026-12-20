@@ -164,3 +164,22 @@ func TestPlanChannelsNeverOverridesExistingBinding(t *testing.T) {
 		t.Fatalf("prior binding must win over wallet adoption and seed, got %+v", out.Channels)
 	}
 }
+
+// A superseded (auth-dead, rendered-by-litellm) account must not claim the
+// legacy config channel_ids seed: the seed binds the row that will actually
+// render — the working LiteLLM-served account of the same provider.
+func TestPlanChannelsSeedSkipsSupersededAccount(t *testing.T) {
+	accounts := []Account{
+		{Key: "kimi:nativedead", Provider: "kimi", Superseded: true},
+		{Key: "kimi:litellmroute", Provider: "kimi"},
+	}
+	channels := planChannels(accounts, Inputs{
+		LegacyChannelIDs: map[string]string{"kimi": "c-legacy-kimi"},
+	})
+	if channels["kimi:litellmroute"] != "c-legacy-kimi" {
+		t.Fatalf("seed must bind the rendered account, got %+v", channels)
+	}
+	if _, bound := channels["kimi:nativedead"]; bound {
+		t.Fatalf("superseded account must not take the seed, got %+v", channels)
+	}
+}

@@ -115,6 +115,11 @@ type Account struct {
 	// this account's provider; the adapter renders no row but keeps the
 	// identity, ordinal and channel binding so unhiding re-adopts the row.
 	Hidden bool `json:"hidden,omitempty"`
+	// Superseded is set when the account's credential is auth-dead (its
+	// quota read returned HTTP 401/403) AND a working LiteLLM-served account
+	// covers the same provider. Like Hidden, the account keeps its key,
+	// ordinal and channel binding in state; the adapter renders no row.
+	Superseded bool `json:"superseded,omitempty"`
 
 	// identity is the hashed upstream-account identity derived from JWT
 	// claims at discovery time (see identity.go). It is bridge-internal:
@@ -179,6 +184,11 @@ type Inputs struct {
 	// EnabledProviders is the raw quota_channels.enabled_providers value
 	// (map or legacy list) — an operator HIDE list only, never additive.
 	EnabledProviders any `json:"enabled_providers,omitempty"`
+	// AccountStatus carries the adapter's per-account-key quota-read
+	// liveness ("ok" / "auth_dead"), persisted across ticks and refreshed
+	// within a tick by the liveness re-run. "auth_dead" means the credential
+	// itself was rejected (HTTP 401/403), never a transient failure.
+	AccountStatus map[string]string `json:"account_status,omitempty"`
 }
 
 // ProbeRequest asks the adapter to fetch an Anthropic OAuth profile for one

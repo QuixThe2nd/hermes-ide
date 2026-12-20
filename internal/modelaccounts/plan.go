@@ -76,7 +76,7 @@ func planChannels(accounts []Account, in Inputs) map[string]string {
 			continue
 		}
 		for _, account := range accounts {
-			if account.Provider != provider {
+			if account.Provider != provider || account.Superseded {
 				continue
 			}
 			if _, bound := channels[account.Key]; !bound {

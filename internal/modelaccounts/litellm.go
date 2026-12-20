@@ -12,7 +12,7 @@ import (
 // route. The secret may be a direct upstream key in litellm_params.api_key
 // or a broker indirection in extra_headers.Authorization — either way it is
 // the account key; a LiteLLM virtual/caller key is never an account.
-func litellmAccounts(in Inputs) ([]Account, []string) {
+func litellmAccounts(in Inputs, native []Account) ([]Account, []string) {
 	var warnings []string
 	if !in.LiteLLM.Configured || in.LiteLLM.Status != liteLLMStatusOK {
 		return nil, warnings
@@ -83,7 +83,7 @@ func litellmAccounts(in Inputs) ([]Account, []string) {
 			identity:     identity,
 		})
 	}
-	accounts = append(accounts, maskedRouteAccounts(masked, readable, &warnings)...)
+	accounts = append(accounts, maskedRouteAccounts(masked, readable, native, in, &warnings)...)
 	return accounts, warnings
 }
 
@@ -91,11 +91,30 @@ func litellmAccounts(in Inputs) ([]Account, []string) {
 // readable upstream secret (production LiteLLM omits litellm_params.api_key
 // and masks extra_headers.Authorization). Identity is the provider plus the
 // canonical upstream base URL; every alias/route of the same deployment
-// collapses to one account with a deterministic route id. Rows a readable
-// account already covers, and masked BROKER routes (their caller token is
-// hidden, so they can never be attributed without double-counting native
-// accounts behind the same broker), degrade to warnings instead of rows.
-func maskedRouteAccounts(rows []map[string]any, readable map[string]bool, warnings *[]string) []Account {
+// collapses to one account with a deterministic route id.
+//
+// A masked row produces an account ONLY when it carries a concrete upstream
+// account anchor (a non-empty api_base host) AND no other source already
+// covers that provider's accounts:
+//   - rows with no api_base at all (production file-config direct routes)
+//     are model aliases, never accounts;
+//   - rows for a provider native discovery covers (at least one native
+//     credential not known auth-dead) would double-count the native rows;
+//   - masked BROKER routes (their caller token is hidden) can front any
+//     number of upstream accounts and can never be attributed.
+//
+// All three degrade to warnings instead of rows.
+func maskedRouteAccounts(rows []map[string]any, readable map[string]bool, native []Account, in Inputs, warnings *[]string) []Account {
+	// A native credential not known auth-dead covers its provider: masked
+	// LiteLLM rows for that provider can only double-count the native rows.
+	nativeCovered := map[string]bool{}
+	for _, acct := range native {
+		if in.AccountStatus[acct.Key] == accountStatusAuthDead {
+			continue
+		}
+		nativeCovered[acct.Provider] = true
+	}
+
 	byRoute := map[string]*Account{} // provider + hostfamily → account
 	for _, row := range rows {
 		params, _ := row["litellm_params"].(map[string]any)
@@ -115,6 +134,17 @@ func maskedRouteAccounts(rows []map[string]any, readable map[string]bool, warnin
 			continue
 		}
 		fam := hostFamily(baseURL)
+		if fam == "" {
+			// No upstream anchor at all (production file-config direct
+			// routes carry neither api_base nor a credential): this is a
+			// model alias, not an account.
+			*warnings = append(*warnings, fmt.Sprintf("litellm masked row %q: no api_base upstream anchor; model alias, not an account", stringField(row, "model_name")))
+			continue
+		}
+		if nativeCovered[provider] {
+			*warnings = append(*warnings, fmt.Sprintf("litellm masked route %q (%s): native discovery owns %s accounts; skipped", stringField(row, "model_name"), hostnameOf(baseURL), provider))
+			continue
+		}
 		group := provider + "\x00" + fam
 		if readable[group] {
 			continue // a readable row for the same deployment already owns it
