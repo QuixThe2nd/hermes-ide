@@ -448,6 +448,14 @@ def test_recall_start_label_matches_the_shared_contract_table():
     assert CONTEXT_INJECTION_RECALL_START_LABEL == table["recall_start_label"]
 
 
+def test_llm_call_label_matches_the_shared_contract_table():
+    """The per-call progress label is pinned from BOTH sides: the Python
+    constant the gateway progress rail renders and the Go twin's
+    LLMCallLabel must equal the shared table, so the twins cannot drift."""
+    from gateway.context_injection_labels import LLM_CALL_LABEL
+
+    assert LLM_CALL_LABEL == _labels_table()["llm_call_label"]
+
 def test_section_row_labels_match_the_shared_contract_table():
     """The session-inventory row labels are pinned from BOTH sides: the
     Python card builder's table and the Go twin's SectionRowLabels /
@@ -482,7 +490,11 @@ def _python_twin(section, case):
     from gateway.context_injection_labels import (
         classify_user_message_injection,
         context_injection_heading_lines,
+        llm_call_heading,
     )
+
+    if section == "llm_call_cases":
+        return llm_call_heading(case["model"], case["attempt"])
 
     if section == "continuation_cases":
         messages = _fmt(content="x" * 400, kinds=case.get("kinds"),
@@ -546,6 +558,10 @@ _CONTRACT_SECTIONS = {
     "compaction_cases": (
         lambda c: {"op": "compaction_summary", "before": c["before"], "after": c["after"]},
         lambda c: _optional("summary", c["expect_summary"]),
+    ),
+    "llm_call_cases": (
+        lambda c: {"op": "llm_call_heading", "model": c["model"], "attempt": c["attempt"]},
+        lambda c: c["expect"],
     ),
     "spillover_cases": (
         lambda c: {"op": "spilled_stub", c["op"] if c["op"] == "parts" else "text":

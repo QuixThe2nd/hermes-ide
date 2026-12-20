@@ -60,6 +60,26 @@ KIND_MEMORY = "memory"
 # shared table (testdata/labels.json, "recall_start_label") pins both.
 CONTEXT_INJECTION_RECALL_START_LABEL = "🧠 Initiating memory recall"
 
+# Per-call LLM progress line: one row per real model API call (every
+# turn-loop iteration and every retry of a failed call), rendered through
+# the same progress card as the tool-progress and context-injection lines.
+# Display-only. Mirrors LLMCallLabel/LLMCallHeading in the Go twin; the
+# shared table (testdata/labels.json, "llm_call_label" / "llm_call_cases")
+# pins both byte-for-byte.
+LLM_CALL_LABEL = "📤 Sending to LLM provider"
+
+
+def llm_call_heading(model: Any, attempt: Any) -> str:
+    """One ``📤 Sending to LLM provider`` line: the model named when known,
+    ``retry N`` suffixed from the second attempt on. Empty model never
+    leaves empty parentheses. Mirrors ``LLMCallHeading`` in the Go twin."""
+    details: List[str] = []
+    if isinstance(model, str) and model:
+        details.append(model)
+    if isinstance(attempt, int) and not isinstance(attempt, bool) and attempt > 1:
+        details.append(f"retry {attempt}")
+    return f"{LLM_CALL_LABEL} ({', '.join(details)})" if details else LLM_CALL_LABEL
+
 
 def _memory_heading(recalled_count: Any) -> str:
     if (

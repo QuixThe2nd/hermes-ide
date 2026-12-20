@@ -1,4 +1,5 @@
-"""Shared emitter for ``context.injected`` progress cards (agent side).
+"""Shared emitters for agent-side progress display: ``context.injected``
+cards and the per-provider-call ``llm.calling`` line.
 
 Display plumbing must never block the model call, and sha-gated cards record
 their gate BEFORE the callback fires so a broken presenter cannot re-fire a
@@ -152,6 +153,34 @@ def emit_card(agent: Any, payload: dict) -> bool:
         return True
     except Exception:
         logger.debug("injection card progress callback failed", exc_info=True)
+        return False
+
+
+def emit_llm_call(agent: Any, retry_count: Any) -> bool:
+    """Queue one ``llm.calling`` progress row for this provider call; never raises.
+
+    Fires once per real model API call — every turn-loop iteration and every
+    retry of a failed call — carrying the model and the 1-based attempt so the
+    gateway can render ``📤 Sending to LLM provider (<model>[, retry N])``
+    through the same progress card as tool-progress rows. Display-only: no
+    request bytes change. Subagent calls stay silent (children report through
+    the delegation progress channel); auxiliary/side calls (compression,
+    titles, memory) never pass the turn loop's emit site.
+    """
+    if getattr(agent, "platform", None) == "subagent":
+        return False
+    callback = getattr(agent, "tool_progress_callback", None)
+    if not callable(callback):
+        return False
+    try:
+        attempt = retry_count + 1 if isinstance(retry_count, int) else 1
+        callback(
+            "llm.calling", "llm", None,
+            {"model": getattr(agent, "model", "") or "", "attempt": attempt},
+        )
+        return True
+    except Exception:
+        logger.debug("llm call progress callback failed", exc_info=True)
         return False
 
 
