@@ -134,3 +134,47 @@ def test_idle_tick_cannot_overtake_queued_delegation_result(hermes_home, monkeyp
         assert mgr.evaluate_after_turn("integrated")["status"] == "done"
         judge.assert_called_once()
         assert judge.call_args.args[1] == "integrated"
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_idle_wait_expires_from_last_monitor_progress_not_poll_time(hermes_home, monkeypatch, fallback):
+    from tools import async_delegation as ad
+
+    if fallback:
+        monkeypatch.setattr("tools.workstart_bridge._invoke", lambda *args: None)
+    mgr = goals.GoalManager("progress")
+    mgr.set("integrate")
+    start = time.time()
+    child = dict(delegation_id="child", parent_session_id=mgr.session_id, status="running",
+                 _started=True, progress_fn=lambda: (calls, True))
+    monkeypatch.setattr(ad, "_records", {"child": child})
+    cli = _Cli(mgr)
+    with patch.object(goals, "judge_goal", return_value=("done", "ok", False, None, False)) as judge:
+        mgr.evaluate_after_turn("started")
+        for calls in range(1, 5):
+            with ad._records_lock:
+                ad._sweep_stale_locked(start + calls * 600)
+        with patch.object(time, "time", return_value=start + 41 * 60) as clock:
+            cli._maybe_resume_parked_goal()
+            assert cli._pending_input.empty() and mgr.state.turns_used == 0
+            judge.assert_not_called()
+            clock.return_value = start + 40 * 60 + goals._MAX_BARRIER_WAIT_S
+            cli._maybe_resume_parked_goal()
+            assert "integrate" in cli._pending_input.get_nowait()
+            calls += 1
+            with ad._records_lock:
+                ad._sweep_stale_locked(clock.return_value)
+            assert goals.GoalManager(mgr.session_id).evaluate_after_turn("recovery")["status"] == "done"
+            judge.assert_called_once()
+
+
+def test_count_only_idle_timeout_survives_next_turn(hermes_home):
+    mgr = goals.GoalManager("legacy")
+    mgr.set("ship")
+    mgr.evaluate_after_turn("started", active_delegations=1)
+    with patch.object(time, "time", return_value=mgr.state.waiting_until), patch.object(
+        goals, "judge_goal", return_value=("done", "ok", False, None, False)
+    ):
+        assert not mgr.is_waiting()
+        restored = goals.GoalManager(mgr.session_id)
+        assert restored.evaluate_after_turn("recovery", active_delegations=1)["status"] == "done"

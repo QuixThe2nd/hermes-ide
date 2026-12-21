@@ -60,7 +60,7 @@ def _prompt(spec: Mapping[str, Any], task: str, context: str, *, with_soul: bool
 def _run_omp(spec, task, workdir, model, timeout_seconds, _context):
     return run_omp_lane(
         spec, task, workdir, model, timeout_seconds=timeout_seconds,
-        omp_config=_cfg().get("omp") or {},
+        omp_config=_cfg().get("omp") or {}, startup_evidence=_context.get("_lane_evidence"),
     )
 
 
@@ -373,9 +373,11 @@ def _dispatch_lane_background(
             claude_soul_file,
         )
 
+    evidence = {}
+
     def _runner() -> Dict[str, Any]:
         receipt = json.loads(_execute_lane_chain(
-            spec, task, prompt, workdir, timeout_seconds, dict(dispatch_context),
+            spec, task, prompt, workdir, timeout_seconds, dict(dispatch_context, _lane_evidence=evidence),
             claude_soul_file,
         ))
         return {
@@ -394,6 +396,7 @@ def _dispatch_lane_background(
         result_kind=_ad.RESULT_KIND_LANE,
         goal=task,
         runner=_runner,
+        startup_evidence=evidence,
         context=context or None,
         session_key=routing["session_key"],
         parent_session_id=routing["parent_session_id"],

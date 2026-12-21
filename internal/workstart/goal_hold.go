@@ -12,6 +12,8 @@ type GoalHoldRequest struct {
 	Now       float64            `json:"now"`
 	Limit     float64            `json:"limit"`
 	Deadlines map[string]float64 `json:"deadlines"`
+	// Last observed work, not the time the registry was queried.
+	Progress map[string]float64 `json:"progress,omitempty"`
 }
 
 // Until is the timed barrier to install, or zero to judge this turn.
@@ -39,6 +41,11 @@ func DecideGoalHold(req GoalHoldRequest) (GoalHold, error) {
 			deadline = capAt
 		} else if deadline < 0 || math.IsNaN(deadline) || math.IsInf(deadline, 0) {
 			return GoalHold{}, errors.New("invalid delegation deadline")
+		}
+		// Sample before expiring: the last turn can predate both the work
+		// and the old deadline. Never substitute poll time for activity.
+		if stamp := req.Progress[id]; deadline > 0 && stamp > 0 && stamp <= req.Now {
+			deadline = max(deadline, stamp+req.Limit)
 		}
 		if deadline <= req.Now {
 			plan.Deadlines[id] = 0

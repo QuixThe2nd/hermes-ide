@@ -121,6 +121,60 @@ func TestGoalHoldCommand(t *testing.T) {
 	}
 }
 
+func TestGoalHoldProgressAcrossTurns(t *testing.T) {
+	// The gateway can be silent past the original deadline. Each turn
+	// reloads just the deadline map, not a worker or polling clock.
+	var plan workstart.GoalHold
+	for _, step := range []struct {
+		name     string
+		now      int
+		progress int
+		until    float64
+	}{
+		{"dispatch", 100, 0, 130},
+		{"after original timeout", 141, 120, 150},
+		{"repeat observation", 145, 120, 150},
+		{"continued work", 149, 148, 178},
+		{"idle limit", 178, 148, 0},
+		{"late activity", 190, 189, 0},
+	} {
+		input, err := json.Marshal(map[string]any{
+			"live":      []string{"lane"},
+			"now":       step.now,
+			"limit":     30,
+			"progress":  map[string]int{"lane": step.progress},
+			"deadlines": plan.Deadlines,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := runGoalHold(bytes.NewReader(input), &out); err != nil {
+			t.Fatal(err)
+		}
+		plan = workstart.GoalHold{}
+		if err := json.Unmarshal(out.Bytes(), &plan); err != nil {
+			t.Fatal(err)
+		}
+		if end, ok := plan.Deadlines["lane"]; !ok || end != step.until || plan.Until != end {
+			t.Fatalf("%s: got %+v, want deadline %v", step.name, plan, step.until)
+		}
+	}
+}
+
+func TestGoalHoldRejectsMalformedProgress(t *testing.T) {
+	for _, input := range []string{
+		`{"live":["a"],"now":100,"limit":10,"progress":{"a":"running"}}`,
+		`{"live":["a"],"now":100,"limit":10,"progress":{"a":true}}`,
+		`{"live":["a"],"now":100,"limit":10,"progress":[100]}`,
+	} {
+		var out bytes.Buffer
+		if err := runGoalHold(strings.NewReader(input), &out); err == nil || out.Len() != 0 {
+			t.Errorf("malformed activity %s yielded %q, %v", input, out.String(), err)
+		}
+	}
+}
+
 func TestGoalHoldRejectsInvalidInputs(t *testing.T) {
 	for _, input := range []string{
 		`{"live":["a"],"now":100}`,

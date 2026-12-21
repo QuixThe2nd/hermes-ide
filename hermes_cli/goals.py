@@ -892,24 +892,35 @@ def judge_goal(
     return verdict, reason, parse_failed, wait_directive, False
 
 
-def _live_delegation_ids(session_id: Optional[str]) -> List[str]:
+def _live_delegation_progress(session_id: Optional[str]) -> Dict[str, float]:
     if not session_id:
-        return []
+        return {}
     try:
         from tools.async_delegation import _LIVE_STATES, _session_records
         from hermes_constants import hermes_home_key
 
         home = str(hermes_home_key())
         records = _session_records(_LIVE_STATES, "", "", str(session_id))
-        return [str(r.get("delegation_id") or f"legacy:{i}") for i, r in enumerate(records)
-                if r.get("owner_home_key", home) == home]
+        progress = {}
+        for i, record in enumerate(records):
+            if record.get("owner_home_key", home) != home:
+                continue
+            key = str(record.get("delegation_id") or f"legacy:{i}")
+            progress[key] = 0.0
+            try:
+                output = (record.get("startup_evidence") or {}).get("output_time")
+                if output or record.get("_progress_token") is not None:
+                    progress[key] = float(output() if output else record["_progress_ts"])
+            except Exception:
+                logger.debug("unavailable delegation progress for %s", key, exc_info=True)
+        return progress
     except Exception:
-        return []
+        return {}
 
 
 def count_active_delegations(session_id: Optional[str]) -> int:
     """Live async delegation batches spawned by this session (fail-safe 0)."""
-    return len(_live_delegation_ids(session_id))
+    return len(_live_delegation_progress(session_id))
 
 
 # `/goal <text>` kicks the loop by sending the goal as the next user turn. When that text IS what
@@ -1354,6 +1365,8 @@ class GoalManager:
             still = _pid_alive(s.waiting_on_pid)
         elif s.waiting_until:
             still = time.time() < s.waiting_until
+            if not still and s.delegation_hold and "count-only" not in s.delegation_deadlines:
+                return self._hold_for_delegations(s, 0)
             if still and s.waiting_on_delegations > 0:
                 # Set because of live delegations: lift the moment one of them returned.
                 live = count_active_delegations(self.session_id)
@@ -1370,9 +1383,9 @@ class GoalManager:
         return still
 
     def _hold_for_delegations(self, state: GoalState, active_delegations: int) -> bool:
-        live = _live_delegation_ids(self.session_id)
+        live = _live_delegation_progress(self.session_id)
         if not live and active_delegations > 0:
-            live = ["count-only"]
+            live = {"count-only": 0.0}
         if live:
             from tools.workstart_bridge import goal_hold
 

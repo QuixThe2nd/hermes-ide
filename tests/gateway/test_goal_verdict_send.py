@@ -246,6 +246,74 @@ async def test_goal_waits_for_last_owned_completion(hermes_home, monkeypatch, re
 
 
 @pytest.mark.asyncio
+async def test_backend_output_keeps_only_its_goal_silent_for_41_minutes(hermes_home, monkeypatch):
+    import json
+    import os
+    import sys
+    from queue import Queue
+    from threading import Event
+
+    from hermes_cli import goals
+    from tools import async_delegation as ad, delegate_lane_tool as lanes, delegate_tool_omp as omp
+    from tools.agent_dispatch_context import bound_agent_dispatch_context
+    from tools.process_registry import process_registry
+    from tools.registry import registry
+
+    runner, adapter, entry, src = _make_runner_with_adapter()
+    sid = entry.session_id
+    goals.GoalManager(sid).set("integrate backend")
+    other = goals.GoalManager("other")
+    other.set("recover if stuck")
+    paths, release = Queue(), Event()
+    monkeypatch.setattr(ad, "_records", {})
+    monkeypatch.setattr(process_registry, "completion_queue", Queue())
+    monkeypatch.setattr(lanes, "_cfg", lambda: {"omp": {"binary": sys.executable}})
+    monkeypatch.setattr(omp, "_litellm_api_key", lambda config: "test")
+
+    def run(argv, *args, **kwargs):
+        paths.put(Path(argv[argv.index("--session-dir") + 1]) / "worker.jsonl")
+        assert release.wait(15)
+        return omp._Completed(0, '{"type":"turn_end","message":{"content":[{"text":"built"}]}}', "")
+
+    monkeypatch.setattr(omp, "_run_omp_process", run)
+
+    async def turn(text):
+        await runner._post_turn_goal_continuation(session_entry=entry, source=src, final_response=text)
+
+    transcripts = {}
+    with patch.object(goals, "judge_goal", return_value=("done", "ok", False, None, False)) as judge:
+        try:
+            for owner in (sid, other.session_id):
+                with bound_agent_dispatch_context(MagicMock(session_id=owner)):
+                    handle = json.loads(registry.dispatch(
+                        "delegate_backend_dev", {"task": "build", "workdir": str(hermes_home)}))
+                    assert handle["status"] == "dispatched"
+                transcripts[owner] = paths.get(timeout=5)
+            start = int(goals.time.time()) + 1
+            monkeypatch.setattr(goals, "time", MagicMock(time=lambda: start))
+            await turn("started")
+            other.evaluate_after_turn("started")
+            transcript = transcripts[sid]
+            transcript.write_text('{"type":"message"}\n')
+            os.utime(transcript, (start + 1200, start + 1200))
+            goals.time.time = lambda: start + 41 * 60
+            await turn("still building")
+            judge.assert_not_called()
+            assert not adapter.sends and not adapter._pending_messages and goals.load_goal(sid).turns_used == 0
+            assert other.evaluate_after_turn("silent worker")["status"] == "done"
+            judge.reset_mock()
+        finally:
+            release.set()
+            events = [process_registry.completion_queue.get(timeout=5) for _ in transcripts]
+        result = next(event for event in events if event["parent_session_id"] == sid)
+        assert "built" in result["summary"]
+        await turn(result["summary"])
+        judge.assert_called_once()
+        assert judge.call_args.args[1] == result["summary"]
+        assert goals.load_goal(sid).turns_used == 1
+
+
+@pytest.mark.asyncio
 async def test_goal_judge_sees_only_parent_processes(hermes_home):
     from hermes_cli import goals
     from tools.process_registry import process_registry

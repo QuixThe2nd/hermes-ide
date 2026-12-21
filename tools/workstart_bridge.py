@@ -156,12 +156,17 @@ def _invoke(command: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return out if isinstance(out, dict) else None
 
 
-def goal_hold(live: list[str], deadlines: Dict[str, float], now: float, limit: int):
+def goal_hold(live: Dict[str, float], deadlines: Dict[str, float], now: float, limit: int):
     """Apply workstart's deadline plan, retaining the bounded wait without a helper."""
-    plan = _invoke("goal_hold", dict(live=live, deadlines=deadlines, now=now, limit=limit))
+    plan = _invoke("goal_hold", dict(live=list(live), progress=live, deadlines=deadlines, now=now, limit=limit))
     if plan and isinstance(plan.get("deadlines"), dict) and isinstance(plan.get("until"), (int, float)):
         return plan["deadlines"], plan["until"]
-    kept = {key: end if (end := deadlines.get(key, now + limit)) > now else 0.0 for key in live}
+    kept = {}
+    for key, stamp in live.items():
+        end = deadlines.get(key, now + limit)
+        if end and 0 < stamp <= now:
+            end = max(end, stamp + limit)
+        kept[key] = end if end > now else 0.0
     return kept, max(kept.values(), default=0.0)
 
 

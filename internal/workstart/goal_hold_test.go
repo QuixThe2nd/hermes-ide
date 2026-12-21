@@ -130,3 +130,107 @@ func TestGoalHoldRejectsUnboundedTimers(t *testing.T) {
 		}
 	}
 }
+
+func TestGoalHoldProgressIsLocalToLiveWorker(t *testing.T) {
+	req := GoalHoldRequest{
+		Live:  []string{"busy", "quiet", "released", "new"},
+		Now:   119,
+		Limit: 20,
+		Deadlines: map[string]float64{
+			"busy":     120,
+			"quiet":    120,
+			"released": 0,
+			"returned": 125,
+		},
+		Progress: map[string]float64{
+			"busy":     116,
+			"released": 117,
+			"returned": 118,
+			"new":      110,
+		},
+	}
+	plan, err := DecideGoalHold(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]float64{"busy": 136, "quiet": 120, "released": 0, "new": 139}
+	if plan.Until != want["new"] || !maps.Equal(plan.Deadlines, want) {
+		t.Fatalf("independent allowances: %+v, want %v", plan, want)
+	}
+
+	// A later dispatch finished first. The untouched worker expires even
+	// while its sibling advances, and manual release survives both turns.
+	req.Live = []string{"busy", "quiet", "released"}
+	req.Now, req.Deadlines = 121, plan.Deadlines
+	req.Progress["busy"] = 120.5
+	plan, err = DecideGoalHold(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = map[string]float64{"busy": 140.5, "quiet": 0, "released": 0}
+	if plan.Until != want["busy"] || !maps.Equal(plan.Deadlines, want) {
+		t.Fatalf("after first completion: %+v, want %v", plan, want)
+	}
+	req.Live = []string{"quiet", "released"}
+	req.Now, req.Deadlines = 122, plan.Deadlines
+	req.Progress["quiet"] = 122
+	plan, err = DecideGoalHold(req)
+	if err != nil || plan.Until != 0 {
+		t.Fatalf("last healthy worker finished: %+v, %v", plan, err)
+	}
+}
+
+func TestGoalHoldUnreliableProgress(t *testing.T) {
+	// A skewed file clock must not create a rolling lease at every poll.
+	// A missing, older or invalid observation must not shorten one either.
+	for _, stamp := range []float64{0, -1, 99, 1000, math.NaN(), math.Inf(1)} {
+		req := GoalHoldRequest{
+			Live:      []string{"worker"},
+			Limit:     30,
+			Deadlines: map[string]float64{"worker": 130},
+			Progress:  map[string]float64{"worker": stamp},
+		}
+		for _, now := range []float64{115, 129.99, 130} {
+			req.Now = now
+			plan, err := DecideGoalHold(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := 130.0
+			if now >= want {
+				want = 0
+			}
+			if plan.Until != want {
+				t.Fatalf("progress %v at %v: got %+v, want %v", stamp, now, plan, want)
+			}
+			req.Deadlines = plan.Deadlines
+		}
+	}
+}
+
+func TestProgressSurvivesSparseTurnsAndLostEvidence(t *testing.T) {
+	// The registry only has the latest sample. Multiple idle windows may
+	// pass between turns even though the worker has been active throughout.
+	req := GoalHoldRequest{
+		Live:      []string{"backend"},
+		Limit:     1800,
+		Deadlines: map[string]float64{"backend": 2800},
+		Now:       8500,
+		Progress:  map[string]float64{"backend": 8400},
+	}
+	plan, err := DecideGoalHold(req)
+	if err != nil || plan.Until != 10200 {
+		t.Fatalf("sparse turn: %+v, %v", plan, err)
+	}
+
+	// The transcript disappears before the next check. The persisted
+	// renewal still protects this worker, but only up to its own expiry.
+	req.Progress = nil
+	for _, now := range []float64{9000, 10199, 10200} {
+		req.Now, req.Deadlines = now, plan.Deadlines
+		plan, err = DecideGoalHold(req)
+		if err != nil || (plan.Until > 0) != (now < 10200) {
+			t.Fatalf("missing transcript at %v: %+v, %v", now, plan, err)
+		}
+	}
+}
