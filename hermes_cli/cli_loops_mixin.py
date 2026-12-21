@@ -442,8 +442,8 @@ class CLILoopsMixin:
                 return
             if not (state.waiting_on_pid is not None or state.waiting_on_session is not None or state.waiting_until):
                 return  # not parked
-            if mgr.is_waiting():
-                return  # barrier still holds (is_waiting() also applies the age cap)
+            if not mgr.parked_goal_ready():
+                return
             prompt = mgr.next_continuation_prompt()
             if prompt:
                 from cli import _DIM, _RST, _cprint

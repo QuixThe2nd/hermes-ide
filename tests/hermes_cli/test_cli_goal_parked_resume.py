@@ -46,6 +46,25 @@ def test_idle_hook_queues_the_continuation_when_a_timed_barrier_has_elapsed(herm
     assert mgr.state.waiting_until == 0.0            # barrier cleared
 
 
+def test_explicit_timer_expiry_restores_live_worker_hold(hermes_home, monkeypatch):
+    from tools import async_delegation as ad
+
+    mgr = goals.GoalManager("overlap")
+    mgr.set("ship")
+    monkeypatch.setattr(ad, "_records", {})
+    ad.register_background_delegation(delegation_id="worker", parent_session_id=mgr.session_id)
+    cli = _Cli(mgr)
+    with patch.object(goals, "judge_goal") as judge:
+        mgr.evaluate_after_turn("started")
+        deadline = mgr.state.waiting_until
+        mgr.wait_for_seconds(1, reason="cooldown")
+        with patch.object(time, "time", return_value=mgr.state.waiting_until + 1):
+            cli._maybe_resume_parked_goal()
+        assert cli._pending_input.empty()
+        assert mgr.state.waiting_until == deadline and mgr.state.turns_used == 0
+        judge.assert_not_called()
+
+
 def test_idle_hook_is_a_no_op_for_an_unparked_or_inactive_goal(hermes_home):
     mgr = goals.GoalManager(session_id="resume-noop")
     mgr.set("g")

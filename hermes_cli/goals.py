@@ -1382,6 +1382,12 @@ class GoalManager:
             self.stop_waiting()
         return still
 
+    def parked_goal_ready(self) -> bool:
+        """Idle wakeups must clear both the explicit wait and any underlying work."""
+        state = self._require_active()
+        checking_hold = state.delegation_hold
+        return not self.is_waiting() and (checking_hold or not self._hold_for_delegations(state, 0))
+
     def _hold_for_delegations(self, state: GoalState, active_delegations: int) -> bool:
         live = _live_delegation_progress(self.session_id)
         if not live and active_delegations > 0:
