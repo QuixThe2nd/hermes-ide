@@ -16,6 +16,7 @@ import re
 import subprocess
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -370,19 +371,30 @@ class GoalState:
     # Retain expired IDs across idle unpark and manager reload, until the registry retires them.
     delegation_deadlines: Dict[str, float] = field(default_factory=dict)
     delegation_hold: bool = False
+    goal_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    handled_delegations: List[str] = field(default_factory=list)
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False)
 
     @classmethod
-    def from_json(cls, raw: str) -> "GoalState":
+    def from_json(cls, raw: str, *, session_id: str = "") -> "GoalState":
         data = json.loads(raw)
         raw_subgoals = data.get("subgoals") or []
         deadlines = data.get("delegation_deadlines")
+        handled = data.get("handled_delegations")
+        goal_id = data.get("goal_id")
         ints = {k: int(data.get(k) or 0) for k in ("turns_used", "consecutive_parse_failures", "consecutive_transport_failures", "waiting_on_delegations")}
         floats = {k: float(data.get(k) or 0.0) for k in ("created_at", "last_turn_at", "waiting_until", "waiting_since")}
+        if not isinstance(goal_id, str) or not goal_id:
+            # Independent dispatch and turn reads must agree before a legacy goal's first save.
+            from hermes_constants import hermes_home_key
+            identity = [hermes_home_key(), session_id, floats["created_at"], data.get("goal")]
+            goal_id = uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(identity)).hex
         return cls(
             goal=data.get("goal", ""),
+            goal_id=goal_id,
+            handled_delegations=[i for i in handled if isinstance(i, str) and i] if isinstance(handled, list) else [],
             status=data.get("status", "active"),
             max_turns=int(data.get("max_turns") or DEFAULT_MAX_TURNS),
             last_verdict=data.get("last_verdict"),
@@ -573,7 +585,7 @@ def load_goal(session_id: str) -> Optional[GoalState]:
     if not raw:
         return None
     try:
-        return GoalState.from_json(raw)
+        return GoalState.from_json(raw, session_id=session_id)
     except Exception as exc:
         logger.warning("GoalManager: could not parse stored goal for %s: %s", session_id, exc)
         return None
@@ -892,7 +904,7 @@ def judge_goal(
     return verdict, reason, parse_failed, wait_directive, False
 
 
-def _live_delegation_progress(session_id: Optional[str]) -> Dict[str, float]:
+def _live_delegation_progress(session_id: Optional[str], state: Optional[GoalState] = None) -> Dict[str, float]:
     if not session_id:
         return {}
     try:
@@ -900,12 +912,17 @@ def _live_delegation_progress(session_id: Optional[str]) -> Dict[str, float]:
         from hermes_constants import hermes_home_key
 
         home = str(hermes_home_key())
-        records = _session_records(_LIVE_STATES, "", "", str(session_id))
+        # Compression rotates the session ID but carries the goal (and its workers) forward.
+        records = _session_records(_LIVE_STATES, "", "", "", goal_id=state.goal_id) if state else (
+            _session_records(_LIVE_STATES, "", "", str(session_id)))
+        handled = set(state.handled_delegations) if state else set()
         progress = {}
         for i, record in enumerate(records):
-            if record.get("owner_home_key", home) != home:
+            if record.get("owner_home_key", None if state else home) != home:
                 continue
             key = str(record.get("delegation_id") or f"legacy:{i}")
+            if key in handled:
+                continue
             progress[key] = 0.0
             try:
                 output = (record.get("startup_evidence") or {}).get("output_time")
@@ -1388,14 +1405,23 @@ class GoalManager:
         checking_hold = state.delegation_hold
         return not self.is_waiting() and (checking_hold or not self._hold_for_delegations(state, 0))
 
-    def _hold_for_delegations(self, state: GoalState, active_delegations: int) -> bool:
-        live = _live_delegation_progress(self.session_id)
+    def _hold_for_delegations(self, state: GoalState, active_delegations: int, events=(), *, explicit=False) -> bool:
+        live = _live_delegation_progress(self.session_id, state)
         if not live and active_delegations > 0:
             live = {"count-only": 0.0}
-        if live:
+        if live or events or state.delegation_deadlines:
             from tools.workstart_bridge import goal_hold
 
-            deadlines, until = goal_hold(live, state.delegation_deadlines, time.time(), _MAX_BARRIER_WAIT_S)
+            deadlines, until, handled, ignore = goal_hold(
+                live, state.delegation_deadlines, time.time(), _MAX_BARRIER_WAIT_S,
+                goal_id=state.goal_id, events=events, handled=state.handled_delegations)
+            if ignore:
+                return True
+            if handled != state.handled_delegations:
+                state.handled_delegations = handled
+                self._save()
+            if explicit:
+                return True
         else:
             deadlines, until = {}, 0.0
         changed = deadlines != state.delegation_deadlines
@@ -1456,19 +1482,24 @@ class GoalManager:
         self, last_response: str, *, user_initiated: bool = True,
         background_processes: Optional[List[Dict[str, Any]]] = None,
         active_delegations: int = 0,
+        delegation_events=(), defer=False,
     ) -> Dict[str, Any]:
         """Run gates + judge and update state. Return a decision dict (``status``, ``should_continue``,
         ``continuation_prompt``, ``verdict``, ``reason``, ``message``). Both real user prompts and our
         own continuations increment ``turns_used`` — both consume model budget."""
         state = self._state
         if state is None or state.status != "active":
+            if state and state.status == "paused" and delegation_events:
+                self._hold_for_delegations(state, 0, delegation_events, explicit=True)
             return _decision(state.status if state else None, False, None, "inactive", "no active goal", "")
 
         # Only turn evaluation can release a delegation hold early: an idle poll
         # must not enqueue a continuation ahead of the worker's completion event.
         if not state.delegation_hold and self.is_waiting():
+            if delegation_events:
+                self._hold_for_delegations(state, active_delegations, delegation_events, explicit=True)
             return self._waiting_decision(state)
-        if self._hold_for_delegations(state, active_delegations):
+        if self._hold_for_delegations(state, active_delegations, delegation_events) or defer:
             return _decision("active", False, None, "waiting", "delegations", "")
 
         state.turns_used += 1

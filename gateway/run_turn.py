@@ -4116,6 +4116,8 @@ class GatewayTurnMixin:
             )
             if _terminal_inbound_id:
                 event.ledger_message_id = str(_terminal_inbound_id)
+            if isinstance(agent_result, dict) and agent_result.get("_queued_goal_results"):
+                event._goal_results = [*getattr(event, "_goal_results", ()), *agent_result["_queued_goal_results"]]
             _terminal_mute = (
                 agent_result.get("_notification_reply_muted")
                 if isinstance(agent_result, dict) else None

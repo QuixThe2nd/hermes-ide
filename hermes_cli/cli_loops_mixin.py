@@ -553,7 +553,7 @@ class CLILoopsMixin:
                 and mgr.state is not None):
             _cprint(f"  {_DIM}↻ Loop: {mgr.state.remaining_label()}.{_RST}")
 
-    def _maybe_continue_goal_after_turn(self) -> None:
+    def _maybe_continue_goal_after_turn(self, notification=None) -> None:
         """Post-turn hook: judge the goal and maybe re-queue a continuation. A real user
         message already queued preempts judging (re-judged after their turn). Ctrl+C
         AUTO-PAUSES instead of judging — the judge on partial output nearly always says
@@ -561,7 +561,8 @@ class CLILoopsMixin:
         via ``/goal resume``. Empty-response skip mirrors ``gateway/run.py``."""
         from cli import _DIM, _RST, _cprint, _looks_like_slash_command
         mgr = self._get_goal_manager()
-        if mgr is None or not mgr.is_active():
+        events = getattr(notification, "delegation_events", ())
+        if mgr is None or not (mgr.is_active() or (events and mgr.has_goal())):
             return
 
         # Slash commands don't count as "real user messages": they're dispatched via
@@ -569,16 +570,18 @@ class CLILoopsMixin:
         # ever re-firing this hook and the goal loop would silently stall. Peek at every
         # queued entry (Queue.queue is the deque; FIFO undisturbed) and defer only on a
         # non-slash payload. Bundled payloads are (text, images) tuples.
+        has_real_message = False
         try:
             pending = getattr(self, "_pending_input", None)
             if pending is not None and not pending.empty():
                 try:
                     entries = [e[0] if isinstance(e, tuple) and e else e for e in list(pending.queue)]
                     has_real_message = any(
-                        not (isinstance(e, str) and _looks_like_slash_command(e)) for e in entries)
+                        not getattr(e, "delegation_events", ()) and not (isinstance(e, str) and _looks_like_slash_command(e))
+                        for e in entries)
                 except Exception:
                     has_real_message = True  # can't introspect — defer to be safe
-                if has_real_message:
+                if has_real_message and not events:
                     return
         except Exception:
             pass
@@ -597,7 +600,7 @@ class CLILoopsMixin:
         last_response = self._last_assistant_response_text()
         if not last_response.strip():
             return
-        decision = mgr.evaluate_after_turn(last_response, user_initiated=True)
+        decision = mgr.evaluate_after_turn(last_response, delegation_events=events, defer=has_real_message)
         _print_decision_message(decision)
         if decision.get("should_continue"):
             prompt = decision.get("continuation_prompt")

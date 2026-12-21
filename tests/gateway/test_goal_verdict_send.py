@@ -210,8 +210,9 @@ async def test_goal_waits_for_last_owned_completion(hermes_home, monkeypatch, re
     ad.register_background_delegation(delegation_id="other", session_key=entry.session_key,
                                       parent_session_id="previous-session")
 
-    async def turn(text):
-        await runner._post_turn_goal_continuation(session_entry=entry, source=src, final_response=text)
+    async def turn(text, *events):
+        await runner._post_turn_goal_continuation(session_entry=entry, source=src, final_response=text,
+                                                  delegation_events=events)
         return goals.load_goal(sid)
 
     now = goals.time.time()
@@ -224,7 +225,8 @@ async def test_goal_waits_for_last_owned_completion(hermes_home, monkeypatch, re
         assert state.waiting_until == now + goals._MAX_BARRIER_WAIT_S
         now = state.waiting_until - 1
         workers[0]()
-        state2 = await turn(process_registry.completion_queue.get_nowait()["summary"])
+        first = process_registry.completion_queue.get_nowait()
+        state2 = await turn(first["summary"], first)
         judge.assert_not_called()
         assert state2.waiting_until == state.waiting_until
         assert state2.turns_used == 0 and state2.last_verdict is None
@@ -237,12 +239,93 @@ async def test_goal_waits_for_last_owned_completion(hermes_home, monkeypatch, re
                 assert ad._records[native["delegation_id"]]["status"] in ad._LIVE_STATES
             return
         workers[1]()
-        state = await turn(process_registry.completion_queue.get_nowait()["results"][0]["summary"])
+        last = process_registry.completion_queue.get_nowait()
+        state = await turn(last["results"][0]["summary"], last)
         judge.assert_called_once()
         assert judge.call_args.args[1] == "reviewed"
         assert state.turns_used == 1 and not state.waiting_until
         await _drain_until(lambda: adapter.sends and adapter._pending_messages)
         assert len(adapter.sends) == 1 and adapter._pending_messages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("delivery", ["individual", "restart", "group"])
+async def test_only_last_owned_event_judges_even_if_both_already_finished(hermes_home, monkeypatch, fallback, delivery):
+    from concurrent.futures import Future
+    from queue import Queue
+    from unittest.mock import AsyncMock
+
+    from hermes_cli import goals
+    from tools import async_delegation as ad
+    from tools.process_registry import process_registry
+
+    runner, adapter, entry, src = _make_runner_with_adapter()
+    runner._take_pending_auto_goal_decision = AsyncMock(return_value=None)
+    runner._build_process_event_source = lambda evt: src
+    runner._resolve_injection_adapter = lambda *args: adapter
+    monkeypatch.setattr("gateway.wake.adapter_supports_push", lambda adapter: True)
+    admitted = AsyncMock()
+    monkeypatch.setattr("gateway.wake.admit_internal_event", admitted)
+    monkeypatch.setattr(ad, "_records", {})
+    monkeypatch.setattr(process_registry, "completion_queue", Queue())
+    if fallback:
+        monkeypatch.setattr("tools.workstart_bridge._invoke", lambda *args: None)
+    workers = []
+
+    def submit(fn):
+        future = Future()
+        workers.append(lambda: future.set_result(fn()))
+        return future
+
+    monkeypatch.setattr(ad, "_get_executor", lambda n: MagicMock(submit=submit))
+    routing = dict(session_key=entry.session_key, parent_session_id=entry.session_id, max_async_children=4)
+    mgr = goals.GoalManager(entry.session_id)
+    for _ in range(2):
+        mgr.set("same text")
+        ad.dispatch_background_delegation(tool="delegate_backend_dev", result_kind=ad.RESULT_KIND_LANE,
+            goal="build", runner=lambda: {"status": "cancelled"}, **routing)
+        ad.dispatch_async_delegation_batch(goals=["review"], context=None, toolsets=None, role="leaf",
+            model=None, runner=lambda: {"results": [{"status": "failed"}]}, **routing)
+
+    async def deliver(evt, response):
+        assert await runner._inject_watch_notification("result", evt)
+        await runner._run_post_turn_hooks(event=admitted.await_args.args[1], agent_result=response,
+                                          source=src, is_internal=True)
+
+    with patch.object(goals, "judge_goal", return_value=("continue", "more", False, None, False)) as judge:
+        for worker in reversed(workers):
+            worker()
+        failed, cancelled, old_native, old_lane = [process_registry.completion_queue.get_nowait() for _ in workers]
+        await runner._run_post_turn_hooks(agent_result="dispatch", source=src, is_internal=False)
+        judge.assert_not_called()
+        if delivery == "restart":
+            ad._records.clear()
+            restored = Queue()
+            assert ad.restore_undelivered_completions(restored) == 4
+            replay = {e["delegation_id"]: e for e in restored.queue}
+            failed, cancelled = (replay[e["delegation_id"]] for e in (failed, cancelled))
+        if delivery == "group":
+            # A previous goal can own the primary; both current results are siblings.
+            import threading
+            runner._completion_delivery_lock = threading.Lock()
+            runner._completion_deliveries_inflight = set()
+            runner._completion_deliveries_delivered = {}
+            runner._completion_delivery_retention = 10
+            runner._preflight_completion_delivery = AsyncMock(return_value=runner._CompletionClaim())
+            assert await runner._deliver_completion_notification_scoped(
+                "group", old_native, sibling_claims=[(failed, ""), (cancelled, "")])
+            await runner._run_post_turn_hooks(event=admitted.await_args.args[1], agent_result="integrated",
+                                              source=src, is_internal=True)
+        else:
+            for evt in (old_native, failed, failed, old_lane):
+                await deliver(evt, "partial")
+                judge.assert_not_called()
+            await deliver(cancelled, "integrated")
+        for evt in (cancelled, failed, old_native):
+            await deliver(evt, "duplicate")
+        judge.assert_called_once()
+        assert judge.call_args.args[1] == "integrated" and goals.load_goal(entry.session_id).turns_used == 1
 
 
 @pytest.mark.asyncio
@@ -277,8 +360,9 @@ async def test_backend_output_keeps_only_its_goal_silent_for_41_minutes(hermes_h
 
     monkeypatch.setattr(omp, "_run_omp_process", run)
 
-    async def turn(text):
-        await runner._post_turn_goal_continuation(session_entry=entry, source=src, final_response=text)
+    async def turn(text, *events):
+        await runner._post_turn_goal_continuation(session_entry=entry, source=src, final_response=text,
+                                                  delegation_events=events)
 
     transcripts = {}
     with patch.object(goals, "judge_goal", return_value=("done", "ok", False, None, False)) as judge:
@@ -307,7 +391,7 @@ async def test_backend_output_keeps_only_its_goal_silent_for_41_minutes(hermes_h
             events = [process_registry.completion_queue.get(timeout=5) for _ in transcripts]
         result = next(event for event in events if event["parent_session_id"] == sid)
         assert "built" in result["summary"]
-        await turn(result["summary"])
+        await turn(result["summary"], result)
         judge.assert_called_once()
         assert judge.call_args.args[1] == result["summary"]
         assert goals.load_goal(sid).turns_used == 1

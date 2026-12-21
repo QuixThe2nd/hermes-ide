@@ -156,18 +156,26 @@ def _invoke(command: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return out if isinstance(out, dict) else None
 
 
-def goal_hold(live: Dict[str, float], deadlines: Dict[str, float], now: float, limit: int):
+def goal_hold(live, deadlines, now, limit, *, goal_id, events, handled):
     """Apply workstart's deadline plan, retaining the bounded wait without a helper."""
-    plan = _invoke("goal_hold", dict(live=list(live), progress=live, deadlines=deadlines, now=now, limit=limit))
-    if plan and isinstance(plan.get("deadlines"), dict) and isinstance(plan.get("until"), (int, float)):
-        return plan["deadlines"], plan["until"]
-    kept = {}
+    plan = _invoke("goal_hold", dict(live=list(live), progress=live, deadlines=deadlines, now=now,
+                                     limit=limit, goal_id=goal_id, events=events, handled=handled))
+    if (plan and isinstance(plan.get("deadlines"), dict) and isinstance(plan.get("until"), (int, float))
+            and isinstance(plan.get("ignore"), bool)):
+        return plan["deadlines"], plan["until"], plan.get("handled") or [], plan["ignore"]
+    seen = dict.fromkeys(handled)
+    seen.update((e["delegation_id"], None) for e in events if e.get("goal_id") == goal_id
+                and e.get("delegation_id") and not e.get("task_failure_notice"))
+    kept = {k: end for k, end in deadlines.items()
+            if k != "count-only" and k not in seen and end > now}
     for key, stamp in live.items():
+        if key in seen:
+            continue
         end = deadlines.get(key, now + limit)
         if end and 0 < stamp <= now:
             end = max(end, stamp + limit)
         kept[key] = end if end > now else 0.0
-    return kept, max(kept.values(), default=0.0)
+    return kept, max(kept.values(), default=0.0), list(seen), bool(events) and len(seen) == len(handled)
 
 
 def decide(
