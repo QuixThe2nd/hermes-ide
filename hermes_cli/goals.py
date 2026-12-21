@@ -367,6 +367,9 @@ class GoalState:
     contract: GoalContract = field(default_factory=GoalContract)
     # /goal gate add <cmd>: ALL must pass before the judge may declare done.
     gates: List[GoalGate] = field(default_factory=list)
+    # Retain expired IDs across idle unpark and manager reload, until the registry retires them.
+    delegation_deadlines: Dict[str, float] = field(default_factory=dict)
+    delegation_hold: bool = False
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False)
@@ -375,6 +378,7 @@ class GoalState:
     def from_json(cls, raw: str) -> "GoalState":
         data = json.loads(raw)
         raw_subgoals = data.get("subgoals") or []
+        deadlines = data.get("delegation_deadlines")
         ints = {k: int(data.get(k) or 0) for k in ("turns_used", "consecutive_parse_failures", "consecutive_transport_failures", "waiting_on_delegations")}
         floats = {k: float(data.get(k) or 0.0) for k in ("created_at", "last_turn_at", "waiting_until", "waiting_since")}
         return cls(
@@ -388,6 +392,10 @@ class GoalState:
             waiting_on_pid=(int(data["waiting_on_pid"]) if data.get("waiting_on_pid") else None),
             waiting_on_session=(str(data["waiting_on_session"]) if data.get("waiting_on_session") else None),
             waiting_reason=data.get("waiting_reason"),
+            delegation_hold=data.get("delegation_hold") is True,
+            delegation_deadlines={
+                k: v for k, v in deadlines.items() if type(v) in (float, int) and 0 <= v < float("inf")
+            } if isinstance(deadlines, dict) else {},
             contract=GoalContract.from_dict(data.get("contract")),
             gates=[
                 GoalGate.from_dict(g) for g in (data.get("gates") or [])
@@ -408,6 +416,7 @@ class GoalState:
         self.waiting_on_session = None
         self.waiting_until = 0.0
         self.waiting_on_delegations = 0
+        self.delegation_hold = False
         self.waiting_reason = None
         self.waiting_since = 0.0
 
@@ -883,15 +892,24 @@ def judge_goal(
     return verdict, reason, parse_failed, wait_directive, False
 
 
-def count_active_delegations(session_id: Optional[str]) -> int:
-    """Live async delegation batches spawned by this session (fail-safe 0)."""
+def _live_delegation_ids(session_id: Optional[str]) -> List[str]:
     if not session_id:
-        return 0
+        return []
     try:
         from tools.async_delegation import _LIVE_STATES, _session_records
-        return len(_session_records(_LIVE_STATES, "", "", str(session_id)))
+        from hermes_constants import hermes_home_key
+
+        home = str(hermes_home_key())
+        records = _session_records(_LIVE_STATES, "", "", str(session_id))
+        return [str(r.get("delegation_id") or f"legacy:{i}") for i, r in enumerate(records)
+                if r.get("owner_home_key", home) == home]
     except Exception:
-        return 0
+        return []
+
+
+def count_active_delegations(session_id: Optional[str]) -> int:
+    """Live async delegation batches spawned by this session (fail-safe 0)."""
+    return len(_live_delegation_ids(session_id))
 
 
 # `/goal <text>` kicks the loop by sending the goal as the next user turn. When that text IS what
@@ -1314,6 +1332,9 @@ class GoalManager:
         s = self._state
         if s is None or (s.waiting_on_pid is None and s.waiting_on_session is None and not s.waiting_until):
             return False
+        if s.delegation_hold:
+            # /goal unwait and idle timeout release only the workers already seen.
+            s.delegation_deadlines = dict.fromkeys(s.delegation_deadlines, 0.0)
         s.clear_wait()
         self._save()
         return True
@@ -1348,6 +1369,29 @@ class GoalManager:
             self.stop_waiting()
         return still
 
+    def _hold_for_delegations(self, state: GoalState, active_delegations: int) -> bool:
+        live = _live_delegation_ids(self.session_id)
+        if not live and active_delegations > 0:
+            live = ["count-only"]
+        if live:
+            from tools.workstart_bridge import goal_hold
+
+            deadlines, until = goal_hold(live, state.delegation_deadlines, time.time(), _MAX_BARRIER_WAIT_S)
+        else:
+            deadlines, until = {}, 0.0
+        changed = deadlines != state.delegation_deadlines
+        state.delegation_deadlines = deadlines
+        if not until:
+            if state.delegation_hold:
+                self.stop_waiting()
+            return False
+        if not state.delegation_hold:
+            self._park("delegations", waiting_until=until, delegation_hold=True)
+        elif changed or state.waiting_until != until:
+            state.waiting_until = until
+            self._save()
+        return True
+
     # --- the main entry point called after every turn -----------------
 
     def _waiting_decision(self, state: GoalState) -> Dict[str, Any]:
@@ -1360,7 +1404,7 @@ class GoalManager:
         reason = state.waiting_reason or tgt
         return _decision("active", False, None, "waiting", reason, f"⏳ Goal parked — waiting on {tgt}: {reason}")
 
-    def _apply_wait_directive(self, wait_directive: Dict[str, Any], reason: str, *, active_delegations: int = 0) -> Optional[Dict[str, Any]]:
+    def _apply_wait_directive(self, wait_directive: Dict[str, Any], reason: str) -> Optional[Dict[str, Any]]:
         """Judge said WAIT: set the barrier and park. The counted turn stands (the judge ran) but no
         continuation fires; the loop resumes once the barrier clears. ``None`` = the barrier is
         unobservable here, so the caller continues instead."""
@@ -1378,7 +1422,7 @@ class GoalManager:
                 logger.info("goal judge: wait_on_pid %s is not alive on this host; continuing", pid)
                 return None
         else:
-            self.wait_for_seconds(int(wait_directive["seconds"]), reason=reason, on_delegations=active_delegations)
+            self.wait_for_seconds(int(wait_directive["seconds"]), reason=reason)
             tgt = f"{wait_directive['seconds']}s"
         return _decision("active", False, None, "wait", reason, f"⏳ Goal parked (judge) — waiting on {tgt}: {reason}")
 
@@ -1401,9 +1445,12 @@ class GoalManager:
         if state is None or state.status != "active":
             return _decision(state.status if state else None, False, None, "inactive", "no active goal", "")
 
-        # Parked on a live process or an unexpired deadline: quiesce without burning a turn.
-        if self.is_waiting():
+        # Only turn evaluation can release a delegation hold early: an idle poll
+        # must not enqueue a continuation ahead of the worker's completion event.
+        if not state.delegation_hold and self.is_waiting():
             return self._waiting_decision(state)
+        if self._hold_for_delegations(state, active_delegations):
+            return _decision("active", False, None, "waiting", "delegations", "")
 
         state.turns_used += 1
         state.last_turn_at = time.time()
@@ -1416,9 +1463,11 @@ class GoalManager:
                 return self._budget_pause(state, "gate_failed", gate_decision.get("reason", ""), note=" (a quality gate is still failing)")
             return gate_decision
 
+        if background_processes is None:
+            background_processes = gather_background_processes(owner_task_id=self.session_id)
         verdict, reason, parse_failed, wait_directive, transport_failed = judge_goal(
             state.goal, last_response, subgoals=state.subgoals or None, background_processes=background_processes,
-            contract=state.contract if state.has_contract() else None, active_delegations=active_delegations,
+            contract=state.contract if state.has_contract() else None,
         )
         state.last_verdict = verdict
         state.last_reason = reason
@@ -1429,7 +1478,7 @@ class GoalManager:
         state.consecutive_transport_failures = state.consecutive_transport_failures + 1 if transport_failed else 0
 
         if verdict == "wait" and wait_directive:
-            parked = self._apply_wait_directive(wait_directive, reason, active_delegations=active_delegations)
+            parked = self._apply_wait_directive(wait_directive, reason)
             if parked is not None:
                 return parked
 

@@ -1,7 +1,7 @@
 // Command workstart is the production decision engine for the delegate_*
 // work-start delivery-mode contract (internal/workstart).
-// tools/workstart_bridge.py shells out to the `decide`, `lane_outcome` and
-// `format` commands; without arguments it replays one shared-table case
+// tools/workstart_bridge.py invokes decide, lane_outcome, goal_hold and
+// format; without arguments it replays one shared-table case
 // (internal/workstart/testdata/workstart_cases.json) through the Go twin and
 // prints the observable transcript as JSON — the parity contract test
 // (tests/tools/test_workstart_go_contract.py) replays the SAME case through
@@ -48,6 +48,18 @@ func runLaneOutcome(r io.Reader, w io.Writer) error {
 	return writeJSON(w, workstart.DecideLaneOutcome(req))
 }
 
+func runGoalHold(r io.Reader, w io.Writer) error {
+	var req workstart.GoalHoldRequest
+	if err := json.NewDecoder(r).Decode(&req); err != nil {
+		return fmt.Errorf("decode goal hold: %w", err)
+	}
+	plan, err := workstart.DecideGoalHold(req)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, plan)
+}
+
 // runFormat renders one owned user/model-visible string.
 func runFormat(r io.Reader, w io.Writer) error {
 	var req workstart.FormatRequest
@@ -85,6 +97,8 @@ func main() {
 		err = runDecide(os.Stdin, os.Stdout)
 	case "lane_outcome":
 		err = runLaneOutcome(os.Stdin, os.Stdout)
+	case "goal_hold":
+		err = runGoalHold(os.Stdin, os.Stdout)
 	case "format":
 		err = runFormat(os.Stdin, os.Stdout)
 	default:

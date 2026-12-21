@@ -288,12 +288,6 @@ class GatewayGoalsMixin:
         if not mgr.is_active():
             return
 
-        try:
-            from hermes_cli.goals import gather_background_processes as _gather_bg
-            _bg_procs = _gather_bg()
-        except Exception:
-            _bg_procs = None
-
         # evaluate_after_turn calls judge_goal() which makes a synchronous
         # HTTP request to the auxiliary LLM.  Running it on the event-loop
         # thread would block Discord heartbeats for 10-40 s and cause
@@ -304,11 +298,7 @@ class GatewayGoalsMixin:
         # resolution would then read credentials unscoped and fail under
         # multiplexing (same pattern as compression in slash_commands.py).
         decision = await self._run_in_executor_with_context(
-            lambda: mgr.evaluate_after_turn(
-                final_response or "",
-                user_initiated=True,
-                background_processes=_bg_procs,
-            ),
+            lambda: mgr.evaluate_after_turn(final_response or "", user_initiated=True),
         )
         msg = decision.get("message") or ""
 

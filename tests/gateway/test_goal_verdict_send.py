@@ -174,3 +174,79 @@ async def test_goal_verdict_budget_exhausted_sends_pause(hermes_home):
     assert not adapter._pending_messages
 
 
+@pytest.mark.asyncio
+async def test_goal_waits_for_last_owned_completion(hermes_home, monkeypatch, request):
+    from concurrent.futures import Future
+    from queue import Queue
+
+    from hermes_cli import goals
+    from tools import async_delegation as ad
+    from tools.process_registry import process_registry
+
+    runner, adapter, entry, src = _make_runner_with_adapter()
+    sid = entry.session_id
+    goals.GoalManager(sid).set("integrate both results")
+    # Admit real workers but run their bodies synchronously in completion order.
+    workers = []
+    pool = MagicMock()
+
+    def submit(fn):
+        future = Future()
+        request.addfinalizer(future.cancel)
+        workers.append(lambda: future.set_result(fn()))
+        return future
+
+    pool.submit.side_effect = submit
+    monkeypatch.setattr(ad, "_get_executor", lambda n: pool)
+    monkeypatch.setattr(ad, "_records", {})
+    monkeypatch.setattr(process_registry, "completion_queue", Queue())
+    routing = dict(session_key=entry.session_key, parent_session_id=sid)
+    lane = ad.dispatch_background_delegation(
+        tool="delegate_backend_dev", result_kind=ad.RESULT_KIND_LANE, goal="build",
+        runner=lambda: {"summary": "built"}, **routing)
+    native = ad.dispatch_async_delegation_batch(
+        goals=["review"], context=None, toolsets=None, role="leaf", model=None,
+        runner=lambda: {"results": [{"status": "completed", "summary": "reviewed"}]}, **routing)
+    assert lane["status"] == native["status"] == "dispatched"
+    ad.register_background_delegation(delegation_id="other", session_key=entry.session_key,
+                                      parent_session_id="previous-session")
+
+    async def turn(text):
+        await runner._post_turn_goal_continuation(session_entry=entry, source=src, final_response=text)
+        return goals.load_goal(sid)
+
+    with patch.object(goals, "judge_goal", return_value=("continue", "integrate", False, None, False)) as judge:
+        state = await turn("dispatched")
+        judge.assert_not_called()
+        assert state.waiting_until > state.waiting_since > 0
+        workers[0]()
+        first = process_registry.completion_queue.get_nowait()
+        state2 = await turn(first["summary"])
+        assert state2.waiting_until == state.waiting_until
+        assert state2.turns_used == 0 and state2.last_verdict is None
+        assert not adapter.sends and not adapter._pending_messages
+        workers[1]()
+        last = process_registry.completion_queue.get_nowait()
+        state = await turn(last["results"][0]["summary"])
+        judge.assert_called_once()
+        assert judge.call_args.args[1] == "reviewed"
+        assert state.turns_used == 1 and not state.waiting_until
+        await _drain_until(lambda: adapter.sends and adapter._pending_messages)
+        assert len(adapter.sends) == 1 and adapter._pending_messages
+
+
+@pytest.mark.asyncio
+async def test_goal_judge_sees_only_parent_processes(hermes_home):
+    from hermes_cli import goals
+    from tools.process_registry import process_registry
+
+    runner, _, entry, src = _make_runner_with_adapter()
+    goals.GoalManager(entry.session_id).set("finish")
+    parent = {"task_id": "shared", "owner_task_id": entry.session_id}
+    child = dict(parent, owner_task_id="child")
+    with patch.object(process_registry, "list_sessions", return_value=[child, parent]), patch.object(
+        goals, "judge_goal", return_value=("done", "ok", False, None, False)
+    ) as judge:
+        await runner._post_turn_goal_continuation(session_entry=entry, source=src, final_response="ready")
+    assert judge.call_args.kwargs["background_processes"] == [parent]
+

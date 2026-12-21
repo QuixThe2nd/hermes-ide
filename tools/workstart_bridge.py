@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 _HELPER = HelperBinary(
     module="workstart",
-    sources=("workstart.go", "bridge.go", "replay.go", "cmd/workstart/main.go"),
+    sources=("workstart.go", "bridge.go", "goal_hold.go", "replay.go", "cmd/workstart/main.go"),
     build_target="./cmd/workstart",
     cache_dir="workstart",
     binary_stem="workstart",
@@ -154,6 +154,15 @@ def _invoke(command: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         )
         return None
     return out if isinstance(out, dict) else None
+
+
+def goal_hold(live: list[str], deadlines: Dict[str, float], now: float, limit: int):
+    """Apply workstart's deadline plan, retaining the bounded wait without a helper."""
+    plan = _invoke("goal_hold", dict(live=live, deadlines=deadlines, now=now, limit=limit))
+    if plan and isinstance(plan.get("deadlines"), dict) and isinstance(plan.get("until"), (int, float)):
+        return plan["deadlines"], plan["until"]
+    kept = {key: end if (end := deadlines.get(key, now + limit)) > now else 0.0 for key in live}
+    return kept, max(kept.values(), default=0.0)
 
 
 def decide(

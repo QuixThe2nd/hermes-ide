@@ -175,6 +175,17 @@ same way.
 | `/subgoal remove <N>` | Remove the Nth subgoal (1-based). |
 | `/subgoal clear` | Drop every subgoal but keep the original goal intact. |
 
+## Waiting for delegated work
+
+While this session has live asynchronous delegations, `/goal` quietly skips
+quality gates and judging. It spends no goal turns and queues no continuation.
+If two workers are running, the first result doesn't restart the loop. Normal
+evaluation resumes on the turn that handles the last result.
+
+Each worker can hold the goal for up to 30 minutes from its first check.
+`/goal unwait` releases the current hold without cancelling the workers.
+New delegations can still hold the goal.
+
 ## Parking on a background process
 
 Some goals are gated on something that takes minutes and runs on its own — CI
@@ -182,7 +193,7 @@ on a pushed PR, a long build, a test matrix, a deploy, a rate-limit cooldown.
 Without help, the goal loop would re-poke the agent every turn into "is it
 done yet?" busy-work while it waits.
 
-**This is handled automatically.** Every turn, the judge is shown the agent's
+**This is handled automatically.** When the judge runs, it sees the agent's
 own live background processes (the `terminal(background=true)` registry
 entries this session spawned — pid, session id, command, uptime, recent
 output, and any `watch_patterns` / `notify_on_complete` trigger; processes
@@ -215,7 +226,7 @@ barrier can never wedge the loop. Saying "stop" also drops it.
 
 ### The judge
 
-After every turn, Hermes calls an auxiliary model with:
+After each eligible turn that passes the quality gates, Hermes calls an auxiliary model with:
 
 - The standing goal text
 - The agent's most recent final response (last ~4 KB of text)

@@ -103,6 +103,39 @@ func TestFormatCommand(t *testing.T) {
 	}
 }
 
+func TestGoalHoldCommand(t *testing.T) {
+	in := `{"live":["lane","native"],"now":150,"limit":60,"deadlines":{"lane":140,"native":160}}`
+	var out bytes.Buffer
+	if err := runGoalHold(strings.NewReader(in), &out); err != nil {
+		t.Fatal(err)
+	}
+	var plan struct {
+		Until     float64            `json:"until"`
+		Deadlines map[string]float64 `json:"deadlines"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &plan); err != nil {
+		t.Fatal(err)
+	}
+	if released, ok := plan.Deadlines["lane"]; !ok || released != 0 || plan.Until != 160 || plan.Deadlines["native"] != 160 {
+		t.Fatalf("wrong deadline after reload: %s", out.String())
+	}
+}
+
+func TestGoalHoldRejectsInvalidInputs(t *testing.T) {
+	for _, input := range []string{
+		`{"live":["a"],"now":100}`,
+		`{"live":["a"],"limit":10}`,
+		`{"live":[""],"now":100,"limit":10}`,
+		`{"live":["a"],"now":100,"limit":10,"deadlines":{"a":-1}}`,
+		`{"live":["a"],"now":100,"limit":10,"deadlines":{"a":"later"}}`,
+	} {
+		var out bytes.Buffer
+		if err := runGoalHold(strings.NewReader(input), &out); err == nil || out.Len() != 0 {
+			t.Errorf("invalid request %s yielded %q, %v", input, out.String(), err)
+		}
+	}
+}
+
 func TestFormatCommandRejectsUnknownKind(t *testing.T) {
 	var out bytes.Buffer
 	if err := runFormat(strings.NewReader(`{"kind":"nope"}`), &out); err == nil {
@@ -118,6 +151,7 @@ func TestProductionCommandsRejectMalformedInput(t *testing.T) {
 	runners := map[string]func(io.Reader, io.Writer) error{
 		"decide":       runDecide,
 		"lane_outcome": runLaneOutcome,
+		"goal_hold":    runGoalHold,
 		"format":       runFormat,
 	}
 	for name, runner := range runners {
@@ -141,6 +175,7 @@ func TestCommandDispatchTable(t *testing.T) {
 		{"replay default", "", `{"name":"c","kind":"work_start","session":{"context_available":true},"want":{}}`, false},
 		{"decide", "decide", `{"session":{"context_available":true}}`, false},
 		{"lane_outcome", "lane_outcome", `{"session":{"context_available":true},"dispatch":{"status":"rejected"}}`, false},
+		{"goal hold", "goal_hold", `{"live":["a"],"now":100,"limit":10}`, false},
 		{"format", "format", `{"kind":"acceptance_note"}`, false},
 		{"unknown", "nonsense", `{}`, true},
 	}
@@ -157,6 +192,8 @@ func TestCommandDispatchTable(t *testing.T) {
 				err = runDecide(strings.NewReader(tc.input), &out)
 			case "lane_outcome":
 				err = runLaneOutcome(strings.NewReader(tc.input), &out)
+			case "goal_hold":
+				err = runGoalHold(strings.NewReader(tc.input), &out)
 			case "format":
 				err = runFormat(strings.NewReader(tc.input), &out)
 			default:

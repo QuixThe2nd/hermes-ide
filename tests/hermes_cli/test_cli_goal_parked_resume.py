@@ -56,3 +56,81 @@ def test_idle_hook_is_a_no_op_for_an_unparked_or_inactive_goal(hermes_home):
     cli._last_goal_barrier_check = 0.0
     cli._maybe_resume_parked_goal()
     assert cli._pending_input.empty()
+
+
+@pytest.mark.parametrize("release", ["timeout", "unwait"])
+def test_delegation_release_survives_reload(hermes_home, monkeypatch, release):
+    from tools import async_delegation as ad
+
+    mgr = goals.GoalManager("stale")
+    mgr.set("ship")
+    monkeypatch.setattr(ad, "_records", {})
+    if release == "timeout":
+        monkeypatch.setattr("tools.workstart_bridge._invoke", lambda *args: None)
+    ad.register_background_delegation(delegation_id="stuck", parent_session_id=mgr.session_id)
+    with patch.object(goals, "judge_goal", return_value=("continue", "more", False, None, False)) as judge:
+        decision = mgr.evaluate_after_turn("started")
+        assert not decision["should_continue"] and not decision["message"]
+        now = time.time()
+        if release == "unwait":
+            assert mgr.stop_waiting()
+        else:
+            now = mgr.state.waiting_until + 1
+        with patch.object(goals.time, "time", return_value=now):
+            if release == "timeout":
+                cli = _Cli(mgr)
+                cli._maybe_resume_parked_goal()
+                assert "ship" in cli._pending_input.get_nowait()
+            for response in ("recovery", "next"):
+                restored = goals.GoalManager(mgr.session_id)
+                assert restored.evaluate_after_turn(response)["should_continue"]
+                assert not restored.is_waiting()
+            assert judge.call_count == 2
+            assert not judge.call_args.kwargs.get("active_delegations")
+        ad.finalize_external_delegation("stuck", "error")
+        assert restored.evaluate_after_turn("cleared")["should_continue"]
+        ad.register_background_delegation(delegation_id="fresh", parent_session_id=mgr.session_id)
+        assert not restored.evaluate_after_turn("new work")["should_continue"]
+
+
+def test_delegation_hold_does_not_run_gates_or_replace_explicit_wait(hermes_home):
+    mgr = goals.GoalManager("explicit")
+    state = mgr.set("ship")
+    mgr.wait_for_seconds(60, reason="cooldown")
+    with patch.object(mgr, "_check_gates", return_value=None) as gates, patch.object(
+        goals, "judge_goal", return_value=("done", "ok", False, None, False)
+    ) as judge:
+        assert "cooldown" in mgr.evaluate_after_turn("busy", active_delegations=2)["message"]
+        mgr.stop_waiting()
+        for count in (2, 2, 1):
+            result = mgr.evaluate_after_turn("busy", active_delegations=count)
+            assert not result["message"] and not result["continuation_prompt"]
+        assert state.turns_used == state.last_turn_at == 0 and state.last_verdict is None
+        gates.assert_not_called()
+        judge.assert_not_called()
+        mgr.pause()
+        assert not mgr.is_waiting() and not mgr.evaluate_after_turn("result")["should_continue"]
+        judge.assert_not_called()
+
+
+def test_idle_tick_cannot_overtake_queued_delegation_result(hermes_home, monkeypatch):
+    from tools import async_delegation as ad
+
+    mgr = goals.GoalManager("race")
+    mgr.set("ship")
+    monkeypatch.setattr(ad, "_records", {})
+    ad.register_background_delegation(delegation_id="last", parent_session_id=mgr.session_id)
+    cli = _Cli(mgr)
+    with patch.object(goals, "judge_goal", return_value=("done", "ok", False, None, False)) as judge:
+        mgr.evaluate_after_turn("dispatched")
+        for status in ("stalling", "finalizing"):
+            ad._records["last"]["status"] = status
+            assert not mgr.evaluate_after_turn(status)["should_continue"]
+            judge.assert_not_called()
+        # Worker finishes after the notification drain, before the idle barrier check.
+        ad._records["last"]["status"] = "completed"
+        cli._maybe_resume_parked_goal()
+        assert cli._pending_input.empty()
+        assert mgr.evaluate_after_turn("integrated")["status"] == "done"
+        judge.assert_called_once()
+        assert judge.call_args.args[1] == "integrated"
