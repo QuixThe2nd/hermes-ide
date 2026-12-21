@@ -82,9 +82,9 @@ type Account struct {
 	Provider string `json:"provider"`
 	// ProviderSlug is the native credential_pool slug the account came from.
 	ProviderSlug string `json:"provider_slug,omitempty"`
-	// Label is the display label including the per-rendered-set number
-	// ("Claude 2"); BaseLabel strips it ("Claude"). Numbers count only
-	// rendered rows — superseded/hidden accounts never consume one.
+	// Label uses the rendered number or a verified Claude email in its place.
+	// BaseLabel is the plain provider name. Hidden/superseded accounts
+	// consume no number and carry no display email.
 	Label     string `json:"label"`
 	BaseLabel string `json:"base_label"`
 	// Ordinal is the stable per-provider identity number (persisted,
@@ -166,6 +166,9 @@ type Inputs struct {
 	LiteLLM  LiteLLMInputs     `json:"litellm"`
 	// Identities carries Anthropic profile identities by secret fingerprint.
 	Identities []Identity `json:"identities,omitempty"`
+	// VerifiedClaudeEmails maps native row keys to operator-verified display
+	// addresses. Never used as evidence for account identity or merging.
+	VerifiedClaudeEmails any `json:"verified_claude_emails,omitempty"`
 	// PriorOrdinals / PriorHighWater carry the persisted ordinal bindings so
 	// numbers are stable across ticks and retired numbers are never reused.
 	PriorOrdinals map[string]int `json:"prior_ordinals,omitempty"`

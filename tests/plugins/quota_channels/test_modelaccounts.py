@@ -560,6 +560,50 @@ class TestBindingAdoption:
 
 
 class TestAnthropicIdentity:
+    @pytest.mark.parametrize("original_label", ["Claude 2", "Claude"])
+    def test_verified_email_survives_expired_profile_and_token_rotation(
+        self, monkeypatch, tmp_path, bridge, original_label
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        work = {"id": "claude-1", "access_token": ANTHROPIC_TOKEN_ONE, "label": "operator"}
+        rows = [work]
+        if original_label == "Claude 2":
+            rows.append({"id": "claude-2", "access_token": ANTHROPIC_TOKEN_TWO})
+        auth = {"credential_pool": {"anthropic": rows}}
+        world = FakeWorld()
+        world.anthropic_profiles = {ANTHROPIC_TOKEN_ONE: "uuid-first", ANTHROPIC_TOKEN_TWO: "uuid-other"}
+        usage = (200, {
+            "five_hour": {"utilization_precise": 25.0, "resets_at": _iso(3600)},
+            "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(5 * DAY)},
+        })
+        world.anthropic_usage = {row["access_token"]: usage for row in rows}
+        section = _write_home(tmp_path, auth_doc=auth, env_lines=[], litellm=False)
+        run_tick(_config(section), force=True, http_fn=world)
+        before = core.load_state()
+        key = next(k for k in before["modelaccount_channels"] if before["readings"][k]["label"] == original_label)
+        cid = before["modelaccount_channels"][key]
+        assert world.channel_names[cid].startswith(f"{original_label}: 75% {BULLET} ")
+        assert "redacted@example.com" not in json.dumps(before)
+
+        # The rotated token still reads usage, but its profile endpoint returns 401.
+        work["access_token"] = ANTHROPIC_TOKEN_THREE
+        world.anthropic_usage[ANTHROPIC_TOKEN_THREE] = usage
+        world.creates.clear()
+        for mapping, label in [({key: "team@example.org"}, "Claude team@example.org"), ({}, original_label)]:
+            section = _write_home(
+                tmp_path, auth_doc=auth, env_lines=[], litellm=False,
+                section_extra={"verified_claude_emails": mapping},
+            )
+            run_tick(_config(section), force=True, http_fn=world)
+            after = core.load_state()
+            assert ANTHROPIC_TOKEN_THREE in world.probes
+            assert world.channel_names[cid].startswith(f"{label}: 75% {BULLET} ")
+            assert after["readings"][key]["label"] == label
+            for field in ("modelaccount_channels", "modelaccount_ordinals", "modelaccount_identities"):
+                assert after[field] == before[field]
+            assert not world.creates and not world.deletes
+            assert not _state_file_secrets(tmp_path)
+
     def test_same_account_uuid_merges_native_and_litellm(
         self, monkeypatch, tmp_path, bridge
     ):

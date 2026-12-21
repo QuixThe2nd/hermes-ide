@@ -24,9 +24,13 @@ quota_channels:
     key_file: "secrets/litellm.env"   # optional: pin the exact HERMES_HOME-relative env file read with key_env
   enabled_providers:               # optional HIDE list only — never adds accounts
     grok: false
+  verified_claude_emails:          # optional, native row key → verified display address
+    "anthropic:0123456789abcdef": "team@example.org"
 ```
 
 `channel_ids` entries are honoured once as seed bindings (an existing row adopts the first discovered account of its provider, so upgrades create no duplicates) and are unnecessary afterwards. Secrets never appear in state, logs, snapshots, or Discord.
+
+For `Claude team@example.org: 75% • …`, match the channel ID to its native `anthropic:…` key in `quota_channels_state.json` → `modelaccount_channels`. Verify the address yourself before adding it: **the address is visible in Discord, tick results and saved readings**. Use a plain address (up to 64 bytes, dotted domain). It replaces the display number without changing the stored ordinal, channel binding, credential selection or account merging. The mapping survives a failed profile lookup and token rotation as long as the row key stays the same. Remove it to restore the default label on the next successful quota read and rename; failed reads keep the last good name.
 
 The admin credential must resolve unambiguously. Without `key_file` the key is read from the merged env (`.env`, then `secrets/*.env` sorted, first wins); if the same `key_env` name holds **different** values in different files, the LiteLLM source degrades with an explicit `ambiguous <VAR> in <files>` error — set `key_file` to choose one — rather than silently using one file's secret. `key_file` must stay inside `HERMES_HOME`.
 
