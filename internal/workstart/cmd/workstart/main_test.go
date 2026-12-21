@@ -175,6 +175,106 @@ func TestGoalHoldRejectsMalformedProgress(t *testing.T) {
 	}
 }
 
+func TestGoalResultDeliverySequence(t *testing.T) {
+	// A worker can finish before its dispatching turn ends. The registry
+	// retains both units while their events are being processed.
+	const failed = `{"goal_id":"new","delegation_id":"native"}`
+	const cancelled = `{"goal_id":"new","delegation_id":"lane"}`
+	const previous = `{"goal_id":"old","delegation_id":"lane"}`
+	var state struct {
+		Handled   []string           `json:"handled"`
+		Deadlines map[string]float64 `json:"deadlines"`
+		Until     float64            `json:"until"`
+		Ignore    bool               `json:"ignore"`
+	}
+	for i, step := range []struct {
+		name   string
+		events string
+		ignore bool
+		wait   bool
+	}{
+		{"dispatch", "", false, true},
+		{"foreign result", previous, true, true},
+		{"interim", `{"goal_id":"new","delegation_id":"lane","task_failure_notice":true}`, true, true},
+		{"first failure", failed, false, true},
+		{"retry after reload", failed, true, true},
+		{"ordinary turn between results", "", false, true},
+		{"last cancellation", cancelled, false, false},
+		{"replayed group", failed + "," + cancelled, true, false},
+		{"next ordinary turn", "", false, false},
+	} {
+		handled, err := json.Marshal(state.Handled)
+		if err != nil {
+			t.Fatal(err)
+		}
+		deadlines, err := json.Marshal(state.Deadlines)
+		if err != nil {
+			t.Fatal(err)
+		}
+		input := fmt.Sprintf(`{"live":["native","lane"],"now":%d,"limit":20,"goal_id":"new",
+			"events":[%s],"handled":%s,"deadlines":%s}`, 100+i, step.events, handled, deadlines)
+		var out bytes.Buffer
+		if err := runGoalHold(strings.NewReader(input), &out); err != nil {
+			t.Fatalf("%s: %v", step.name, err)
+		}
+		state.Deadlines = nil
+		state.Ignore = false
+		if err := json.Unmarshal(out.Bytes(), &state); err != nil {
+			t.Fatal(err)
+		}
+		if state.Ignore != step.ignore || (state.Until > 0) != step.wait {
+			t.Fatalf("%s: got %+v", step.name, state)
+		}
+		if step.wait && state.Until != 120 {
+			t.Fatalf("%s reset the inactivity clock: %v", step.name, state.Until)
+		}
+	}
+}
+
+func TestGoalHoldRecoveredBatch(t *testing.T) {
+	// No in-memory workers on restart. A coalesced notification may
+	// contain retries, unowned pre-upgrade rows and unrelated goals.
+	const input = `{
+		"goal_id":"current", "now":100, "limit":30,
+		"deadlines":{"native":110,"lane":115,"stalled":99},
+		"handled":["previous"],
+		"events":[
+			{"delegation_id":"other","goal_id":"old"},
+			{"delegation_id":"legacy"},
+			{"delegation_id":"native","goal_id":"current"},
+			{"delegation_id":"previous","goal_id":"current"},
+			{"delegation_id":"lane","goal_id":"current"},
+			{"delegation_id":"native","goal_id":"current"}
+		]
+	}`
+	var out bytes.Buffer
+	if err := runGoalHold(strings.NewReader(input), &out); err != nil {
+		t.Fatal(err)
+	}
+	var plan workstart.GoalHold
+	if err := json.Unmarshal(out.Bytes(), &plan); err != nil {
+		t.Fatal(err)
+	}
+	if plan.Ignore || plan.Until != 0 || len(plan.Deadlines) != 0 {
+		t.Fatalf("recovered final group cannot judge: %s", out.String())
+	}
+	if len(plan.Handled) != 3 {
+		t.Fatalf("missing or duplicated identities: %v", plan.Handled)
+	}
+	var replay workstart.GoalHoldRequest
+	if err := json.Unmarshal([]byte(input), &replay); err != nil {
+		t.Fatal(err)
+	}
+	replay.Handled, replay.Deadlines = plan.Handled, plan.Deadlines
+	for _, event := range replay.Events {
+		replay.Events = []workstart.GoalResult{event}
+		retry, err := workstart.DecideGoalHold(replay)
+		if err != nil || !retry.Ignore || retry.Until != 0 {
+			t.Fatalf("replayed %+v: got %+v, %v", event, retry, err)
+		}
+	}
+}
+
 func TestGoalHoldRejectsInvalidInputs(t *testing.T) {
 	for _, input := range []string{
 		`{"live":["a"],"now":100}`,
@@ -182,6 +282,10 @@ func TestGoalHoldRejectsInvalidInputs(t *testing.T) {
 		`{"live":[""],"now":100,"limit":10}`,
 		`{"live":["a"],"now":100,"limit":10,"deadlines":{"a":-1}}`,
 		`{"live":["a"],"now":100,"limit":10,"deadlines":{"a":"later"}}`,
+		`{"goal_id":"g","now":100,"limit":10,"deadlines":{"pending":-1}}`,
+		`{"goal_id":"g","now":100,"limit":10,"events":[{"task_failure_notice":"false"}]}`,
+		`{"goal_id":"g","now":100,"limit":10,"handled":[{"delegation_id":"a"}]}`,
+		`{"goal_id":"g","now":100,"limit":10,"events":[{"delegation_id":42}]}`,
 	} {
 		var out bytes.Buffer
 		if err := runGoalHold(strings.NewReader(input), &out); err == nil || out.Len() != 0 {

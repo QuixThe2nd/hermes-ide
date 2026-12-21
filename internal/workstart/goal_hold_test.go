@@ -7,6 +7,140 @@ import (
 	"testing"
 )
 
+func TestCoalescedGoalResults(t *testing.T) {
+	first := GoalResult{GoalID: "g", DelegationID: "first"}
+	last := GoalResult{GoalID: "g", DelegationID: "last"}
+	foreign := GoalResult{GoalID: "previous", DelegationID: "last"}
+	interim := GoalResult{GoalID: "g", DelegationID: "last", Interim: true}
+	for _, tc := range []struct {
+		name    string
+		events  []GoalResult
+		handled []string
+		ignore  bool
+		wait    bool
+	}{
+		{"only interim", []GoalResult{interim}, nil, true, true},
+		{"no owner", []GoalResult{{DelegationID: "last"}}, nil, true, true},
+		{"no identity", []GoalResult{{GoalID: "g"}}, nil, true, true},
+		{"old goal first", []GoalResult{foreign, first}, nil, false, true},
+		{"partial with retry", []GoalResult{first, first}, nil, false, true},
+		{"interim before terminal", []GoalResult{first, interim, last}, nil, false, false},
+		{"terminal before interim", []GoalResult{last, interim, first}, nil, false, false},
+		{"foreign beside retry", []GoalResult{first, foreign}, []string{"first"}, true, true},
+		{"retry beside fresh", []GoalResult{first, last}, []string{"first"}, false, false},
+		{"whole group replayed", []GoalResult{last, first}, []string{"first", "last"}, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := GoalHoldRequest{
+				GoalID: "g", Live: []string{"first", "last"}, Now: 100, Limit: 20,
+				Events: tc.events, Handled: tc.handled,
+			}
+			plan, err := DecideGoalHold(req)
+			if err != nil || plan.Ignore != tc.ignore || (plan.Until > 0) != tc.wait {
+				t.Fatalf("group decision: %+v, %v", plan, err)
+			}
+			req.Handled, req.Deadlines = plan.Handled, plan.Deadlines
+			replay, err := DecideGoalHold(req)
+			if err != nil || !replay.Ignore || !maps.Equal(plan.Deadlines, replay.Deadlines) {
+				t.Fatalf("group replay changed decision: %+v, %v", replay, err)
+			}
+		})
+	}
+}
+
+func TestGoalHoldSurvivesMissingRegistry(t *testing.T) {
+	// The gateway can reload a parked goal before it restores either
+	// completion. Delivery may then be split across several parent turns.
+	first := GoalResult{GoalID: "g", DelegationID: "native"}
+	last := GoalResult{GoalID: "g", DelegationID: "lane"}
+	req := GoalHoldRequest{
+		GoalID: "g", Now: 110, Limit: 30,
+		Deadlines: map[string]float64{"native": 120, "lane": 125},
+	}
+	for _, step := range []struct {
+		name   string
+		events []GoalResult
+		until  float64
+		ignore bool
+	}{
+		{"idle before replay", nil, 125, false},
+		{"first recovery", []GoalResult{first}, 125, false},
+		{"foreign replay", []GoalResult{{GoalID: "old", DelegationID: "lane"}}, 125, true},
+		{"retry", []GoalResult{first}, 125, true},
+		{"last recovery", []GoalResult{last}, 0, false},
+		{"duplicate", []GoalResult{last}, 0, true},
+	} {
+		req.Events = step.events
+		plan, err := DecideGoalHold(req)
+		if err != nil || plan.Ignore != step.ignore || plan.Until != step.until {
+			t.Fatalf("%s: %+v, %v", step.name, plan, err)
+		}
+		if step.until == 0 && len(plan.Deadlines) != 0 {
+			t.Fatalf("%s left a phantom hold: %+v", step.name, plan)
+		}
+		req.Handled, req.Deadlines = plan.Handled, plan.Deadlines
+		req.Now++
+	}
+}
+
+func TestLostResultHasBoundedWait(t *testing.T) {
+	req := GoalHoldRequest{
+		GoalID: "g", Now: 119, Limit: 30,
+		Live: []string{"new"}, Deadlines: map[string]float64{"lost": 120, "released": 0},
+	}
+	plan, err := DecideGoalHold(req)
+	if err != nil || plan.Until != 149 || plan.Deadlines["lost"] != 120 {
+		t.Fatalf("new work replaced the lost result: %+v, %v", plan, err)
+	}
+	req.Deadlines = plan.Deadlines
+	req.Now = 120
+	req.Events = []GoalResult{{GoalID: "g", DelegationID: "new"}}
+	plan, err = DecideGoalHold(req)
+	if err != nil || plan.Ignore || plan.Until != 0 {
+		t.Fatalf("lost result blocked fresh delivery past expiry: %+v, %v", plan, err)
+	}
+}
+
+func TestDeliveryAfterRetirement(t *testing.T) {
+	// After a restart a durable event can be the only surviving record.
+	event := GoalResult{GoalID: "goal", DelegationID: "retired"}
+	req := GoalHoldRequest{GoalID: event.GoalID, Events: []GoalResult{event}, Now: 100, Limit: 30}
+	plan, err := DecideGoalHold(req)
+	if err != nil || plan.Ignore || plan.Until != 0 {
+		t.Fatalf("lost recovered result: %+v, %v", plan, err)
+	}
+	req.Handled = plan.Handled
+	replay, err := DecideGoalHold(req)
+	if err != nil || !replay.Ignore {
+		t.Fatalf("retried recovered result: %+v, %v", replay, err)
+	}
+}
+
+func TestResultDoesNotRefreshOrReleaseSibling(t *testing.T) {
+	req := GoalHoldRequest{
+		GoalID: "goal", Now: 140, Limit: 30,
+		Live:      []string{"finishing", "stale", "active", "new"},
+		Deadlines: map[string]float64{"finishing": 166, "stale": 139, "active": 140},
+		Progress:  map[string]float64{"finishing": 140, "active": 139},
+		Events:    []GoalResult{{GoalID: "goal", DelegationID: "finishing"}},
+	}
+	plan, err := DecideGoalHold(req)
+	want := map[string]float64{"stale": 0, "active": 169, "new": 170}
+	if err != nil || plan.Ignore || plan.Until != 170 || !maps.Equal(plan.Deadlines, want) {
+		t.Fatalf("partial result changed siblings: %+v, %v", plan, err)
+	}
+	// Processing an event can race finalization. Even a later progress
+	// sample cannot put that same unit back on the wait list.
+	req.Now = 170
+	req.Handled, req.Deadlines = plan.Handled, plan.Deadlines
+	req.Events = nil
+	req.Progress["finishing"] = 169
+	plan, err = DecideGoalHold(req)
+	if err != nil || plan.Ignore || plan.Until != 0 {
+		t.Fatalf("stale release blocked by a handled event: %+v, %v", plan, err)
+	}
+}
+
 func TestGoalHoldFanOut(t *testing.T) {
 	var deadlines map[string]float64
 	for _, step := range []struct {
