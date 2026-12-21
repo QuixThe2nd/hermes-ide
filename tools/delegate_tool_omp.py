@@ -725,6 +725,17 @@ def _result_from_completed(base, completed, started, mcp_path) -> Dict[str, Any]
     return result
 
 
+def _lane_output_time(directory: Path) -> float:
+    latest = 0.0
+    with os.scandir(directory) as files:
+        for entry in files:
+            if entry.name.endswith(".jsonl") and entry.is_file(follow_symlinks=False):
+                info = entry.stat(follow_symlinks=False)
+                if info.st_size:
+                    latest = max(latest, info.st_mtime)
+    return latest
+
+
 def run_omp_lane(
     spec: Mapping[str, Any],
     task: str,
@@ -733,6 +744,7 @@ def run_omp_lane(
     *,
     timeout_seconds: int = 0,
     omp_config: Optional[Mapping[str, Any]] = None,
+    startup_evidence: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run one model attempt, resuming the same omp session after an interruption."""
     started = time.monotonic()
@@ -740,7 +752,16 @@ def run_omp_lane(
     directory = Path(workdir)
     if not directory.is_absolute() or not directory.is_dir():
         return {**base, "error": f"workdir must be an existing absolute directory: {workdir}"}
-    session_dir = _lane_session_dir(directory, model)
+    if startup_evidence is not None and spec.get("goal") is not True:
+        # Two sessions can use the same workspace and model. Never sample
+        # the shared live.json pointer or a previous run's transcript.
+        root = directory / ".hermes-lane"
+        root.mkdir(exist_ok=True)
+        prefix = re.sub(r"[^A-Za-z0-9._-]+", "_", model)
+        session_dir = Path(tempfile.mkdtemp(dir=root, prefix=prefix + "-"))
+        startup_evidence["output_time"] = lambda: _lane_output_time(session_dir)
+    else:
+        session_dir = _lane_session_dir(directory, model)
     _write_live(directory, session_dir, model)
     base["session_dir"] = str(session_dir)
     try:

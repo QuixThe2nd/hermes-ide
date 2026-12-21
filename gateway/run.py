@@ -5551,6 +5551,9 @@ def _finish_queued_followup_result(
     from gateway.warning_notifications import diagnostic_turn_muted
 
     merged = _preserve_queued_followup_history_offset(current_result, followup_result)
+    receipts = getattr(pending_event, "_goal_results", None)
+    if isinstance(merged, dict) and isinstance(receipts, list):
+        merged.setdefault("_queued_goal_results", []).extend(receipts)
     if isinstance(merged, dict) and "queued_terminal_inbound_id" not in merged:
         merged = {
             **merged,

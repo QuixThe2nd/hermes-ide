@@ -394,6 +394,11 @@ def process_completion_display_text(events: list) -> str:
     return f"Background Process {outcome}{detail}: {cmd}" if cmd else f"Background Process {outcome}{detail}"
 
 
+def delegation_receipt(event):
+    """Only carry identities through the turn, never the worker's payload."""
+    return {key: event[key] for key in ("delegation_id", "goal_id", "task_failure_notice") if key in event}
+
+
 class TimelineNotification(str):
     """Queued model text that stays string-compatible, plus the display kind and compact human
     title the surface paints instead of the raw notification wall."""
@@ -412,8 +417,10 @@ class TimelineNotification(str):
     @classmethod
     def for_delegation(cls, text: str, event: dict) -> "TimelineNotification":
         from agent.notification_presentation import diagnostic_process_event
-        return cls(text, async_delegation_display_text(event), "async_delegation_complete",
-                   "diagnostic" if diagnostic_process_event(event) else "result")
+        notification = cls(text, async_delegation_display_text(event), "async_delegation_complete",
+                           "diagnostic" if diagnostic_process_event(event) else "result")
+        notification.delegation_events = (delegation_receipt(event),)
+        return notification
 
 
 def _delegation_attribution_line(evt: dict) -> "str | None":

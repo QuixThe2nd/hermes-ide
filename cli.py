@@ -3444,7 +3444,7 @@ class HermesCLI(CLIProcessNotificationsMixin, CLIAgentSetupMixin, CLICommandsMix
         try:
             self.chat(notification_preview or user_input, images=submit_images or None)
         finally:
-            self._tui_after_turn()
+            self._tui_after_turn(notification_preview)
 
     def _tui_run_slash_input(self, user_input: str):
         """Dispatch a slash command. Returns the pending agent seed to run as a chat turn, else None."""
@@ -3461,7 +3461,7 @@ class HermesCLI(CLIProcessNotificationsMixin, CLIAgentSetupMixin, CLICommandsMix
         _seed, self._pending_agent_seed = self._pending_agent_seed, None
         return _seed or None
 
-    def _tui_after_turn(self):
+    def _tui_after_turn(self, notification=None):
         """Post-turn bookkeeping after chat() returns (normal, error, or interrupt)."""
         self._agent_running = False
         self._spinner_text = self._last_scrollback_tool = ""
@@ -3484,7 +3484,7 @@ class HermesCLI(CLIProcessNotificationsMixin, CLIAgentSetupMixin, CLICommandsMix
 
         # /goal continuation (queued user input still preempts), then /loop tick completion.
         for hook, what in (
-            (self._maybe_continue_goal_after_turn, "goal continuation"),
+            (lambda: self._maybe_continue_goal_after_turn(notification), "goal continuation"),
             (self._maybe_complete_loop_tick_after_turn, "loop completion"),
         ):
             try:

@@ -1287,6 +1287,9 @@ class GatewayNotificationsMixin:
                 message_id=_anchor, metadata=metadata,
                 ledger_message_id=ledger_message_id,
             )
+            if evt.get("type") == "async_delegation":
+                from tools.process_registry_notifications import delegation_receipt
+                synth_event._goal_results = [delegation_receipt(evt), *evt.get("_sibling_receipts", ())]
             logger.info(
                 "Watch pattern notification — injecting for %s chat=%s thread=%s",
                 platform_name, source.chat_id, source.thread_id,
@@ -1541,6 +1544,9 @@ class GatewayNotificationsMixin:
                 if self._completion_identity_seen(identity, claim=True):
                     return None
                 identity_claimed = True
+            if sibling_claims:
+                from tools.process_registry_notifications import delegation_receipt
+                evt = dict(evt, _sibling_receipts=[delegation_receipt(e) for e, _ in sibling_claims])
             injection_result = await self._inject_watch_notification(synth_text, evt, raise_not_accepted=True)
             if injection_result is not True:
                 return injection_result

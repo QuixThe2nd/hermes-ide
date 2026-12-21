@@ -234,7 +234,7 @@ def _persist_dispatch(record: Dict[str, Any], *, replace: bool = True) -> None:
         key: record.get(key)
         for key in (
             "goal", "goals", "context", "toolsets", "role", "model", "is_batch", "task_indexes",
-            "tool", "result_kind", "external",
+            "tool", "result_kind", "external", "goal_id",
             # Routing origin (scope_id/user_id/user_name): persisted so a
             # restart-recovered completion can reconstruct a full
             # SessionSource — see _capture_routing_origin.
@@ -408,18 +408,7 @@ def recover_abandoned_delegations() -> int:
                 **({"log_path": saved_log_path} if saved_log_path else {}),
                 "dispatched_at": dispatched_at, "completed_at": now,
             }
-            # Tool provenance (see _stamp_event_provenance) so a recovered
-            # claude/mission event still labels itself correctly.
-            for _k in ("tool", "result_kind"):
-                if task.get(_k):
-                    event[_k] = task[_k]
-            event["background"] = True
-            # Routing origin persisted at dispatch (see _capture_routing_origin):
-            # restores scope_id/user_id for the reconstructed SessionSource so
-            # relay egress priming works after a restart.
-            for _k in ("scope_id", "user_id", "user_name"):
-                if task.get(_k):
-                    event[_k] = task[_k]
+            _stamp_event_provenance(event, task)
             result = {"status": "unknown", "summary": None, "error": event["error"],
                       **({"results": recovered_results} if recovered_results else {})}
             conn.execute(
@@ -745,18 +734,25 @@ def active_task_count() -> int:
             for r in _records.values() if r.get("status") in {"running", "finalizing"})
 
 
-def _session_records(statuses, session_key: str, origin_ui_session_id: str, parent_session_id: str) -> list:
+def _dispatch_goal_id(session_id):
+    from hermes_cli.goals import load_goal
+
+    goal = load_goal(session_id) if session_id else None
+    return goal.goal_id if goal and goal.status == "active" else ""
+
+
+def _session_records(statuses, session_key: str, origin_ui_session_id: str, parent_session_id: str, *, goal_id="") -> list:
     """Records in ``statuses`` owned by a session: any non-empty selector claims the
     record — ``origin_ui_session_id`` (TUI tab), ``session_key`` (routing key at
     dispatch), or ``parent_session_id`` (spawner's durable id — the right one for
     gateway chats, whose session_key survives ``/new`` while the session id rotates)."""
     selectors = [(field, wanted) for field, wanted in (
         ("origin_ui_session_id", origin_ui_session_id), ("session_key", session_key),
-        ("parent_session_id", parent_session_id)) if wanted]
+        ("parent_session_id", parent_session_id), ("goal_id", goal_id)) if wanted]
     if not selectors:
         return []
     with _records_lock:
-        return [r for r in _records.values() if r.get("status") in statuses
+        return [r for r in _records.values() if (r.get("status") in statuses or (goal_id and r.get("goal_result_pending")))
                 and any(str(r.get(field) or "") == wanted for field, wanted in selectors)]
 
 
@@ -876,6 +872,7 @@ def _dispatch_admitted(
         # EXCLUDES the record (unknown ownership → no snapshot, never an
         # unfiltered view). Control-plane _session_records semantics unchanged.
         "owner_home_key": _dispatch_home_key(),
+        "goal_id": _dispatch_goal_id(parent_session_id),
         "slot_key": slot_key or delegation_id,
         # Which of the call's ``goals`` this unit runs (None = all of them).
         **({"task_indexes": list(task_indexes)} if task_indexes is not None else {}),
@@ -1049,6 +1046,7 @@ def _finalize(delegation_id: str, result: Any, status: str) -> None:
         if record is None or record.get("status") not in _ACTIVE_STATES:
             return
         record["status"] = "finalizing"
+        record["goal_result_pending"] = True
         record["completed_at"] = time.time()
         record["interrupt_fn"] = None  # drop the closure; child is done
         record["progress_fn"] = None  # stop stale-monitor sampling
@@ -1082,6 +1080,9 @@ def publish_terminal_event(evt: Dict[str, Any], result: Dict[str, Any]) -> bool:
     delegation_id = str(evt.get("delegation_id") or "")
     with _records_lock:
         record = _records.get(delegation_id) if delegation_id else None
+        if record and record.get("goal_id"):
+            evt["goal_id"] = record["goal_id"]
+            record["goal_result_pending"] = record.get("delivery_mode") != DELIVERY_MODE_INLINE
         if (
             record is not None
             and record.get("delivery_mode") == DELIVERY_MODE_INLINE
@@ -1217,7 +1218,7 @@ def _stamp_event_provenance(evt: Dict[str, Any], record: Dict[str, Any]) -> None
     # Routing origin captured at dispatch (see _capture_routing_origin):
     # additive, lets the gateway reconstruct a full SessionSource (incl.
     # scope_id for relay tenant egress) when its own caches are cold.
-    for _k in ("scope_id", "user_id", "user_name"):
+    for _k in (*_ROUTING_KEYS, "goal_id"):
         if record.get(_k):
             evt[_k] = record[_k]
     # Uniform delegation lifecycle: which tool commissioned this work and what
@@ -2038,6 +2039,7 @@ def register_background_delegation(
         # requires an EXACT home-key match, so without this stamp every
         # external mission is invisible to its own parent's snapshot.
         "owner_home_key": _dispatch_home_key(),
+        "goal_id": _dispatch_goal_id(parent_session_id),
         "status": "running",
         "dispatched_at": now,
         "completed_at": None,
