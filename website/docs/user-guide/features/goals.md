@@ -177,12 +177,14 @@ same way.
 
 ## Waiting for delegated work
 
-While this session has live asynchronous delegations, `/goal` quietly skips
-quality gates and judging. It spends no goal turns and queues no continuation.
-If two workers are running, the first result doesn't restart the loop. Normal
-evaluation resumes on the turn that handles the last result.
+`/goal` waits only for asynchronous workers started for the current goal.
+Workers from an earlier goal in the same session don't count. While waiting,
+Hermes skips quality gates and judging, spends no goal turns, and queues no
+continuation. It evaluates once on the turn that handles the last result,
+even if a worker failed or was cancelled.
 
-Each worker can hold the goal for up to 30 minutes from its first check.
+Each worker has its own 30-minute inactivity limit. New output or other
+signs of progress extend that worker's deadline; polling alone doesn't.
 `/goal unwait` releases the current hold without cancelling the workers.
 New delegations can still hold the goal.
 
