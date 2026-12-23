@@ -389,3 +389,59 @@ func Decide(trigger Trigger, supervised, container bool) (Plan, error) {
 		SpawnsSuccessor: supervised || !viaService,
 	}, nil
 }
+
+// CompletionHoldMaxSeconds is the bound on how long a finished-but-
+// undelivered async-delegation completion may pin a gateway restart. It is
+// the twin of the Python constant _COMPLETION_HOLD_MAX_SECONDS in
+// tools/async_delegation.py and MUST stay equal to it: both twins' tests
+// pin the value against the shared table, and a divergence would let the
+// two implementations disagree about when an undeliverable completion
+// stops blocking a restart. The watcher converges an unroutable row to
+// terminal "dropped" after its delivery attempts in ~16s of polls, so
+// 300s covers slow adapter admissions and reconnect flaps with a wide
+// margin while never pinning a restart meaningfully.
+const CompletionHoldMaxSeconds = 300.0
+
+// liveDelegationStates are the record statuses whose runner may still be
+// executing in this process. Twin of _LIVE_STATES in
+// tools/async_delegation.py.
+var liveDelegationStates = map[string]bool{
+	"running":    true,
+	"stalling":   true,
+	"finalizing": true,
+}
+
+// DelegationBlocksRestart decides whether ONE async-delegation record may
+// pin a gateway restart: a live state whose runner this process owns.
+// Twin of tools/async_delegation.py::unit_blocks_restart.
+//
+// Records flagged external — register_background_delegation (a mission
+// waiting on a human) and register_inline_wait records — have no runner
+// in this process: the completion arrives from wherever the waiter lives,
+// so counting them could park a restart forever on a person. A record in
+// any terminal or unknown status has no live runner either; unknown
+// statuses fall to "does not block" deliberately — a status string from
+// the future must not be able to wedge the restart machinery, and the
+// producer side only ever writes the known states.
+func DelegationBlocksRestart(status string, external bool) bool {
+	return liveDelegationStates[status] && !external
+}
+
+// CompletionHoldLive decides whether a completion-delivery hold of this
+// age still pins a gateway restart. Twin of
+// tools/async_delegation.py::completion_hold_live.
+//
+// A hold is taken when this process publishes a finished completion onto
+// the completion queue and released when the delivery settles (delivered
+// or terminally dropped). While live, the restart must keep waiting so
+// stop() cannot interrupt the window where only the durable row would
+// carry the result to the next boot. The bound exists so an
+// undeliverable completion (missing adapter, exhausted retries) cannot
+// pin the process forever: an aged-out hold simply stops counting — the
+// durable row stays "pending" and the next boot replays the result.
+// Negative ages (a clock that moved backwards) read as expired too: the
+// Python twin's contract is 0 <= age < max, and only a hold inside that
+// window may pin the restart.
+func CompletionHoldLive(ageSeconds, maxSeconds float64) bool {
+	return ageSeconds >= 0 && ageSeconds < maxSeconds
+}

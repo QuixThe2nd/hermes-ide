@@ -421,3 +421,98 @@ func TestBinaryStoppingNotifyWireContract(t *testing.T) {
 		})
 	}
 }
+
+// TestBinaryDelegationBlockWireContract pins the delegation_block op: the
+// executable form of DelegationBlocksRestart, the per-record decision the
+// gateway's restart wait consults before it may stop(). The rows are the
+// failure modes that decision exists for: an owned live child must hold
+// the restart open, and an externally-driven record (a mission waiting on
+// a human, an inline wait) must never pin the process on a person.
+func TestBinaryDelegationBlockWireContract(t *testing.T) {
+	bin := buildBinary(t)
+	for _, tc := range []struct {
+		name  string
+		stdin string
+		want  string
+	}{
+		{
+			"owned running child blocks the restart",
+			`{"op": "delegation_block", "status": "running", "external": false}`,
+			`{"blocks": true}`,
+		},
+		{
+			"owned stalling child blocks the restart",
+			`{"op": "delegation_block", "status": "stalling", "external": false}`,
+			`{"blocks": true}`,
+		},
+		{
+			"owned finalizing child blocks the restart",
+			`{"op": "delegation_block", "status": "finalizing", "external": false}`,
+			`{"blocks": true}`,
+		},
+		{
+			"external record never blocks even while live",
+			`{"op": "delegation_block", "status": "running", "external": true}`,
+			`{"blocks": false}`,
+		},
+		{
+			"terminal record does not block",
+			`{"op": "delegation_block", "status": "completed", "external": false}`,
+			`{"blocks": false}`,
+		},
+		{
+			"unknown status does not block",
+			`{"op": "delegation_block", "status": "unknown_future_status", "external": false}`,
+			`{"blocks": false}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertJSONOutput(t, bin, tc.stdin, tc.want)
+		})
+	}
+}
+
+// TestBinaryCompletionHoldWireContract pins the completion_hold op: the
+// executable form of CompletionHoldLive, the window a finished-but-
+// undelivered completion may hold a restart open. The rows are the
+// failure modes that window exists for: a fresh completion (still queued
+// or mid-delivery) must keep the restart waiting, and an aged-out hold
+// must let it go — the durable row stays pending for the next boot.
+func TestBinaryCompletionHoldWireContract(t *testing.T) {
+	bin := buildBinary(t)
+	for _, tc := range []struct {
+		name  string
+		stdin string
+		want  string
+	}{
+		{
+			"fresh hold is live",
+			`{"op": "completion_hold", "age_seconds": 0, "max_seconds": 300}`,
+			`{"live": true}`,
+		},
+		{
+			"mid-window hold is live",
+			`{"op": "completion_hold", "age_seconds": 42.5, "max_seconds": 300}`,
+			`{"live": true}`,
+		},
+		{
+			"hold at the bound expires",
+			`{"op": "completion_hold", "age_seconds": 300, "max_seconds": 300}`,
+			`{"live": false}`,
+		},
+		{
+			"hold past the bound expires",
+			`{"op": "completion_hold", "age_seconds": 3600, "max_seconds": 300}`,
+			`{"live": false}`,
+		},
+		{
+			"negative age expires like the Python twin",
+			`{"op": "completion_hold", "age_seconds": -1, "max_seconds": 300}`,
+			`{"live": false}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertJSONOutput(t, bin, tc.stdin, tc.want)
+		})
+	}
+}

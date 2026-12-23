@@ -114,6 +114,18 @@ def _stopping_notify(case):
     """The stop-notification gate reads the same hard-exit action."""
     return stopping_notify_on_action(_hard_exit_action(case))
 
+def _delegation_block(case):
+    """The Python twin of DelegationBlocksRestart (the per-record restart pin)."""
+    from tools.async_delegation import unit_blocks_restart
+
+    return unit_blocks_restart(case["status"], case["external"])
+
+def _completion_hold(case):
+    """The Python twin of CompletionHoldLive (the bounded delivery hold)."""
+    from tools.async_delegation import completion_hold_live
+
+    return completion_hold_live(case["age_seconds"], case["max_seconds"])
+
 def _python_answer(case):
     if case["op"] == "decide":
         return _decide(case)
@@ -123,6 +135,10 @@ def _python_answer(case):
         return _hard_exit_code(case)
     if case["op"] == "stopping_notify":
         return _stopping_notify(case)
+    if case["op"] == "delegation_block":
+        return _delegation_block(case)
+    if case["op"] == "completion_hold":
+        return _completion_hold(case)
     return _exit_code(case)
 
 def _expected(case):
@@ -136,6 +152,10 @@ def _expected(case):
         return case["expect_code"] if case["expect_exited"] else None
     if case["op"] == "stopping_notify":
         return case["expect_notify"]
+    if case["op"] == "delegation_block":
+        return case["expect_blocks"]
+    if case["op"] == "completion_hold":
+        return case["expect_live"]
     return case["expect_exit_code"]
 
 
@@ -169,6 +189,12 @@ def test_go_binary_decides_the_shared_table(case, go_restartplan):
     elif case["op"] == "stopping_notify":
         # {"notify": bool} ↔ the Python stop-notification gate.
         assert answer == {"notify": _expected(case)}
+    elif case["op"] == "delegation_block":
+        # {"blocks": bool} ↔ the Python per-record restart pin.
+        assert answer == {"blocks": _expected(case)}
+    elif case["op"] == "completion_hold":
+        # {"live": bool} ↔ the Python bounded delivery hold.
+        assert answer == {"live": _expected(case)}
     elif case["op"] == "exit_code":
         # {"code": N, "special": bool} ↔ the Python None-or-int answer.
         want = _expected(case)

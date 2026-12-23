@@ -58,6 +58,19 @@
 //	  managed/handover bits mirror the hard_exit request shape; they never
 //	  change the answer — both of their outcomes stay silent.
 //
+//	{"op": "delegation_block", "status": string, "external": bool}
+//	  → prints {"blocks": bool}: may ONE async-delegation record in this
+//	  status pin a gateway restart (DelegationBlocksRestart)? Live statuses
+//	  (running/stalling/finalizing) block unless the record is external —
+//	  externally-driven records (a mission waiting on a human, an inline
+//	  wait) have no runner in this process and never pin it.
+//
+//	{"op": "completion_hold", "age_seconds": float, "max_seconds": float}
+//	  → prints {"live": bool}: does a completion-delivery hold of this age
+//	  still pin a restart (CompletionHoldLive)? The bound lets an
+//	  undeliverable completion age out instead of holding the process
+//	  forever; its durable row stays pending for the next boot.
+//
 // An unknown op or trigger exits 2 with a message on stderr.
 package main
 
@@ -71,21 +84,25 @@ import (
 
 func main() {
 	var request struct {
-		Op                      string `json:"op"`
-		Trigger                 string `json:"trigger"`
-		Supervised              bool   `json:"supervised"`
-		Container               bool   `json:"container"`
-		RestartRequested        bool   `json:"restart_requested"`
-		ViaService              bool   `json:"via_service"`
-		SuccessorStarted        bool   `json:"successor_started"`
-		NewerLiveGeneration     bool   `json:"newer_live_generation"`
-		ProbeFailed             bool   `json:"probe_failed"`
-		SuccessorIdentity       string `json:"successor_identity"`
-		SystemdManaged          bool   `json:"systemd_managed"`
-		MainpidHandoverDone     bool   `json:"mainpid_handover_done"`
-		MainpidTransferSucceeds bool   `json:"mainpid_transfer_succeeds"`
-		Action                  string `json:"action"`
-		ArmedExitCode           int    `json:"armed_exit_code"`
+		Op                      string  `json:"op"`
+		Trigger                 string  `json:"trigger"`
+		Supervised              bool    `json:"supervised"`
+		Container               bool    `json:"container"`
+		RestartRequested        bool    `json:"restart_requested"`
+		ViaService              bool    `json:"via_service"`
+		SuccessorStarted        bool    `json:"successor_started"`
+		NewerLiveGeneration     bool    `json:"newer_live_generation"`
+		ProbeFailed             bool    `json:"probe_failed"`
+		SuccessorIdentity       string  `json:"successor_identity"`
+		SystemdManaged          bool    `json:"systemd_managed"`
+		MainpidHandoverDone     bool    `json:"mainpid_handover_done"`
+		MainpidTransferSucceeds bool    `json:"mainpid_transfer_succeeds"`
+		Action                  string  `json:"action"`
+		ArmedExitCode           int     `json:"armed_exit_code"`
+		Status                  string  `json:"status"`
+		External                bool    `json:"external"`
+		AgeSeconds              float64 `json:"age_seconds"`
+		MaxSeconds              float64 `json:"max_seconds"`
 	}
 	if err := json.NewDecoder(os.Stdin).Decode(&request); err != nil {
 		fmt.Fprintf(os.Stderr, "restartplan: unreadable request: %v\n", err)
@@ -152,6 +169,14 @@ func main() {
 				request.SuccessorIdentity, request.NewerLiveGeneration,
 				request.SystemdManaged, request.MainpidHandoverDone,
 			))})
+	case "delegation_block":
+		emit(struct {
+			Blocks bool `json:"blocks"`
+		}{restartplan.DelegationBlocksRestart(request.Status, request.External)})
+	case "completion_hold":
+		emit(struct {
+			Live bool `json:"live"`
+		}{restartplan.CompletionHoldLive(request.AgeSeconds, request.MaxSeconds)})
 	default:
 		fmt.Fprintf(os.Stderr, "restartplan: unknown op %q\n", op)
 		os.Exit(2)

@@ -53,6 +53,16 @@ type sharedCase struct {
 	// whether the draining predecessor may emit sd_notify STOPPING=1 for
 	// that action (nil = the row forgot its expectation).
 	ExpectNotify *bool `json:"expect_notify"`
+	// delegation_block inputs: one async-delegation record's status and
+	// whether it is externally driven (no runner in this process).
+	Status       string `json:"status"`
+	External     bool   `json:"external"`
+	ExpectBlocks *bool  `json:"expect_blocks"`
+	// completion_hold inputs: a delivery hold's age and its bound;
+	// expect_live is whether it still pins a restart.
+	AgeSeconds float64 `json:"age_seconds"`
+	MaxSeconds float64 `json:"max_seconds"`
+	ExpectLive *bool   `json:"expect_live"`
 }
 
 func loadSharedCases(t *testing.T) []sharedCase {
@@ -81,11 +91,14 @@ func loadSharedCases(t *testing.T) []sharedCase {
 	return cases
 }
 
-// TestSharedTable pins all five decisions against the shared table: the
+// TestSharedTable pins all seven decisions against the shared table: the
 // transport rows (op "decide"), the planned-exit rows (op "exit_code"), the
 // watchdog hard-exit rows (op "hard_exit"), the resolver's evidence-selection
 // rows (op "hard_exit_runner"), and the action→exit-code rows
-// (op "hard_exit_code").
+// (op "hard_exit_code"), the stop-notification rows (op
+// "stopping_notify"), the per-record restart-pin rows (op
+// "delegation_block"), and the completion-delivery-hold rows (op
+// "completion_hold").
 func TestSharedTable(t *testing.T) {
 	for _, tc := range loadSharedCases(t) {
 		t.Run(tc.Name, func(t *testing.T) {
@@ -143,6 +156,24 @@ func TestSharedTable(t *testing.T) {
 					t.Fatalf("NotifyStoppingOnAction(ResolveHardExitAction(%q, newer_live=%t, managed=%t, handover=%t)) = %t, want %t",
 						tc.SuccessorIdentity, tc.NewerLiveGeneration, tc.SystemdManaged,
 						tc.MainpidHandoverDone, got, *tc.ExpectNotify)
+				}
+			case "delegation_block":
+				if tc.ExpectBlocks == nil {
+					t.Fatalf("delegation_block case %q has no blocks expectation", tc.Name)
+				}
+				got := DelegationBlocksRestart(tc.Status, tc.External)
+				if got != *tc.ExpectBlocks {
+					t.Fatalf("DelegationBlocksRestart(%q, external=%t) = %t, want %t",
+						tc.Status, tc.External, got, *tc.ExpectBlocks)
+				}
+			case "completion_hold":
+				if tc.ExpectLive == nil {
+					t.Fatalf("completion_hold case %q has no live expectation", tc.Name)
+				}
+				got := CompletionHoldLive(tc.AgeSeconds, tc.MaxSeconds)
+				if got != *tc.ExpectLive {
+					t.Fatalf("CompletionHoldLive(age=%v, max=%v) = %t, want %t",
+						tc.AgeSeconds, tc.MaxSeconds, got, *tc.ExpectLive)
 				}
 			default:
 				t.Fatalf("unknown op %q", tc.Op)
@@ -534,7 +565,8 @@ func TestSharedTableNamesEveryOp(t *testing.T) {
 	ops := map[string]bool{
 		"decide": false, "exit_code": false,
 		"hard_exit": false, "hard_exit_runner": false, "hard_exit_code": false,
-		"stopping_notify": false,
+		"stopping_notify":  false,
+		"delegation_block": false, "completion_hold": false,
 	}
 	for _, tc := range loadSharedCases(t) {
 		if _, known := ops[tc.Op]; !known {
@@ -721,6 +753,167 @@ func TestSharedTableCoversEveryStoppingNotifyOutcome(t *testing.T) {
 	}
 	if !seen[true] || !seen[false] {
 		t.Fatalf("shared table stopping_notify rows must cover both outcomes, got notify=%t silent=%t",
+			seen[true], seen[false])
+	}
+}
+
+// delegationBlockRow is one named cell of the restart-pin decision space:
+// which async-delegation records may hold a gateway restart open. The
+// shared table carries the representative rows both twins run; this table
+// walks the FULL space — every known status × external — because the
+// failure this decision guards against (a restart that interrupts a live
+// owned child, or one that waits forever on an external human wait) is
+// one wrong cell away.
+type delegationBlockRow struct {
+	status   string
+	external bool
+	want     bool
+	why      string
+}
+
+var delegationBlockSpace = []delegationBlockRow{
+	{"running", false, true, "an owned child mid-run is exactly the work a restart must not interrupt"},
+	{"running", true, false, "an external mission waits on a HUMAN — pinning a restart on it waits forever on a person"},
+	{"stalling", false, true, "stalling is still live: the child may recover and its result still belongs to a chat"},
+	{"stalling", true, false, "external records never block, whatever the status"},
+	{"finalizing", false, true, "mid-finalize the runner thread is parked inside this process — stopping kills it"},
+	{"finalizing", true, false, "external records never block, whatever the status"},
+	{"completed", false, false, "terminal: no live runner; the completion-delivery hold owns the queued result instead"},
+	{"completed", true, false, "terminal AND external"},
+	{"failed", false, false, "terminal: no live runner"},
+	{"failed", true, false, "terminal AND external"},
+	{"interrupted", false, false, "terminal: no live runner"},
+	{"interrupted", true, false, "terminal AND external"},
+	{"unknown_future_status", false, false, "a status from the future must never wedge the restart machinery"},
+	{"unknown_future_status", true, false, "unknown AND external"},
+	{"", false, false, "an empty status carries no evidence of a live runner"},
+}
+
+// TestDelegationBlocksRestartFullSpace walks every combination of the
+// decision inputs and pins the answer for each, with the failure mode the
+// cell guards against.
+func TestDelegationBlocksRestartFullSpace(t *testing.T) {
+	for _, row := range delegationBlockSpace {
+		if got := DelegationBlocksRestart(row.status, row.external); got != row.want {
+			t.Fatalf("DelegationBlocksRestart(%q, external=%t) = %t, want %t — %s",
+				row.status, row.external, got, row.want, row.why)
+		}
+	}
+}
+
+// TestDelegationBlocksRestartExternalNeverBlocks is the safety invariant
+// stated directly: for NO status may an external record pin the restart.
+// External records (register_background_delegation, register_inline_wait)
+// are driven by a human or another process — there is no runner here to
+// protect, and blocking on one parks the restart indefinitely.
+func TestDelegationBlocksRestartExternalNeverBlocks(t *testing.T) {
+	statuses := append([]string{}, "running", "stalling", "finalizing",
+		"completed", "failed", "interrupted", "unknown_future_status", "")
+	for _, status := range statuses {
+		if DelegationBlocksRestart(status, true) {
+			t.Fatalf("DelegationBlocksRestart(%q, external=true) = true — external records must never block a restart", status)
+		}
+	}
+}
+
+// TestDelegationBlocksRestartLiveStatesMatchTheSharedTable guards the
+// parity document itself: every status the shared table exercises must be
+// one the Go implementation actually distinguishes, and every live status
+// and every terminal status must appear in at least one row, so neither
+// side of the pin can be dropped silently.
+func TestDelegationBlocksRestartLiveStatesMatchTheSharedTable(t *testing.T) {
+	statuses := map[string]bool{}
+	for _, tc := range loadSharedCases(t) {
+		if tc.Op != "delegation_block" {
+			continue
+		}
+		if tc.ExpectBlocks == nil {
+			t.Fatalf("delegation_block case %q has no blocks expectation", tc.Name)
+		}
+		statuses[tc.Status] = true
+	}
+	for _, live := range []string{"running", "stalling", "finalizing"} {
+		if !statuses[live] {
+			t.Fatalf("shared table has no delegation_block row for live status %q", live)
+		}
+	}
+	for _, terminal := range []string{"completed", "failed", "interrupted"} {
+		if !statuses[terminal] {
+			t.Fatalf("shared table has no delegation_block row for terminal status %q", terminal)
+		}
+	}
+}
+
+// completionHoldRow is one named cell of the hold-window decision: does a
+// completion-delivery hold of this age still pin a restart?
+type completionHoldRow struct {
+	age  float64
+	max  float64
+	want bool
+	why  string
+}
+
+var completionHoldSpace = []completionHoldRow{
+	{0, CompletionHoldMaxSeconds, true, "just published: the result has not left this process yet"},
+	{0.001, CompletionHoldMaxSeconds, true, "microseconds in: still well inside the window"},
+	{16, CompletionHoldMaxSeconds, true, "the watcher converges an unroutable row to dropped in ~16s of polls — still waiting is correct"},
+	{CompletionHoldMaxSeconds - 0.001, CompletionHoldMaxSeconds, true, "the last instant before the bound"},
+	{CompletionHoldMaxSeconds, CompletionHoldMaxSeconds, false, "AT the bound the hold ages out — an undeliverable completion must not pin the process forever"},
+	{CompletionHoldMaxSeconds + 1, CompletionHoldMaxSeconds, false, "past the bound"},
+	{10 * CompletionHoldMaxSeconds, CompletionHoldMaxSeconds, false, "far past the bound"},
+	{-0.001, CompletionHoldMaxSeconds, false, "a backwards clock reads as expired, matching the Python twin's 0 <= age < max contract"},
+	{-CompletionHoldMaxSeconds, CompletionHoldMaxSeconds, false, "strongly negative: expired"},
+	{5, 10, true, "a custom bound is honored below it"},
+	{10, 10, false, "a custom bound expires AT it"},
+	{11, 10, false, "a custom bound expires past it"},
+}
+
+// TestCompletionHoldLiveFullSpace walks the window boundary and pins the
+// answer for each cell, with the failure mode the cell guards against.
+func TestCompletionHoldLiveFullSpace(t *testing.T) {
+	for _, row := range completionHoldSpace {
+		if got := CompletionHoldLive(row.age, row.max); got != row.want {
+			t.Fatalf("CompletionHoldLive(age=%v, max=%v) = %t, want %t — %s",
+				row.age, row.max, got, row.want, row.why)
+		}
+	}
+}
+
+// TestCompletionHoldBoundMatchesTheSharedTable pins the constant the
+// Python twin shares: the shared table's completion_hold rows are written
+// against max_seconds=300, so the Go constant must equal the bound those
+// rows encode. A drift would let the two implementations disagree about
+// when an undeliverable completion stops blocking a restart.
+func TestCompletionHoldBoundMatchesTheSharedTable(t *testing.T) {
+	for _, tc := range loadSharedCases(t) {
+		if tc.Op != "completion_hold" {
+			continue
+		}
+		if tc.MaxSeconds != CompletionHoldMaxSeconds {
+			t.Fatalf("completion_hold case %q uses max_seconds=%v, but CompletionHoldMaxSeconds=%v — "+
+				"the table and the twin constant must agree (the Python twin's _COMPLETION_HOLD_MAX_SECONDS is the contract)",
+				tc.Name, tc.MaxSeconds, CompletionHoldMaxSeconds)
+		}
+	}
+}
+
+// TestCompletionHoldSharedTableCoversBothOutcomes guards the hold rows
+// the same way the notification rows are guarded: both outcomes (live
+// inside the window, expired at/past the bound) must carry rows, so
+// neither side of the parity pin can be dropped silently.
+func TestCompletionHoldSharedTableCoversBothOutcomes(t *testing.T) {
+	seen := map[bool]bool{}
+	for _, tc := range loadSharedCases(t) {
+		if tc.Op != "completion_hold" {
+			continue
+		}
+		if tc.ExpectLive == nil {
+			t.Fatalf("completion_hold case %q has no live expectation", tc.Name)
+		}
+		seen[*tc.ExpectLive] = true
+	}
+	if !seen[true] || !seen[false] {
+		t.Fatalf("shared table completion_hold rows must cover both outcomes, got live=%t expired=%t",
 			seen[true], seen[false])
 	}
 }
