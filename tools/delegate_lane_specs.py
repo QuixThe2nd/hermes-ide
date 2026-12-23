@@ -19,7 +19,7 @@ RECEIPT_FIELDS = ["lane", "harness", "model", "reviewer", "verdict"]
 LANE_NAMES = ["ui_dev", "client_dev", "backend_dev", "reverse_engineer"]
 LANE_TOOL_NAMES = [f"delegate_{name}" for name in LANE_NAMES]
 
-_DEFAULT_MODELS = ["openai/gpt-5.2", "anthropic/claude-sonnet-5-5"]
+_DEFAULT_MODELS = ["openai/gpt-5.2", "anthropic/claude-sonnet-5-6"]
 _CODING_TOOLS = ["read", "write", "edit", "glob", "grep", "bash", "lsp"]
 
 
