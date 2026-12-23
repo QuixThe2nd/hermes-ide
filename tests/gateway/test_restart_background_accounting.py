@@ -1,4 +1,4 @@
-"""``/bg`` and its executor worker inside the restart accounting (#77184).
+"""``/bg`` and live background delegations inside the restart accounting.
 
 ``_background_tasks`` used to be invisible to ``_active_work_count()``, and
 cancelling the /bg coroutine only cancelled the asyncio view of its executor
@@ -6,15 +6,28 @@ work — the worker thread kept running while every count read zero. These
 regressions pin all three sides: a pending /bg blocks the count, a cancelled
 /bg with a live worker stays counted through the deferred-worker registry,
 and the worker's delayed completion is what finally unblocks it.
+
+The second half pins background DELEGATIONS (``tools.async_delegation``):
+a live delegation whose runner this process owns must block the restart
+wait and the final boundary check; externally-driven records (a mission
+waiting on a human, a foreground inline wait) must never block; and a
+published-but-undelivered completion must keep the restart waiting — but
+only inside a bound, so an undeliverable result cannot pin the process
+forever while its durable row stays pending for the next boot.
 """
 
 import asyncio
 import concurrent.futures
+import threading
+import time
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+import gateway.run as gateway_run
 from tests.gateway.restart_test_helpers import make_restart_runner
+from tools import async_delegation as ad
+from tools.process_registry import process_registry
 
 
 def _pending_future(*, watcher: bool = False) -> concurrent.futures.Future:
@@ -190,3 +203,296 @@ async def test_delayed_worker_completion_finally_unblocks_the_count():
     assert worker not in runner._deferred_agent_workers
     assert runner._active_deferred_agent_worker_count() == 0
     assert runner._authoritative_active_work_count() == 0
+
+# ── live background delegations are counted restart work ────────────────────
+
+
+@pytest.fixture()
+def _delegation_state():
+    """Clean async-delegation registry + completion queue around one test."""
+    ad._reset_for_tests()
+    _drain_completion_queue()
+    yield
+    # Let just-released workers finalize BEFORE resetting, so their events
+    # land in this test's queue instead of leaking into the next one.
+    deadline = time.monotonic() + 2.0
+    while ad.active_count() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    ad._reset_for_tests()
+    _drain_completion_queue()
+
+
+def _drain_completion_queue() -> None:
+    while not process_registry.completion_queue.empty():
+        process_registry.completion_queue.get_nowait()
+
+
+def _drain_event_for(delegation_id: str, timeout: float = 5.0):
+    """Pop completion events until the one for *delegation_id* appears.
+
+    Popping mirrors exactly what ``_async_delegation_watcher`` does when it
+    takes an event off the queue for delivery: from this moment the
+    completion is mid-delivery, no longer queued.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not process_registry.completion_queue.empty():
+            evt = process_registry.completion_queue.get_nowait()
+            if evt.get("delegation_id") == delegation_id:
+                return evt
+            continue
+        time.sleep(0.02)
+    return None
+
+
+def _dispatch_controlled(delegation_id: str, *, interrupt_fn=None) -> threading.Event:
+    """Dispatch an OWNED running delegation parked until the returned Event."""
+    started = threading.Event()
+    release = threading.Event()
+
+    def _runner():
+        started.set()
+        release.wait(timeout=30)
+        return {"status": "completed", "summary": "done", "api_calls": 1,
+                "duration_seconds": 0.1}
+
+    handle = ad.dispatch_async_delegation(
+        delegation_id=delegation_id, goal="hold the restart open",
+        context=None, toolsets=None, role="leaf", model=None,
+        session_key="agent:main:discord:dm:4242", runner=_runner,
+        interrupt_fn=interrupt_fn)
+    assert handle["status"] == "dispatched"
+    assert started.wait(timeout=5), "delegation worker never started"
+    return release
+
+
+def test_owned_running_delegation_blocks_then_releases(_delegation_state):
+    """An owned running delegation counts as work; once it finalizes, the
+    count must hold through delivery and release on the delivery ack."""
+    runner, _adapter = make_restart_runner()
+    interrupt_fn = MagicMock()
+    release = _dispatch_controlled("deleg_owned_run", interrupt_fn=interrupt_fn)
+
+    # Running: one unit of restart-blocking work.
+    assert runner._active_work_count() == 1
+    assert runner._authoritative_active_work_count() == 1
+
+    release.set()
+    evt = _drain_event_for("deleg_owned_run")
+    assert evt is not None and evt["type"] == "async_delegation"
+    interrupt_fn.assert_not_called()  # finished naturally, never interrupted
+
+    # The record left the live states (its runner is gone), but its
+    # completion was just popped for delivery — the watcher's position:
+    # the restart must still wait on the unsettled result.
+    assert runner._active_work_count() == 1
+    assert runner._authoritative_active_work_count() == 1
+
+    # The production delivery ack is what finally releases the hold.
+    claim_id = "gateway:test"
+    assert ad.claim_completion_delivery("deleg_owned_run", claim_id) is True
+    assert ad.complete_completion_delivery("deleg_owned_run", claim_id) is True
+    assert runner._active_work_count() == 0
+    assert runner._authoritative_active_work_count() == 0
+
+
+def test_finalizing_delegation_blocks(_delegation_state, monkeypatch):
+    """A record parked inside ``_finalize`` (status finalizing: durable write
+    and queue publication not done yet) still owns a runner and blocks."""
+    runner, _adapter = make_restart_runner()
+    entered = threading.Event()
+    proceed = threading.Event()
+    original_push = ad._push_completion_event
+
+    def _blocked_push(record, result, status):
+        entered.set()
+        proceed.wait(timeout=30)
+        return original_push(record, result, status)
+
+    monkeypatch.setattr(ad, "_push_completion_event", _blocked_push)
+    handle = ad.dispatch_async_delegation(
+        delegation_id="deleg_finalizing", goal="park in finalizing",
+        context=None, toolsets=None, role="leaf", model=None,
+        session_key="agent:main:discord:dm:4242",
+        runner=lambda: {"status": "completed", "summary": "done",
+                        "api_calls": 1, "duration_seconds": 0.1})
+    assert handle["status"] == "dispatched"
+    try:
+        assert entered.wait(timeout=5), "worker never reached _finalize"
+        with ad._records_lock:
+            status = ad._records["deleg_finalizing"]["status"]
+        assert status == "finalizing"
+        assert runner._active_work_count() == 1
+        assert runner._authoritative_active_work_count() == 1
+    finally:
+        proceed.set()
+    assert _drain_event_for("deleg_finalizing") is not None
+
+
+def test_external_delegation_record_never_blocks(_delegation_state):
+    """``register_background_delegation`` (external: a mission waiting on a
+    human) has no runner here; counting it could park a restart on a person."""
+    runner, _adapter = make_restart_runner()
+    handle = ad.register_background_delegation(
+        delegation_id="deleg_external", goal="mission waits on a human",
+        session_key="agent:main:discord:dm:9")
+    assert handle["status"] == "dispatched"
+    assert ad.active_count() == 1  # capacity/scale-to-zero still see it
+    assert runner._active_work_count() == 0
+    assert runner._authoritative_active_work_count() == 0
+    ad.finalize_external_delegation("deleg_external", "completed")
+
+
+def test_inline_wait_record_never_blocks(_delegation_state):
+    """A ``register_inline_wait`` record is externally driven (the waiter is
+    a human conversation), so it must not pin the restart either."""
+    runner, _adapter = make_restart_runner()
+    ad.register_inline_wait("deleg_inline", session_key="agent:main:discord:dm:9")
+    try:
+        assert ad.active_count() == 1
+        assert runner._active_work_count() == 0
+        assert runner._authoritative_active_work_count() == 0
+    finally:
+        ad.drop_inline_wait("deleg_inline")
+
+
+def test_delegation_probe_failure_fails_closed(_delegation_state, monkeypatch):
+    """The tolerant count may degrade to zero like its cron/api siblings; the
+    authoritative count must treat an unreadable registry as BUSY."""
+    runner, _adapter = make_restart_runner()
+    monkeypatch.setattr(
+        ad, "owned_active_count",
+        MagicMock(side_effect=RuntimeError("delegation registry unreadable")),
+        raising=False,
+    )
+    # Tolerant aggregate: degrade like the cron/api probes.
+    assert runner._active_work_count() == 0
+    # Authoritative (final boundary): a failed probe is work that cannot be
+    # proven absent — it raises, and the drain view reads it as busy (None).
+    with pytest.raises(RuntimeError, match="delegation registry unreadable"):
+        runner._authoritative_active_work_count()
+    assert runner._probed_active_work_count() is None
+
+
+@pytest.mark.asyncio
+async def test_delegation_probe_failure_keeps_the_drain_blocked_then_heals(
+    _delegation_state, monkeypatch
+):
+    """End to end: a failing delegation probe holds the whole restart; once
+    the probe answers zero again the restart proceeds normally."""
+    monkeypatch.setattr(gateway_run, "_RESTART_WAIT_RETRY_SLEEP_S", 0.01)
+    runner, _adapter = make_restart_runner()
+    stop = AsyncMock()
+    runner.stop = stop
+    monkeypatch.setattr(
+        ad, "owned_active_count",
+        MagicMock(side_effect=RuntimeError("delegation registry unreadable")),
+        raising=False,
+    )
+
+    assert runner.request_restart() is True
+    assert runner._draining is True
+
+    await asyncio.sleep(0.3)  # many drain iterations under the failed probe
+    stop.assert_not_called()
+    assert runner._draining is True
+
+    # Heal: the probe answers again — with genuinely zero work.
+    monkeypatch.setattr(ad, "owned_active_count", lambda: 0)
+    for _ in range(100):  # bounded wait for the drain + boundary to see it
+        await asyncio.sleep(0.05)
+        if stop.await_count:
+            break
+    stop.assert_awaited_once_with(
+        restart=True, detached_restart=False, service_restart=False
+    )
+
+
+@pytest.mark.asyncio
+async def test_restart_waits_for_owned_delegation_and_admits_result_before_stop(
+    _delegation_state, monkeypatch
+):
+    """A restart from one session while another session's delegation runs:
+    the child finishes uninterrupted, its completion keeps the restart
+    waiting while queued/mid-delivery, and only the delivery ack lets
+    stop() run."""
+    monkeypatch.setattr(gateway_run, "_RESTART_WAIT_RETRY_SLEEP_S", 0.01)
+    runner, _adapter = make_restart_runner()
+    runner.stop = AsyncMock()
+
+    interrupt_fn = MagicMock()
+    release = _dispatch_controlled("deleg_restart_wait", interrupt_fn=interrupt_fn)
+
+    assert runner.request_restart(detached=False, via_service=True) is True
+    assert runner._draining is True
+
+    # The wait holds while the child runs — and never interrupts it.
+    await asyncio.sleep(0.4)
+    runner.stop.assert_not_awaited()
+    interrupt_fn.assert_not_called()
+
+    # The child finishes naturally. Its completion is queued for delivery,
+    # so the restart STILL waits: the result has not reached its chat yet.
+    release.set()
+    evt = _drain_event_for("deleg_restart_wait")
+    assert evt is not None
+    assert ad.owned_active_count() == 0  # record finalized, runner gone
+    await asyncio.sleep(0.3)
+    runner.stop.assert_not_awaited()
+    assert runner._authoritative_active_work_count() == 1  # the delivery hold
+
+    # Delivery admits through the production claim seam; only then may stop run.
+    claim_id = "gateway:test"
+    assert ad.claim_completion_delivery("deleg_restart_wait", claim_id) is True
+    assert ad.complete_completion_delivery("deleg_restart_wait", claim_id) is True
+
+    await asyncio.wait_for(runner._restart_task, timeout=5)
+    runner.stop.assert_awaited_once_with(
+        restart=True, detached_restart=False, service_restart=True
+    )
+    interrupt_fn.assert_not_called()
+
+
+def test_completion_hold_releases_on_terminal_drop(_delegation_state):
+    """The watcher's other terminal settle — a permanently-gone target —
+    releases the hold exactly like a delivered one."""
+    runner, _adapter = make_restart_runner()
+    release = _dispatch_controlled("deleg_dropped")
+    release.set()
+    assert _drain_event_for("deleg_dropped") is not None
+    assert runner._active_work_count() == 1
+
+    claim_id = "gateway:test"
+    assert ad.claim_completion_delivery("deleg_dropped", claim_id) is True
+    assert ad.drop_completion_delivery("deleg_dropped", claim_id) is True
+    assert runner._active_work_count() == 0
+    assert runner._authoritative_active_work_count() == 0
+
+
+def test_completion_hold_expires_after_bound_and_row_stays_pending(
+    _delegation_state, monkeypatch
+):
+    """An undeliverable completion (no adapter ever settles it) must not pin
+    the process forever: the hold ages out at its bound — and the durable
+    row is NOT marked delivered; it stays pending for the next boot."""
+    runner, _adapter = make_restart_runner()
+    fake_now = [1000.0]
+    monkeypatch.setattr(ad, "_hold_clock", lambda: fake_now[0], raising=False)
+
+    release = _dispatch_controlled("deleg_undeliverable")
+    release.set()
+    assert _drain_event_for("deleg_undeliverable") is not None
+    assert runner._active_work_count() == 1
+    assert runner._authoritative_active_work_count() == 1
+
+    # Nothing ever settles the claim. At the bound the hold releases...
+    fake_now[0] += ad._COMPLETION_HOLD_MAX_SECONDS
+    assert ad.completion_delivery_hold_count() == 0
+    assert runner._active_work_count() == 0
+    assert runner._authoritative_active_work_count() == 0
+
+    # ...without touching the durable row: still pending, so a later boot
+    # replays the completion instead of losing it.
+    row = ad.get_durable_delegation("deleg_undeliverable")
+    assert row is not None
+    assert row["delivery_state"] == "pending"
