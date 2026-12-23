@@ -494,7 +494,12 @@ def finalize_inline_delivery(delegation_id: str, status: str) -> bool:
                WHERE delegation_id=? AND state IN ('running','finalizing')""",
             (status, now, now, now, delegation_id),
         )
-        return cur.rowcount == 1
+        settled = cur.rowcount == 1
+    if settled:
+        # Terminal settle: the row is delivered, so a completion hold this
+        # process took for the id is settled too.
+        _release_completion_hold(delegation_id)
+    return settled
 
 
 def claim_completion_delivery(delegation_id: str, claim_id: str) -> bool:
@@ -556,6 +561,7 @@ def claim_inline_takeover(delegation_id: str, status: str = "completed") -> bool
     claim_id = (
         f"inline-takeover:{__import__('os').getpid()}:{uuid.uuid4().hex}"
     )
+    won = False
     with _DB_LOCK, _transaction() as conn:
         row = conn.execute(
             "SELECT delivery_state FROM async_delegations WHERE delegation_id=?",
@@ -577,37 +583,46 @@ def claim_inline_takeover(delegation_id: str, status: str = "completed") -> bool
                 (delegation_id, status, now, now, now, now, claim_id, now,
                  json.dumps({"external": True})),
             )
-            if cur.rowcount == 1:
-                return True
-            row = conn.execute(
-                "SELECT delivery_state FROM async_delegations WHERE delegation_id=?",
-                (delegation_id,),
-            ).fetchone()
-            if row is None:
-                # Ignored yet still absent (the concurrent row vanished
-                # again): nothing durable exists to replay either way.
-                return True
-        state = row[0]
-        if state == "delivered":
-            return False
-        if state == "dropped":
-            return True
-        cur = conn.execute(
-            """UPDATE async_delegations
-               SET state=CASE WHEN state IN ('running','finalizing') THEN ?
-                              ELSE state END,
-                   completed_at=COALESCE(completed_at, ?),
-                   delivery_state='delivered', delivered_at=?, updated_at=?,
-                   delivery_claim=?, delivery_claimed_at=?
-               WHERE delegation_id=? AND (
-                   state IN ('running','finalizing')
-                   OR delivery_state IS NULL
-                   OR (delivery_state='pending'
-                       AND (delivery_claim IS NULL OR delivery_claimed_at < ?))
-               )""",
-            (status, now, now, now, claim_id, now, delegation_id, now - 300),
-        )
-        return cur.rowcount == 1
+            won = cur.rowcount == 1
+            if not won:
+                row = conn.execute(
+                    "SELECT delivery_state FROM async_delegations WHERE delegation_id=?",
+                    (delegation_id,),
+                ).fetchone()
+                if row is None:
+                    # Ignored yet still absent (the concurrent row vanished
+                    # again): nothing durable exists to replay either way.
+                    won = True
+        if not won and row is not None:
+            state = row[0]
+            if state == "delivered":
+                won = False
+            elif state == "dropped":
+                won = True
+            else:
+                cur = conn.execute(
+                    """UPDATE async_delegations
+                       SET state=CASE WHEN state IN ('running','finalizing') THEN ?
+                                      ELSE state END,
+                           completed_at=COALESCE(completed_at, ?),
+                           delivery_state='delivered', delivered_at=?, updated_at=?,
+                           delivery_claim=?, delivery_claimed_at=?
+                       WHERE delegation_id=? AND (
+                           state IN ('running','finalizing')
+                           OR delivery_state IS NULL
+                           OR (delivery_state='pending'
+                               AND (delivery_claim IS NULL OR delivery_claimed_at < ?))
+                       )""",
+                    (status, now, now, now, claim_id, now, delegation_id, now - 300),
+                )
+                won = cur.rowcount == 1
+    if won:
+        # A won takeover leaves the row terminal (delivered tombstone,
+        # already-dropped, or acknowledged delivered): settle any completion
+        # hold this process took for the id. A LOST takeover (a live rail
+        # consumer owns the row) keeps the hold exactly as before.
+        _release_completion_hold(delegation_id)
+    return won
 
 def is_interim_delegation_event(evt: Dict[str, Any]) -> bool:
     """An early per-task notice for a batch that is still running. It shares the batch's
@@ -639,15 +654,24 @@ def release_completion_delivery(delegation_id: str, claim_id: str) -> bool:
                  AND delivery_claim=? AND delivery_attempts>=?""",
             (now, delegation_id, claim_id, _MAX_DELIVERY_ATTEMPTS))
         if capped.rowcount == 1:
-            logger.warning("Async delegation %s exhausted its %d delivery attempts; "
-                           "marking terminally dropped (result remains queryable).",
-                           delegation_id, _MAX_DELIVERY_ATTEMPTS)
-            return True
-        cur = conn.execute("""UPDATE async_delegations SET delivery_claim=NULL,
-                      delivery_claimed_at=NULL, updated_at=?
-               WHERE delegation_id=? AND delivery_state='pending'
-                 AND delivery_claim=?""", (now, delegation_id, claim_id))
-        return cur.rowcount == 1
+            dropped = True
+            released = True
+        else:
+            dropped = False
+            cur = conn.execute("""UPDATE async_delegations SET delivery_claim=NULL,
+                          delivery_claimed_at=NULL, updated_at=?
+                       WHERE delegation_id=? AND delivery_state='pending'
+                         AND delivery_claim=?""", (now, delegation_id, claim_id))
+            released = cur.rowcount == 1
+    if dropped:
+        logger.warning("Async delegation %s exhausted its %d delivery attempts; "
+                       "marking terminally dropped (result remains queryable).",
+                       delegation_id, _MAX_DELIVERY_ATTEMPTS)
+        # Terminal settle: the row is dropped, so the completion hold this
+        # process took for it is settled too. An ordinary release returns the
+        # row to pending for a retry and must KEEP the hold.
+        _release_completion_hold(delegation_id)
+    return released
 
 
 def defer_completion_delivery(delegation_id: str, claim_id: str) -> bool:
@@ -1222,18 +1246,24 @@ def publish_terminal_event(evt: Dict[str, Any], result: Dict[str, Any]) -> bool:
             delegation_id, exc,
         )
         return False
+    # Only a completion whose runner lived in THIS process may pin its
+    # restart; external records' results survive on their durable row.
+    # Register BEFORE the put: a consumer can pop and settle the delivery
+    # while the put is still executing, and a late registration would leave
+    # a stale hold pinning the restart for the full bound.
+    _register_completion_hold_if_owned(delegation_id)
     try:
         process_registry.completion_queue.put(evt)
     except Exception as exc:  # pragma: no cover
+        # Nothing was queued, so nothing is mid-delivery: drop the pin. The
+        # durable row stays pending for the next boot's replay.
+        _release_completion_hold(delegation_id)
         logger.error(
             "Async delegation %s: failed to enqueue completion event; "
             "result lost: %s",
             delegation_id, exc,
         )
         return False
-    # Only a completion whose runner lived in THIS process may pin its
-    # restart; external records' results survive on their durable row.
-    _register_completion_hold_if_owned(delegation_id)
     return True
 
 
@@ -1289,17 +1319,23 @@ def _push_completion_event(record: Dict[str, Any], result: Dict[str, Any], statu
     except Exception as exc:  # noqa: BLE001 — a lost durable row is recoverable; a lost result + leaked slot is not
         logger.error(f"Async delegation{label} %s: durable completion write failed; delivering in-memory "
                      "only (a restart may report this unit as unknown): %s", record.get("delegation_id"), exc)
+    # Owned by construction: this publisher runs only from _finalize,
+    # which external records never reach. The hold keeps a gateway
+    # restart waiting until the watcher settles the delivery (or the
+    # bound lapses). Register BEFORE the put: a consumer can pop and
+    # settle the delivery while the put is still executing, and a late
+    # registration would leave a stale hold pinning the restart for the
+    # full bound.
+    delegation_id = str(evt.get("delegation_id") or "")
+    _register_completion_hold(delegation_id)
     try:
         process_registry.completion_queue.put(evt)
     except Exception as exc:  # pragma: no cover
+        # Nothing was queued, so nothing is mid-delivery: drop the pin. The
+        # durable row stays pending for the next boot's replay.
+        _release_completion_hold(delegation_id)
         logger.error(f"Async delegation{label} %s: failed to enqueue completion event; "
                      "result lost: %s", record.get("delegation_id"), exc)
-    else:
-        # Owned by construction: this publisher runs only from _finalize,
-        # which external records never reach. The hold keeps a gateway
-        # restart waiting until the watcher settles the delivery (or the
-        # bound lapses).
-        _register_completion_hold(str(evt.get("delegation_id") or ""))
 
 
 def push_task_failure_notice(delegation_id: str, entry: Dict[str, Any], *, n_tasks: int) -> None:
