@@ -55,6 +55,30 @@ class TestSkillViewDedup:
         assert r2.get("content_returned") is False
         assert "unchanged" in r2["message"]
         assert "content" not in r2
+    def test_stub_carries_already_loaded_and_content_hash(self, skills_home):
+        _view("demo-dedup-skill")
+        r2 = _view("demo-dedup-skill")
+        assert r2.get("already_loaded") is True
+        md = skills_home / "skills" / "demo-dedup-skill" / "SKILL.md"
+        import hashlib
+        assert r2.get("content_hash") == hashlib.sha256(md.read_bytes()).hexdigest()
+
+    def test_reload_returns_full_content(self, skills_home):
+        _view("demo-dedup-skill")
+        args = {"name": "demo-dedup-skill", "reload": True}
+        r2 = json.loads(_skill_view_with_bump(args, task_id="t-svd"))
+        assert "Step one" in r2.get("content", "")
+        assert r2.get("dedup") is None
+        # reload re-records: a plain repeat afterwards still stubs.
+        r3 = _view("demo-dedup-skill")
+        assert r3.get("dedup") is True
+
+    def test_subagent_task_id_sees_full_content(self, skills_home):
+        # Delegated subagents run under their own task_id; the parent's ledger
+        # must never stub a load the subagent's own context does not carry.
+        _view("demo-dedup-skill", task="parent-task")
+        r = _view("demo-dedup-skill", task="subagent-task")
+        assert "Step one" in r.get("content", "")
 
     def test_modified_skill_returns_full_content(self, skills_home):
         _view("demo-dedup-skill")
