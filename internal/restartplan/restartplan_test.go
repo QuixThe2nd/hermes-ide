@@ -986,3 +986,150 @@ func TestDelegationBlocksRestartLiveStatesAreThePythonContract(t *testing.T) {
 		}
 	}
 }
+
+// TestOutcomeReleasesHoldFullSpace pins the settle contract for every named
+// outcome plus the fail-safe default: only a terminal row frees the
+// restart. Each non-releasing row names the delivery it still owes.
+func TestOutcomeReleasesHoldFullSpace(t *testing.T) {
+	for _, tc := range []struct {
+		outcome  DeliveryOutcome
+		releases bool
+	}{
+		{OutcomeDelivered, true},     // rail ack / inline settle — row terminal
+		{OutcomeDropped, true},       // gone target / attempt cap — row terminal
+		{OutcomeRetry, false},        // pending again: delivery still owed
+		{OutcomeDeferred, false},     // pending again: delivery still owed
+		{OutcomeTakeoverLost, false}, // a live rail consumer still owes it
+	} {
+		if got := OutcomeReleasesHold(tc.outcome); got != tc.releases {
+			t.Fatalf("OutcomeReleasesHold(%q) = %t, want %t", tc.outcome, got, tc.releases)
+		}
+	}
+	// An outcome string from the future must never silently free a restart
+	// that may still be carrying an undelivered result.
+	for _, raw := range []DeliveryOutcome{"", "Delivered", "DELIVERED", "pending", "unknown"} {
+		if OutcomeReleasesHold(raw) {
+			t.Fatalf("OutcomeReleasesHold(%q) = true — unrecognized outcomes keep the hold", raw)
+		}
+	}
+}
+
+// TestCompletionHoldLedgerRegisterSettleCount is the lifecycle spine:
+// publication pins, a terminal settle releases, and the restart count
+// tracks both. This is the defect-1 order — register BEFORE the consumer
+// can settle — and it must leave no pin.
+func TestCompletionHoldLedgerRegisterSettleCount(t *testing.T) {
+	l := NewCompletionHoldLedger()
+	const id = "deleg_1"
+	l.Register(id, 1000.0)
+	if got := l.LiveCount(1000.0); got != 1 {
+		t.Fatalf("after register: LiveCount = %d, want 1 — a published completion must pin the restart", got)
+	}
+	// Non-terminal transitions keep the pin: the row is pending again and
+	// the completion is still owed a delivery.
+	for _, outcome := range []DeliveryOutcome{OutcomeRetry, OutcomeDeferred, OutcomeTakeoverLost} {
+		if l.Settle(id, outcome) {
+			t.Fatalf("Settle(%q) released — %s leaves the row pending", outcome, outcome)
+		}
+		if got := l.LiveCount(1000.0); got != 1 {
+			t.Fatalf("after %s: LiveCount = %d, want 1 — delivery is still owed", outcome, got)
+		}
+	}
+	if !l.Settle(id, OutcomeDelivered) {
+		t.Fatal("delivered settle did not release — the restart would wait on a delivered result")
+	}
+	if got := l.LiveCount(1000.0); got != 0 {
+		t.Fatalf("after delivered settle: LiveCount = %d, want 0", got)
+	}
+	// A second settle of the same id cannot resurrect or double-release:
+	// the claim machinery is exactly-once, so this only guards idempotence.
+	if l.Settle(id, OutcomeDelivered) {
+		t.Fatal("re-settle released again — a settled pin is gone, not re-releasable")
+	}
+}
+
+// TestCompletionHoldLedgerDroppedSettleReleases pins the other terminal
+// outcome: a permanently-gone target and the exhausted attempt budget both
+// free the restart exactly like a delivered ack.
+func TestCompletionHoldLedgerDroppedSettleReleases(t *testing.T) {
+	l := NewCompletionHoldLedger()
+	l.Register("deleg_drop", 1000.0)
+	if !l.Settle("deleg_drop", OutcomeDropped) {
+		t.Fatal("dropped settle did not release — a terminally dropped completion must free the restart")
+	}
+	if got := l.LiveCount(1000.0); got != 0 {
+		t.Fatalf("after dropped settle: LiveCount = %d, want 0", got)
+	}
+}
+
+// TestCompletionHoldLedgerSettleBeforeRegisterIsANoOp pins the ordering
+// contract's safe half: a settle that lands BEFORE the register (the
+// consumer popped and settled inside the queue put) is a no-op, so when
+// the register-before-put order is honoured the pin is gone; the no-op is
+// what makes that order safe rather than racy.
+func TestCompletionHoldLedgerSettleBeforeRegisterIsANoOp(t *testing.T) {
+	l := NewCompletionHoldLedger()
+	if l.Settle("deleg_early", OutcomeDelivered) {
+		t.Fatal("settle of an unregistered id released — there is no pin to release")
+	}
+	if got := l.LiveCount(1000.0); got != 0 {
+		t.Fatalf("LiveCount = %d, want 0 — a phantom settle must not create state", got)
+	}
+}
+
+// TestCompletionHoldLedgerEmptyIdPinsNothing mirrors the Python twin's
+// guard: a legacy event with no delegation id takes no hold, and settling
+// it cannot touch other pins.
+func TestCompletionHoldLedgerEmptyIdPinsNothing(t *testing.T) {
+	l := NewCompletionHoldLedger()
+	l.Register("", 1000.0)
+	if got := l.LiveCount(1000.0); got != 0 {
+		t.Fatalf("LiveCount = %d, want 0 — an empty id must not pin the restart", got)
+	}
+	l.Register("deleg_real", 1000.0)
+	if l.Settle("", OutcomeDelivered) {
+		t.Fatal("settle of the empty id released — there is no such pin")
+	}
+	if got := l.LiveCount(1000.0); got != 1 {
+		t.Fatalf("LiveCount = %d, want 1 — settling an empty id must not touch real pins", got)
+	}
+}
+
+// TestCompletionHoldLedgerExpiryForgetsOnlyThePin pins the bounded-hold
+// contract: an undeliverable completion ages out of the count — and the
+// expiry is what forgets it, so a late settle afterwards is a no-op (the
+// durable row stays pending in the Python twin and replays next boot).
+func TestCompletionHoldLedgerExpiryForgetsOnlyThePin(t *testing.T) {
+	l := NewCompletionHoldLedger()
+	l.Register("deleg_old", 1000.0)
+	l.Register("deleg_fresh", 1000.0+CompletionHoldMaxSeconds-1)
+	now := 1000.0 + CompletionHoldMaxSeconds
+	if got := l.LiveCount(now); got != 1 {
+		t.Fatalf("LiveCount at bound = %d, want 1 — only the fresh pin survives the sweep", got)
+	}
+	// The expired pin is forgotten, so a late settle of it releases nothing;
+	// the fresh pin is untouched by the sweep.
+	if l.Settle("deleg_old", OutcomeDelivered) {
+		t.Fatal("late settle of an expired pin released — expiry already forgot it")
+	}
+	if !l.Settle("deleg_fresh", OutcomeDelivered) {
+		t.Fatal("settle of the fresh pin did not release — the sweep must not eat live pins")
+	}
+	if got := l.LiveCount(now); got != 0 {
+		t.Fatalf("LiveCount = %d, want 0", got)
+	}
+}
+
+// TestCompletionHoldLedgerReregisterRestartsTheWindow pins the overwrite
+// semantics of a repeated publication for the same id: the pin's age
+// restarts, matching _register_completion_hold's overwrite.
+func TestCompletionHoldLedgerReregisterRestartsTheWindow(t *testing.T) {
+	l := NewCompletionHoldLedger()
+	const id = "deleg_republish"
+	l.Register(id, 1000.0)
+	l.Register(id, 1000.0+CompletionHoldMaxSeconds-1)
+	now := 1000.0 + CompletionHoldMaxSeconds + 1
+	if got := l.LiveCount(now); got != 1 {
+		t.Fatalf("LiveCount = %d, want 1 — re-registration restarts the hold window", got)
+	}
+}
