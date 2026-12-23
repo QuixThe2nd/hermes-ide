@@ -496,3 +496,63 @@ def test_completion_hold_expires_after_bound_and_row_stays_pending(
     row = ad.get_durable_delegation("deleg_undeliverable")
     assert row is not None
     assert row["delivery_state"] == "pending"
+
+# ── completion hold: publication order vs the queue put ─────────────────────
+
+
+def test_delivery_settled_inside_queue_put_leaves_no_hold(_delegation_state, monkeypatch):
+    """Regression: the hold was registered AFTER completion_queue.put, so a
+    consumer fast enough to pop + claim + complete inside the put released a
+    hold that did not exist yet — and the late registration then pinned the
+    restart for the full bound although the result was already delivered."""
+    runner, _adapter = make_restart_runner()
+    original_put = process_registry.completion_queue.put
+
+    def put_then_settle(evt):
+        original_put(evt)
+        popped = process_registry.completion_queue.get_nowait()
+        if popped.get("type") == "async_delegation" and popped.get("delegation_id"):
+            claim = "gateway:inside-put"
+            if ad.claim_completion_delivery(str(popped["delegation_id"]), claim):
+                ad.complete_completion_delivery(str(popped["delegation_id"]), claim)
+
+    monkeypatch.setattr(process_registry.completion_queue, "put", put_then_settle)
+    release = _dispatch_controlled("deleg_settle_in_put")
+    release.set()
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        row = ad.get_durable_delegation("deleg_settle_in_put")
+        if row is not None and row["delivery_state"] == "delivered" \
+                and ad.owned_active_count() == 0:
+            break
+        time.sleep(0.02)
+    row = ad.get_durable_delegation("deleg_settle_in_put")
+    assert row is not None and row["delivery_state"] == "delivered"
+    assert ad.owned_active_count() == 0
+    # The delivered completion must not leave a stale pin behind.
+    assert ad.completion_delivery_hold_count() == 0
+    assert runner._active_work_count() == 0
+    assert runner._authoritative_active_work_count() == 0
+
+
+def test_queue_put_failure_leaves_no_hold(_delegation_state, monkeypatch):
+    """A queue that refuses the completion must not stay pinned: nothing was
+    queued or is mid-delivery — the durable row stays pending for the next
+    boot, but THIS process holds no delivery."""
+    runner, _adapter = make_restart_runner()
+
+    def refusing_put(evt):
+        raise RuntimeError("completion queue closed")
+
+    monkeypatch.setattr(process_registry.completion_queue, "put", refusing_put)
+    release = _dispatch_controlled("deleg_put_raises")
+    release.set()
+
+    deadline = time.monotonic() + 5.0
+    while ad.owned_active_count() != 0 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert ad.owned_active_count() == 0
+    assert ad.completion_delivery_hold_count() == 0
+    assert runner._active_work_count() == 0
+    assert runner._authoritative_active_work_count() == 0

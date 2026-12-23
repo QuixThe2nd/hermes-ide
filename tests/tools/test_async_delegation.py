@@ -1356,3 +1356,132 @@ def test_prune_never_evicts_live_records():
 
     assert {"live-stalling", "live-finalizing", "live-running"} <= survivors
     assert "done-0" not in survivors and len(survivors - {"live-stalling", "live-finalizing", "live-running"}) == ad._MAX_RETAINED_COMPLETED
+
+# ── completion-delivery hold: publication order + terminal settles ──────────
+# A completion this process published pins a gateway restart until the
+# delivery SETTLES (delivered or terminally dropped). Two defect classes are
+# pinned here: the hold must be registered BEFORE the queue put (a consumer
+# can settle inside the put), and every settle path that turns the durable
+# row terminal must release it.
+
+
+def _dispatch_and_drain_completion(delegation_id, timeout=5.0):
+    """Dispatch one owned background delegation and wait until its completion
+    event is on the rail AND this process holds the delivery pin — the exact
+    position the gateway watcher and the restart accounting meet."""
+    res = ad.dispatch_async_delegation(
+        delegation_id=delegation_id, goal="settle-path probe", context=None,
+        toolsets=None, role="leaf", model="m", session_key="",
+        runner=lambda: {"status": "completed", "summary": "done"},
+        max_async_children=1,
+    )
+    assert res["status"] == "dispatched"
+    evt = _drain_for(delegation_id, timeout)
+    assert evt is not None, "completion event never reached the queue"
+    # The worker registers the hold right around the queue put; poll so the
+    # drain cannot race the registration either way.
+    deadline = time.monotonic() + timeout
+    while ad.completion_delivery_hold_count() != 1 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert ad.completion_delivery_hold_count() == 1
+    return evt
+
+
+def test_publish_terminal_event_settled_inside_put_leaves_no_hold(monkeypatch):
+    """A consumer fast enough to pop + claim + complete INSIDE the queue put
+    settles the delivery before the publisher returns; the hold registration
+    must therefore happen before the put, or the late registration leaves a
+    stale pin that holds a restart for the full bound."""
+    started = threading.Event()
+    release = threading.Event()
+
+    def runner():
+        started.set()
+        release.wait(timeout=30)
+        return {"status": "completed", "summary": "done"}
+
+    res = ad.dispatch_async_delegation(
+        delegation_id="deleg_pub_rail", goal="rail publish probe", context=None,
+        toolsets=None, role="leaf", model="m", session_key="", runner=runner,
+        max_async_children=1,
+    )
+    assert res["status"] == "dispatched"
+    assert started.wait(timeout=5), "delegation worker never started"
+
+    original_put = process_registry.completion_queue.put
+
+    def put_then_settle(evt):
+        original_put(evt)
+        popped = process_registry.completion_queue.get_nowait()
+        if popped.get("type") == "async_delegation" and popped.get("delegation_id"):
+            claim = "consumer:inside-put"
+            if ad.claim_completion_delivery(str(popped["delegation_id"]), claim):
+                ad.complete_completion_delivery(str(popped["delegation_id"]), claim)
+
+    monkeypatch.setattr(process_registry.completion_queue, "put", put_then_settle)
+    ok = ad.publish_terminal_event(
+        {"type": "async_delegation", "delegation_id": "deleg_pub_rail",
+         "session_key": "", "status": "completed", "summary": "rail"},
+        {"status": "completed", "summary": "rail"},
+    )
+    assert ok is True
+    assert ad.get_durable_delegation("deleg_pub_rail")["delivery_state"] == "delivered"
+    assert ad.completion_delivery_hold_count() == 0
+    # Let the parked runner finalize with the real queue before teardown.
+    monkeypatch.setattr(process_registry.completion_queue, "put", original_put)
+    release.set()
+
+
+def test_ordinary_release_and_defer_keep_completion_hold():
+    """A plain release (consumer retry) or defer (not admitted) returns the
+    row to pending — nothing is settled, so the restart must keep waiting."""
+    _dispatch_and_drain_completion("deleg_keep_hold")
+
+    assert ad.claim_completion_delivery("deleg_keep_hold", "c-release") is True
+    assert ad.release_completion_delivery("deleg_keep_hold", "c-release") is True
+    assert ad.get_durable_delegation("deleg_keep_hold")["delivery_state"] == "pending"
+    assert ad.completion_delivery_hold_count() == 1
+
+    assert ad.claim_completion_delivery("deleg_keep_hold", "c-defer") is True
+    assert ad.defer_completion_delivery("deleg_keep_hold", "c-defer") is True
+    assert ad.get_durable_delegation("deleg_keep_hold")["delivery_state"] == "pending"
+    assert ad.completion_delivery_hold_count() == 1
+
+
+def test_attempt_cap_drop_releases_completion_hold():
+    """The capped release is a TERMINAL settle (row -> dropped): like every
+    other terminal settle it must release the completion-delivery hold."""
+    _dispatch_and_drain_completion("deleg_cap_drop")
+
+    for attempt in range(ad._MAX_DELIVERY_ATTEMPTS):
+        claim = f"consumer:{attempt}"
+        assert ad.claim_completion_delivery("deleg_cap_drop", claim) is True
+        assert ad.release_completion_delivery("deleg_cap_drop", claim) is True
+    row = ad.get_durable_delegation("deleg_cap_drop")
+    assert row["delivery_state"] == "dropped"
+    assert row["delivery_attempts"] == ad._MAX_DELIVERY_ATTEMPTS
+    assert ad.completion_delivery_hold_count() == 0
+
+
+def test_inline_takeover_releases_completion_hold():
+    """An inline takeover SETTLES the row as delivered: the rail hold this
+    process took when it published the completion must be released with it."""
+    _dispatch_and_drain_completion("deleg_takeover")
+
+    assert ad.claim_inline_takeover("deleg_takeover", "completed") is True
+    assert ad.get_durable_delegation("deleg_takeover")["delivery_state"] == "delivered"
+    assert ad.completion_delivery_hold_count() == 0
+
+
+def test_finalize_inline_delivery_releases_completion_hold():
+    """finalize_inline_delivery retires a running row as delivered (the inline
+    hand-off settlement); a hold this process took for that id must not
+    survive it."""
+    ad.ensure_durable_delegation(
+        delegation_id="deleg_fin_inline", session_key="s", tool="delegate_assistant")
+    ad._register_completion_hold("deleg_fin_inline")
+    assert ad.completion_delivery_hold_count() == 1
+
+    assert ad.finalize_inline_delivery("deleg_fin_inline", "completed") is True
+    assert ad.get_durable_delegation("deleg_fin_inline")["delivery_state"] == "delivered"
+    assert ad.completion_delivery_hold_count() == 0
