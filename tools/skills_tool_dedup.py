@@ -1,8 +1,9 @@
 """skill_view repeat-view dedup registry: per-task cache of (skill name, file_path) ->
 (source path, sha256 content hash). A repeat view of an UNCHANGED file returns a short stub —
 the earlier tool result already carries the content verbatim. Cleared via
-``reset_skill_view_dedup()`` on context compression AND on a committed proactive tool-result
-prune, because both replace the original content with a one-line marker.
+``reset_skill_view_dedup()`` on context compression, on a committed proactive tool-result
+prune (both replace the original content with a one-line marker), and when the gateway
+closes a failed turn whose tool rows were dropped from the transcript.
 """
 
 import hashlib
@@ -87,7 +88,7 @@ def _check_skill_view_dedup(task_id, name, file_path) -> str | None:
 
 
 def reset_skill_view_dedup(task_id: str | None = None) -> None:
-    """Clear the dedup cache (all tasks when task_id is None); called on context compression."""
+    """Clear the dedup cache (all tasks when task_id is None); called on context compression and failed-turn close."""
     with _skill_view_tracker_lock:
         if task_id is None:
             _skill_view_tracker.clear()

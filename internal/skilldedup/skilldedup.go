@@ -5,8 +5,9 @@
 // carries the content verbatim and mutating past context would break prompt
 // caching. The ledger is keyed by task id, so subagents, other sessions, and
 // other profiles never see a stub for something they did not load. It is
-// reset on context compression, which replaces content with prune markers.
-//
+// reset on context compression, which replaces content with prune markers,
+// and when the gateway closes a failed turn whose tool rows were dropped
+// from the transcript.
 // Production Python never calls this package; deployments carry no Go
 // toolchain. It exists so the ledger rules (sha256 change detection, name
 // coalescing, FIFO cap, stub shape) are pinned by an independent
@@ -170,8 +171,9 @@ func (l *Ledger) Check(taskID, name, filePath string) (string, bool) {
 }
 
 // Reset mirrors reset_skill_view_dedup: drop one task's ledger. Called on
-// context compression and on a committed proactive tool-result prune, both of
-// which replace the served content with a one-line marker.
+// context compression, on a committed proactive tool-result prune, and on a
+// failed gateway turn close — all of which leave the transcript without the
+// served content.
 func (l *Ledger) Reset(taskID string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

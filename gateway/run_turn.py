@@ -1734,6 +1734,19 @@ class GatewayTurnMixin:
             return PARTIAL_FAILED_TURN_NOTICE
         return FAILED_TURN_NOTICE
 
+    @staticmethod
+    def _hmwa_reset_failed_turn_dedup(session_id):
+        """Advance the repeat-read dedup (skill_view/read_file) for a failed turn.
+
+        A failed turn's tool rows are never persisted, so content the turn read is
+        absent from the next turn's history while the process-wide ledger still says
+        "seen" — the next view would return an "unchanged" stub for content the model
+        no longer has. Same boundary rule as compaction; the helper suppresses its own
+        exceptions."""
+        from agent.conversation_compression import _reset_read_dedup_caches
+
+        _reset_read_dedup_caches(session_id, session_id=session_id)
+
     async def _hmwa_close_failed_turn(self, session_id, notice):
         """Append the gateway-owned assistant boundary iff the durable tail is an open user row.
 
@@ -1741,6 +1754,9 @@ class GatewayTurnMixin:
         agent's turn-start flush already persisted the row (so the platform-id dedupe skips the
         gateway write), and a platform redelivery of an already-closed turn must not stack a
         second assistant row."""
+        # Reset BEFORE the tail check: a platform redelivery that skips the boundary
+        # row still dropped the failed turn's tool rows.
+        self._hmwa_reset_failed_turn_dedup(session_id)
         if await self.async_session_store.transcript_tail_role(session_id) != "user":
             return
         await self.async_session_store.append_to_transcript(session_id, {
@@ -1868,7 +1884,9 @@ class GatewayTurnMixin:
         _user_row = self._hmwa_user_transcript_entry(event, prepared, ts)
 
         if is_context_overflow_failure:
-            pass  # Skip all transcript writes — don't grow a broken session
+            # Skip all transcript writes — don't grow a broken session. The failed
+            # turn's tool rows are dropped, so the repeat-read dedup must advance.
+            self._hmwa_reset_failed_turn_dedup(sid)
         else:
             if not history:
                 # Fresh session: the tool definitions (as sent in the API request) make the transcript
@@ -4314,6 +4332,9 @@ class GatewayTurnMixin:
                     "failure in session %s to prevent session growth loop.",
                     session_entry.session_id,
                 )
+                # Nothing of this turn is persisted — its tool rows are dropped,
+                # so the repeat-read dedup must advance.
+                self._hmwa_reset_failed_turn_dedup(session_entry.session_id)
             elif agent_failed_early:
                 if _forced_recovery_control:
                     # Internal forced-recovery failure: nothing may be
@@ -4328,6 +4349,9 @@ class GatewayTurnMixin:
                         session_entry.session_id,
                         agent_result.get("error"),
                     )
+                    # The replayed turn re-reads what this attempt read; its
+                    # dropped tool rows must not leave stale "seen" records.
+                    self._hmwa_reset_failed_turn_dedup(session_entry.session_id)
                 else:
                     logger.info(
                         "Transient agent failure in session %s — persisting user "
