@@ -1,5 +1,7 @@
 """Tests for tools/tool_result_storage.py -- 3-layer tool result persistence."""
 
+import re
+
 import pytest
 from unittest.mock import MagicMock, patch
 
@@ -550,3 +552,95 @@ class TestRecoveryHint:
         assert msg.startswith(PERSISTED_OUTPUT_TAG)
         assert msg.endswith(PERSISTED_OUTPUT_CLOSING_TAG)
         assert "read_file" in msg
+
+
+# ── tool_budget.result_size_chars / preview_chars through the real path ──
+
+class TestConfiguredBudgetPersistence:
+    """The configured per-result threshold and preview size drive the real
+    persistence path (host-side spillover under $HERMES_HOME)."""
+
+    @pytest.fixture(autouse=True)
+    def _isolated_home(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        import tools.tool_result_storage as trs
+        monkeypatch.setattr(trs, "_spillover_pruned_homes", set())
+        self.home = tmp_path
+        yield
+
+    def _write_config(self, body):
+        (self.home / ".hermes").mkdir(exist_ok=True)
+        (self.home / ".hermes" / "config.yaml").write_text(body)
+
+    def test_configured_threshold_spills_between_old_and_new(self):
+        """A 60K result sits between the configured 30K threshold and the
+        historical 100K default: the configured budget spills it, the
+        default budget keeps it inline."""
+        self._write_config("tool_budget:\n  result_size_chars: 30000\n")
+        from tools.budget_config import budget_for_context_window
+        cfg = budget_for_context_window(None)
+        content = "x" * 60_000
+        result = maybe_persist_tool_result(
+            content=content, tool_name="terminal",
+            tool_use_id="tc_cfg_1", env=None, config=cfg)
+        assert PERSISTED_OUTPUT_TAG in result
+        spill_file = get_spillover_dir() / "tc_cfg_1.txt"
+        assert spill_file.exists()
+        assert spill_file.read_text(encoding="utf-8") == content
+        # The unconfigured default budget keeps the same result inline.
+        assert maybe_persist_tool_result(
+            content=content, tool_name="terminal",
+            tool_use_id="tc_cfg_2", env=None) == content
+
+    def test_configured_preview_size_honored(self):
+        self._write_config(
+            "tool_budget:\n  result_size_chars: 1000\n  preview_chars: 200\n")
+        from tools.budget_config import budget_for_context_window
+        cfg = budget_for_context_window(None)
+        assert cfg.preview_size == 200
+        content = ("line of output\n" * 400)  # 5_600 chars, newlines throughout
+        result = maybe_persist_tool_result(
+            content=content, tool_name="terminal",
+            tool_use_id="tc_cfg_3", env=None, config=cfg)
+        assert PERSISTED_OUTPUT_TAG in result
+        preview_header = re.search(r"Preview \(first (\d+) chars\):", result)
+        assert preview_header is not None
+        assert int(preview_header.group(1)) <= 200
+        # Full content survives on disk regardless of the tiny preview.
+        assert (get_spillover_dir() / "tc_cfg_3.txt").read_text(
+            encoding="utf-8") == content
+
+    def test_missing_config_keeps_default_threshold(self):
+        """No config.yaml: the same 60K result stays inline (byte-identical
+        behavior for configs without the new keys)."""
+        content = "x" * 60_000
+        result = maybe_persist_tool_result(
+            content=content, tool_name="terminal",
+            tool_use_id="tc_cfg_4", env=None)
+        assert result == content
+
+    def test_skill_view_never_spilled(self):
+        """Instructional content must be read in full: even an absurdly low
+        configured threshold never replaces skill_view output with a stub."""
+        self._write_config(
+            "tool_budget:\n  result_size_chars: 1000\n  preview_chars: 100\n")
+        from tools.budget_config import budget_for_context_window
+        cfg = budget_for_context_window(None)
+        content = "skill body\n" * 1_000  # 11_000 chars, far above the cap
+        result = maybe_persist_tool_result(
+            content=content, tool_name="skill_view",
+            tool_use_id="tc_cfg_5", env=None, config=cfg)
+        assert result == content
+        assert not (get_spillover_dir() / "tc_cfg_5.txt").exists()
+
+    def test_read_file_pin_unchanged(self):
+        """read_file stays pinned at infinity: a sub-threshold-config budget
+        still never spills it."""
+        self._write_config("tool_budget:\n  result_size_chars: 1000\n")
+        from tools.budget_config import budget_for_context_window
+        cfg = budget_for_context_window(None)
+        content = "x" * 5_000
+        result = maybe_persist_tool_result(
+            content=content, tool_name="read_file",
+            tool_use_id="tc_cfg_6", env=None, config=cfg)
+        assert result == content

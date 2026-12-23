@@ -238,3 +238,106 @@ class TestMcpPrefixThreshold:
         cfg = budget_for_context_window(16_384)  # scaled default < 50K
         assert cfg.default_result_size < 50_000
         assert cfg.resolve_threshold("mcp_tool") == cfg.default_result_size
+
+# ---------------------------------------------------------------------------
+# tool_budget.result_size_chars / preview_chars config knobs
+# ---------------------------------------------------------------------------
+
+
+class TestConfiguredResultAndPreview:
+    """``tool_budget:`` general per-result threshold and preview size, read
+    through the same ``load_config_readonly`` path as the MCP knob."""
+
+    def _write(self, tmp_path, monkeypatch, body):
+        (tmp_path / "config.yaml").write_text(body)
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    def test_configured_result_size_applies(self, tmp_path, monkeypatch):
+        self._write(tmp_path, monkeypatch,
+                    "tool_budget:\n  result_size_chars: 30000\n")
+        cfg = budget_for_context_window(None)
+        assert cfg.default_result_size == 30_000
+        assert cfg.resolve_threshold("some_random_tool") == 30_000
+
+    def test_configured_result_size_caps_registry_and_mcp(self, tmp_path, monkeypatch):
+        """The MCP value and registry per-tool values stay capped by the
+        effective default, as with context scaling."""
+        self._write(tmp_path, monkeypatch,
+                    "tool_budget:\n  result_size_chars: 30000\n")
+        cfg = budget_for_context_window(None)
+        assert cfg.resolve_threshold("mcp_composio_search_tools") == 30_000
+
+    def test_configured_preview_size_applies(self, tmp_path, monkeypatch):
+        self._write(tmp_path, monkeypatch,
+                    "tool_budget:\n  preview_chars: 200\n")
+        cfg = budget_for_context_window(None)
+        assert cfg.preview_size == 200
+        # Other knobs stay at their defaults.
+        assert cfg.default_result_size == DEFAULT_RESULT_SIZE_CHARS
+
+    def test_missing_config_keeps_defaults(self, tmp_path, monkeypatch):
+        """No config.yaml -> the historical default budget, byte-identical."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        assert budget_for_context_window(None) is DEFAULT_BUDGET
+
+    @pytest.mark.parametrize("body", [
+        "tool_budget:\n  result_size_chars: -5\n",
+        "tool_budget:\n  result_size_chars: 0\n",
+        "tool_budget:\n  result_size_chars: not-a-number\n",
+        "tool_budget:\n  preview_chars: -1\n",
+        "tool_budget: not-a-mapping\n",
+    ])
+    def test_invalid_values_fall_back_to_defaults(self, tmp_path, monkeypatch, body):
+        self._write(tmp_path, monkeypatch, body)
+        cfg = budget_for_context_window(None)
+        assert cfg.default_result_size == DEFAULT_RESULT_SIZE_CHARS
+        assert cfg.preview_size == DEFAULT_PREVIEW_SIZE_CHARS
+
+    def test_context_scaled_smaller_window_still_wins(self, tmp_path, monkeypatch):
+        """A configured threshold combines with context scaling: the smaller
+        of configured and context-scaled wins, and the floor still applies."""
+        self._write(tmp_path, monkeypatch,
+                    "tool_budget:\n  result_size_chars: 30000\n")
+        cfg = budget_for_context_window(16_384)  # small model
+        assert 8_000 <= cfg.default_result_size < 30_000
+
+    def test_context_scaling_never_exceeds_configured_cap(self, tmp_path, monkeypatch):
+        """On a large model the configured threshold is the cap."""
+        self._write(tmp_path, monkeypatch,
+                    "tool_budget:\n  result_size_chars: 30000\n")
+        cfg = budget_for_context_window(200_000)
+        assert cfg.default_result_size == 30_000
+
+    def test_configured_preview_survives_window_scaling(self, tmp_path, monkeypatch):
+        self._write(tmp_path, monkeypatch,
+                    "tool_budget:\n  preview_chars: 200\n")
+        cfg = budget_for_context_window(200_000)
+        assert cfg.preview_size == 200
+
+
+# ---------------------------------------------------------------------------
+# skill_view pin — instructional content is never spilled to disk
+# ---------------------------------------------------------------------------
+
+
+class TestSkillViewPinned:
+    """``skill_view`` returns instructional content the model must read in
+    full; like ``read_file`` it must never be replaced by a preview+path stub."""
+
+    def test_skill_view_is_pinned(self):
+        assert PINNED_THRESHOLDS.get("skill_view") == float("inf")
+
+    def test_skill_view_pin_wins_over_tool_overrides(self):
+        cfg = BudgetConfig(tool_overrides={"skill_view": 1})
+        assert cfg.resolve_threshold("skill_view") == float("inf")
+
+    def test_skill_view_pin_wins_over_configured_default(self, tmp_path, monkeypatch):
+        (tmp_path / "config.yaml").write_text(
+            "tool_budget:\n  result_size_chars: 1000\n")
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        cfg = budget_for_context_window(None)
+        assert cfg.resolve_threshold("skill_view") == float("inf")
+
+    def test_read_file_pin_unchanged(self):
+        assert PINNED_THRESHOLDS.get("read_file") == float("inf")
+        assert DEFAULT_BUDGET.resolve_threshold("read_file") == float("inf")

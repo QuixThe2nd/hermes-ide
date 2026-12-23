@@ -42,6 +42,17 @@ DEFAULT_CONFIG = {
     },
     # Soft fd limit for long-running server processes; clamped to OS hard limit. 0/false/null = off.
     "runtime": {"nofile_soft_limit": 4096},
+    # Tool-result persistence budgets (runtime reader: tools/budget_config.py). A tool
+    # result over result_size_chars chars is spilled to $HERMES_HOME/cache/spillover
+    # (preview_chars kept inline with the path); mcp_* tools use the tighter
+    # mcp_result_size_chars. Small-context models scale these DOWN automatically —
+    # the smaller of configured and context-scaled wins. Non-positive/invalid falls
+    # back to the defaults below.
+    "tool_budget": {
+        "result_size_chars": 100_000,
+        "preview_chars": 1_500,
+        "mcp_result_size_chars": 50_000,
+    },
     # Global active chat session cap across CLI, TUI/dashboard, and messaging. None/0 = unbounded.
     "max_concurrent_sessions": None,
     # Soft LRU cap on in-memory TUI/desktop/dashboard sessions. Above it the gateway evicts the

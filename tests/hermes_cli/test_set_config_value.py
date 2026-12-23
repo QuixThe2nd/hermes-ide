@@ -649,6 +649,15 @@ class TestValidateConfigKey:
         assert not is_known, "Sub-key typo under a known top-level key must still be flagged"
 
 
+    def test_tool_budget_keys_registered(self):
+        """The tool_budget spillover knobs are schema-registered so
+        ``hermes config set tool_budget.<key>`` is accepted as known."""
+        from hermes_cli.config import _validate_config_key
+        from hermes_cli.config_defaults import DEFAULT_CONFIG
+        for key in ("result_size_chars", "preview_chars", "mcp_result_size_chars"):
+            assert key in DEFAULT_CONFIG["tool_budget"], key
+            assert _validate_config_key(f"tool_budget.{key}") == (True, None)
+
 # ---------------------------------------------------------------------------
 # display.skin → touch the skin file (live re-affirm broadcast)
 # ---------------------------------------------------------------------------

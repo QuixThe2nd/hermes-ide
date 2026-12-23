@@ -794,8 +794,12 @@ compression:
 # the generic 100K default: MCP servers routinely return un-paginated 20-50K
 # payloads that bloat context and slow every subsequent turn. Nothing is
 # lost — the full result is on disk and readable with read_file.
+# Small-context models scale these down automatically: the smaller of the
+# configured value and the context-scaled value wins.
 #
 # tool_budget:
+#   result_size_chars: 100000   # per-result spillover threshold (all tools)
+#   preview_chars: 1500         # inline snippet kept when a result spills
 #   mcp_result_size_chars: 50000   # per-result spillover threshold for mcp_* tools
 
 # =============================================================================
