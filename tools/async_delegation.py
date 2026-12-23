@@ -865,9 +865,13 @@ def completion_delivery_hold_count() -> int:
     Expired holds are forgotten here — the in-memory pin is all that
     lapses; the durable row is deliberately untouched (still ``pending``),
     so the next boot replays the completion instead of losing it.
+
+    ``now`` is sampled UNDER ``_records_lock``: a sample taken before the
+    lock can be older than a hold a worker registers in the gap, and the
+    resulting negative age would prune that new, unsettled hold.
     """
-    now = _hold_clock()
     with _records_lock:
+        now = _hold_clock()
         expired = [
             rid for rid, ts in _completion_holds.items()
             if not completion_hold_live(now - ts)
