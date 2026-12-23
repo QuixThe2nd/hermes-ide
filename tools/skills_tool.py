@@ -683,6 +683,10 @@ SKILL_VIEW_SCHEMA = {
                 "type": "string",
                 "description": "One short phrase (max ~80 chars) saying WHY this skill is being loaded, e.g. 'check fork ship rules'. Shown to the user as progress: '<emoji> Reading skill to <description>'. Optional.",
             },
+            "reload": {
+                "type": "boolean",
+                "description": "OPTIONAL (default false): force a full content load even when this skill was already loaded unchanged earlier in this conversation (a repeat view normally returns a short stub). Use when you cannot find the earlier result or it was lost to context compression.",
+            },
         },
         "required": ["name"],
     },
@@ -708,7 +712,8 @@ def _skill_view_with_bump(args, **kw):
     # possibly-pruned transcript copy (#95976). No dedup in the fork; None also keeps its views
     # out of the parent's bucket.
     dedup_task_id = None if is_background_review() else task_id
-    if (stub := _check_skill_view_dedup(dedup_task_id, name, args.get("file_path"))) is not None:
+    if not args.get("reload") and (
+            stub := _check_skill_view_dedup(dedup_task_id, name, args.get("file_path"))) is not None:
         return stub
     result = skill_view(name, file_path=args.get("file_path"), task_id=task_id)
     with suppress(Exception):
