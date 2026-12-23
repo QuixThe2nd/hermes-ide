@@ -917,3 +917,72 @@ func TestCompletionHoldSharedTableCoversBothOutcomes(t *testing.T) {
 			seen[true], seen[false])
 	}
 }
+
+// TestCompletionHoldLiveBoundaryIsExact sweeps the whole window in fine
+// steps and pins the exact boundary: the hold is live on [0, max) and
+// expired everywhere else. A boundary drift of one step either way is
+// exactly the failure the Python twin's contract test would then catch
+// only in one direction — this keeps both directions honest.
+func TestCompletionHoldLiveBoundaryIsExact(t *testing.T) {
+	const max = CompletionHoldMaxSeconds
+	// Ages below the window, inside it, and past it, at quarter-second
+	// resolution around the interesting edges and coarser in the middle.
+	for age := -1.0; age <= max+1.0; age += 0.25 {
+		want := age >= 0 && age < max
+		if got := CompletionHoldLive(age, max); got != want {
+			t.Fatalf("CompletionHoldLive(age=%v, max=%v) = %t, want %t — the window must be [0, max)",
+				age, max, got, want)
+		}
+	}
+}
+
+// TestCompletionHoldLiveHonorsAnyBound pins the decision for bounds other
+// than the shared 300s constant: the caller's bound is the contract, the
+// constant is only its default. Zero and tiny bounds degenerate correctly
+// (nothing is ever live when max <= 0, and only [0, max) is live
+// otherwise).
+func TestCompletionHoldLiveHonorsAnyBound(t *testing.T) {
+	for _, bound := range []float64{0, 0.5, 1, 7.25, 60, 300, 3600} {
+		if CompletionHoldLive(0, bound) != (bound > 0) {
+			t.Fatalf("CompletionHoldLive(age=0, max=%v) = %t, want %t — a positive bound must admit age zero",
+				bound, !CompletionHoldLive(0, bound), bound > 0)
+		}
+		if CompletionHoldLive(bound, bound) {
+			t.Fatalf("CompletionHoldLive(age=max=%v) = true — the hold must expire AT its bound", bound)
+		}
+		if bound > 0 && !CompletionHoldLive(bound/2, bound) {
+			t.Fatalf("CompletionHoldLive(age=%v, max=%v) = false — mid-window must be live", bound/2, bound)
+		}
+		if CompletionHoldLive(-0.001, bound) {
+			t.Fatalf("CompletionHoldLive(age=-0.001, max=%v) = true — negative ages are expired", bound)
+		}
+	}
+}
+
+// TestDelegationBlocksRestartLiveStatesAreThePythonContract pins the
+// status set the decision distinguishes against the Python twin's
+// _LIVE_STATES: exactly running/stalling/finalizing are live, and the
+// shared table must exercise every one of them plus the terminal states
+// the producer actually writes. A status added on one side only would
+// split the twins' answers for a real record.
+func TestDelegationBlocksRestartLiveStatesAreThePythonContract(t *testing.T) {
+	live := map[string]bool{"running": true, "stalling": true, "finalizing": true}
+	terminal := map[string]bool{"completed": true, "failed": true, "interrupted": true}
+	for status := range live {
+		if !DelegationBlocksRestart(status, false) {
+			t.Fatalf("live status %q does not block — the restart would interrupt a running child", status)
+		}
+	}
+	for status := range terminal {
+		if DelegationBlocksRestart(status, false) {
+			t.Fatalf("terminal status %q blocks — a restart would wait on a dead child", status)
+		}
+	}
+	// Case and whitespace sensitivity: the producer writes exact lowercase
+	// tokens; a near-miss must not be treated as live.
+	for _, near := range []string{"Running", "RUNNING", " running", "running ", "running\u0000"} {
+		if DelegationBlocksRestart(near, false) {
+			t.Fatalf("near-miss status %q blocks — statuses are exact tokens, not fuzzy matches", near)
+		}
+	}
+}

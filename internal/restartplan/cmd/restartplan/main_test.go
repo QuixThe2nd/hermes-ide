@@ -516,3 +516,86 @@ func TestBinaryCompletionHoldWireContract(t *testing.T) {
 		})
 	}
 }
+
+// TestBinaryDelegationBlockEdgeRows pins the wire surface for the rows a
+// hand-typed request can still produce: stalling/finalizing externals, an
+// interrupted record, an empty status (a missing "status" key decodes to
+// ""), and a missing "external" key (decodes to false — the owned
+// interpretation, matching the Python twin's bool(record.get("external"))).
+func TestBinaryDelegationBlockEdgeRows(t *testing.T) {
+	bin := buildBinary(t)
+	for _, tc := range []struct {
+		name  string
+		stdin string
+		want  string
+	}{
+		{
+			"external stalling record never blocks",
+			`{"op": "delegation_block", "status": "stalling", "external": true}`,
+			`{"blocks": false}`,
+		},
+		{
+			"external finalizing record never blocks",
+			`{"op": "delegation_block", "status": "finalizing", "external": true}`,
+			`{"blocks": false}`,
+		},
+		{
+			"interrupted record does not block",
+			`{"op": "delegation_block", "status": "interrupted", "external": false}`,
+			`{"blocks": false}`,
+		},
+		{
+			"missing status key decodes empty and does not block",
+			`{"op": "delegation_block", "external": false}`,
+			`{"blocks": false}`,
+		},
+		{
+			"missing external key decodes false: an owned live record blocks",
+			`{"op": "delegation_block", "status": "running"}`,
+			`{"blocks": true}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertJSONOutput(t, bin, tc.stdin, tc.want)
+		})
+	}
+}
+
+// TestBinaryCompletionHoldEdgeRows pins the wire surface at the window's
+// edges: the last instant before the bound is live, a zero bound makes
+// nothing live (the degenerate window), and fractional ages compare
+// exactly — a drift of one representable step at the boundary would let
+// the twins disagree about whether a restart may proceed.
+func TestBinaryCompletionHoldEdgeRows(t *testing.T) {
+	bin := buildBinary(t)
+	for _, tc := range []struct {
+		name  string
+		stdin string
+		want  string
+	}{
+		{
+			"last representable instant before the bound is live",
+			`{"op": "completion_hold", "age_seconds": 299.999, "max_seconds": 300}`,
+			`{"live": true}`,
+		},
+		{
+			"zero bound: nothing is ever live, even age zero",
+			`{"op": "completion_hold", "age_seconds": 0, "max_seconds": 0}`,
+			`{"live": false}`,
+		},
+		{
+			"tiny custom bound honors the same window rule",
+			`{"op": "completion_hold", "age_seconds": 0.25, "max_seconds": 0.5}`,
+			`{"live": true}`,
+		},
+		{
+			"tiny custom bound expires at it",
+			`{"op": "completion_hold", "age_seconds": 0.5, "max_seconds": 0.5}`,
+			`{"live": false}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertJSONOutput(t, bin, tc.stdin, tc.want)
+		})
+	}
+}
