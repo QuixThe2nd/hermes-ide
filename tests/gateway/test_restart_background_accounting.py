@@ -27,6 +27,7 @@ import pytest
 import gateway.run as gateway_run
 from tests.gateway.restart_test_helpers import make_restart_runner
 from tools import async_delegation as ad
+from tools import async_delegation_restart as adr
 from tools.process_registry import process_registry
 
 
@@ -361,7 +362,7 @@ def test_delegation_probe_failure_fails_closed(_delegation_state, monkeypatch):
     authoritative count must treat an unreadable registry as BUSY."""
     runner, _adapter = make_restart_runner()
     monkeypatch.setattr(
-        ad, "owned_active_count",
+        adr, "owned_active_count",
         MagicMock(side_effect=RuntimeError("delegation registry unreadable")),
         raising=False,
     )
@@ -385,7 +386,7 @@ async def test_delegation_probe_failure_keeps_the_drain_blocked_then_heals(
     stop = AsyncMock()
     runner.stop = stop
     monkeypatch.setattr(
-        ad, "owned_active_count",
+        adr, "owned_active_count",
         MagicMock(side_effect=RuntimeError("delegation registry unreadable")),
         raising=False,
     )
@@ -398,7 +399,7 @@ async def test_delegation_probe_failure_keeps_the_drain_blocked_then_heals(
     assert runner._draining is True
 
     # Heal: the probe answers again — with genuinely zero work.
-    monkeypatch.setattr(ad, "owned_active_count", lambda: 0)
+    monkeypatch.setattr(adr, "owned_active_count", lambda: 0)
     for _ in range(100):  # bounded wait for the drain + boundary to see it
         await asyncio.sleep(0.05)
         if stop.await_count:
@@ -436,7 +437,7 @@ async def test_restart_waits_for_owned_delegation_and_admits_result_before_stop(
     release.set()
     evt = _drain_event_for("deleg_restart_wait")
     assert evt is not None
-    assert ad.owned_active_count() == 0  # record finalized, runner gone
+    assert adr.owned_active_count() == 0  # record finalized, runner gone
     await asyncio.sleep(0.3)
     runner.stop.assert_not_awaited()
     assert runner._authoritative_active_work_count() == 1  # the delivery hold
@@ -477,7 +478,7 @@ def test_completion_hold_expires_after_bound_and_row_stays_pending(
     row is NOT marked delivered; it stays pending for the next boot."""
     runner, _adapter = make_restart_runner()
     fake_now = [1000.0]
-    monkeypatch.setattr(ad, "_hold_clock", lambda: fake_now[0], raising=False)
+    monkeypatch.setattr(adr, "_hold_clock", lambda: fake_now[0], raising=False)
 
     release = _dispatch_controlled("deleg_undeliverable")
     release.set()
@@ -486,8 +487,8 @@ def test_completion_hold_expires_after_bound_and_row_stays_pending(
     assert runner._authoritative_active_work_count() == 1
 
     # Nothing ever settles the claim. At the bound the hold releases...
-    fake_now[0] += ad._COMPLETION_HOLD_MAX_SECONDS
-    assert ad.completion_delivery_hold_count() == 0
+    fake_now[0] += adr._COMPLETION_HOLD_MAX_SECONDS
+    assert adr.completion_delivery_hold_count() == 0
     assert runner._active_work_count() == 0
     assert runner._authoritative_active_work_count() == 0
 
@@ -524,14 +525,14 @@ def test_delivery_settled_inside_queue_put_leaves_no_hold(_delegation_state, mon
     while time.monotonic() < deadline:
         row = ad.get_durable_delegation("deleg_settle_in_put")
         if row is not None and row["delivery_state"] == "delivered" \
-                and ad.owned_active_count() == 0:
+                and adr.owned_active_count() == 0:
             break
         time.sleep(0.02)
     row = ad.get_durable_delegation("deleg_settle_in_put")
     assert row is not None and row["delivery_state"] == "delivered"
-    assert ad.owned_active_count() == 0
+    assert adr.owned_active_count() == 0
     # The delivered completion must not leave a stale pin behind.
-    assert ad.completion_delivery_hold_count() == 0
+    assert adr.completion_delivery_hold_count() == 0
     assert runner._active_work_count() == 0
     assert runner._authoritative_active_work_count() == 0
 
@@ -550,9 +551,9 @@ def test_queue_put_failure_leaves_no_hold(_delegation_state, monkeypatch):
     release.set()
 
     deadline = time.monotonic() + 5.0
-    while ad.owned_active_count() != 0 and time.monotonic() < deadline:
+    while adr.owned_active_count() != 0 and time.monotonic() < deadline:
         time.sleep(0.02)
-    assert ad.owned_active_count() == 0
-    assert ad.completion_delivery_hold_count() == 0
+    assert adr.owned_active_count() == 0
+    assert adr.completion_delivery_hold_count() == 0
     assert runner._active_work_count() == 0
     assert runner._authoritative_active_work_count() == 0

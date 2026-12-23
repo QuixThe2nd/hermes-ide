@@ -116,13 +116,13 @@ def _stopping_notify(case):
 
 def _delegation_block(case):
     """The Python twin of DelegationBlocksRestart (the per-record restart pin)."""
-    from tools.async_delegation import unit_blocks_restart
+    from tools.async_delegation_restart import unit_blocks_restart
 
     return unit_blocks_restart(case["status"], case["external"])
 
 def _completion_hold(case):
     """The Python twin of CompletionHoldLive (the bounded delivery hold)."""
-    from tools.async_delegation import completion_hold_live
+    from tools.async_delegation_restart import completion_hold_live
 
     return completion_hold_live(case["age_seconds"], case["max_seconds"])
 

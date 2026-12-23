@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // sharedCase is one record of testdata/restart_cases.json — the same table
@@ -1014,15 +1015,25 @@ func TestOutcomeReleasesHoldFullSpace(t *testing.T) {
 	}
 }
 
+// holdTestLedger returns a ledger plus a setter for its fake monotonic
+// clock, so tests pin exact hold ages while Register and LiveCount
+// sample the clock under the mutex exactly as the Python twin does.
+func holdTestLedger() (*CompletionHoldLedger, func(float64)) {
+	var now float64
+	l := newCompletionHoldLedger(func() float64 { return now })
+	return l, func(t float64) { now = t }
+}
+
 // TestCompletionHoldLedgerRegisterSettleCount is the lifecycle spine:
 // publication pins, a terminal settle releases, and the restart count
 // tracks both. This is the defect-1 order — register BEFORE the consumer
 // can settle — and it must leave no pin.
 func TestCompletionHoldLedgerRegisterSettleCount(t *testing.T) {
-	l := NewCompletionHoldLedger()
+	l, setNow := holdTestLedger()
 	const id = "deleg_1"
-	l.Register(id, 1000.0)
-	if got := l.LiveCount(1000.0); got != 1 {
+	setNow(1000.0)
+	l.Register(id)
+	if got := l.LiveCount(); got != 1 {
 		t.Fatalf("after register: LiveCount = %d, want 1 — a published completion must pin the restart", got)
 	}
 	// Non-terminal transitions keep the pin: the row is pending again and
@@ -1031,14 +1042,14 @@ func TestCompletionHoldLedgerRegisterSettleCount(t *testing.T) {
 		if l.Settle(id, outcome) {
 			t.Fatalf("Settle(%q) released — %s leaves the row pending", outcome, outcome)
 		}
-		if got := l.LiveCount(1000.0); got != 1 {
+		if got := l.LiveCount(); got != 1 {
 			t.Fatalf("after %s: LiveCount = %d, want 1 — delivery is still owed", outcome, got)
 		}
 	}
 	if !l.Settle(id, OutcomeDelivered) {
 		t.Fatal("delivered settle did not release — the restart would wait on a delivered result")
 	}
-	if got := l.LiveCount(1000.0); got != 0 {
+	if got := l.LiveCount(); got != 0 {
 		t.Fatalf("after delivered settle: LiveCount = %d, want 0", got)
 	}
 	// A second settle of the same id cannot resurrect or double-release:
@@ -1052,12 +1063,13 @@ func TestCompletionHoldLedgerRegisterSettleCount(t *testing.T) {
 // outcome: a permanently-gone target and the exhausted attempt budget both
 // free the restart exactly like a delivered ack.
 func TestCompletionHoldLedgerDroppedSettleReleases(t *testing.T) {
-	l := NewCompletionHoldLedger()
-	l.Register("deleg_drop", 1000.0)
+	l, setNow := holdTestLedger()
+	setNow(1000.0)
+	l.Register("deleg_drop")
 	if !l.Settle("deleg_drop", OutcomeDropped) {
 		t.Fatal("dropped settle did not release — a terminally dropped completion must free the restart")
 	}
-	if got := l.LiveCount(1000.0); got != 0 {
+	if got := l.LiveCount(); got != 0 {
 		t.Fatalf("after dropped settle: LiveCount = %d, want 0", got)
 	}
 }
@@ -1068,11 +1080,12 @@ func TestCompletionHoldLedgerDroppedSettleReleases(t *testing.T) {
 // the register-before-put order is honoured the pin is gone; the no-op is
 // what makes that order safe rather than racy.
 func TestCompletionHoldLedgerSettleBeforeRegisterIsANoOp(t *testing.T) {
-	l := NewCompletionHoldLedger()
+	l, setNow := holdTestLedger()
+	setNow(1000.0)
 	if l.Settle("deleg_early", OutcomeDelivered) {
 		t.Fatal("settle of an unregistered id released — there is no pin to release")
 	}
-	if got := l.LiveCount(1000.0); got != 0 {
+	if got := l.LiveCount(); got != 0 {
 		t.Fatalf("LiveCount = %d, want 0 — a phantom settle must not create state", got)
 	}
 }
@@ -1081,16 +1094,17 @@ func TestCompletionHoldLedgerSettleBeforeRegisterIsANoOp(t *testing.T) {
 // guard: a legacy event with no delegation id takes no hold, and settling
 // it cannot touch other pins.
 func TestCompletionHoldLedgerEmptyIdPinsNothing(t *testing.T) {
-	l := NewCompletionHoldLedger()
-	l.Register("", 1000.0)
-	if got := l.LiveCount(1000.0); got != 0 {
+	l, setNow := holdTestLedger()
+	setNow(1000.0)
+	l.Register("")
+	if got := l.LiveCount(); got != 0 {
 		t.Fatalf("LiveCount = %d, want 0 — an empty id must not pin the restart", got)
 	}
-	l.Register("deleg_real", 1000.0)
+	l.Register("deleg_real")
 	if l.Settle("", OutcomeDelivered) {
 		t.Fatal("settle of the empty id released — there is no such pin")
 	}
-	if got := l.LiveCount(1000.0); got != 1 {
+	if got := l.LiveCount(); got != 1 {
 		t.Fatalf("LiveCount = %d, want 1 — settling an empty id must not touch real pins", got)
 	}
 }
@@ -1100,11 +1114,13 @@ func TestCompletionHoldLedgerEmptyIdPinsNothing(t *testing.T) {
 // expiry is what forgets it, so a late settle afterwards is a no-op (the
 // durable row stays pending in the Python twin and replays next boot).
 func TestCompletionHoldLedgerExpiryForgetsOnlyThePin(t *testing.T) {
-	l := NewCompletionHoldLedger()
-	l.Register("deleg_old", 1000.0)
-	l.Register("deleg_fresh", 1000.0+CompletionHoldMaxSeconds-1)
-	now := 1000.0 + CompletionHoldMaxSeconds
-	if got := l.LiveCount(now); got != 1 {
+	l, setNow := holdTestLedger()
+	setNow(1000.0)
+	l.Register("deleg_old")
+	setNow(1000.0 + CompletionHoldMaxSeconds - 1)
+	l.Register("deleg_fresh")
+	setNow(1000.0 + CompletionHoldMaxSeconds)
+	if got := l.LiveCount(); got != 1 {
 		t.Fatalf("LiveCount at bound = %d, want 1 — only the fresh pin survives the sweep", got)
 	}
 	// The expired pin is forgotten, so a late settle of it releases nothing;
@@ -1115,7 +1131,7 @@ func TestCompletionHoldLedgerExpiryForgetsOnlyThePin(t *testing.T) {
 	if !l.Settle("deleg_fresh", OutcomeDelivered) {
 		t.Fatal("settle of the fresh pin did not release — the sweep must not eat live pins")
 	}
-	if got := l.LiveCount(now); got != 0 {
+	if got := l.LiveCount(); got != 0 {
 		t.Fatalf("LiveCount = %d, want 0", got)
 	}
 }
@@ -1124,12 +1140,57 @@ func TestCompletionHoldLedgerExpiryForgetsOnlyThePin(t *testing.T) {
 // semantics of a repeated publication for the same id: the pin's age
 // restarts, matching _register_completion_hold's overwrite.
 func TestCompletionHoldLedgerReregisterRestartsTheWindow(t *testing.T) {
-	l := NewCompletionHoldLedger()
+	l, setNow := holdTestLedger()
 	const id = "deleg_republish"
-	l.Register(id, 1000.0)
-	l.Register(id, 1000.0+CompletionHoldMaxSeconds-1)
-	now := 1000.0 + CompletionHoldMaxSeconds + 1
-	if got := l.LiveCount(now); got != 1 {
+	setNow(1000.0)
+	l.Register(id)
+	setNow(1000.0 + CompletionHoldMaxSeconds - 1)
+	l.Register(id)
+	setNow(1000.0 + CompletionHoldMaxSeconds + 1)
+	if got := l.LiveCount(); got != 1 {
 		t.Fatalf("LiveCount = %d, want 1 — re-registration restarts the hold window", got)
+	}
+}
+
+// TestCompletionHoldLedgerCountSamplesClockUnderTheLock is the Go twin of
+// the Python regression (a hold registered between the count's clock
+// sample and its lock was pruned by the resulting negative age): the
+// count samples the ledger clock UNDER the mutex, so a registration can
+// never land between the sample and the sweep. Forced deterministically
+// (channels, no sleeps): the first clock read — the count's sample —
+// starts a publisher whose Register must block on the mutex until the
+// sweep finishes, then gets stamped by the second read.
+func TestCompletionHoldLedgerCountSamplesClockUnderTheLock(t *testing.T) {
+	started := make(chan struct{})
+	registered := make(chan struct{})
+	calls := 0
+	var l *CompletionHoldLedger
+	l = newCompletionHoldLedger(func() float64 {
+		calls++
+		if calls == 1 {
+			// The count's sample: a publisher's registration lands
+			// concurrently. Under the mutex it cannot complete before
+			// the sweep; the pin it then stamps (second read, t=101)
+			// survives the count it raced.
+			go func() {
+				close(started)
+				l.Register("deleg_race")
+				close(registered)
+			}()
+			<-started
+			return 100.0
+		}
+		return 101.0
+	})
+	if got := l.LiveCount(); got != 0 {
+		t.Fatalf("first LiveCount = %d, want 0 — the racing pin must land after the sweep", got)
+	}
+	select {
+	case <-registered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("racing Register never completed — the sample must not wedge the ledger")
+	}
+	if got := l.LiveCount(); got != 1 {
+		t.Fatalf("second LiveCount = %d, want 1 — the racing pin survives the count it raced", got)
 	}
 }

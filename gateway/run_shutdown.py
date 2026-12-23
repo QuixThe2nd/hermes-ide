@@ -169,7 +169,7 @@ class GatewayShutdownMixin:
         """Count of async delegations whose live runner or finished result
         this process still owns.
 
-        Two sources (``tools.async_delegation``), one total:
+        Two sources (``tools.async_delegation_restart``), one total:
         ``owned_active_count()`` — records in a live state
         (running/stalling/finalizing) that are NOT external, i.e. a child
         agent this process is still executing; interrupting them on
@@ -187,7 +187,7 @@ class GatewayShutdownMixin:
         it cannot prove absent, so the authoritative count must fail closed.
         """
         try:
-            from tools.async_delegation import (
+            from tools.async_delegation_restart import (
                 completion_delivery_hold_count,
                 owned_active_count,
             )

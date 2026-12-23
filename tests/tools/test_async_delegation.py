@@ -17,6 +17,7 @@ import time
 import pytest
 
 from tools import async_delegation as ad
+from tools import async_delegation_restart as adr
 from tools.process_registry import process_registry
 from tools.process_registry_notifications import format_process_notification
 
@@ -1381,9 +1382,9 @@ def _dispatch_and_drain_completion(delegation_id, timeout=5.0):
     # The worker registers the hold right around the queue put; poll so the
     # drain cannot race the registration either way.
     deadline = time.monotonic() + timeout
-    while ad.completion_delivery_hold_count() != 1 and time.monotonic() < deadline:
+    while adr.completion_delivery_hold_count() != 1 and time.monotonic() < deadline:
         time.sleep(0.02)
-    assert ad.completion_delivery_hold_count() == 1
+    assert adr.completion_delivery_hold_count() == 1
     return evt
 
 
@@ -1426,7 +1427,7 @@ def test_publish_terminal_event_settled_inside_put_leaves_no_hold(monkeypatch):
     )
     assert ok is True
     assert ad.get_durable_delegation("deleg_pub_rail")["delivery_state"] == "delivered"
-    assert ad.completion_delivery_hold_count() == 0
+    assert adr.completion_delivery_hold_count() == 0
     # Let the parked runner finalize with the real queue before teardown.
     monkeypatch.setattr(process_registry.completion_queue, "put", original_put)
     release.set()
@@ -1440,12 +1441,12 @@ def test_ordinary_release_and_defer_keep_completion_hold():
     assert ad.claim_completion_delivery("deleg_keep_hold", "c-release") is True
     assert ad.release_completion_delivery("deleg_keep_hold", "c-release") is True
     assert ad.get_durable_delegation("deleg_keep_hold")["delivery_state"] == "pending"
-    assert ad.completion_delivery_hold_count() == 1
+    assert adr.completion_delivery_hold_count() == 1
 
     assert ad.claim_completion_delivery("deleg_keep_hold", "c-defer") is True
     assert ad.defer_completion_delivery("deleg_keep_hold", "c-defer") is True
     assert ad.get_durable_delegation("deleg_keep_hold")["delivery_state"] == "pending"
-    assert ad.completion_delivery_hold_count() == 1
+    assert adr.completion_delivery_hold_count() == 1
 
 
 def test_attempt_cap_drop_releases_completion_hold():
@@ -1460,7 +1461,7 @@ def test_attempt_cap_drop_releases_completion_hold():
     row = ad.get_durable_delegation("deleg_cap_drop")
     assert row["delivery_state"] == "dropped"
     assert row["delivery_attempts"] == ad._MAX_DELIVERY_ATTEMPTS
-    assert ad.completion_delivery_hold_count() == 0
+    assert adr.completion_delivery_hold_count() == 0
 
 
 def test_inline_takeover_releases_completion_hold():
@@ -1470,7 +1471,7 @@ def test_inline_takeover_releases_completion_hold():
 
     assert ad.claim_inline_takeover("deleg_takeover", "completed") is True
     assert ad.get_durable_delegation("deleg_takeover")["delivery_state"] == "delivered"
-    assert ad.completion_delivery_hold_count() == 0
+    assert adr.completion_delivery_hold_count() == 0
 
 
 def test_finalize_inline_delivery_releases_completion_hold():
@@ -1479,9 +1480,9 @@ def test_finalize_inline_delivery_releases_completion_hold():
     survive it."""
     ad.ensure_durable_delegation(
         delegation_id="deleg_fin_inline", session_key="s", tool="delegate_assistant")
-    ad._register_completion_hold("deleg_fin_inline")
-    assert ad.completion_delivery_hold_count() == 1
+    adr._register_completion_hold("deleg_fin_inline")
+    assert adr.completion_delivery_hold_count() == 1
 
     assert ad.finalize_inline_delivery("deleg_fin_inline", "completed") is True
     assert ad.get_durable_delegation("deleg_fin_inline")["delivery_state"] == "delivered"
-    assert ad.completion_delivery_hold_count() == 0
+    assert adr.completion_delivery_hold_count() == 0

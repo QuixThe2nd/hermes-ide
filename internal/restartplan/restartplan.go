@@ -55,6 +55,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 )
 
 // Trigger names the door a restart request arrived through.
@@ -394,7 +395,7 @@ func Decide(trigger Trigger, supervised, container bool) (Plan, error) {
 // CompletionHoldMaxSeconds is the bound on how long a finished-but-
 // undelivered async-delegation completion may pin a gateway restart. It is
 // the twin of the Python constant _COMPLETION_HOLD_MAX_SECONDS in
-// tools/async_delegation.py and MUST stay equal to it: both twins' tests
+// tools/async_delegation_restart.py and MUST stay equal to it: both twins' tests
 // pin the value against the shared table, and a divergence would let the
 // two implementations disagree about when an undeliverable completion
 // stops blocking a restart. The watcher converges an unroutable row to
@@ -414,7 +415,7 @@ var liveDelegationStates = map[string]bool{
 
 // DelegationBlocksRestart decides whether ONE async-delegation record may
 // pin a gateway restart: a live state whose runner this process owns.
-// Twin of tools/async_delegation.py::unit_blocks_restart.
+// Twin of tools/async_delegation_restart.py::unit_blocks_restart.
 //
 // Records flagged external — register_background_delegation (a mission
 // waiting on a human) and register_inline_wait records — have no runner
@@ -430,7 +431,7 @@ func DelegationBlocksRestart(status string, external bool) bool {
 
 // CompletionHoldLive decides whether a completion-delivery hold of this
 // age still pins a gateway restart. Twin of
-// tools/async_delegation.py::completion_hold_live.
+// tools/async_delegation_restart.py::completion_hold_live.
 //
 // A hold is taken when this process publishes a finished completion onto
 // the completion queue and released when the delivery settles (delivered
@@ -500,7 +501,7 @@ func OutcomeReleasesHold(outcome DeliveryOutcome) bool {
 }
 
 // CompletionHoldLedger is the twin of the _completion_holds registry in
-// tools/async_delegation.py: the in-memory pins a process takes when it
+// tools/async_delegation_restart.py: the in-memory pins a process takes when it
 // publishes a finished completion onto the shared queue, counted by the
 // restart accounting so stop() cannot strand a result between queue and
 // chat delivery.
@@ -508,7 +509,10 @@ func OutcomeReleasesHold(outcome DeliveryOutcome) bool {
 // The registry is guarded by a mutex for the same reason the Python twin
 // takes _records_lock: a completion is published on a worker thread while
 // the watcher settles deliveries and the restart accounting counts, all
-// concurrently.
+// concurrently. And like the Python twin, every stamp and every sweep
+// sample is taken UNDER that mutex: a count whose clock sample predates
+// its lock can be older than a hold registered in the gap, and the
+// resulting negative age would prune that new, unsettled pin.
 //
 // ORDERING CONTRACT (the defect this pins): Register MUST run before the
 // event is handed to any consumer (the queue put). A consumer fast enough
@@ -521,25 +525,44 @@ func OutcomeReleasesHold(outcome DeliveryOutcome) bool {
 type CompletionHoldLedger struct {
 	mu    sync.Mutex
 	holds map[string]float64
+	// clock stamps registrations and sweeps; read ONLY while mu is held,
+	// mirroring the Python twin's _hold_clock() under _records_lock.
+	clock func() float64
 }
 
-// NewCompletionHoldLedger returns an empty ledger.
+// monotonicStart anchors the default ledger clock: seconds on a
+// process-local monotonic scale, matching the Python twin's
+// time.monotonic().
+var monotonicStart = time.Now()
+
+func monotonicClock() float64 {
+	return time.Since(monotonicStart).Seconds()
+}
+
+// NewCompletionHoldLedger returns an empty ledger stamped by the
+// monotonic process clock.
 func NewCompletionHoldLedger() *CompletionHoldLedger {
-	return &CompletionHoldLedger{holds: map[string]float64{}}
+	return newCompletionHoldLedger(monotonicClock)
 }
 
-// Register pins one published completion, stamped with the monotonic
-// publication time now. An empty id pins nothing, mirroring the Python
-// twin's guard (a legacy event without a delegation id takes no hold).
-// Re-registering the same id restarts its window, matching
-// _register_completion_hold's overwrite.
-func (l *CompletionHoldLedger) Register(id string, now float64) {
+// newCompletionHoldLedger returns an empty ledger stamped by clock — the
+// seam tests use to pin exact hold ages.
+func newCompletionHoldLedger(clock func() float64) *CompletionHoldLedger {
+	return &CompletionHoldLedger{holds: map[string]float64{}, clock: clock}
+}
+
+// Register pins one published completion, stamped by the ledger clock
+// UNDER the mutex — the sample cannot straddle a concurrent sweep. An
+// empty id pins nothing, mirroring the Python twin's guard (a legacy
+// event without a delegation id takes no hold). Re-registering the same
+// id restarts its window, matching _register_completion_hold's overwrite.
+func (l *CompletionHoldLedger) Register(id string) {
 	if id == "" {
 		return
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.holds[id] = now
+	l.holds[id] = l.clock()
 }
 
 // Settle records one delivery outcome against the pin for id and reports
@@ -560,14 +583,17 @@ func (l *CompletionHoldLedger) Settle(id string, outcome DeliveryOutcome) bool {
 	return true
 }
 
-// LiveCount reports how many pins still block a restart at time now,
-// forgetting the ones whose bound lapsed. Twin of
-// tools/async_delegation.py::completion_delivery_hold_count: expiry drops
-// only the in-memory pin — the durable row stays pending, so the next
-// boot replays the completion instead of losing it.
-func (l *CompletionHoldLedger) LiveCount(now float64) int {
+// LiveCount reports how many pins still block a restart, forgetting the
+// ones whose bound lapsed. Twin of
+// tools/async_delegation_restart.py::completion_delivery_hold_count: the
+// clock is sampled UNDER the mutex, so a registration can never land
+// between the sample and the sweep and be pruned by a stale now; and
+// expiry drops only the in-memory pin — the durable row stays pending,
+// so the next boot replays the completion instead of losing it.
+func (l *CompletionHoldLedger) LiveCount() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	now := l.clock()
 	for id, publishedAt := range l.holds {
 		if !CompletionHoldLive(now-publishedAt, CompletionHoldMaxSeconds) {
 			delete(l.holds, id)
