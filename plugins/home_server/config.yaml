@@ -25,6 +25,9 @@ discord_home_server:
     # A watcher can ask for input via track_task update (needs_you: question).
     # Clear it with needs_you: "" after answering. A broken job takes display
     # priority until recovery. Moving a due or check-by time rearms its ping.
+    # A cron job created for a task gets the task's new text on update. If its
+    # prompt was edited by hand it is left alone, and the thread says so until
+    # the edit is undone. Jobs linked with existing_job are never changed.
     # Saved but pending? Keep the task ID; do not create it again. Ticks
     # retry thread setup, owner lookup, pending closes and watcher cleanup.
     # A crashed sender's claim can take 15 minutes to expire. After Discord's

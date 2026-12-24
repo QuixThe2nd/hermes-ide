@@ -1,6 +1,7 @@
 package hometasks
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -66,7 +67,7 @@ func TestNeedAndFaultAreIndependent(t *testing.T) {
 		t.Helper()
 		got := loadTask(t, e.Home, a.ID)
 		tags := f.channel(a.ThreadID).AppliedTags
-		if got.State != state || len(tags) != 1 || tags[0] != tag || got.Wake != a.Wake {
+		if got.State != state || len(tags) != 1 || tags[0] != tag || !reflect.DeepEqual(got.Wake, a.Wake) {
 			t.Fatalf("want %s, got %s with tags %v, wake %+v", state, got.State, tags, got.Wake)
 		}
 	}

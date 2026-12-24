@@ -31,7 +31,7 @@ import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from hermes_constants import (
     get_hermes_home,
@@ -409,6 +409,31 @@ def _setup_watcher(env: Dict[str, Any], item: Dict[str, Any]) -> None:
                       checked_at=datetime.now(timezone.utc).isoformat()))
 
 
+def _sync_job_text(home: Path, env: Dict[str, Any], job_ids: List[str]) -> Tuple[Dict[str, str], List[str]]:
+    """Give jobs this feature created the text their tasks have now. Returns
+    the jobs that failed, which the next tick retries, and those left alone
+    because their prompt may have been edited by hand."""
+    from cron.jobs import _jobs_lock, load_jobs, update_job, use_cron_store
+    from cron.lifecycle_guard import check_gateway_lifecycle
+
+    if not job_ids:
+        return {}, []
+    failed: Dict[str, str] = {}
+    try:
+        with use_cron_store(home), _jobs_lock():
+            prompts = {job["id"]: str(job.get("prompt") or "") for job in load_jobs() if job["id"] in job_ids}
+            plan = _call_bridge(dict(env, op="job_prompts", prompts=prompts))
+            for item in plan["work"] or []:
+                try:
+                    check_gateway_lifecycle(item["prompt"])  # update_job does not
+                    update_job(item["job_id"], {"prompt": item["prompt"]})
+                except Exception as exc:
+                    failed[item["job_id"]] = f"Task {item['task_id']}: cron job text: {_redact(exc)}"
+            return failed, plan["edited"] or []
+    except Exception as exc:
+        return dict.fromkeys(job_ids, f"Cron job text: {_redact(exc)}"), []
+
+
 def _validate_watcher(home: Path, wake: Dict[str, Any]) -> None:
     if wake["kind"] not in ("existing_job", "job"):
         return
@@ -529,8 +554,7 @@ def handle_track_task(args: Dict[str, Any], **_kwargs: Any) -> str:
         if plan["job_prompt"]:
             from cron.lifecycle_guard import check_gateway_lifecycle
 
-            # create_job makes this check on the same text, but by then the
-            # task and its thread exist.
+            # The cron store checks the same text at best after the task is saved.
             check_gateway_lifecycle(plan["job_prompt"])
         if call["op"] == "create":
             result = _create(call, home, env)
@@ -540,6 +564,14 @@ def handle_track_task(args: Dict[str, Any], **_kwargs: Any) -> str:
             if (call.get("update") or {}).get("needs_you"):
                 env = _with_owner(env)
             result = _call_bridge({**env, **call})
+            if plan["job_prompt"] and result["task"]["wake"].get("job_owned"):
+                job_id = result["task"]["wake"]["job_id"]
+                failed, edited = _sync_job_text(home, env, [job_id])
+                if failed:
+                    result["note"] = f"Task updated. Its cron job gets the new text at the next check. {failed[job_id]}"
+                elif edited:
+                    result["note"] = (f"Task updated, but its cron job {job_id} keeps its prompt, which may have been "
+                                      "edited by hand. Edit the job itself if it should change too.")
     except Exception as exc:
         return json.dumps({"ok": False, "error": _redact(exc)})
     return json.dumps(result)
@@ -697,18 +729,19 @@ def _task_incident(problem: str) -> None:
         core.save_state(state)
 
 
-def _retarget_watcher(target: Dict[str, str]) -> None:
-    from cron.jobs import get_job, update_job
+def _retarget_watcher(target: Dict[str, str], move_link: bool = True) -> None:
+    from cron.jobs import _jobs_lock, get_job, update_job
 
-    job = get_job(target["job_id"])
-    if not job or job.get("deliver") != target["previous"]:
-        return  # removed or already changed since the tick's snapshot
-    # Update only the generated link at the end, never watcher instructions.
-    prefix, separator, tail = job["prompt"].rpartition("- The task's Discord thread is ")
-    updates = {"deliver": target["delivery"]}
-    if separator and tail.startswith("https://discord.com/channels/"):
-        updates["prompt"] = prefix + separator + target["url"] + tail[len(tail.split()[0]):]
-    update_job(job["id"], updates)
+    with _jobs_lock():  # or an edit made in between would be undone
+        job = get_job(target["job_id"])
+        if not job or job.get("deliver") != target["previous"]:
+            return  # removed or already changed since the tick's snapshot
+        # Update only the generated link at the end, never watcher instructions.
+        prefix, separator, tail = job["prompt"].rpartition("- The task's Discord thread is ")
+        updates = {"deliver": target["delivery"]}
+        if move_link and separator and tail.startswith("https://discord.com/channels/"):
+            updates["prompt"] = prefix + separator + target["url"] + tail[len(tail.split()[0]):]
+        update_job(job["id"], updates)
 
 
 def _tick_home(home: Path) -> None:
@@ -744,16 +777,22 @@ def _tick_home(home: Path) -> None:
             with use_cron_store(home):
                 facts = _gather_job_facts(sorted(job_ids))
         result = _call_bridge(dict(env, op="tick", jobs=facts))
+        errors = []
         if any((task.get("wake") or {}).get("setup_key") for task in listed["tasks"]):
-            errors = _setup_watchers(home, env)
-            if errors:
-                result["errors"] = (result.get("errors") or []) + errors
+            errors += _setup_watchers(home, env)
+        failed, _ = _sync_job_text(home, env, [
+            task["wake"]["job_id"] for task in listed["tasks"]
+            if task["wake"].get("job_owned") and facts.get(task["wake"]["job_id"], {}).get("exists")])
+        errors += sorted(set(failed.values()))
+        if errors:
+            result["errors"] = (result.get("errors") or []) + errors
         if result.get("retarget"):
             from cron.jobs import use_cron_store
 
             with use_cron_store(home):
                 for target in result["retarget"]:
-                    _retarget_watcher(target)
+                    # An old text with a new link would look edited by hand.
+                    _retarget_watcher(target, move_link=target["job_id"] not in failed)
         for error in result.get("errors") or []:
             logger.warning("hometasks tick: %s", error)
         problem = "Some task updates failed. Check Discord permissions and run /sethomeserver."

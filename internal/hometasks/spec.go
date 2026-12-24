@@ -108,10 +108,15 @@ type Wake struct {
 	JobID      string `json:"job_id,omitempty"`
 	JobOwned   bool   `json:"job_owned,omitempty"`
 	JobRemoved bool   `json:"job_removed,omitempty"`
-	// Retain setup inputs until the linked cron job is activated.
+	// WakeJob setup inputs. Prompt is kept, because the job's text is composed
+	// again whenever the task changes; the others go once the job is active.
 	Prompt   string `json:"prompt,omitempty"`
 	Schedule string `json:"schedule,omitempty"`
 	SetupKey string `json:"setup_key,omitempty"`
+	// PromptKeys identify the texts the job may hold, each saved before the
+	// cron store is written. Any other text is PromptEdited and left alone.
+	PromptKeys   []string `json:"prompt_keys,omitempty"`
+	PromptEdited bool     `json:"prompt_edited,omitempty"`
 	// WakeCheckBy: RFC3339 checkpoint after which the task needs the user.
 	CheckBy string `json:"check_by,omitempty"`
 }

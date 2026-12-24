@@ -1,6 +1,11 @@
 package hometasks
 
-import "errors"
+import (
+	"errors"
+	"reflect"
+	"slices"
+	"strings"
+)
 
 // WatcherWork is re-read under the cron lock. The unique pause reason lets
 // a new process find a job saved just before a crash without trusting names.
@@ -19,9 +24,14 @@ func (t *Task) jobPrompt(guildID string) string {
 	return JobPrompt(t, ThreadURL(guildID, t.ThreadID), t.Wake.Prompt)
 }
 
+func (t *Task) promptKey(prompt string) string {
+	return ActionNonce(t.ID, "prompt:"+prompt)
+}
+
 func Watchers(e *Env, taskID string) ([]WatcherWork, error) {
 	var work []WatcherWork
 	err := WithStore(e.Home, func(s *Store) (bool, error) {
+		changed := false
 		for i := range s.Tasks {
 			t := &s.Tasks[i]
 			if taskID != "" && t.ID != taskID {
@@ -31,15 +41,88 @@ func Watchers(e *Env, taskID string) ([]WatcherWork, error) {
 			if w.Kind != WakeJob || w.SetupKey == "" || !t.Open() || t.PendingClose != "" || !displayComplete(t) || t.State == StateCreating {
 				continue
 			}
+			prompt := t.jobPrompt(e.GuildID)
+			if key := t.promptKey(prompt); w.JobID == "" && !slices.Contains(w.PromptKeys, key) {
+				w.PromptKeys = append(w.PromptKeys, key)
+				changed = true
+			}
 			work = append(work, WatcherWork{
 				TaskID: t.ID, JobID: w.JobID, PauseReason: "Awaiting task link: " + w.SetupKey,
-				Prompt: t.jobPrompt(e.GuildID), Schedule: w.Schedule,
+				Prompt: prompt, Schedule: w.Schedule,
 				Delivery: "discord:" + t.ChannelID + ":" + t.ThreadID,
 			})
 		}
-		return false, nil
+		return changed, nil
 	})
 	return work, err
+}
+
+// PromptWork is the new text of a cron job whose task has changed.
+type PromptWork struct {
+	TaskID string `json:"task_id"`
+	JobID  string `json:"job_id"`
+	Prompt string `json:"prompt"`
+}
+
+// JobPrompts compares what the cron jobs are told, by job ID, with what their
+// tasks say now. Jobs in edited keep a prompt this feature did not write. It
+// runs under the cron store's lock, so it must not call Discord; the next tick
+// shows an edited prompt.
+func JobPrompts(e *Env, prompts map[string]string) (work []PromptWork, edited []string, err error) {
+	err = WithStore(e.Home, func(s *Store) (bool, error) {
+		changed := false
+		for i := range s.Tasks {
+			t := &s.Tasks[i]
+			w := &t.Wake
+			held, given := prompts[w.JobID]
+			if !given || !w.JobOwned || w.SetupKey != "" || !t.Open() || t.PendingClose != "" || !displayComplete(t) {
+				continue
+			}
+			before := *w
+			if prompt := t.follow(held, e.GuildID); prompt != "" {
+				work = append(work, PromptWork{TaskID: t.ID, JobID: w.JobID, Prompt: prompt})
+			}
+			if w.PromptEdited {
+				edited = append(edited, w.JobID)
+			}
+			changed = changed || !reflect.DeepEqual(before, *w)
+		}
+		return changed, nil
+	})
+	return work, edited, err
+}
+
+// follow returns the prompt that has to replace the one the job holds, or ""
+// to leave it alone.
+func (t *Task) follow(held, guildID string) string {
+	w := &t.Wake
+	if len(w.PromptKeys) == 0 {
+		t.adoptPrompt(held, guildID)
+	}
+	want := t.jobPrompt(guildID)
+	w.PromptEdited = held != want && !slices.Contains(w.PromptKeys, t.promptKey(held))
+	if w.PromptEdited {
+		return ""
+	}
+	w.PromptKeys = []string{t.promptKey(held)}
+	if held == want {
+		return ""
+	}
+	w.PromptKeys = append(w.PromptKeys, t.promptKey(want))
+	return want
+}
+
+// adoptPrompt recognises the job of an older build, which kept neither the
+// instructions nor a key and did not say what the user hears back. A prompt
+// that does not match the task may have been edited by hand.
+func (t *Task) adoptPrompt(held, guildID string) {
+	_, rest, _ := strings.Cut(held, "\nWatcher instructions: ")
+	instructions, _, _ := strings.Cut(rest, "\n\nRules for this run:\n")
+	older := *t
+	older.Wake.Prompt = instructions
+	if strings.Replace(older.jobPrompt(guildID), "What the user hears back: "+t.HearBack+"\n", "", 1) == held {
+		t.Wake.Prompt, t.Wake.PromptKeys = instructions, []string{t.promptKey(held)}
+	}
 }
 
 const faultSetup = "job_setup"
@@ -64,7 +147,7 @@ func Activated(e *Env, taskID, jobID, at string) error {
 			return false, errf("watcher %q is not linked to task %q", jobID, taskID)
 		}
 		t.acceptFacts(at, e.now())
-		t.Wake.SetupKey, t.Wake.Prompt, t.Wake.Schedule = "", "", ""
+		t.Wake.SetupKey, t.Wake.Schedule = "", ""
 		if t.FaultKey == faultSetup && t.Open() && t.PendingClose == "" {
 			t.clearFault()
 		}
@@ -122,7 +205,7 @@ func Removed(e *Env, item Removal) error {
 			return false, errf("watcher cleanup changed for %q", item.TaskID)
 		}
 		t.Wake.JobRemoved = true
-		t.Wake.SetupKey, t.Wake.Prompt, t.Wake.Schedule = "", "", ""
+		t.Wake.SetupKey, t.Wake.Prompt, t.Wake.Schedule, t.Wake.PromptKeys = "", "", "", nil
 		return true, nil
 	})
 }

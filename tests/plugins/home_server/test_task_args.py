@@ -117,7 +117,7 @@ _JOB = {"wake": {"kind": "job", "prompt": "check the box", "schedule": "every 2h
 _LIFECYCLE = "after hermes gateway restart finishes"
 
 
-@pytest.mark.parametrize("field", ["title", "what", "stop_condition"])
+@pytest.mark.parametrize("field", ["title", "what", "stop_condition", "hear_back"])
 def test_lifecycle_command_is_refused_before_saving(tasks, hermes, discord_server, field):
     result = _call(tasks, **_create_args(**_JOB, **{field: _LIFECYCLE}))
     assert not result["ok"] and "gateway" in result["error"], result
@@ -128,9 +128,9 @@ def test_lifecycle_command_is_refused_before_saving(tasks, hermes, discord_serve
     assert _call(tasks, **_create_args(**{field: _LIFECYCLE}))["ok"]
 
 
-@pytest.mark.parametrize("field", ["title", "what", "stop_condition"])
+@pytest.mark.parametrize("field", ["title", "what", "stop_condition", "hear_back"])
 def test_lifecycle_command_cannot_be_edited_into_a_job(tasks, hermes, discord_server, field):
-    """The job's text is composed when its thread is confirmed, so an edit before then reaches it."""
+    """The job's text follows the task, before and after the job exists."""
     from cron.jobs import load_jobs
 
     channel = discord_server.state.channels.pop("7001")
@@ -146,5 +146,4 @@ def test_lifecycle_command_cannot_be_edited_into_a_job(tasks, hermes, discord_se
     tasks._tick_home(hermes)
     job, = load_jobs()
     assert job["enabled"] and "Harmless" in job["prompt"]
-    # The job has its text now, so later edits cannot change it.
-    assert _call(tasks, **edit, updates={field: _LIFECYCLE})["ok"]
+    assert not _call(tasks, **edit, updates={field: _LIFECYCLE})["ok"]

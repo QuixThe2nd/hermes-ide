@@ -84,6 +84,9 @@ func FirstPost(t *Task) string {
 	if t.SourceLink != "" {
 		fmt.Fprintf(&b, "Source: %s\n", t.SourceLink)
 	}
+	if t.Wake.PromptEdited && t.Open() && t.PendingClose == "" {
+		b.WriteString("Its cron job's prompt may have been edited by hand, so the job does not follow changes to this task.\n")
+	}
 	b.WriteString("\nReplies in this thread are about this task; use the `track_task` tool with this ID to update, finish, or drop it.")
 	return b.String()
 }
@@ -182,6 +185,7 @@ func JobPrompt(t *Task, threadURL, instructions string) string {
 
 What is being tracked: %s
 Stop condition: %s
+What the user hears back: %s
 Watcher instructions: %s
 
 Rules for this run:
@@ -190,7 +194,7 @@ Rules for this run:
 - After a successful finish, reply with exactly [SILENT] so the scheduler does not deliver the result twice.
 - If you need input, call track_task with action="update", task_id=%q, updates={"needs_you": "your specific question"}. This pings the owner in the thread and keeps the watcher running. Reuse the same wording until the need changes. Once answered, clear it with the same update and updates={"needs_you": ""}. After either successful update reply exactly [SILENT].
 - The task's Discord thread is %s — updates about this task belong there (track_task handles that); do not post about it anywhere else.`,
-		t.ID, t.Title, t.What, t.StopCondition, instructions, t.ID, t.ID, threadURL)
+		t.ID, t.Title, t.What, t.StopCondition, t.HearBack, instructions, t.ID, t.ID, threadURL)
 }
 
 // ActionNonce is the deterministic Discord nonce for one (task, action)

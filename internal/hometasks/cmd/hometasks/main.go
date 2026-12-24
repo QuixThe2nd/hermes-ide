@@ -4,9 +4,9 @@
 // and errors are written so the token is never logged.
 //
 // Ops: read_args, create, link_job, watchers, watcher_error, activated,
-// removals, removed, unregistered, registered, list, update, finish, drop,
-// tick. Exit codes: 0 — response delivered (check "ok" for business
-// failures); 2 — malformed request.
+// job_prompts, removals, removed, unregistered, registered, list, update,
+// finish, drop, tick. Exit codes: 0 — response delivered (check "ok" for
+// business failures); 2 — malformed request.
 package main
 
 import (
@@ -44,6 +44,7 @@ type request struct {
 	CheckedAt     string                        `json:"checked_at,omitempty"`
 	Removal       hometasks.Removal             `json:"removal,omitempty"`
 	Jobs          map[string]hometasks.JobFacts `json:"jobs,omitempty"`
+	Prompts       map[string]string             `json:"prompts,omitempty"` // by cron job id
 }
 
 func main() {
@@ -99,7 +100,7 @@ func (r *request) env() (*hometasks.Env, error) {
 
 func dispatch(req *request) (map[string]any, error) {
 	switch req.Op {
-	case "read_args", "create", "link_job", "watchers", "watcher_error", "activated", "removals", "removed",
+	case "read_args", "create", "link_job", "watchers", "watcher_error", "activated", "job_prompts", "removals", "removed",
 		"unregistered", "registered", "list", "update", "finish", "drop", "tick":
 	default:
 		return nil, fmt.Errorf("hometasks: unknown op %q", req.Op)
@@ -131,6 +132,9 @@ func dispatch(req *request) (map[string]any, error) {
 		return map[string]any{"ok": true}, hometasks.WatcherError(env, req.TaskID, req.Reason)
 	case "activated":
 		return map[string]any{"ok": true}, hometasks.Activated(env, req.TaskID, req.LinkJobID, req.CheckedAt)
+	case "job_prompts":
+		work, edited, err := hometasks.JobPrompts(env, req.Prompts)
+		return map[string]any{"ok": true, "work": work, "edited": edited}, err
 	case "link_job":
 		task, err := hometasks.LinkJob(env, req.TaskID, req.LinkJobID)
 		if err != nil {

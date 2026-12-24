@@ -108,9 +108,8 @@ type Call struct {
 }
 
 // ReadArgs checks the track_task tool's arguments and turns them into a Call.
-// Nothing is saved. jobPrompt is set when the call decides what a cron job
-// that does not exist yet will be told, so the cron store's own check can run
-// on it first.
+// Nothing is saved. jobPrompt is set when the call changes what a cron job of
+// this feature is told, so that the cron store's own check can run on it first.
 func ReadArgs(e *Env, raw []byte) (call *Call, jobPrompt string, err error) {
 	call = &Call{}
 	in := CreateInput{ID: NextID(), Type: TypeReminder}
@@ -163,12 +162,14 @@ func ReadArgs(e *Env, raw []byte) (call *Call, jobPrompt string, err error) {
 		if threadID != "" && t != s.ResolveTask(threadID) {
 			return false, errf("task_id %s and thread_id %s are not the same task; give one of them", taskID, threadID)
 		}
-		if t != nil && call.Update != nil && t.Wake.SetupKey != "" {
+		if t != nil && call.Update != nil && t.Wake.Kind == WakeJob {
 			proposed := *t
 			if err := proposed.edit(*call.Update); err != nil {
 				return false, err
 			}
-			jobPrompt = proposed.jobPrompt(e.GuildID)
+			if after := proposed.jobPrompt(e.GuildID); after != t.jobPrompt(e.GuildID) {
+				jobPrompt = after
+			}
 		}
 		return false, nil
 	})
