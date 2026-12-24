@@ -111,29 +111,28 @@ func JobFault(j JobFacts, now time.Time) (key, cause string) {
 // ReminderDue reports whether a reminder post is owed for the task right
 // now, which due instance it covers, and whether that post is late (found
 // after downtime). The watermark (LastPostedFor) makes each instance
-// exactly-once; a repeating due time produces successive instances.
+// exactly-once; a repeating due time owes only the latest missed instance.
 func ReminderDue(t *Task, now time.Time) (due bool, instance time.Time, late bool) {
 	if t.Wake.Kind != WakeDue || !t.Open() || t.State == StateCreating {
 		return false, time.Time{}, false
 	}
 	base, err := ParseTime(t.Wake.DueAt)
-	if err != nil {
+	if err != nil || base.After(now) {
 		return false, time.Time{}, false
 	}
 	instance = base
-	if t.Wake.RepeatEverySeconds > 0 && t.LastPostedFor != "" {
-		if last, err := ParseTime(t.LastPostedFor); err == nil {
-			step := time.Duration(t.Wake.RepeatEverySeconds) * time.Second
-			// Next unposted instance strictly after the watermark.
-			for !instance.After(last) {
-				instance = instance.Add(step)
-			}
+	if step := t.Wake.RepeatEverySeconds; step > 0 {
+		// Jump directly to the latest slot, even after long downtime.
+		elapsed := now.Unix() - base.Unix()
+		if now.Nanosecond() < base.Nanosecond() {
+			elapsed--
 		}
-	} else if t.LastPostedFor != "" && t.Wake.RepeatEverySeconds <= 0 {
+		instance = time.Unix(base.Unix()+elapsed/step*step, int64(base.Nanosecond())).UTC()
+		if last, err := ParseTime(t.LastPostedFor); err == nil && !instance.After(last) {
+			return false, time.Time{}, false
+		}
+	} else if t.LastPostedFor != "" {
 		return false, time.Time{}, false // one-shot already posted
-	}
-	if instance.After(now) {
-		return false, time.Time{}, false
 	}
 	return true, instance, now.Sub(instance) > LateAfterSeconds*time.Second
 }

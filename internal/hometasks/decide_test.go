@@ -138,19 +138,45 @@ func TestReminderRepeatSteps(t *testing.T) {
 	base := testNow.Add(-3 * time.Hour)
 	task := reminderTask(base.Format(time.RFC3339), 3600)
 	due, instance, _ := ReminderDue(task, testNow)
-	if !due || !instance.Equal(base) {
-		t.Fatalf("first repeat instance must be the base, got due=%v instance=%s", due, instance)
+	// Every instance up to now is owed; only the LATEST one posts — after
+	// downtime the user gets one (late) reminder, not one per hour missed.
+	if !due || !instance.Equal(testNow) {
+		t.Fatalf("with 3 missed instances the latest must be owed, got due=%v instance=%s", due, instance)
 	}
-	// Watermark at the base → next instance one hour later, still owed.
-	task.LastPostedFor = base.Format(time.RFC3339)
+	// Watermark one step back: the instance right after it is owed.
+	task.LastPostedFor = base.Add(2 * time.Hour).Format(time.RFC3339)
 	due, instance, _ = ReminderDue(task, testNow)
-	if !due || !instance.Equal(base.Add(time.Hour)) {
-		t.Fatalf("second instance must step past the watermark, got due=%v instance=%s", due, instance)
+	if !due || !instance.Equal(testNow) {
+		t.Fatalf("the instance after the watermark must be owed, got due=%v instance=%s", due, instance)
 	}
 	// Watermark at the latest due instance (testNow itself) → nothing owed.
 	task.LastPostedFor = testNow.Format(time.RFC3339)
 	if due, _, _ := ReminderDue(task, testNow); due {
 		t.Fatal("watermark at the latest instance means nothing owed")
+	}
+}
+
+func TestReminderDueRepeatingFastForwardsMissedInstances(t *testing.T) {
+	// 5h30m of downtime on an hourly repeat: the wake is due once, for the
+	// most recent missed instance — never once per missed instance.
+	anchor := testNow.Add(-5*time.Hour - 30*time.Minute)
+	task := reminderTask(anchor.Format(time.RFC3339), 3600)
+	due, instance, late := ReminderDue(task, testNow)
+	if !due {
+		t.Fatal("repeating reminder with missed instances must be due")
+	}
+	wantInstance := anchor.Add(5 * time.Hour) // 30 minutes ago
+	if !instance.Equal(wantInstance) {
+		t.Fatalf("expected the latest missed instance %s, got %s", wantInstance, instance)
+	}
+	if !late {
+		t.Fatal("an instance missed by 30 minutes must be marked late")
+	}
+	// After posting that instance, the same window must not be due again:
+	// the next instance is in the future.
+	task.LastPostedFor = instance.Format(time.RFC3339)
+	if dueAgain, _, _ := ReminderDue(task, testNow); dueAgain {
+		t.Fatal("posting the latest missed instance must settle the repeat")
 	}
 }
 
