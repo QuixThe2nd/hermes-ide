@@ -3,9 +3,10 @@
 // on stdout. The Discord bot token travels inside the request — never argv,
 // and errors are written so the token is never logged.
 //
-// Ops: next_id, create, link_job, job_prompt, list, update, finish, drop,
-// tick. Exit codes: 0 — response delivered (check "ok" for business
-// failures); 2 — malformed request.
+// Ops: read_args, create, link_job, watchers, watcher_error, activated,
+// removals, removed, list, update, finish, drop, tick. Exit codes: 0 —
+// response delivered (check "ok" for business failures); 2 — malformed
+// request.
 package main
 
 import (
@@ -14,7 +15,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"time"
 
 	"github.com/QuixThe2nd/hermes-ide/internal/hometasks"
 )
@@ -28,21 +28,20 @@ type request struct {
 	GuildID string `json:"guild_id,omitempty"`
 	OwnerID string `json:"owner_id,omitempty"`
 	Now     string `json:"now,omitempty"` // RFC3339 override (tests)
-	At      string `json:"at,omitempty"`
 
 	Channel hometasks.ChannelMeta `json:"channel,omitempty"`
 
-	TaskID          string                        `json:"task_id,omitempty"`
-	Ref             string                        `json:"ref,omitempty"` // task id OR thread id
-	Create          *hometasks.CreateInput        `json:"create,omitempty"`
-	Update          *hometasks.UpdateInput        `json:"update,omitempty"`
-	Result          string                        `json:"result,omitempty"`
-	Reason          string                        `json:"reason,omitempty"`
-	IncludeClosed   bool                          `json:"include_closed,omitempty"`
-	LinkJobID       string                        `json:"link_job_id,omitempty"`
-	Removal         hometasks.Removal             `json:"removal,omitempty"`
-	JobInstructions string                        `json:"job_instructions,omitempty"`
-	Jobs            map[string]hometasks.JobFacts `json:"jobs,omitempty"`
+	Args          json.RawMessage               `json:"args,omitempty"` // the track_task tool's own arguments
+	TaskID        string                        `json:"task_id,omitempty"`
+	Ref           string                        `json:"ref,omitempty"` // task id OR thread id
+	Create        json.RawMessage               `json:"create,omitempty"`
+	Update        json.RawMessage               `json:"update,omitempty"`
+	Result        string                        `json:"result,omitempty"`
+	Reason        string                        `json:"reason,omitempty"`
+	IncludeClosed bool                          `json:"include_closed,omitempty"`
+	LinkJobID     string                        `json:"link_job_id,omitempty"`
+	Removal       hometasks.Removal             `json:"removal,omitempty"`
+	Jobs          map[string]hometasks.JobFacts `json:"jobs,omitempty"`
 }
 
 func main() {
@@ -98,9 +97,7 @@ func (r *request) env() (*hometasks.Env, error) {
 
 func dispatch(req *request) (map[string]any, error) {
 	switch req.Op {
-	case "next_id":
-		return map[string]any{"ok": true, "id": hometasks.NextID()}, nil
-	case "parse_time", "create", "link_job", "job_prompt", "watchers", "watcher_error", "activated", "removals", "removed", "list", "update", "finish", "drop", "tick":
+	case "read_args", "create", "link_job", "watchers", "watcher_error", "activated", "removals", "removed", "list", "update", "finish", "drop", "tick":
 	default:
 		return nil, fmt.Errorf("hometasks: unknown op %q", req.Op)
 	}
@@ -109,29 +106,11 @@ func dispatch(req *request) (map[string]any, error) {
 		return nil, err
 	}
 	switch req.Op {
-	case "parse_time":
-		now := env.Now
-		if now.IsZero() {
-			now = time.Now()
-		}
-		at, err := hometasks.ParseDueTime(req.At, now)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"ok": true, "at": at.UTC().Format(time.RFC3339Nano)}, nil
+	case "read_args":
+		call, prompt, err := hometasks.ReadArgs(env, req.Args)
+		return map[string]any{"ok": true, "call": call, "job_prompt": prompt}, err
 	case "create":
-		if req.Create == nil {
-			return nil, fmt.Errorf("hometasks: create needs a create object")
-		}
-		res, err := hometasks.Create(env, *req.Create)
-		if err != nil {
-			if res != nil {
-				return map[string]any{"ok": true, "task": res.Task, "pending": err.Error()}, nil
-			}
-			return nil, err
-		}
-		return map[string]any{"ok": true, "task": res.Task,
-			"thread_url": res.ThreadURL, "opening_text": res.OpeningText}, nil
+		return create(env, req.Create)
 	case "removals":
 		pending, err := hometasks.Removals(env, req.TaskID)
 		return map[string]any{"ok": true, "pending": pending}, err
@@ -150,8 +129,6 @@ func dispatch(req *request) (map[string]any, error) {
 			return nil, err
 		}
 		return map[string]any{"ok": true, "task": task}, nil
-	case "job_prompt":
-		return jobPrompt(env, req.TaskID, req.JobInstructions)
 	case "list":
 		tasks, err := hometasks.List(env, req.IncludeClosed)
 		if err != nil {
@@ -159,10 +136,11 @@ func dispatch(req *request) (map[string]any, error) {
 		}
 		return map[string]any{"ok": true, "tasks": tasks}, nil
 	case "update":
-		if req.Update == nil {
-			return nil, fmt.Errorf("hometasks: update needs an update object")
+		upd, err := hometasks.ReadUpdate(req.Update)
+		if err != nil {
+			return nil, err
 		}
-		task, err := hometasks.Update(env, req.Ref, *req.Update)
+		task, err := hometasks.Update(env, req.Ref, upd)
 		if err != nil {
 			return nil, err
 		}
@@ -192,17 +170,18 @@ func dispatch(req *request) (map[string]any, error) {
 	return nil, fmt.Errorf("hometasks: unhandled op %q", req.Op)
 }
 
-func jobPrompt(env *hometasks.Env, taskID, instructions string) (map[string]any, error) {
-	tasks, err := hometasks.List(env, true)
+func create(env *hometasks.Env, raw []byte) (map[string]any, error) {
+	in, err := hometasks.ReadCreate(raw)
 	if err != nil {
 		return nil, err
 	}
-	for i := range tasks {
-		if tasks[i].ID == taskID {
-			t := &tasks[i]
-			return map[string]any{"ok": true, "prompt": hometasks.JobPrompt(
-				t, hometasks.ThreadURL(env.GuildID, t.ThreadID), instructions)}, nil
+	res, err := hometasks.Create(env, in)
+	if err != nil {
+		if res != nil {
+			return map[string]any{"ok": true, "task": res.Task, "pending": err.Error()}, nil
 		}
+		return nil, err
 	}
-	return nil, fmt.Errorf("hometasks: no task %q", taskID)
+	return map[string]any{"ok": true, "task": res.Task,
+		"thread_url": res.ThreadURL, "opening_text": res.OpeningText}, nil
 }

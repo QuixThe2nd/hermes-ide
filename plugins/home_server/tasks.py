@@ -269,46 +269,6 @@ def tool_available() -> bool:
         return False
 
 
-def _relative_to_rfc3339(value: str) -> str:
-    """Use the same duration bounds and timestamp grammar as task edits."""
-    return _call_bridge({"op": "parse_time", "at": value.strip()})["at"]
-
-
-def _require(args: Dict[str, Any], *names: str) -> None:
-    for name in names:
-        if not str(args.get(name) or "").strip():
-            raise RuntimeError(f"track_task: {name} is required")
-
-
-def _build_wake(args: Dict[str, Any]) -> Dict[str, Any]:
-    wake = args.get("wake")
-    if not isinstance(wake, dict):
-        raise RuntimeError(
-            "track_task: wake is required — give a due time, a new cron job, "
-            "an existing cron job id, or a check-by time"
-        )
-    kind = str(wake.get("kind") or "")
-    if kind == "due":
-        _require(wake, "at")
-        out: Dict[str, Any] = {"kind": "due", "due_at": _relative_to_rfc3339(str(wake["at"]))}
-        repeat = wake.get("repeat_seconds", 0)
-        if type(repeat) is not int or repeat < 0:
-            raise ValueError("repeat_seconds must be a non-negative integer")
-        if repeat > 0:
-            out["repeat_every_seconds"] = repeat
-        return out
-    if kind == "job":
-        _require(wake, "prompt", "schedule")
-        return {"kind": "job", "prompt": str(wake["prompt"]), "schedule": str(wake["schedule"])}
-    if kind == "existing_job":
-        _require(wake, "job_id")
-        return {"kind": "existing_job", "job_id": str(wake["job_id"])}
-    if kind == "check_by":
-        _require(wake, "at")
-        return {"kind": "check_by", "check_by": _relative_to_rfc3339(str(wake["at"]))}
-    raise RuntimeError(f"track_task: unknown wake kind {kind!r}")
-
-
 def _seed_thread(thread_id: str, thread_name: str, opening_text: str) -> None:
     """Mark participation + seed the thread session (shared hermes_starts code)."""
     if not thread_id:
@@ -405,25 +365,11 @@ def _validate_watcher(home: Path, wake: Dict[str, Any]) -> None:
             raise ValueError(f"Invalid watcher schedule: {exc}") from exc
 
 
-def _create(args: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Dict[str, Any]:
-    _require(args, "title", "what", "hear_back", "stop_condition")
-    wake = _build_wake(args)
+def _create(call: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Dict[str, Any]:
+    wake, task_id = call["create"]["wake"], call["create"]["id"]
     _validate_watcher(home, wake)
-    task_id = _call_bridge({"op": "next_id"})["id"]
-    create_req = dict(_with_owner(env))
-    create_req["op"] = "create"
-    create_req["create"] = {
-        "id": task_id,
-        "title": str(args["title"]).strip(),
-        "type": str(args.get("task_type") or "reminder"),
-        "what": str(args["what"]).strip(),
-        "hear_back": str(args["hear_back"]).strip(),
-        "stop_condition": str(args["stop_condition"]).strip(),
-        "source_link": str(args.get("source_link") or ""),
-        "wake": wake,
-    }
     try:
-        result = _call_bridge(create_req)
+        result = _call_bridge({**_with_owner(env), **call})
     except Exception as exc:
         # The subprocess can die after saving but before returning the ID.
         records = _call_bridge(dict(env, op="list", include_closed=True))
@@ -446,7 +392,7 @@ def _create(args: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Dict[str, 
             raise
 
     task["thread_name"] = str(result.get("thread_url") or "").rsplit("/", 1)[-1]
-    _seed_thread(thread_id, str(args["title"]).strip(), str(result.get("opening_text") or ""))
+    _seed_thread(thread_id, str(task["title"]), str(result.get("opening_text") or ""))
     return {
         "ok": True,
         "task_id": task.get("id"),
@@ -486,17 +432,10 @@ def _remove_watchers(home: Path, task_id: str = "") -> None:
             _call_bridge({"op": "removed", "home": str(home), "removal": item})
 
 
-def _finish_or_drop(args: Dict[str, Any], home: Path, env: Dict[str, Any], op: str) -> Dict[str, Any]:
-    ref = str(args.get("task_id") or args.get("thread_id") or "")
-    if not ref:
-        raise RuntimeError("track_task: task_id or thread_id is required")
-    text_key = "result" if op == "finish" else "reason"
-    _require(args, text_key)
-    if op == "finish":
+def _finish_or_drop(call: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Dict[str, Any]:
+    if call["op"] == "finish":
         env = _with_owner(env)
-    response = _call_bridge(
-        dict(env, op=op, ref=ref, **{text_key: str(args[text_key])})
-    )
+    response = _call_bridge({**env, **call})
     # The bridge only flags feature-created jobs; a pre-existing linked job
     # is never touched.
     remove_job_id = str(response.get("remove_job_id") or "")
@@ -519,33 +458,16 @@ def handle_track_task(args: Dict[str, Any], **_kwargs: Any) -> str:
     """Registry handler for the track_task tool. Returns a JSON string."""
     home = get_hermes_home()
     try:
-        action = str(args.get("action") or "")
         env = _bridge_env(home)
-        if action == "create":
-            result = _create(args, home, env)
-        elif action == "list":
-            response = _call_bridge(
-                dict(env, op="list", include_closed=bool(args.get("include_closed")))
-            )
-            result = {"ok": True, "tasks": response.get("tasks") or []}
-        elif action == "update":
-            updates = args.get("updates")
-            if not isinstance(updates, dict) or not updates:
-                raise RuntimeError("track_task: updates object is required")
-            ref = str(args.get("task_id") or args.get("thread_id") or "")
-            if not ref:
-                raise RuntimeError("track_task: task_id or thread_id is required")
-            if updates.get("needs_you"):
-                env = _with_owner(env)
-            response = _call_bridge(dict(env, op="update", ref=ref, update=updates))
-            result = {"ok": True, "task": response.get("task")}
-        elif action in ("finish", "drop"):
-            result = _finish_or_drop(args, home, env, action)
+        call = _call_bridge(dict(env, op="read_args", args=args))["call"]
+        if call["op"] == "create":
+            result = _create(call, home, env)
+        elif call["op"] in ("finish", "drop"):
+            result = _finish_or_drop(call, home, env)
         else:
-            raise RuntimeError(
-                f"track_task: unknown action {action!r} "
-                "(create, list, update, finish, drop)"
-            )
+            if (call.get("update") or {}).get("needs_you"):
+                env = _with_owner(env)
+            result = _call_bridge({**env, **call})
     except Exception as exc:
         return json.dumps({"ok": False, "error": str(exc)})
     return json.dumps(result)
@@ -872,6 +794,7 @@ _TOOL_SCHEMA = {
                     "job_id": {"type": "string", "description": "id of the user's existing cron job (existing_job)"},
                 },
                 "required": ["kind"],
+                "additionalProperties": False,
             },
             "task_id": {"type": "string", "description": "task id (update, finish, drop)"},
             "thread_id": {"type": "string", "description": "thread id also identifies the task (update, finish, drop)"},
@@ -892,12 +815,14 @@ _TOOL_SCHEMA = {
                         "description": "Question to ping the owner once in the task thread. Reuse wording until the need changes; empty string clears it after an answer. Omit to leave unchanged.",
                     },
                 },
+                "additionalProperties": False,
             },
             "result": {"type": "string", "description": "the outcome to post (finish)"},
             "reason": {"type": "string", "description": "why the task is dropped (drop)"},
             "include_closed": {"type": "boolean", "description": "include done/dropped tasks (list)"},
         },
         "required": ["action"],
+        "additionalProperties": False,
     },
 }
 

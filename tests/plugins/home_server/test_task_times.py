@@ -1,4 +1,5 @@
 import json
+import re
 
 import pytest
 
@@ -8,9 +9,10 @@ from tests.plugins.home_server.test_tasks import (
 
 
 @pytest.mark.parametrize("value", ["200000d", "1.5d", "2h30d", "7dd", "99999999999999999999999h"])
-def test_invalid_relative_time(tasks, value):
-    with pytest.raises((ValueError, RuntimeError), match="time|duration"):
-        tasks._relative_to_rfc3339(value)
+def test_invalid_relative_time(tasks, hermes, value):
+    result = json.loads(tasks.handle_track_task(_create_args(wake={"kind": "due", "at": value})))
+    assert not result["ok"] and re.search("time|duration", result["error"])
+    assert not (hermes / "home_server" / "tasks.json").exists()
 
 
 def test_invalid_repeat_not_coerced(tasks, hermes):

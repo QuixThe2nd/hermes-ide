@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -131,19 +132,19 @@ type CreateInput struct {
 // ValidateCreate enforces the create contract, most importantly invariant 2:
 // a task with no wake is refused with a clear error.
 func ValidateCreate(in CreateInput) error {
-	if in.Title == "" {
+	if strings.TrimSpace(in.Title) == "" {
 		return errf("create refused: title is required")
 	}
 	if in.Type != TypeReminder && in.Type != TypeWaiting {
 		return errf("create refused: type must be %q or %q", TypeReminder, TypeWaiting)
 	}
-	if in.What == "" {
+	if strings.TrimSpace(in.What) == "" {
 		return errf("create refused: what is required (what is being tracked)")
 	}
-	if in.HearBack == "" {
+	if strings.TrimSpace(in.HearBack) == "" {
 		return errf("create refused: hear_back is required (when the user will hear back)")
 	}
-	if in.StopCondition == "" {
+	if strings.TrimSpace(in.StopCondition) == "" {
 		return errf("create refused: stop_condition is required (when tracking ends)")
 	}
 	switch in.Wake.Kind {
@@ -156,8 +157,8 @@ func ValidateCreate(in CreateInput) error {
 		}
 	case WakeJob:
 		// JobID may still be empty at record time (the job is created after
-		// the thread exists so its delivery can target the thread); the
-		// prompt and schedule were validated by the bridge before this call.
+		// the thread exists so its delivery can target the thread). ReadArgs
+		// and the bridge checked the prompt and schedule before this call.
 	case WakeExistingJob:
 		if in.Wake.JobID == "" {
 			return errf("create refused: existing_job wake needs a job_id")

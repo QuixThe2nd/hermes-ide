@@ -76,16 +76,6 @@ func baseReq(t *testing.T, srv *httptest.Server, op string) map[string]any {
 	}
 }
 
-func TestBridgeNextID(t *testing.T) {
-	resp, code := call(t, map[string]any{"op": "next_id"})
-	if code != 0 || resp["ok"] != true {
-		t.Fatalf("next_id: code=%d resp=%v", code, resp)
-	}
-	if id, _ := resp["id"].(string); !strings.HasPrefix(id, "t") {
-		t.Fatalf("id: %v", resp["id"])
-	}
-}
-
 func TestBridgeMalformed(t *testing.T) {
 	var out, errBuf bytes.Buffer
 	code := run(strings.NewReader("{nope"), &out, &errBuf)

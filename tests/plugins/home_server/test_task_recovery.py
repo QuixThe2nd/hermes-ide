@@ -47,8 +47,8 @@ def test_retry_owner(tasks, hermes, discord_server, monkeypatch, action):
     if action == "tick":
         tasks._tick_home(hermes)
     else:
-        result = _call(tasks, action=action, task_id=created["task_id"],
-                       updates={"needs_you": "Which build?"}, result="green")
+        said = {"finish": {"result": "green"}, "update": {"updates": {"needs_you": "Which build?"}}}
+        result = _call(tasks, action=action, task_id=created["task_id"], **said[action])
         assert result["ok"], result
     assert len(_pings(discord_server, created)) == 1
     assert _read_store(hermes)["tasks"][created["task_id"]]["owner_id"] == "4242"

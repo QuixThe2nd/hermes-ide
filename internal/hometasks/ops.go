@@ -1,6 +1,9 @@
 package hometasks
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // ChannelMeta records how the tasks channel was actually provisioned: its
 // real kind (forum, or text when Discord refused a forum) and, for forums,
@@ -102,6 +105,13 @@ func validateEnv(e *Env) error {
 	return nil
 }
 
+func (in CreateInput) task() Task {
+	return Task{
+		ID: in.ID, Title: in.Title, Type: in.Type, What: in.What, HearBack: in.HearBack,
+		StopCondition: in.StopCondition, SourceLink: in.SourceLink, Wake: in.Wake, OwnerID: in.OwnerID,
+	}
+}
+
 // Create validates, persists (state "creating"), then builds the Discord
 // display. Tick resumes from the durable record and checks for orphans.
 func Create(e *Env, in CreateInput) (*CreateResult, error) {
@@ -115,13 +125,9 @@ func Create(e *Env, in CreateInput) (*CreateResult, error) {
 	if in.OwnerID == "" {
 		in.OwnerID = e.OwnerID
 	}
-	task := Task{
-		ID: in.ID, Title: in.Title, Type: in.Type, What: in.What,
-		HearBack: in.HearBack, StopCondition: in.StopCondition,
-		SourceLink: in.SourceLink, Wake: in.Wake, OwnerID: in.OwnerID,
-		State: StateCreating, ChannelID: e.Channel.ID, ChannelKind: e.Channel.Kind, NoOrphan: true,
-		CreatedAt: now, UpdatedAt: now,
-	}
+	task := in.task()
+	task.State, task.ChannelID, task.ChannelKind = StateCreating, e.Channel.ID, e.Channel.Kind
+	task.NoOrphan, task.CreatedAt, task.UpdatedAt = true, now, now
 	if task.ID == "" {
 		task.ID = NextID()
 	}
@@ -190,7 +196,7 @@ func LinkJob(e *Env, taskID, jobID string) (*Task, error) {
 
 // List returns tasks, open-only unless includeClosed.
 func List(e *Env, includeClosed bool) ([]Task, error) {
-	var out []Task
+	out := []Task{} // an empty list, never null
 	err := WithStore(e.Home, func(s *Store) (bool, error) {
 		for _, t := range s.SortedTasks() {
 			if includeClosed || t.Open() {
@@ -218,6 +224,31 @@ type UpdateInput struct {
 	NeedsYou           *string `json:"needs_you,omitempty"`
 }
 
+// edit applies the changes to a task's text. Only its source link may be
+// cleared; the rest is required.
+func (t *Task) edit(upd UpdateInput) error {
+	for _, field := range []struct {
+		name        string
+		value, into *string
+	}{
+		{"title", upd.Title, &t.Title},
+		{"what", upd.What, &t.What},
+		{"hear_back", upd.HearBack, &t.HearBack},
+		{"stop_condition", upd.StopCondition, &t.StopCondition},
+		{"source_link", upd.SourceLink, &t.SourceLink},
+	} {
+		if field.value == nil {
+			continue
+		}
+		text := strings.TrimSpace(*field.value)
+		if text == "" && field.name != "source_link" {
+			return errf("updates: %s is blank", field.name)
+		}
+		*field.into = text
+	}
+	return nil
+}
+
 // Update edits a task's record and refreshes the thread's state display. The
 // thread is renamed only when the title itself changed — Discord strictly
 // rate-limits renames, so state changes ride tags/starter edits instead.
@@ -240,20 +271,8 @@ func Update(e *Env, ref string, upd UpdateInput) (*Task, error) {
 		if t.OwnerID == "" {
 			t.OwnerID = e.OwnerID
 		}
-		if upd.Title != nil && *upd.Title != "" {
-			t.Title = *upd.Title
-		}
-		if upd.What != nil && *upd.What != "" {
-			t.What = *upd.What
-		}
-		if upd.HearBack != nil && *upd.HearBack != "" {
-			t.HearBack = *upd.HearBack
-		}
-		if upd.StopCondition != nil && *upd.StopCondition != "" {
-			t.StopCondition = *upd.StopCondition
-		}
-		if upd.SourceLink != nil {
-			t.SourceLink = *upd.SourceLink
+		if err := t.edit(upd); err != nil {
+			return false, err
 		}
 		if upd.DueAt != nil {
 			if t.Wake.Kind != WakeDue {
@@ -261,7 +280,7 @@ func Update(e *Env, ref string, upd UpdateInput) (*Task, error) {
 			}
 			parsed, perr := ParseDueTime(*upd.DueAt, e.now())
 			if perr != nil {
-				return false, perr
+				return false, errf("updates: due_at: %v", perr)
 			}
 			if movedTime(t.Wake.DueAt, parsed) {
 				t.Wake.DueAt = parsed.UTC().Format(time.RFC3339Nano)
@@ -281,7 +300,7 @@ func Update(e *Env, ref string, upd UpdateInput) (*Task, error) {
 			}
 			parsed, perr := ParseDueTime(*upd.CheckBy, e.now())
 			if perr != nil {
-				return false, perr
+				return false, errf("updates: check_by: %v", perr)
 			}
 			if movedTime(t.Wake.CheckBy, parsed) {
 				t.ReleaseClaim(t.wakeClaim("checkby"))

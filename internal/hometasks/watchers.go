@@ -13,6 +13,12 @@ type WatcherWork struct {
 	Delivery    string `json:"delivery"`
 }
 
+// jobPrompt is what the task's cron job is told. ReadArgs composes it too, so
+// that what the cron store would refuse is refused before anything is saved.
+func (t *Task) jobPrompt(guildID string) string {
+	return JobPrompt(t, ThreadURL(guildID, t.ThreadID), t.Wake.Prompt)
+}
+
 func Watchers(e *Env, taskID string) ([]WatcherWork, error) {
 	var work []WatcherWork
 	err := WithStore(e.Home, func(s *Store) (bool, error) {
@@ -27,7 +33,7 @@ func Watchers(e *Env, taskID string) ([]WatcherWork, error) {
 			}
 			work = append(work, WatcherWork{
 				TaskID: t.ID, JobID: w.JobID, PauseReason: "Awaiting task link: " + w.SetupKey,
-				Prompt: JobPrompt(t, ThreadURL(e.GuildID, t.ThreadID), w.Prompt), Schedule: w.Schedule,
+				Prompt: t.jobPrompt(e.GuildID), Schedule: w.Schedule,
 				Delivery: "discord:" + t.ChannelID + ":" + t.ThreadID,
 			})
 		}
