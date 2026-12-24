@@ -41,6 +41,7 @@ type request struct {
 	Reason        string                        `json:"reason,omitempty"`
 	IncludeClosed bool                          `json:"include_closed,omitempty"`
 	LinkJobID     string                        `json:"link_job_id,omitempty"`
+	CheckedAt     string                        `json:"checked_at,omitempty"`
 	Removal       hometasks.Removal             `json:"removal,omitempty"`
 	Jobs          map[string]hometasks.JobFacts `json:"jobs,omitempty"`
 }
@@ -129,7 +130,7 @@ func dispatch(req *request) (map[string]any, error) {
 	case "watcher_error":
 		return map[string]any{"ok": true}, hometasks.WatcherError(env, req.TaskID, req.Reason)
 	case "activated":
-		return map[string]any{"ok": true}, hometasks.Activated(env, req.TaskID, req.LinkJobID)
+		return map[string]any{"ok": true}, hometasks.Activated(env, req.TaskID, req.LinkJobID, req.CheckedAt)
 	case "link_job":
 		task, err := hometasks.LinkJob(env, req.TaskID, req.LinkJobID)
 		if err != nil {

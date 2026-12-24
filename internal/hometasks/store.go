@@ -73,6 +73,8 @@ type Task struct {
 	FaultSince    string          `json:"fault_since,omitempty"`
 	Faults        map[string]bool `json:"faults,omitempty"`
 	CheckByPinged bool            `json:"check_by_pinged,omitempty"`
+	// JobCheckedAt is when the last facts used for this task were read.
+	JobCheckedAt string `json:"job_checked_at,omitempty"`
 
 	// An unanswered agent request is independent of job health and wakes.
 	NeedsYou     string `json:"needs_you,omitempty"`

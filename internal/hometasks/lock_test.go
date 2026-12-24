@@ -49,7 +49,7 @@ func TestNoStoreLockDuringDiscordCalls(t *testing.T) {
 		if _, err := LinkJob(e, watcher.ID, "j"); err != nil {
 			t.Fatal(err)
 		}
-		if err := Activated(e, watcher.ID, "j"); err != nil {
+		if err := Activated(e, watcher.ID, "j", ""); err != nil {
 			t.Fatal(err)
 		}
 		tickOK(t, e, map[string]JobFacts{"j": {Exists: true, Paused: true}})

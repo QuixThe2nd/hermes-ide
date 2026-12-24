@@ -553,10 +553,7 @@ func (e *Env) checkJob(task *Task, jobs map[string]JobFacts, result *TickResult)
 		}
 		key, cause = JobFault(facts, e.now())
 	}
-	if key == "" && (current.FaultKey == "" || !current.recovered(facts)) {
-		return
-	}
-	if err := e.observeFault(current, key, cause, facts.CheckedAt, result); err != nil {
+	if err := e.observeFault(current, key, cause, facts, result); err != nil {
 		result.Errors = append(result.Errors, fmt.Sprintf("task %s: fault %v", current.ID, err))
 	}
 }

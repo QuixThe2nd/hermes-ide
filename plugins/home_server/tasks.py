@@ -219,7 +219,24 @@ def _bridge_env(home: Path) -> Dict[str, Any]:
 
 
 def _gather_job_facts(job_ids: List[str]) -> Dict[str, Any]:
-    """Health facts for linked cron jobs, from the currently scoped store."""
+    """Health facts for linked cron jobs, each with the time it was read."""
+    from cron.jobs import _jobs_lock
+
+    facts: Dict[str, Any] = {}
+    for job_id in job_ids:
+        # One reader at a time, so a later time always means later facts.
+        with _jobs_lock():
+            now = datetime.now(timezone.utc)
+            try:
+                facts[job_id] = _job_facts(job_id, now)
+            except Exception as exc:
+                logger.warning("Cannot check cron job %s: %s", job_id, exc)
+                facts[job_id] = {"unavailable": True}
+        facts[job_id]["checked_at"] = now.isoformat()
+    return facts
+
+
+def _job_facts(job_id: str, now: datetime) -> Dict[str, Any]:
     from cron.constants import FIRE_CLAIM_TTL_SECONDS
     from cron.executions import list_executions
     from cron.quota_hold import hold_active
@@ -231,53 +248,47 @@ def _gather_job_facts(job_ids: List[str]) -> Dict[str, Any]:
         get_job,
     )
 
-    now = datetime.now(timezone.utc)
-    facts: Dict[str, Any] = {}
-    for job_id in job_ids:
-        job = get_job(job_id)
-        # Newest first. A start that was skipped says nothing about the job.
-        runs = list_executions(job_id=job_id, include_unstarted=False)
-        latest = runs[0] if runs else {}
-        status = str(latest.get("status") or "")
-        execution = {
-            "latest_execution_status": status,
-            "latest_execution_error": _redact(latest.get("error")),
-        }
-        if job is None:
-            facts[job_id] = {"exists": False, **execution}
-            continue
-        run_claim = job.get("run_claim")
-        fire_claim = job.get("fire_claim")
-        run_live = _claim_is_live(run_claim, now, _oneshot_run_claim_ttl_seconds())
-        fire_live = _claim_is_live(fire_claim, now, FIRE_CLAIM_TTL_SECONDS)
-        raw_schedule = job.get("schedule")
-        schedule: Dict[str, Any] = raw_schedule if isinstance(raw_schedule, dict) else {}
-        facts[job_id] = {
-            "exists": True,
-            "checked_at": now.isoformat(),
-            # A quiet run delivers nothing, so look past it to the last delivery.
-            "delivered_at": None if latest.get("delivery_outcome") is None else next(
-                (run["finished_at"] for run in runs if run["delivery_outcome"] == "delivered"), ""),
-            "enabled": bool(job.get("enabled", True)),
-            "paused": effective_job_state(job) == "paused",
-            "state": effective_job_state(job),
-            "kind": str(schedule.get("kind") or ""),
-            "last_status": str(job.get("last_status") or ""),
-            "last_error": _redact(job.get("last_error")),
-            "last_delivery_error": _redact(job.get("last_delivery_error")),
-            "delivery": str(job.get("deliver") or ""),
-            "failure_streak": int(job.get("failure_streak") or 0),
-            "next_run_at": str(job.get("next_run_at") or ""),
-            "last_run_at": str(job.get("last_run_at") or ""),
-            "run_claim_live": run_live,
-            "fire_claim_live": fire_live,
-            **execution,
-            "scheduler_retry": bool((job.get(STATE_KEY) or {}).get("attempt"))
-            or hold_active(job, now),
-            "interrupted": bool((run_claim or fire_claim) and not (run_live or fire_live)
-                                and status not in ("completed", "failed")),
-        }
-    return facts
+    job = get_job(job_id)
+    # Newest first. A start that was skipped says nothing about the job.
+    runs = list_executions(job_id=job_id, include_unstarted=False)
+    latest = runs[0] if runs else {}
+    status = str(latest.get("status") or "")
+    execution = {
+        "latest_execution_status": status,
+        "latest_execution_error": _redact(latest.get("error")),
+    }
+    if job is None:
+        return {"exists": False, **execution}
+    run_claim = job.get("run_claim")
+    fire_claim = job.get("fire_claim")
+    run_live = _claim_is_live(run_claim, now, _oneshot_run_claim_ttl_seconds())
+    fire_live = _claim_is_live(fire_claim, now, FIRE_CLAIM_TTL_SECONDS)
+    raw_schedule = job.get("schedule")
+    schedule: Dict[str, Any] = raw_schedule if isinstance(raw_schedule, dict) else {}
+    return {
+        "exists": True,
+        # A quiet run delivers nothing, so look past it to the last delivery.
+        "delivered_at": None if latest.get("delivery_outcome") is None else next(
+            (run["finished_at"] for run in runs if run["delivery_outcome"] == "delivered"), ""),
+        "enabled": bool(job.get("enabled", True)),
+        "paused": effective_job_state(job) == "paused",
+        "state": effective_job_state(job),
+        "kind": str(schedule.get("kind") or ""),
+        "last_status": str(job.get("last_status") or ""),
+        "last_error": _redact(job.get("last_error")),
+        "last_delivery_error": _redact(job.get("last_delivery_error")),
+        "delivery": str(job.get("deliver") or ""),
+        "failure_streak": int(job.get("failure_streak") or 0),
+        "next_run_at": str(job.get("next_run_at") or ""),
+        "last_run_at": str(job.get("last_run_at") or ""),
+        "run_claim_live": run_live,
+        "fire_claim_live": fire_live,
+        **execution,
+        "scheduler_retry": bool((job.get(STATE_KEY) or {}).get("attempt"))
+        or hold_active(job, now),
+        "interrupted": bool((run_claim or fire_claim) and not (run_live or fire_live)
+                            and status not in ("completed", "failed")),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -394,7 +405,8 @@ def _setup_watcher(env: Dict[str, Any], item: Dict[str, Any]) -> None:
         _call_bridge(dict(env, op="link_job", task_id=item["task_id"], link_job_id=job["id"]))
     if job.get("paused_reason") == reason and not resume_job(job["id"]):
         raise RuntimeError("could not activate linked watcher")
-    _call_bridge(dict(env, op="activated", task_id=item["task_id"], link_job_id=job["id"]))
+    _call_bridge(dict(env, op="activated", task_id=item["task_id"], link_job_id=job["id"],
+                      checked_at=datetime.now(timezone.utc).isoformat()))
 
 
 def _validate_watcher(home: Path, wake: Dict[str, Any]) -> None:
@@ -719,23 +731,18 @@ def _tick_home(home: Path) -> None:
         env = _bridge_env(home)
         if any(not task.get("owner_id") for task in listed["tasks"]):
             env = _with_owner(env)
-        job_ids = [
+        job_ids = {
             str((task.get("wake") or {}).get("job_id"))
             for task in listed.get("tasks") or []
             if (task.get("wake") or {}).get("kind") in ("job", "existing_job")
             and (task.get("wake") or {}).get("job_id")
-        ]
+        }
         facts: Dict[str, Any] = {}
         if job_ids:
             from cron.jobs import use_cron_store
 
             with use_cron_store(home):
-                for job_id in set(job_ids):
-                    try:
-                        facts.update(_gather_job_facts([job_id]))
-                    except Exception as exc:
-                        logger.warning("Cannot check cron job %s: %s", job_id, exc)
-                        facts[job_id] = {"unavailable": True}
+                facts = _gather_job_facts(sorted(job_ids))
         result = _call_bridge(dict(env, op="tick", jobs=facts))
         if any((task.get("wake") or {}).get("setup_key") for task in listed["tasks"]):
             errors = _setup_watchers(home, env)

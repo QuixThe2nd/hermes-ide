@@ -47,12 +47,26 @@ func (t *Task) clearFault() {
 	t.syncOpenState()
 }
 
-// observeFault records a cause of the current incident, or its end when key
-// is empty. since is when the facts behind it were read, if not just now.
-func (e *Env) observeFault(current *Task, key, cause, since string, result *TickResult) error {
-	if current.FaultKey == key && current.FaultCause == cause && current.FaultPinged {
-		return nil
+// acceptFacts reports whether facts read at that time may still be used, and
+// remembers them as the last ones if so. Ticks can overlap, and the child of a
+// killed gateway can outlive it with facts from before the current state.
+func (t *Task) acceptFacts(readAt string, now time.Time) bool {
+	read, err := ParseTime(readAt)
+	if err != nil {
+		return true // not read from a job, or by a bridge that gives no time
 	}
+	// A last time still to come means the clock was set back, not newer facts.
+	if last, err := ParseTime(t.JobCheckedAt); err == nil && read.Before(last) && !last.After(now) {
+		return false
+	}
+	t.JobCheckedAt = readAt
+	return true
+}
+
+// observeFault records a cause of the current incident, or its end when key
+// is empty and the facts settle it. Facts older than the last ones used for
+// this task change nothing.
+func (e *Env) observeFault(current *Task, key, cause string, facts JobFacts, result *TickResult) error {
 	var observed *Task
 	err := WithStore(e.Home, func(s *Store) (bool, error) {
 		t := s.FindByID(current.ID)
@@ -60,9 +74,17 @@ func (e *Env) observeFault(current *Task, key, cause, since string, result *Tick
 			t.Wake.JobID != current.Wake.JobID || t.Wake.SetupKey != current.Wake.SetupKey || t.FaultKey != current.FaultKey {
 			return false, nil
 		}
+		lastChecked := t.JobCheckedAt
+		if !t.acceptFacts(facts.CheckedAt, e.now()) {
+			return false, nil
+		}
+		checked := t.JobCheckedAt != lastChecked
+		if key == "" && (t.FaultKey == "" || !t.recovered(facts)) {
+			return checked, nil
+		}
 		observed = t
 		if t.FaultKey == key && t.FaultCause == cause {
-			return false, nil
+			return checked, nil
 		}
 		if key == "" {
 			t.clearFault()
@@ -75,7 +97,7 @@ func (e *Env) observeFault(current *Task, key, cause, since string, result *Tick
 				}
 			}
 			if t.FaultKey == "" {
-				t.FaultSince = cmp.Or(since, e.now().UTC().Format(time.RFC3339Nano))
+				t.FaultSince = cmp.Or(facts.CheckedAt, e.now().UTC().Format(time.RFC3339Nano))
 			}
 			t.FaultKey, t.FaultCause, t.FaultPinged = key, cause, t.Faults[key]
 			t.Faults[key] = t.FaultPinged

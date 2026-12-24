@@ -50,18 +50,20 @@ func WatcherError(e *Env, taskID, reason string) error {
 	if t == nil || t.Wake.SetupKey == "" {
 		return nil
 	}
-	err := e.observeFault(t, faultSetup, "watcher setup failed: "+reason, "", &TickResult{})
+	err := e.observeFault(t, faultSetup, "watcher setup failed: "+reason, JobFacts{}, &TickResult{})
 	return errors.Join(err, e.syncDisplay(taskID))
 }
 
 // Activated runs under the cron store's lock, so it must not call Discord.
-// The next tick shows the recovery.
-func Activated(e *Env, taskID, jobID string) error {
+// The next tick shows the recovery. at is the cron store's time; facts read
+// before it still have the job paused.
+func Activated(e *Env, taskID, jobID, at string) error {
 	return WithStore(e.Home, func(s *Store) (bool, error) {
 		t := s.FindByID(taskID)
 		if t == nil || t.Wake.Kind != WakeJob || !t.Wake.JobOwned || t.Wake.JobID != jobID {
 			return false, errf("watcher %q is not linked to task %q", jobID, taskID)
 		}
+		t.acceptFacts(at, e.now())
 		t.Wake.SetupKey, t.Wake.Prompt, t.Wake.Schedule = "", "", ""
 		if t.FaultKey == faultSetup && t.Open() && t.PendingClose == "" {
 			t.clearFault()

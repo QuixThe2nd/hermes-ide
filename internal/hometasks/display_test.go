@@ -165,7 +165,7 @@ func TestActivatedDoesNotCallDiscord(t *testing.T) {
 		t.Errorf("activation called %s %s", method, path)
 		return false
 	}
-	if err := Activated(e, task.ID, "j"); err != nil {
+	if err := Activated(e, task.ID, "j", ""); err != nil {
 		t.Fatal(err)
 	}
 	f.Before = nil
