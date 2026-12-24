@@ -5,6 +5,8 @@ import (
 	"time"
 )
 
+var errDisplayBusy = errf("display is being built by another process")
+
 // ensureDisplay makes the Discord display of one task match its record:
 // adopts a matching live thread (crash recovery), or
 // creates the missing pieces step by step, persisting after each step so a
@@ -50,7 +52,7 @@ func ensureDisplay(e *Env, taskID, claimKey string, preClaimed ...bool) error {
 			if !held {
 				_, ok := t.AcquireClaim(claimKey, e.now())
 				if !ok {
-					return false, errf("task %q display is being built by another process", taskID)
+					return false, errDisplayBusy
 				}
 			}
 			task = *t
@@ -235,8 +237,14 @@ func Tick(e *Env, jobs map[string]JobFacts) (*TickResult, error) {
 		}
 	}
 	for _, snapshot := range open {
+		if snapshot.ClaimHeld("create", e.now()) {
+			continue
+		}
 		task := snapshot
 		e.checkThread(&task, result)
+		if current := e.reloadTask(task.ID); current == nil || !displayComplete(current) {
+			continue
+		}
 		e.checkReminder(&task, result)
 		e.checkJob(&task, jobs, result)
 		e.checkByDeadline(&task, result)
@@ -279,6 +287,9 @@ func (e *Env) checkThread(task *Task, result *TickResult) {
 	}
 	if current.State == StateCreating || !displayComplete(current) {
 		if err := ensureDisplay(e, current.ID, "create"); err != nil {
+			if err == errDisplayBusy {
+				return
+			}
 			result.Errors = append(result.Errors,
 				fmt.Sprintf("task %s: thread create resume: %v", current.ID, err))
 			return

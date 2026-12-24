@@ -1,6 +1,7 @@
 package hometasks
 
 import (
+	"net/http"
 	"testing"
 )
 
@@ -25,4 +26,20 @@ func TestAdoptAfterEdit(t *testing.T) {
 			t.Errorf("%s: orphan not adopted", state)
 		}
 	}
+}
+type intercept func(*http.Request) (*http.Response, error)
+
+func (fn intercept) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
+func TestTickDuringCreate(t *testing.T) {
+	f := newFakeDiscord(t, "g")
+	f.addChannel("c", ChannelKindForum)
+	e := testEnv(t, f, "c", ChannelKindForum)
+	other := *e
+	e.discord().HTTP.Transport = intercept(func(r *http.Request) (*http.Response, error) {
+		if r.Method == "POST" {
+			tickOK(t, &other, nil)
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	})
+	createOK(t, e, baseCreate())
 }
