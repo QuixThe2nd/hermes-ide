@@ -530,3 +530,23 @@ def test_unstarted_attempts_can_be_left_out(monkeypatch, tmp_path):
     runs = executions.list_executions(job_id="job", limit=2, include_unstarted=False)
     assert [row["id"] for row in runs] == [waiting["id"], ran["id"]]
     assert len(executions.list_executions(job_id="job")) == 5
+
+
+def test_attempts_lost_before_they_started_can_be_left_out(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    ran = executions.create_execution("job", source="builtin")
+    executions.mark_execution_running(ran["id"])
+    recovered = executions.create_execution("job", source="builtin")
+    monkeypatch.setattr(executions, "_PROCESS_ID", "the next gateway")
+    monkeypatch.setattr(executions, "_owner_is_live", lambda pid, started: False)
+    assert executions.recover_interrupted_executions() == 2
+    waiting = executions.create_execution("job", source="builtin")
+    monkeypatch.setattr(executions, "_PROCESS_ID", "the one after")
+
+    def ids(**kwargs):
+        return [row["id"] for row in executions.list_executions(job_id="job", **kwargs)]
+
+    assert ids(include_unstarted=False) == [ran["id"]]
+    assert ids() == [waiting["id"], recovered["id"], ran["id"]]
+    monkeypatch.setattr(executions, "_owner_is_live", lambda pid, started: True)
+    assert ids(include_unstarted=False) == [waiting["id"], ran["id"]]

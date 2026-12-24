@@ -238,7 +238,7 @@ def _gather_job_facts(job_ids: List[str]) -> Dict[str, Any]:
 
 def _job_facts(job_id: str, now: datetime) -> Dict[str, Any]:
     from cron.constants import FIRE_CLAIM_TTL_SECONDS
-    from cron.executions import list_executions
+    from cron.executions import latest_execution, list_executions
     from cron.quota_hold import hold_active
     from cron.unreachable_retry import STATE_KEY
     from cron.jobs import (
@@ -249,7 +249,7 @@ def _job_facts(job_id: str, now: datetime) -> Dict[str, Any]:
     )
 
     job = get_job(job_id)
-    # Newest first. A start that was skipped says nothing about the job.
+    # Newest first. An attempt that never started says nothing about the job.
     runs = list_executions(job_id=job_id, include_unstarted=False)
     latest = runs[0] if runs else {}
     status = str(latest.get("status") or "")
@@ -263,6 +263,9 @@ def _job_facts(job_id: str, now: datetime) -> Dict[str, Any]:
     fire_claim = job.get("fire_claim")
     run_live = _claim_is_live(run_claim, now, _oneshot_run_claim_ttl_seconds())
     fire_live = _claim_is_live(fire_claim, now, FIRE_CLAIM_TTL_SECONDS)
+    # A claim nobody holds any more is a run cut short, unless the attempt behind
+    # it never started. Claims made outside the ledger leave no attempt at all.
+    abandoned = bool((run_claim or fire_claim) and not (run_live or fire_live))
     raw_schedule = job.get("schedule")
     schedule: Dict[str, Any] = raw_schedule if isinstance(raw_schedule, dict) else {}
     return {
@@ -286,8 +289,7 @@ def _job_facts(job_id: str, now: datetime) -> Dict[str, Any]:
         **execution,
         "scheduler_retry": bool((job.get(STATE_KEY) or {}).get("attempt"))
         or hold_active(job, now),
-        "interrupted": bool((run_claim or fire_claim) and not (run_live or fire_live)
-                            and status not in ("completed", "failed")),
+        "interrupted": abandoned and (status in ("running", "unknown") or latest_execution(job_id) is None),
     }
 
 

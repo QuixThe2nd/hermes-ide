@@ -311,3 +311,50 @@ def test_real_ending_shows_behind_a_skipped_start(tasks, hermes, discord_server,
         tasks._tick_home(hermes)
     problem, = _pings(discord_server, created)
     assert {"failed": "lost build", "interrupted": "interrupted"}[ending] in problem
+
+
+@pytest.mark.parametrize("recovered", [True, False], ids=["recovered", "not yet recovered"])
+@pytest.mark.parametrize("claimed", [True, False], ids=["claimed", "unclaimed"])
+def test_start_lost_before_its_run_is_not_a_run(tasks, hermes, discord_server, monkeypatch, claimed, recovered):
+    import cron.executions as executions
+    from cron.jobs import claim_job_for_fire, create_job, mark_job_run, update_job, use_cron_store
+
+    with use_cron_store(hermes):
+        jid = create_job(prompt="watch", schedule="every 1h", deliver="discord:1:2")["id"]
+    created = _call(tasks, **_create_args(
+        task_type="waiting", wake={"kind": "existing_job", "job_id": jid}))
+
+    def lose(started, recovered=recovered):
+        """The gateway dies with an attempt, and its claim runs out."""
+        run = executions.create_execution(jid, source="builtin")
+        if claimed:
+            assert claim_job_for_fire(jid)
+            update_job(jid, {"fire_claim": {"at": _past(1440), "by": "gone:0"}})
+        if started:
+            executions.mark_execution_running(run["id"])
+        monkeypatch.setattr(executions, "_PROCESS_ID", "after " + run["id"])
+        monkeypatch.setattr(executions, "_owner_is_live", lambda pid, started: False)
+        if recovered:
+            assert executions.recover_interrupted_executions()
+
+    def finish(error=None):
+        run = executions.create_execution(jid, source="builtin")
+        executions.mark_execution_running(run["id"])
+        mark_job_run(jid, not error, error)
+        executions.finish_execution(run["id"], success=not error, error=error)
+
+    seen = []
+    for step in (
+        lambda: lose(started=False), lambda: finish("lost build"), lambda: lose(started=False),
+        finish, lambda: lose(started=False), lambda: lose(started=True, recovered=True),
+        lambda: lose(started=False),
+    ):
+        with use_cron_store(hermes):
+            step()
+        tasks._tick_home(hermes)
+        task = _read_store(hermes)["tasks"][created["task_id"]]
+        seen.append((task.get("fault_key"), len(_pings(discord_server, created))))
+    assert seen == [
+        (None, 0), ("job_failing", 1), ("job_failing", 1), (None, 1), (None, 1),
+        ("job_interrupted", 2), ("job_interrupted", 2),
+    ]

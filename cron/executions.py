@@ -269,6 +269,18 @@ def finish_execution(
     return record
 
 
+def _abandoned(row: sqlite3.Row) -> bool:
+    """Whether an open attempt's owner is gone and no worker may still be adopting it."""
+    if row["process_id"] == _PROCESS_ID or _owner_is_live(int(row["pid"]), row["process_started_at"]):
+        return False
+    handed_off = row["handoff_started_at"]
+    return not (
+        row["handoff_pending"]
+        and handed_off is not None
+        and time.time() - float(handed_off) < HANDOFF_ADOPTION_GRACE_SECONDS
+    )
+
+
 def recover_interrupted_executions() -> int:
     """Mark provably abandoned attempts unknown without scheduling retries."""
     now = _hermes_now().isoformat()
@@ -282,17 +294,7 @@ def recover_interrupted_executions() -> int:
                WHERE status IN ('claimed','running')"""
         ).fetchall()
         for row in rows:
-            if row["process_id"] == _PROCESS_ID:
-                continue
-            if _owner_is_live(int(row["pid"]), row["process_started_at"]):
-                continue
-            handoff_started_at = row["handoff_started_at"]
-            if (
-                row["handoff_pending"]
-                and handoff_started_at is not None
-                and time.time() - float(handoff_started_at)
-                < HANDOFF_ADOPTION_GRACE_SECONDS
-            ):
+            if not _abandoned(row):
                 continue
             cur = conn.execute(
                 """UPDATE executions
@@ -325,9 +327,10 @@ def list_executions(
 ) -> List[Dict[str, Any]]:
     """Return indexed, newest-first execution history with cursor pagination.
 
-    ``include_unstarted=False`` leaves out attempts closed before they began, such as a fire claim
-    lost to a run in another process. ``started_at`` is written by the one ``claimed`` → ``running``
-    step that every run must win first, so a failure without it had no run.
+    ``include_unstarted=False`` leaves out attempts that ended before they began, such as a fire
+    claim lost to a run in another process, or an owner that died on the way. ``started_at`` is
+    written by the one ``claimed`` → ``running`` step that every run must win first, so an attempt
+    without it had no run.
     """
     clauses: List[str] = []
     params: List[Any] = []
@@ -338,7 +341,7 @@ def list_executions(
         clauses.append("claimed_at < ?")
         params.append(str(before_claimed_at))
     if not include_unstarted:
-        clauses.append("NOT (status='failed' AND started_at IS NULL)")
+        clauses.append("NOT (status IN ('failed','unknown') AND started_at IS NULL)")
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
     params.append(max(1, min(int(limit), 500)))
     with _transaction() as conn:
@@ -347,7 +350,10 @@ def list_executions(
             + " ORDER BY claimed_at DESC, id DESC LIMIT ?",
             params,
         ).fetchall()
-    return [dict(row) for row in rows]
+    return [
+        dict(row) for row in rows
+        if include_unstarted or row["status"] != "claimed" or not _abandoned(row)
+    ]
 
 
 def get_execution(execution_id: str) -> Optional[Dict[str, Any]]:
