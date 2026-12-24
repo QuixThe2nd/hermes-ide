@@ -38,7 +38,6 @@ _GROUPS = (
     ("_set_cached_sudo_password", "tools.terminal_tool_sudo:_set_cached_sudo_password", ("tools.terminal_tool:_set_cached_sudo_password",)),
     ("_clamp_timeout_seconds", "tools.agent_cli_runner:_clamp_timeout_seconds", ("tools.claude_agent_tool:_clamp_timeout_seconds",)),
     ("_coerce_bool", "plugins.auto_update.config:_coerce_bool", ("plugins.fallback_watch.core:_coerce_bool", "plugins.claude_viewer.config:_coerce_bool", "plugins.drift_watch.config:_coerce_bool")),
-    ("register", "plugins.fallback_watch:register", ("plugins.home_server:register",)),
     ("probe_timer_is_active", "plugins.auto_update.systemd:probe_timer_is_active", ("plugins.drift_watch.systemd:probe_timer_is_active",)),
     ("probe_timer_is_enabled", "plugins.auto_update.systemd:probe_timer_is_enabled", ("plugins.drift_watch.systemd:probe_timer_is_enabled",)),
     ("_venv_python", "hermes_cli.runtime_repair:_venv_python", ("hermes_cli.managed_uv:_venv_python",)),
