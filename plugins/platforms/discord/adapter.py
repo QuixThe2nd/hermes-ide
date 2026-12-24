@@ -836,15 +836,22 @@ _TOOL_STAGE_TITLE_CAP = 100  # Discord embed title limit
 _TOOL_STAGE_DESC_CAP = 480  # conservative well under the 4096 description cap
 
 _TOOL_STAGE_LABELS: Dict[tuple[str, str], str] = {
-    ("moa_ask", "starting"): "starting",
-    ("moa_ask", "advisors"): "advisors running",
-    ("moa_ask", "aggregating"): "aggregating",
-    ("moa_debate", "starting"): "starting",
-    ("moa_debate", "proposal"): "proposal round",
-    ("moa_debate", "critique"): "critique round",
-    ("moa_debate", "revision"): "revision round",
-    ("moa_debate", "revision_skipped"): "revision round skipped",
-    ("moa_debate", "aggregating"): "aggregating",
+    ("delegate_moe_answerers", "starting"): "starting",
+    ("delegate_moe_answerers", "advisors"): "advisors running",
+    ("delegate_moe_answerers", "aggregating"): "aggregating",
+    ("delegate_moe_debaters", "starting"): "starting",
+    ("delegate_moe_debaters", "proposal"): "proposal round",
+    ("delegate_moe_debaters", "critique"): "critique round",
+    ("delegate_moe_debaters", "revision"): "revision round",
+    ("delegate_moe_debaters", "revision_skipped"): "revision round skipped",
+    ("delegate_moe_debaters", "aggregating"): "aggregating",
+}
+
+# Embed titles brand the two MoE tools instead of showing the raw tool id;
+# unknown tools keep the raw-id fallback in ``_tool_stage_appearance``.
+_TOOL_STAGE_TOOL_TITLES: Dict[str, str] = {
+    "delegate_moe_answerers": "MoE answerers",
+    "delegate_moe_debaters": "MoE debaters",
 }
 
 _TOOL_STAGE_STATUS_MARKS: Dict[str, str] = {
@@ -855,12 +862,13 @@ _TOOL_STAGE_STATUS_MARKS: Dict[str, str] = {
 }
 
 # The live advisor-progress fraction (``N/T advisors complete``) belongs to
-# moa_ask's non-terminal advisors stage alone — the only event that publishes
-# ``completed``/``total`` today. Those count names are generic, so the label
-# must be keyed to this exact (tool, stage) pair and to a running event: any
-# other tool or stage (or a terminal event) carrying the same counts renders
-# them as plain allowlisted counts, never as advisor progress.
-_TOOL_STAGE_ADVISOR_PROGRESS: tuple[str, str] = ("moa_ask", "advisors")
+# delegate_moe_answerers' non-terminal advisors stage alone — the only event
+# that publishes ``completed``/``total`` today. Those count names are
+# generic, so the label must be keyed to this exact (tool, stage) pair and
+# to a running event: any other tool or stage (or a terminal event)
+# carrying the same counts renders them as plain allowlisted counts, never
+# as advisor progress.
+_TOOL_STAGE_ADVISOR_PROGRESS: tuple[str, str] = ("delegate_moe_answerers", "advisors")
 
 # Per-slot roster marks for the MoA stage events. The bus only ever publishes
 # this small status enum; an unknown status still renders (❔) rather than
@@ -973,11 +981,11 @@ def _tool_stage_count_summary(
 ) -> str:
     """Render the event's integer counts as a short ' · '-joined summary.
 
-    ``completed`` + ``total`` on moa_ask's live advisors stage render as a
-    fraction — ``2/4 advisors complete`` — replacing the bare advisor count
-    the fraction already states; everywhere else every count stays
-    ``N <key>`` (``completed``/``total`` are not allowlisted keys, so on any
-    other event they simply do not render).
+    ``completed`` + ``total`` on delegate_moe_answerers' live advisors stage
+    render as a fraction — ``2/4 advisors complete`` — replacing the bare
+    advisor count the fraction already states; everywhere else every count
+    stays ``N <key>`` (``completed``/``total`` are not allowlisted keys, so
+    on any other event they simply do not render).
     """
 
     def _count(key: str) -> Optional[int]:
@@ -1034,9 +1042,10 @@ def _tool_stage_appearance(
     )
 
     label = _TOOL_STAGE_LABELS.get((tool, stage), stage.replace("_", " "))
+    display_tool = _TOOL_STAGE_TOOL_TITLES.get(tool, tool)
 
     if terminal_mark:
-        title = f"{tool} — {terminal_mark}"
+        title = f"{display_tool} — {terminal_mark}"
         if summary:
             description = f"Finished ({summary})"
         else:
@@ -1048,7 +1057,7 @@ def _tool_stage_appearance(
             "failure": "failure",
         }.get(str(status), "running")
     else:
-        title = f"{tool} — {label}"
+        title = f"{display_tool} — {label}"
         description = summary.capitalize() if summary else label.capitalize()
         color_key = "running"
 

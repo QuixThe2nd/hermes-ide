@@ -78,7 +78,7 @@ Multiplexed profiles use their own `display.show_reasoning`. When enabled, a sin
 
 Clarify prompts mention the requesting user by default; set `discord.clarify_mentions: false` to stop that. The questions are numbered plain text rather than buttons, because Discord component views time out.
 
-The typing indicator stays on while a background delegated task is still running. MoA consult and debate progress uses one self-editing embed per call that names every configured advisor model and shows each one waiting, responded, failed, or skipped as results arrive — round by round for debates — with live N/T advisor counts on `moa_ask`. Claude runs post a Claude-branded progress embed that links into the local viewer after the delegation tool-progress message.
+The typing indicator stays on while a background delegated task is still running. MoE consult and debate progress uses one self-editing embed per call that names every configured advisor model and shows each one waiting, responded, failed, or skipped as results arrive — round by round for debates — with live N/T advisor counts on `delegate_moe_answerers`. Claude runs post a Claude-branded progress embed that links into the local viewer after the delegation tool-progress message.
 
 ## Coding delegated from chat
 
@@ -100,7 +100,7 @@ Research has a lane of its own. `delegate_research` hands a substantial research
 
 Agents are very good at ignoring the nice coding lane you built and editing the source anyway. The code-lane-gate plugin blocks in-context source edits everywhere by default, inside a git repo or not. Set `CODE_LANE_GATE_E2E=0` to opt out. Terminal writes are still a known v1 bypass.
 
-One model is usually enough. When it is not, `moa_ask` and `moa_debate` give you multi-model consults and debates without leaving the chat. Both tools were restored from the archive. Reference advisors do not enter configured or automatic fallback chains when their client is missing or request recovery fails; those failures stay attached to the selected advisor. Provider-specific same-client recovery remains unchanged, including Nous catalog self-healing.
+One model is usually enough. When it is not, `delegate_moe_answerers` and `delegate_moe_debaters` give you Mixture-of-Experts consults and debates without leaving the chat. Both tools were restored from the archive. Reference advisors do not enter configured or automatic fallback chains when their client is missing or request recovery fails; those failures stay attached to the selected advisor. Provider-specific same-client recovery remains unchanged, including Nous catalog self-healing.
 
 `claude_viewer` ships the Claude run viewer with Hermes and installs and starts it automatically on Linux/systemd when the gateway comes up. The "Watch live session" link in a `delegate_agent(backend="claude")` embed uses this machine's LAN or Tailscale address, detected at runtime, instead of somebody else's hardcoded IP, so it works on any install. Use `hermes claude_viewer status|enable|disable|reconcile` to control it. Opening a run lands on its original prompt, with `G` jumping to the live tail. The viewer has no authentication, so keep it on your LAN or tailnet. If the port is already being served by a viewer you started yourself, reconcile stands down instead of starting a small civil war over one socket.
 
