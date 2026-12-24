@@ -114,6 +114,8 @@ class _FakeDiscordHandler(BaseHTTPRequestHandler):
         body = self._body() if method in ("POST", "PATCH") else {}
 
         with state.lock:
+            if method == "GET" and path == "/users/@me":
+                return self._send(200, {"id": "our-bot"})
             # GET /channels/{id}
             if method == "GET" and len(parts) == 2 and parts[0] == "channels":
                 chan = state.channels.get(parts[1])
@@ -142,6 +144,8 @@ class _FakeDiscordHandler(BaseHTTPRequestHandler):
                 if channel_id not in state.channels:
                     return self._send(404, {"message": "Unknown Channel"})
                 nonce = str(body.get("nonce") or "")
+                if len(nonce) > 25:
+                    return self._send(400, {"message": "NONCE_TYPE_TOO_LONG"})
                 if nonce and body.get("enforce_nonce"):
                     existing = state.find_message_by_nonce(channel_id, nonce)
                     if existing is not None:
@@ -151,6 +155,7 @@ class _FakeDiscordHandler(BaseHTTPRequestHandler):
                     "channel_id": channel_id,
                     "content": str(body.get("content") or ""),
                     "nonce": nonce,
+                    "author": {"id": "our-bot"},
                 }
                 state.messages.setdefault(channel_id, []).append(msg)
                 return self._send(200, msg)
@@ -158,11 +163,20 @@ class _FakeDiscordHandler(BaseHTTPRequestHandler):
             # GET /channels/{id}/messages?limit=50
             if (
                 method == "GET"
-                and len(parts) == 3
+                and len(parts) in (3, 4)
                 and parts[0] == "channels"
                 and parts[2] == "messages"
             ):
-                return self._send(200, state.messages.get(parts[1], []))
+                if parts[1] not in state.channels:
+                    return self._send(404, {"message": "Unknown Channel"})
+                messages = [{k: v for k, v in msg.items() if k != "nonce"}
+                            for msg in state.messages.get(parts[1], [])]
+                if len(parts) == 4:
+                    for msg in messages:
+                        if msg["id"] == parts[3]:
+                            return self._send(200, msg)
+                    return self._send(404, {"message": "Unknown Message"})
+                return self._send(200, messages)
 
             # PATCH /channels/{c}/messages/{m}
             if (
@@ -192,7 +206,6 @@ class _FakeDiscordHandler(BaseHTTPRequestHandler):
                     "parent_id": parts[1],
                     "thread_metadata": {"archived": False},
                     "applied_tags": list(body.get("applied_tags") or []),
-                    "nonce": nonce,
                 }
                 state.channels[thread["id"]] = thread
                 first = {
@@ -200,6 +213,7 @@ class _FakeDiscordHandler(BaseHTTPRequestHandler):
                     "channel_id": thread["id"],
                     "content": str(message.get("content") or ""),
                     "nonce": nonce,
+                    "author": {"id": "our-bot"},
                 }
                 state.messages.setdefault(thread["id"], []).append(first)
                 return self._send(200, {**thread, "message": first})

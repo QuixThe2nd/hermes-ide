@@ -43,6 +43,7 @@ type Client struct {
 	HTTP    *http.Client
 	// Sleep is overridable in tests; production uses time.Sleep.
 	Sleep func(time.Duration)
+	botID string
 }
 
 // APIError is a Discord non-2xx response.
@@ -72,10 +73,12 @@ type Channel struct {
 
 // Message is the subset of a Discord message object we read.
 type Message struct {
-	ID      string   `json:"id"`
-	Content string   `json:"content"`
-	Nonce   string   `json:"nonce"`
-	Thread  *Channel `json:"thread,omitempty"`
+	ID      string `json:"id"`
+	Content string `json:"content"`
+	Author  struct {
+		ID string `json:"id"`
+	} `json:"author"`
+	Thread *Channel `json:"thread,omitempty"`
 }
 
 // NewClient builds a production client.
@@ -253,6 +256,7 @@ func (c *Client) FindActiveThread(guildID, parentID, name, taskID string) (strin
 func (c *Client) PostMessage(channelID, content, nonce string) (string, error) {
 	body := map[string]any{"content": ClipMessage(content)}
 	if nonce != "" {
+		body["content"] = markedContent(content, nonce)
 		body["nonce"] = nonce
 		body["enforce_nonce"] = true
 	}
@@ -274,8 +278,8 @@ func (c *Client) EditMessage(channelID, messageID, content string) error {
 	return err
 }
 
-// MessageWithNonce scans recent messages for one we sent with this nonce —
-// the self-heal for a crash between Discord accepting a post and our save.
+// Discord echoes the nonce on POST but omits it from history. Match the
+// corresponding marker only on our own messages, never on a user's copy.
 func (c *Client) MessageWithNonce(channelID, nonce string) (string, bool, error) {
 	if nonce == "" {
 		return "", false, nil
@@ -288,12 +292,33 @@ func (c *Client) MessageWithNonce(channelID, nonce string) (string, bool, error)
 	if err := json.Unmarshal(raw, &messages); err != nil {
 		return "", false, errf("decoding messages: %v", err)
 	}
+	marker := deliveryMarker(nonce)
 	for _, msg := range messages {
-		if msg.Nonce == nonce {
-			return msg.ID, true, nil
+		if strings.HasPrefix(msg.Content, marker) {
+			ours, err := c.authored(msg)
+			if err != nil || ours {
+				return msg.ID, ours, err
+			}
 		}
 	}
 	return "", false, nil
+}
+
+func (c *Client) authored(msg Message) (bool, error) {
+	if c.botID == "" {
+		raw, err := c.do("GET", "/users/@me", nil)
+		if err != nil {
+			return false, err
+		}
+		var user struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(raw, &user) != nil || user.ID == "" {
+			return false, errf("cannot verify Discord bot identity")
+		}
+		c.botID = user.ID
+	}
+	return msg.Author.ID == c.botID, nil
 }
 
 // CreateForumThread creates a forum post (thread + first message in one

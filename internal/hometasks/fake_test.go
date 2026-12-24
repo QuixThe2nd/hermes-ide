@@ -21,6 +21,15 @@ type fakeMessage struct {
 	ID      string
 	Nonce   string
 	Content string
+	Author  string
+}
+
+func (m fakeMessage) history() map[string]any {
+	author := m.Author
+	if author == "" {
+		author = "our-bot"
+	}
+	return map[string]any{"id": m.ID, "author": map[string]string{"id": author}, "content": m.Content}
 }
 
 type fakeChannel struct {
@@ -132,6 +141,8 @@ func (f *fakeDiscord) handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch {
+	case r.Method == "GET" && path == "/users/@me":
+		writeJSON(w, http.StatusOK, map[string]string{"id": "our-bot"})
 	// GET /guilds/{g}/threads/active
 	case r.Method == "GET" && len(parts) == 4 && parts[0] == "guilds" && parts[2] == "threads" && parts[3] == "active":
 		var threads []map[string]any
@@ -151,7 +162,7 @@ func (f *fakeDiscord) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		var msgs []map[string]any
 		for _, m := range ch.Messages {
-			msgs = append(msgs, map[string]any{"id": m.ID, "nonce": m.Nonce, "content": m.Content})
+			msgs = append(msgs, m.history())
 		}
 		writeJSON(w, http.StatusOK, msgs)
 
@@ -164,7 +175,7 @@ func (f *fakeDiscord) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, m := range ch.Messages {
 			if m.ID == parts[3] {
-				resp := map[string]any{"id": m.ID, "nonce": m.Nonce, "content": m.Content}
+				resp := m.history()
 				// One thread per message, like Discord.
 				for _, th := range f.channels {
 					if th.ThreadOf == m.ID {

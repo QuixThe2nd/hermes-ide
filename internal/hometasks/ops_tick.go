@@ -416,7 +416,7 @@ func (e *Env) finalizeReminder(taskID, claim, instanceKey string, sequence uint6
 
 // releaseClaim drops the claim of a FAILED Discord action so the next tick
 // retries immediately with the same nonce. Past Discord's dedup window,
-// recovery depends on that nonce still being visible in recent history.
+// recovery depends on the bot-authored marker remaining in recent history.
 func (e *Env) releaseClaim(taskID, key string) {
 	_ = WithStore(e.Home, func(s *Store) (bool, error) {
 		if t := s.FindByID(taskID); t != nil {

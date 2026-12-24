@@ -179,9 +179,27 @@ Rules for this run:
 // ActionNonce is the deterministic Discord nonce for one (task, action)
 // pair. Crash-after-send and cross-process retries reuse it; with
 // enforce_nonce Discord dedupes for a few minutes. After that recovery
-// requires the optional nonce to still appear in recent message history.
+// requires our marked post to still appear in recent message history.
 func ActionNonce(taskID, claimKey string) string {
 	sum := sha256.Sum256([]byte("hometasks:" + taskID + ":" + claimKey))
 	// 24 hex chars: inside Discord's documented 25-char nonce limit.
 	return hex.EncodeToString(sum[:12])
+}
+
+// Encode a fixed-width delivery ID in zero-width characters. Prefix it so
+// clipping a long body never drops the marker or changes the visible text.
+func deliveryMarker(nonce string) string {
+	sum := sha256.Sum256([]byte(nonce))
+	var b strings.Builder
+	for _, v := range sum[:12] {
+		for shift := 6; shift >= 0; shift -= 2 {
+			b.WriteRune([4]rune{'\u200b', '\u200c', '\u200d', '\u2060'}[(v>>shift)&3])
+		}
+	}
+	return b.String()
+}
+
+func markedContent(content, nonce string) string {
+	marker := deliveryMarker(nonce)
+	return marker + truncate(content, MaxMessageChars-len([]rune(marker)), clipNotice)
 }
