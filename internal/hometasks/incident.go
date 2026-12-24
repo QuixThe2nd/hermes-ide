@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 )
@@ -15,46 +16,40 @@ func (t *Task) recovered(j JobFacts) bool {
 	return j.Exists && j.State != "completed" && len(t.unsettled(j)) == 0
 }
 
-// unsettled returns the causes seen in this incident that only a later run can
-// put right, and that none has yet.
+// unsettled returns the causes of this incident that these facts do not settle.
 func (t *Task) unsettled(j JobFacts) (left []Fault) {
 	// Older records do not say when the incident began, but it was no later
-	// than their last change. They may also hold only the last cause.
+	// than their last change.
 	start, err := ParseTime(cmp.Or(t.FaultSince, t.UpdatedAt))
 	for _, kind := range faultKinds {
-		_, seen := t.Faults[kind.key]
-		if !(seen || t.FaultKey == kind.key) || kind.settled == nil {
-			continue
-		}
-		// What the ledger has on a job that cannot be read is undated.
-		if err != nil || !j.Exists || !kind.settled(j, start) {
-			left = append(left, Fault{kind.key, cmp.Or(t.FaultCauses[kind.key], kind.text)})
+		cause, open := t.FaultCauses[kind.key]
+		if open && kind.settled != nil && (err != nil || !kind.settled(j, start)) {
+			left = append(left, Fault{kind.key, cause})
 		}
 	}
 	return left
 }
 
-// noteFaults adds the causes that hold now to the incident and shows them,
-// together with those that still have to be put right.
+// recallCauses completes the record of an older build. Those kept the text of
+// the shown cause only, and the first ones neither the other causes nor when
+// the incident began.
+func (t *Task) recallCauses() {
+	if _, kept := t.FaultCauses[t.FaultKey]; kept || t.FaultKey == "" {
+		return
+	}
+	faults := map[string]bool{t.FaultKey: t.FaultPinged}
+	maps.Copy(faults, t.Faults)
+	t.Faults, t.FaultCauses = faults, map[string]string{}
+	for key := range faults {
+		t.FaultCauses[key] = faultOf(key, "").Cause
+	}
+	t.FaultCauses[t.FaultKey] = t.FaultCause
+	t.FaultSince = cmp.Or(t.FaultSince, t.UpdatedAt)
+}
+
+// noteFaults makes the causes that hold now, and those that still have to be
+// put right, what the incident shows and remembers.
 func (t *Task) noteFaults(held []Fault, facts JobFacts, now time.Time) {
-	if t.Faults == nil {
-		t.Faults = map[string]bool{}
-	}
-	if t.FaultCauses == nil {
-		t.FaultCauses = map[string]string{}
-	}
-	if t.FaultKey == "" {
-		t.FaultSince = cmp.Or(facts.CheckedAt, now.UTC().Format(time.RFC3339Nano))
-	} else if _, kept := t.FaultCauses[t.FaultKey]; !kept {
-		// Older builds kept the text of the shown cause only, and the first
-		// ones neither the other causes nor when the incident began.
-		t.Faults[t.FaultKey], t.FaultCauses[t.FaultKey] = t.FaultPinged, t.FaultCause
-		t.FaultSince = cmp.Or(t.FaultSince, t.UpdatedAt)
-	}
-	for _, fault := range held {
-		t.Faults[fault.Key] = t.Faults[fault.Key] // seen, even if no ping gets out
-		t.FaultCauses[fault.Key] = fault.Cause
-	}
 	found := append(slices.Clone(held), t.unsettled(facts)...) // the text found now comes first
 	var shown []Fault
 	for _, kind := range faultKinds {
@@ -64,6 +59,17 @@ func (t *Task) noteFaults(held []Fault, facts JobFacts, now time.Time) {
 	}
 	if len(shown) == 0 {
 		return // a run in progress hides whether the job is still gone or completed
+	}
+	if t.FaultKey == "" {
+		t.FaultSince = cmp.Or(facts.CheckedAt, now.UTC().Format(time.RFC3339Nano))
+	}
+	if t.Faults == nil {
+		t.Faults = map[string]bool{}
+	}
+	t.FaultCauses = map[string]string{}
+	for _, fault := range shown {
+		t.Faults[fault.Key] = t.Faults[fault.Key] // seen, even if no ping gets out
+		t.FaultCauses[fault.Key] = fault.Cause
 	}
 	t.FaultKey, t.FaultCause, t.FaultPinged = shown[0].Key, causesText(shown), t.Faults[shown[0].Key]
 	t.syncOpenState()
@@ -141,10 +147,11 @@ func (e *Env) observeFaults(current *Task, held []Fault, facts JobFacts, result 
 			return checked, nil
 		}
 		observed = t
+		t.recallCauses()
 		if len(held) == 0 && t.recovered(facts) {
 			t.clearFault()
 		} else if t.noteFaults(held, facts, e.now()); t.FaultKey == before.FaultKey &&
-			t.FaultCause == before.FaultCause && before.FaultCauses != nil {
+			t.FaultCause == before.FaultCause && maps.Equal(t.FaultCauses, before.FaultCauses) {
 			return checked, nil
 		}
 		t.UpdatedAt = e.now().UTC().Format(time.RFC3339)

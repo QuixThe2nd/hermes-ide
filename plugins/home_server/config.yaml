@@ -35,12 +35,13 @@ discord_home_server:
     # A crashed sender's claim can take 15 minutes to expire. After Discord's
     # short nonce window, recovery needs the intact bot-authored delivery
     # marker in the latest 50 messages. Old unmarked, edited or deleted posts
-    # may repeat. Forum adoption needs a visible active thread and its opener.
+    # may repeat. A forum thread is found again by its opener, active or
+    # archived, if the bot can read the thread list.
     # Back up tasks.json and cron/jobs.json together before rollback. Version
     # 1 adds optional fields; old writers discard pending close, watcher setup,
     # cleanup, request, fault and deadline data. Drain pending work first; check
     # paused watchers against the backup. Do not mix old and new writers.
     chat: true          # Lounges: inbox, outbox, tasks (forum or text fallback)
     memory: true        # Category "Memories": text channels explicit-facts, deductions, patterns, contradictions (renames legacy "Honcho Memory"/"Honcho Memories" in place)
-    quotas: true        # Category "Models": voice channels Codex, Kimi, z.ai, Grok
+    quotas: true        # Category "Models": voice channels Codex, Kimi, z.ai, Grok, except providers set to false in quota_channels.enabled_providers
     speeds: true        # Category "Speeds": voice channels qBittorrent, SABnzbd, slskd

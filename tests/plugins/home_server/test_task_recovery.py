@@ -192,6 +192,39 @@ def test_saved_outcome_is_a_success(
     assert not jobs.load_jobs()
 
 
+@pytest.mark.parametrize("killed", ["after closing", "before the outcome was posted"])
+def test_saved_outcome_in_a_replaced_thread_is_a_success(tasks, hermes, discord_server, monkeypatch, killed):
+    """The conversation still knows the thread that the call had to replace."""
+    bridge, closes = tasks._call_bridge, killed == "after closing"
+
+    def lose_reply(req):
+        result = bridge(req)
+        if req["op"] == "finish":
+            raise RuntimeError("bridge failed (exit -9)")
+        return result
+
+    def refuse(handler):
+        handler._body()
+        handler._send(503, {"message": "down"})
+
+    created = _call(tasks, **_create_args())
+    old = created["thread_id"]
+    del discord_server.state.channels[old]
+    with monkeypatch.context() as m:
+        m.setattr(tasks, "_call_bridge", lose_reply)
+        if not closes:
+            m.setattr(discord_server.RequestHandlerClass, "do_POST", refuse)
+        for _ in range(2):
+            result = _call(tasks, action="finish", thread_id=old, result="green")
+            assert result["ok"] and result["task_id"] == created["task_id"], result
+            assert (result["state"] == "done") == closes == ("note" not in result)
+    tasks._tick_home(hermes)
+    task = _read_store(hermes)["tasks"][created["task_id"]]
+    assert task["state"] == "done" and task["thread_id"] not in ("", old)
+    posts = discord_server.state.messages[task["thread_id"]]
+    assert len([m for m in posts if "green" in m["content"]]) == 1
+
+
 def test_saved_question_is_a_success(tasks, hermes, discord_server, monkeypatch):
     from cron.jobs import load_jobs, update_job
 
@@ -481,6 +514,43 @@ def test_incident_ends_by_its_cause(tasks, hermes, discord_server):
         ("broken", 3), ("broken", 3), ("open", 3),
         ("broken", 4), ("broken", 4), ("open", 4),
     ]
+
+
+@pytest.mark.parametrize("after", ["quiet runs", "more runs than the ledger keeps", "a run in progress"])
+def test_delivery_counts_however_long_ago(tasks, hermes, discord_server, monkeypatch, after):
+    import cron.executions as executions
+    from cron.jobs import create_job, mark_job_run, use_cron_store
+
+    with use_cron_store(hermes):
+        jid = create_job(prompt="watch", schedule="every 1h", deliver="discord:1:2")["id"]
+    created = _call(tasks, **_create_args(
+        task_type="waiting", wake={"kind": "existing_job", "job_id": jid}))
+
+    def run(outcome, error=None):
+        execution = executions.create_execution(jid, source="test")
+        executions.mark_execution_running(execution["id"])
+        mark_job_run(jid, True, delivery_error=error)
+        executions.finish_execution(execution["id"], success=True, delivery_outcome=outcome)
+
+    def state():
+        tasks._tick_home(hermes)
+        return _read_store(hermes)["tasks"][created["task_id"]]["state"]
+
+    if after == "more runs than the ledger keeps":
+        monkeypatch.setattr(executions, "MAX_TERMINAL_EXECUTIONS", 5)
+    with use_cron_store(hermes):
+        run("failed", "404")
+        assert state() == "broken"
+        run("suppressed")
+        assert state() == "broken"
+        run("delivered")
+        if after == "a run in progress":
+            running = executions.create_execution(jid, source="test")
+            executions.mark_execution_running(running["id"])
+        else:
+            for _ in range(60):
+                run("suppressed")
+        assert state() == "open"
 
 
 @pytest.mark.parametrize("earlier", [None, 41], ids=["never ran", "ran before the slot"])

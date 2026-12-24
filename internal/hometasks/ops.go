@@ -468,7 +468,17 @@ func (e *Env) findDisplay(t *Task) (string, string, error) {
 		}); err != nil {
 			return "", "", err
 		}
-		return client.FindActiveThread(e.GuildID, t.ChannelID, "", t.ID, others...)
+		id, first, err := client.FindActiveThread(e.GuildID, t.ChannelID, "", t.ID, others...)
+		if id != "" {
+			return id, first, nil
+		}
+		// It cannot have been archived before the task existed, by either clock.
+		created, _ := ParseTime(t.CreatedAt)
+		archived, first, archivedErr := client.FindArchivedThread(t.ChannelID, t.ID, created.Add(-clockStep), others...)
+		if archived == "" && err != nil {
+			return "", "", err
+		}
+		return archived, first, archivedErr
 	}
 	if t.StarterMessageID == "" {
 		return "", "", nil // persisted before attempting a text thread
@@ -494,7 +504,7 @@ func (e *Env) deliverClose(t *Task) error {
 		if err != nil || id == "" {
 			return err
 		}
-		// Save before archiving: archived forum threads disappear from discovery.
+		// Saved first: if this stops halfway, the next check goes on with it.
 		if err := WithStore(e.Home, func(s *Store) (bool, error) {
 			live := s.FindByID(t.ID)
 			if live == nil || live.PendingClose != StateDropped || live.ThreadID != "" {

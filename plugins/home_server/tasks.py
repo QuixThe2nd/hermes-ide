@@ -271,13 +271,15 @@ def _job_facts(job_id: str, now: datetime) -> Dict[str, Any]:
     # A claim nobody holds any more is a run cut short, unless the attempt behind
     # it never started. Claims made outside the ledger leave no attempt at all.
     abandoned = bool((run_claim or fire_claim) and not (run_live or fire_live))
+    delivered = list_executions(job_id=job_id, limit=1, delivery_outcome="delivered")
     raw_schedule = job.get("schedule")
     schedule: Dict[str, Any] = raw_schedule if isinstance(raw_schedule, dict) else {}
     return {
         "exists": True,
-        # A quiet run delivers nothing, so look past it to the last delivery.
-        "delivered_at": None if latest.get("delivery_outcome") is None else next(
-            (run["finished_at"] for run in runs if run["delivery_outcome"] == "delivered"), ""),
+        # A quiet run delivers nothing, so this is the last delivery, not the last
+        # run. An older ledger does not say what became of a run's output.
+        "delivered_at": None if status in ("", "completed") and latest.get("delivery_outcome") is None
+        else (delivered[0]["finished_at"] if delivered else ""),
         "enabled": bool(job.get("enabled", True)),
         "paused": effective_job_state(job) == "paused",
         "state": effective_job_state(job),
@@ -562,7 +564,7 @@ def _finish_or_drop(call: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Di
     if call["op"] == "finish":
         env = _with_owner(env)
         state, text = "done", call.get("result")
-    response = _call_saving(env, call, lambda t: call["ref"] in (t["id"], t.get("thread_id"))
+    response = _call_saving(env, call, lambda t: t["id"] == call["ref"]
                             and state in (t["state"], t.get("pending_close")) and t.get("close_reason") == text)
     task = response["task"]
     result = {

@@ -162,7 +162,11 @@ func ReadArgs(e *Env, raw []byte) (call *Call, jobPrompt string, err error) {
 		if threadID != "" && t != s.ResolveTask(threadID) {
 			return false, errf("task_id %s and thread_id %s are not the same task; give one of them", taskID, threadID)
 		}
-		if t != nil && call.Update != nil && t.Wake.Kind == WakeJob {
+		if t == nil {
+			return false, nil // the call itself says so
+		}
+		call.Ref = t.ID // a call may replace the thread, and its caller still has to find the task
+		if call.Update != nil && t.Wake.Kind == WakeJob {
 			proposed := *t
 			if err := proposed.edit(*call.Update); err != nil {
 				return false, err

@@ -15,7 +15,7 @@ func shows(f *fakeDiscord, e *Env, task Task) (problems []string) {
 	content := func(channelID, messageID string) string {
 		for _, m := range f.messages(channelID) {
 			if m.ID == messageID {
-				return m.Content
+				return strings.TrimLeft(m.Content, markerRunes) // a new post starts with its delivery's marker
 			}
 		}
 		return "(missing)"

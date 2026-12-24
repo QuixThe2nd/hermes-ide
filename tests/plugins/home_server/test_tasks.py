@@ -246,6 +246,13 @@ class _FakeDiscordHandler(BaseHTTPRequestHandler):
             ):
                 return self._send(200, {"threads": state.threads()})
 
+            # GET /channels/{id}/threads/archived/public — the last archived first
+            if method == "GET" and parts[0] == "channels" and parts[2:] == ["threads", "archived", "public"]:
+                return self._send(200, {"has_more": False, "threads": [
+                    chan for chan in state.channels.values()
+                    if chan.get("parent_id") == parts[1] and chan["thread_metadata"]["archived"]
+                ]})
+
         return self._send(404, {"message": f"unrouted {method} {path}"})
 
     do_GET = _route

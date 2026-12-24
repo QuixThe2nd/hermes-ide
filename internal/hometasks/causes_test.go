@@ -46,9 +46,11 @@ func (a causeCase) excludes(b causeCase) bool {
 	return strings.Contains(a.never, b.key) || strings.Contains(b.never, a.key)
 }
 
-// unsettled is the cause if it stays on display once it no longer holds.
-func (a causeCase) unsettled() []causeCase {
-	if a.settled == byAbsence {
+// besides is the cause if it stays on display once only other holds: it takes
+// more than its absence to settle it, or an unreadable job hides whether it is
+// absent.
+func (a causeCase) besides(other causeCase) []causeCase {
+	if a.settled == byAbsence && other.key != FaultJobUnavailable {
 		return nil
 	}
 	return []causeCase{a}
@@ -153,7 +155,7 @@ func TestEveryPairOfCauses(t *testing.T) {
 			}
 			t.Run(a.key+" then "+b.key, func(t *testing.T) {
 				c := newCauseCheck(t)
-				both, shown := factsWith(b), append(a.unsettled(), b)
+				both, shown := factsWith(b), append(a.besides(b), b)
 				if !a.excludes(b) {
 					// Missing replaces the facts, so it has to be set last.
 					both, shown = factsWith(a, b), []causeCase{a, b}
@@ -166,7 +168,7 @@ func TestEveryPairOfCauses(t *testing.T) {
 				c.check("second", both, 2, shown...)
 				c.lastPing("second", b)
 				c.check("still", both, 2, shown...)
-				c.check("first alone again", factsWith(a), 2, append(b.unsettled(), a)...)
+				c.check("first alone again", factsWith(a), 2, append(b.besides(a), a)...)
 				c.check("both again", both, 2, shown...)
 				c.recover(2, a, b)
 			})

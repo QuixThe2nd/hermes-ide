@@ -357,21 +357,23 @@ func (e *Env) checkThread(task *Task, result *TickResult) {
 				fmt.Sprintf("task %s: thread create resume: %v", current.ID, err))
 			return
 		}
-		if resumed := e.reloadTask(current.ID); resumed != nil {
-			if resumed.State == StateCreating {
-				_ = WithStore(e.Home, func(s *Store) (bool, error) {
-					if t := s.FindByID(current.ID); t != nil && t.State == StateCreating {
-						t.State = StateOpen
-						t.syncOpenState()
-						t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
-						return true, nil
-					}
-					return false, nil
-				})
-			}
-			result.Actions = append(result.Actions, fmt.Sprintf("task %s: thread created", current.ID))
+		resumed := e.reloadTask(current.ID)
+		if resumed == nil {
+			return
 		}
-		return
+		if resumed.State == StateCreating {
+			_ = WithStore(e.Home, func(s *Store) (bool, error) {
+				if t := s.FindByID(current.ID); t != nil && t.State == StateCreating {
+					t.State = StateOpen
+					t.syncOpenState()
+					t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
+					return true, nil
+				}
+				return false, nil
+			})
+		}
+		result.Actions = append(result.Actions, fmt.Sprintf("task %s: thread created", current.ID))
+		current = resumed // a thread found again may be archived
 	}
 	thread, err := client.GetChannel(current.ThreadID)
 	if err == nil && thread != nil && !thread.Archived {
@@ -440,9 +442,12 @@ func (e *Env) replaceDisplay(current *Task, result *TickResult) {
 	}
 }
 
+// repairOf is the display key of what replaced a thread or starter message.
+func repairOf(replaced string) string { return "repair:" + replaced }
+
 func (t *Task) resetDisplay(channel ChannelMeta) {
 	if replaced := cmp.Or(t.ThreadID, t.StarterMessageID); replaced != "" {
-		t.DisplayKey = "repair:" + replaced
+		t.DisplayKey = repairOf(replaced)
 	}
 	t.ChannelID, t.ChannelKind = channel.ID, channel.Kind
 	t.ThreadID, t.StarterMessageID, t.FirstMessageID, t.Shown = "", "", "", nil

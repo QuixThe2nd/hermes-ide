@@ -398,6 +398,22 @@ def _normalize_modules(raw: Any) -> Dict[str, bool]:
     raise HomeServerError("discord_home_server.modules must be a mapping")
 
 
+def _disabled_quota_channels(raw: Any) -> frozenset[str]:
+    """Models channels whose provider ``quota_channels.enabled_providers`` turns off.
+
+    Reads it as the quota display does: only an explicit ``false`` turns a provider
+    off, or being left out of a legacy list.
+    """
+    if isinstance(raw, Mapping):
+        off = {str(key).strip().lower() for key, value in raw.items() if value is False}
+    elif isinstance(raw, list):
+        off = {spec.key for spec in TEMPLATE["quotas"].channels}
+        off -= {str(key).strip().lower() for key in raw}
+    else:
+        off = set()
+    return frozenset(spec.name for spec in TEMPLATE["quotas"].channels if spec.key in off)
+
+
 def load_home_server_config(
     config_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
@@ -416,11 +432,17 @@ def load_home_server_config(
         except Exception as exc:
             raise HomeServerError(f"cannot parse {config_path}: {exc}") from exc
 
-    section = raw.get("discord_home_server") if isinstance(raw, Mapping) else None
-    section = section if isinstance(section, Mapping) else {}
+    def section(name: str) -> Mapping[str, Any]:
+        value = raw.get(name) if isinstance(raw, Mapping) else None
+        return value if isinstance(value, Mapping) else {}
+
+    home = section("discord_home_server")
     return {
-        "guild_id": str(section.get("guild_id") or "").strip(),
-        "modules": _normalize_modules(section.get("modules")),
+        "guild_id": str(home.get("guild_id") or "").strip(),
+        "modules": _normalize_modules(home.get("modules")),
+        "disabled_channels": {
+            "quotas": _disabled_quota_channels(section("quota_channels").get("enabled_providers")),
+        },
     }
 
 
@@ -1014,6 +1036,7 @@ def _reconcile_module(
     prior_channels: Optional[Mapping[str, Any]] = None,
     category_position: int = 0,
     preserve_tasks_id: str = "",
+    disabled_channels: frozenset[str] = frozenset(),
 ) -> Dict[str, Any]:
     """Ensure one category and its channels exist. Mutates ``channels`` so
     later modules see what earlier ones created.
@@ -1025,7 +1048,8 @@ def _reconcile_module(
     performs is the declared legacy-category migration (Quotas -> Models,
     Chat -> Lounges, Honcho Memory/Memories -> Memories), which patches the
     category name in place. Nothing is
-    ever deleted.
+    ever deleted. ``disabled_channels`` are left alone: neither created, moved
+    nor recorded, so they are not wired either.
     """
     category_id = _find_channel(
         channels, name=spec.category, kind=CHANNEL_TYPE_CATEGORY, parent_id=None
@@ -1099,6 +1123,8 @@ def _reconcile_module(
     prior = dict(prior_channels or {})
     known_ids = {str(c.get("id")) for c in channels}
     for index, channel_spec in enumerate(spec.channels):
+        if channel_spec.name in disabled_channels:
+            continue
         channel_id = None
         stored = str(prior.get(channel_spec.name) or "").strip()
         if channel_spec.name == "tasks" and preserve_tasks_id:
@@ -1403,6 +1429,7 @@ def _reconcile(config, http_fn: HttpFn, sleep_fn: SleepFn, now_fn: NowFn,
             prior_channels=(prior.get("channels") or {}).get(key) or {},
             category_position=category_positions[key],
             preserve_tasks_id="" if restore_tasks else str(recorded or ""),
+            disabled_channels=config["disabled_channels"].get(key, frozenset()),
         )
         state["categories"][key] = outcome["category_id"]
         state["channels"][key] = outcome["channels"]

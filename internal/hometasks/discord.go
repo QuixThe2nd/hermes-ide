@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -92,7 +93,9 @@ type Channel struct {
 	Name     string `json:"name"`
 	Type     int    `json:"type"`
 	ParentID string `json:"parent_id"`
-	Archived bool   `json:"archived"` // thread metadata flattened by our decode
+	// Thread metadata, flattened by our decode.
+	Archived         bool   `json:"archived"`
+	ArchiveChangedAt string `json:"archive_timestamp"`
 }
 
 // Message is the subset of a Discord message object we read.
@@ -213,18 +216,16 @@ func decodeThread(raw json.RawMessage) (*Channel, error) {
 		Name     string `json:"name"`
 		Type     int    `json:"type"`
 		ParentID string `json:"parent_id"`
-		Meta     *struct {
-			Archived bool `json:"archived"`
+		Meta     struct {
+			Archived  bool   `json:"archived"`
+			ChangedAt string `json:"archive_timestamp"`
 		} `json:"thread_metadata"`
 	}
 	if err := json.Unmarshal(raw, &wire); err != nil {
 		return nil, errf("decoding thread: %v", err)
 	}
-	ch := &Channel{ID: wire.ID, Name: wire.Name, Type: wire.Type, ParentID: wire.ParentID}
-	if wire.Meta != nil {
-		ch.Archived = wire.Meta.Archived
-	}
-	return ch, nil
+	return &Channel{ID: wire.ID, Name: wire.Name, Type: wire.Type, ParentID: wire.ParentID,
+		Archived: wire.Meta.Archived, ArchiveChangedAt: wire.Meta.ChangedAt}, nil
 }
 
 // GetChannel fetches a channel or thread; 404 surfaces as IsNotFound.
@@ -236,64 +237,114 @@ func (c *Client) GetChannel(id string) (*Channel, error) {
 	return decodeThread(raw)
 }
 
-// ListActiveThreads returns the guild's active (unarchived) threads.
-func (c *Client) ListActiveThreads(guildID string) ([]Channel, error) {
-	raw, err := c.do("GET", "/guilds/"+guildID+"/threads/active", nil)
+// listThreads reads one page of threads, and whether Discord has more.
+func (c *Client) listThreads(path string) (threads []Channel, more bool, err error) {
+	raw, err := c.do("GET", path, nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	var payload struct {
+	var page struct {
 		Threads []json.RawMessage `json:"threads"`
+		HasMore bool              `json:"has_more"`
 	}
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return nil, errf("decoding active threads: %v", err)
+	if err := json.Unmarshal(raw, &page); err != nil {
+		return nil, false, errf("decoding threads: %v", err)
 	}
-	threads := make([]Channel, 0, len(payload.Threads))
-	for _, rawThread := range payload.Threads {
+	for _, rawThread := range page.Threads {
 		thread, err := decodeThread(rawThread)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		threads = append(threads, *thread)
 	}
-	return threads, nil
+	return threads, page.HasMore, nil
+}
+
+// ListActiveThreads returns the guild's active (unarchived) threads.
+func (c *Client) ListActiveThreads(guildID string) ([]Channel, error) {
+	threads, _, err := c.listThreads("/guilds/" + guildID + "/threads/active")
+	return threads, err
 }
 
 // FindActiveThread checks the opening post, not arbitrary replies. Forum
-// creation has no documented nonce protection. Only a visible, active
-// orphan with an intact marker can be recovered this way. Threads in skip
-// belong to other tasks. One unreadable thread does not end the search, but
-// without a match it leaves the answer unknown, which is an error: the
-// caller would otherwise create a duplicate.
+// creation has no documented nonce protection. Only a visible orphan with an
+// intact marker can be recovered this way. Threads in skip belong to other
+// tasks. One unreadable thread does not end the search, but without a match it
+// leaves the answer unknown, which is an error: the caller would otherwise
+// create a duplicate.
 func (c *Client) FindActiveThread(guildID, parentID, name, taskID string, skip ...string) (string, string, error) {
 	threads, err := c.ListActiveThreads(guildID)
 	if err != nil {
 		return "", "", err
 	}
+	threads = slices.DeleteFunc(threads, func(thread Channel) bool {
+		return thread.ParentID != parentID || (name != "" && thread.Name != name)
+	})
+	id, first, unread := c.threadOpenedBy(taskID, threads, skip)
+	return id, first, cannotTell(unread)
+}
+
+// FindArchivedThread is FindActiveThread for the threads archived since then,
+// which Discord lists by channel, the last archived first.
+func (c *Client) FindArchivedThread(parentID, taskID string, since time.Time, skip ...string) (string, string, error) {
 	var unread []error
+	query := url.Values{"limit": {"100"}}
+	for {
+		threads, more, err := c.listThreads("/channels/" + parentID + "/threads/archived/public?" + query.Encode())
+		if err != nil {
+			return "", "", err
+		}
+		if early := slices.IndexFunc(threads, func(thread Channel) bool {
+			at, err := ParseTime(thread.ArchiveChangedAt)
+			return err == nil && at.Before(since)
+		}); early >= 0 {
+			threads, more = threads[:early], false
+		}
+		id, first, failed := c.threadOpenedBy(taskID, threads, skip)
+		if id != "" {
+			return id, first, nil
+		}
+		unread = append(unread, failed...)
+		if !more {
+			return "", "", cannotTell(unread)
+		}
+		if len(threads) == 0 || threads[len(threads)-1].ArchiveChangedAt == query.Get("before") {
+			return "", "", cannotTell(append(unread, errf("the list of archived threads does not go on")))
+		}
+		query.Set("before", threads[len(threads)-1].ArchiveChangedAt)
+	}
+}
+
+// threadOpenedBy returns the thread whose opening post carries the task's ID,
+// or the errors of those that could not be read.
+func (c *Client) threadOpenedBy(taskID string, threads []Channel, skip []string) (id, first string, unread []error) {
 	for _, thread := range threads {
-		if thread.ParentID != parentID || (name != "" && thread.Name != name) || slices.Contains(skip, thread.ID) {
+		if slices.Contains(skip, thread.ID) {
 			continue
 		}
-		var first []Message
+		var opening []Message
 		raw, err := c.do("GET", "/channels/"+thread.ID+"/messages?after=0&limit=1", nil)
 		if err == nil {
-			err = json.Unmarshal(raw, &first)
+			err = json.Unmarshal(raw, &opening)
 		}
-		if err == nil && len(first) > 0 && strings.HasPrefix(first[0].Content, TaskIDMarker(taskID)+"\n") {
+		if err == nil && len(opening) > 0 && strings.HasPrefix(opening[0].Content, TaskIDMarker(taskID)+"\n") {
 			var ours bool
-			if ours, err = c.authored(first[0]); ours {
-				return thread.ID, first[0].ID, nil
+			if ours, err = c.authored(opening[0]); ours {
+				return thread.ID, opening[0].ID, nil
 			}
 		}
 		if err != nil && !IsNotFound(err) {
 			unread = append(unread, errf("thread %s: %v", thread.ID, err))
 		}
 	}
-	if len(unread) > 0 {
-		return "", "", errf("cannot tell whether this task already has a thread, so not creating another: %v", errors.Join(unread...))
+	return "", "", unread
+}
+
+func cannotTell(unread []error) error {
+	if len(unread) == 0 {
+		return nil
 	}
-	return "", "", nil
+	return errf("cannot tell whether this task already has a thread, so not creating another: %v", errors.Join(unread...))
 }
 
 // notifyOnly limits who a message may ping. Titles, instructions and cron

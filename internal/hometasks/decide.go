@@ -64,9 +64,10 @@ type Fault struct{ Key, Cause string }
 
 // faultKinds lists every cause in the order in which a display names them:
 // what keeps the job from running at all comes before what its runs reported.
-// settled says what ends an incident with that cause. Causes without it are
-// conditions, such as a paused job: they end once they are gone. A run that
-// went wrong is only put right by a later one that went well.
+// settled says which facts end a cause that no longer holds. A run that went
+// wrong is only put right by a later one that went well. A condition, such as a
+// paused job, is over once the job can be seen without it. Causes without
+// settled say nothing about the job and are over as soon as they are gone.
 var faultKinds = []struct {
 	key, text string
 	settled   func(JobFacts, time.Time) bool
@@ -74,14 +75,14 @@ var faultKinds = []struct {
 	{FaultJobUnavailable, "could not check its cron job; check the cron store and permissions", nil},
 	{faultSetup, "watcher setup failed", nil},
 	{FaultJobUnlinked, "its cron job was never linked; recreate the watcher", nil},
-	{FaultJobMissing, "its cron job is gone (deleted or lost)", nil},
-	{FaultJobPaused, "its cron job is paused", nil},
-	{FaultJobDisabled, "its cron job is disabled", nil},
+	{FaultJobMissing, "its cron job is gone (deleted or lost)", func(j JobFacts, _ time.Time) bool { return j.Exists }},
+	{FaultJobPaused, "its cron job is paused", JobFacts.readable},
+	{FaultJobDisabled, "its cron job is disabled", JobFacts.readable},
 	{FaultJobInterrupt, "its cron job was interrupted mid-run and did not recover", JobFacts.succeededSince},
 	{FaultJobDelivery, "its cron job's last delivery failed", JobFacts.deliveredSince},
 	{FaultJobError, "its cron job is in an error state", JobFacts.succeededSince},
 	{FaultJobFailing, "its cron job is failing and has no scheduled retry", JobFacts.succeededSince},
-	{FaultJobCompleted, "its cron job completed, but the task is still open", nil},
+	{FaultJobCompleted, "its cron job completed, but the task is still open", JobFacts.notCompleted},
 	{FaultJobOverdue, "its cron job is overdue — the scheduler has not run it", JobFacts.succeededSince},
 }
 
@@ -116,9 +117,7 @@ func JobFaults(j JobFacts, now time.Time) (held []Fault) {
 			held = append(held, faultOf(key, quoted))
 		}
 	}
-	status := j.LatestExecutionStatus
-	interrupted := j.Interrupted || status == "unknown"
-	running := !interrupted && (status == "claimed" || status == "running")
+	status, interrupted, running := j.LatestExecutionStatus, j.interrupted(), j.running()
 	if !j.Exists {
 		if !running {
 			held = append(held, j.missing())
@@ -190,12 +189,29 @@ func (j JobFacts) missing() Fault {
 	return fault
 }
 
+func (j JobFacts) interrupted() bool { return j.Interrupted || j.LatestExecutionStatus == "unknown" }
+
+func (j JobFacts) running() bool {
+	status := j.LatestExecutionStatus
+	return !j.interrupted() && (status == "claimed" || status == "running")
+}
+
+func (j JobFacts) readable(time.Time) bool { return !j.Unavailable }
+
+// notCompleted needs more than JobFaults, which passes a completed job over
+// while a run is in progress.
+func (j JobFacts) notCompleted(time.Time) bool {
+	return !j.Unavailable && (j.State != "completed" || !j.running())
+}
+
+// succeededSince needs the job itself: what the ledger has on one that is gone
+// or cannot be read is undated. The same goes for deliveredSince.
 func (j JobFacts) succeededSince(start time.Time) bool {
 	status := j.LatestExecutionStatus
 	if status == "" {
 		status = j.LastStatus
 	}
-	if j.SchedulerRetry || (status != "completed" && status != "success" && status != "ok") {
+	if !j.Exists || j.SchedulerRetry || (status != "completed" && status != "success" && status != "ok") {
 		return false
 	}
 	// The cron store dates every run; without a date there is only the status.
@@ -207,7 +223,7 @@ func (j JobFacts) deliveredSince(start time.Time) bool {
 	if j.DeliveredAt == nil {
 		return j.succeededSince(start)
 	}
-	return isAfter(*j.DeliveredAt, start)
+	return j.Exists && isAfter(*j.DeliveredAt, start)
 }
 
 func isAfter(at string, start time.Time) bool {

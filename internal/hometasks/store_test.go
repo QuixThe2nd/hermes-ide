@@ -169,6 +169,14 @@ func TestResolveTaskByIDOrThread(t *testing.T) {
 	if store.ResolveTask("nope") != nil {
 		t.Fatal("unknown ref must miss")
 	}
+	store.Tasks[0].resetDisplay(ChannelMeta{ID: "c"})
+	store.Tasks[0].ThreadID = "th10"
+	if store.ResolveTask("th9") == nil || store.ResolveTask("th10") == nil {
+		t.Fatal("resolve by the replaced thread and by its replacement")
+	}
+	if store.ResolveTask("") != nil || (&Store{Tasks: []Task{{ID: "t2"}}}).FindByThread("") != nil {
+		t.Fatal("an empty ref must miss")
+	}
 }
 
 func TestRejectNonStores(t *testing.T) {

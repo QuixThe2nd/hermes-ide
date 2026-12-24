@@ -135,11 +135,20 @@ def _owner_is_live(pid: int, started_at: Optional[int]) -> bool:
 
 
 def _prune_unlocked(conn: sqlite3.Connection) -> None:
+    # A job's last delivery stays as long as newer attempts of that job do: they may all have been
+    # quiet, and then only this row tells that the job can deliver.
     conn.execute(
-        """DELETE FROM executions WHERE id IN (
+        """WITH old AS (
              SELECT id FROM executions
              WHERE status IN ('completed','failed','unknown')
              ORDER BY finished_at DESC, claimed_at DESC, id DESC LIMIT -1 OFFSET ?
+           )
+           DELETE FROM executions WHERE id IN old AND NOT (
+             id=(SELECT id FROM executions sent
+                 WHERE sent.job_id=executions.job_id AND sent.delivery_outcome='delivered'
+                 ORDER BY claimed_at DESC, id DESC LIMIT 1)
+             AND EXISTS (SELECT 1 FROM executions kept
+                         WHERE kept.job_id=executions.job_id AND kept.id NOT IN old)
            )""",
         (max(0, int(MAX_TERMINAL_EXECUTIONS)),),
     )
@@ -323,7 +332,7 @@ def recover_interrupted_executions() -> int:
 
 def list_executions(
     *, job_id: Optional[str] = None, limit: int = 50, before_claimed_at: Optional[str] = None,
-    include_unstarted: bool = True,
+    include_unstarted: bool = True, delivery_outcome: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Return indexed, newest-first execution history with cursor pagination.
 
@@ -342,6 +351,9 @@ def list_executions(
         params.append(str(before_claimed_at))
     if not include_unstarted:
         clauses.append("NOT (status IN ('failed','unknown') AND started_at IS NULL)")
+    if delivery_outcome is not None:
+        clauses.append("delivery_outcome=?")
+        params.append(delivery_outcome)
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
     params.append(max(1, min(int(limit), 500)))
     with _transaction() as conn:

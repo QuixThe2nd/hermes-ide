@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,6 +41,7 @@ type fakeChannel struct {
 	Type        int
 	ParentID    string
 	Archived    bool
+	ArchivedAt  time.Time
 	AppliedTags []string
 	Messages    []fakeMessage
 	// ThreadOf records the message a thread was created from (text mode).
@@ -93,8 +95,14 @@ func (f *fakeDiscord) setArchived(id string, archived bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if ch := f.channels[id]; ch != nil {
-		ch.Archived = archived
+		f.archive(ch, archived)
 	}
+}
+
+// archive dates the change like Discord: each one later than the last.
+func (f *fakeDiscord) archive(ch *fakeChannel, archived bool) {
+	f.nextID++
+	ch.Archived, ch.ArchivedAt = archived, testNow.Add(time.Duration(f.nextID)*time.Second)
 }
 
 func (f *fakeDiscord) deleteChannel(id string) {
@@ -171,6 +179,28 @@ func (f *fakeDiscord) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"threads": threads})
 
+	// GET /channels/{id}/threads/archived/public?limit=&before=
+	case r.Method == "GET" && len(parts) == 5 && parts[0] == "channels" && path == "/channels/"+parts[1]+"/threads/archived/public":
+		if f.channels[parts[1]] == nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"message": "unknown channel"})
+			return
+		}
+		before, _ := ParseTime(r.URL.Query().Get("before"))
+		var archived []*fakeChannel
+		for _, ch := range f.channels {
+			if ch.ParentID == parts[1] && ch.Archived && (before.IsZero() || ch.ArchivedAt.Before(before)) {
+				archived = append(archived, ch)
+			}
+		}
+		sort.Slice(archived, func(i, k int) bool { return archived[i].ArchivedAt.After(archived[k].ArchivedAt) })
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		more := len(archived) > limit
+		page := []map[string]any{}
+		for _, ch := range archived[:min(limit, len(archived))] {
+			page = append(page, f.threadJSON(ch))
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"threads": page, "has_more": more})
+
 	// GET /channels/{id}/messages?limit=
 	case r.Method == "GET" && len(parts) == 3 && parts[0] == "channels" && parts[2] == "messages":
 		ch := f.channels[parts[1]]
@@ -246,7 +276,9 @@ func (f *fakeDiscord) handle(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		ch.Archived = false // measured: a post reopens an archived thread
+		if ch.Archived { // measured: a post reopens an archived thread
+			f.archive(ch, false)
+		}
 		msg := fakeMessage{ID: f.mintID(), Nonce: body.Nonce, Content: body.Content}
 		ch.Messages = append(ch.Messages, msg)
 		if f.EatPostResponse {
@@ -383,7 +415,7 @@ func (f *fakeDiscord) handle(w http.ResponseWriter, r *http.Request) {
 			ch.Name = *body.Name
 		}
 		if body.Archived != nil {
-			ch.Archived = *body.Archived
+			f.archive(ch, *body.Archived)
 		}
 		if body.AppliedTags != nil {
 			ch.AppliedTags = body.AppliedTags
@@ -398,12 +430,14 @@ func (f *fakeDiscord) handle(w http.ResponseWriter, r *http.Request) {
 
 func (f *fakeDiscord) threadJSON(ch *fakeChannel) map[string]any {
 	return map[string]any{
-		"id":              ch.ID,
-		"name":            ch.Name,
-		"type":            ch.Type,
-		"parent_id":       ch.ParentID,
-		"applied_tags":    ch.AppliedTags,
-		"thread_metadata": map[string]any{"archived": ch.Archived},
+		"id":           ch.ID,
+		"name":         ch.Name,
+		"type":         ch.Type,
+		"parent_id":    ch.ParentID,
+		"applied_tags": ch.AppliedTags,
+		"thread_metadata": map[string]any{
+			"archived": ch.Archived, "archive_timestamp": ch.ArchivedAt.Format(time.RFC3339Nano),
+		},
 	}
 }
 

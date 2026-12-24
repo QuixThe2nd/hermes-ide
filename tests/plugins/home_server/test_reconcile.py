@@ -8,6 +8,9 @@ reconcile must issue zero creates and zero message posts.
 
 from __future__ import annotations
 
+import pytest
+import yaml
+
 from plugins.home_server.core import (
     CHANNEL_TYPE_CATEGORY,
     MODULE_KEYS,
@@ -623,6 +626,34 @@ def test_quota_and_speeds_config_are_written_and_unrelated_keys_kept(
         config["quota_channels"]["channel_ids"]["codex"]
         == state()["channels"]["quotas"]["Codex"]
     )
+
+
+@pytest.mark.parametrize("enabled", [
+    {"zai": False, "grok": False}, {"codex": True, "kimi": None, "zai": False, "grok": False}, ["Codex", "kimi"],
+], ids=["only the disabled ones named", "every one named", "legacy list"])
+def test_disabled_quota_providers_get_no_channel(hermes, make_discord, read_config, state, enabled):
+    discord = make_discord()
+    reconcile(http_fn=discord)
+    config = read_config()
+    before = config["quota_channels"]["channel_ids"]
+    config["quota_channels"]["enabled_providers"] = enabled
+    (hermes / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    for name in ("z.ai", "Grok"):
+        del discord.channels[state()["channels"]["quotas"][name]]
+    own = discord.add_channel(id=77, name="Grok talk", type=2)
+    discord.mutations.clear()
+
+    report = reconcile(http_fn=discord)
+
+    assert (report["created"], report["adopted"], discord.mutations) == ([], [], [])
+    assert own["parent_id"] is None
+    assert set(state()["channels"]["quotas"]) == {"Codex", "Kimi"}
+    assert read_config()["quota_channels"]["channel_ids"] == before
+
+    # Turned on again, they come back.
+    config["quota_channels"]["enabled_providers"] = {"zai": True}
+    (hermes / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    assert "channel:z.ai" in reconcile(http_fn=discord)["created"]
 
 
 def test_disabled_feature_is_a_noop(hermes, make_discord, write_config):

@@ -68,7 +68,7 @@ type Task struct {
 	// when it began. FaultKey and FaultCause are what the task shows now.
 	// Faults holds every cause seen in the incident; a false entry records an
 	// attempted delivery even if Discord never returns a reply. FaultCauses
-	// has their last text; older builds drop it.
+	// has the text of those that still have to be put right; older builds drop it.
 	FaultKey      string            `json:"fault_key,omitempty"`
 	FaultCause    string            `json:"fault_cause,omitempty"`
 	FaultPinged   bool              `json:"fault_pinged,omitempty"`
@@ -239,10 +239,11 @@ func (s *Store) FindByID(id string) *Task {
 }
 
 // FindByThread returns the task owning the given Discord thread id, or nil.
+// The conversation may only know the thread that was replaced last.
 func (s *Store) FindByThread(threadID string) *Task {
 	for i := range s.Tasks {
-		if s.Tasks[i].ThreadID == threadID && threadID != "" {
-			return &s.Tasks[i]
+		if t := &s.Tasks[i]; threadID != "" && (t.ThreadID == threadID || t.DisplayKey == repairOf(threadID)) {
+			return t
 		}
 	}
 	return nil

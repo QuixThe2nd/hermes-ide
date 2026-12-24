@@ -197,6 +197,29 @@ def test_recently_finished_long_running_execution_survives_retention(
     assert executions.get_execution(newer["id"]) is None
 
 
+def test_retention_keeps_the_last_delivery_of_a_job_with_newer_runs(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    monkeypatch.setattr(executions, "MAX_TERMINAL_EXECUTIONS", 3)
+
+    def run(job_id, outcome):
+        row = executions.create_execution(job_id, source="builtin")
+        executions.finish_execution(row["id"], success=True, delivery_outcome=outcome)
+        return row["id"]
+
+    first, last = run("quiet", "delivered"), run("quiet", "delivered")
+    for _ in range(6):
+        run("quiet", "suppressed")
+    assert executions.get_execution(first) is None and executions.get_execution(last) is not None
+    assert len(executions.list_executions()) == 4
+    sent = executions.list_executions(job_id="quiet", delivery_outcome="delivered")
+    assert [row["id"] for row in sent] == [last]
+
+    # Nothing stays of a job whose runs have all aged out, or the ledger would grow with every job.
+    for index in range(6):
+        run(f"once-{index}", "delivered")
+    assert {row["job_id"] for row in executions.list_executions()} == {"once-3", "once-4", "once-5"}
+
+
 def test_corrupt_store_fails_closed_without_overwrite(monkeypatch, tmp_path):
     executions = _point_ledger(monkeypatch, tmp_path)
     executions.EXECUTIONS_FILE.parent.mkdir(parents=True)
