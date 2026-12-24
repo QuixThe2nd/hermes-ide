@@ -511,7 +511,7 @@ def test_finish_keeps_preexisting_job(tasks, hermes):
         assert [j["id"] for j in list_jobs(include_disabled=True)] == [job["id"]]
 
 
-def test_finish_is_idempotent(tasks, hermes):
+def test_finish_is_idempotent(tasks, hermes, discord_server):
     created = json.loads(tasks.handle_track_task(_create_args()))
     first = json.loads(
         tasks.handle_track_task(
@@ -526,6 +526,10 @@ def test_finish_is_idempotent(tasks, hermes):
     assert first["ok"] and second["ok"]
     assert first["already_done"] is False
     assert second["already_done"] is True
+    messages = discord_server.state.messages[created["thread_id"]]
+    assert len(messages) == 2
+    assert messages[1]["content"].endswith("\ndone")
+    assert "<@4242>" in messages[1]["content"]
 
 
 def test_list_and_update(tasks, hermes):
@@ -833,3 +837,68 @@ def test_task_incident_visible_once(tasks, hermes, discord_server, make_discord,
         discord_server.state.channels.update(channels)
         core.save_state(dict(core.load_state(), channel_meta=state["channel_meta"]))
         _tick(tasks, hermes)
+
+
+def test_running_watcher_finishes_itself(tasks, hermes, discord_server, monkeypatch):
+    from unittest.mock import Mock
+    from cron import scheduler
+    from cron.executions import latest_execution
+    from cron.jobs import get_job, use_cron_store, self_removal_delivery_allowed
+
+    created = _make_job_task(tasks, hermes)
+    tid = created["task_id"]
+    jid = _read_store(hermes)["tasks"][tid]["wake"]["job_id"]
+
+    def watcher(job, **kwargs):
+        assert latest_execution(jid)["status"] == "running"
+        assert "is the build green?" in job["prompt"]
+        result = json.loads(tasks.handle_track_task({
+            "action": "finish", "task_id": tid, "result": "build went green",
+        }))
+        assert result["removed_job_id"] == jid
+        assert self_removal_delivery_allowed(jid)
+        return True, "build went green", scheduler.SILENT_MARKER, None
+
+    deliver = Mock(return_value=None)
+    monkeypatch.setattr(scheduler, "_launch_external_cron_worker", lambda job: False)
+    monkeypatch.setattr(scheduler, "run_job", watcher)
+    monkeypatch.setattr(scheduler, "_deliver_result", deliver)
+    with use_cron_store(hermes):
+        assert scheduler.run_one_job(get_job(jid))
+        row = latest_execution(jid)
+        assert row["status"] == "completed", row
+        assert row["delivery_outcome"] == "suppressed"
+        assert get_job(jid) is None
+    deliver.assert_not_called()
+    _tick(tasks, hermes)
+    assert _read_store(hermes)["tasks"][tid]["state"] == "done"
+    messages = discord_server.state.messages[created["thread_id"]]
+    assert len(messages) == 2 and "build went green" in messages[1]["content"]
+
+
+def test_default_discord_and_cron_model_tools(tasks, hermes, monkeypatch):
+    from cron import scheduler
+    from hermes_cli import plugins
+    from hermes_cli.config import load_config
+    from hermes_cli.tools_config import _get_platform_tools
+    from model_tools import get_tool_definitions
+
+    plugins.discover_plugins(force=True)
+    cfg = load_config()
+    for platform, enabled, disabled in (
+        ("discord", _get_platform_tools(cfg, "discord"), []),
+        ("cron", scheduler._resolve_cron_enabled_toolsets({}, cfg),
+         scheduler._resolve_cron_disabled_toolsets(cfg)),
+    ):
+        definitions = get_tool_definitions(enabled_toolsets=enabled,
+                                           disabled_toolsets=disabled, quiet_mode=True)
+        assert "track_task" in {d["function"]["name"] for d in definitions}, platform
+        sections = plugins.render_system_prompt_sections({"platform": platform})
+        assert any("track_task" in s.content for s in sections)
+
+    started = threading.Event()
+    monkeypatch.setattr(tasks, "start_tick_loop", started.set)
+    for callback in plugins.iter_hook_callbacks("on_gateway_start"):
+        if callback.__module__ == tasks.__name__:
+            callback()
+    assert started.is_set()
