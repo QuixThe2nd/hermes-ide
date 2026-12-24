@@ -1,5 +1,7 @@
 """Behavior contracts for the home_server reconcile engine.
 
+
+
 Idempotency is asserted by *mutating-call counts*, not snapshots: a second
 reconcile must issue zero creates and zero message posts.
 """
@@ -14,8 +16,9 @@ from plugins.home_server.core import (
     template_fingerprint,
 )
 
-# 5 categories + 2 chat + 4 memory + 3 notifications + 4 model voices + 3 speeds.
-FIRST_RUN_CREATES = 5 + 2 + 4 + 3 + 4 + 3
+# 5 categories + 3 chat (inbox, outbox, tasks) + 4 memory + 3 notifications
+# + 4 model voices + 3 speeds.
+FIRST_RUN_CREATES = 5 + 3 + 4 + 3 + 4 + 3
 
 
 def test_first_run_creates_the_whole_template(hermes, guild, make_discord):
@@ -80,11 +83,11 @@ def test_template_order_puts_notifications_first():
         "gateway-restarts",
         "other",
     ]
-    # Lounges is inbox/outbox only — no #home chat in the template. The
+    # Lounges is inbox/outbox/tasks — no #home chat in the template. The
     # module key stays `chat` (internal slug); "Chat" is its legacy category.
     assert TEMPLATE["chat"].category == "Lounges"
     assert TEMPLATE["chat"].legacy_categories == ("Chat",)
-    assert [c.name for c in TEMPLATE["chat"].channels] == ["inbox", "outbox"]
+    assert [c.name for c in TEMPLATE["chat"].channels] == ["inbox", "outbox", "tasks"]
 
 
 def test_fresh_provision_seats_notifications_at_the_top(hermes, make_discord, state):

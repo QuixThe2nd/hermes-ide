@@ -1,0 +1,157 @@
+"""Behavior contracts for the tasks channel in the home_server template.
+
+
+The tasks channel lives in the chat module (Lounges): a forum channel so
+task state shows as tags, falling back to a text channel (state on starter
+messages) only when Discord refuses a forum with a 400. The recorded
+channel_meta — id, ACTUAL kind, tag name→id map — is what the hometasks
+bridge reads to talk to the channel.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from plugins.home_server.core import (
+    CHANNEL_TYPE_CATEGORY,
+    CHANNEL_TYPE_FORUM,
+    CHANNEL_TYPE_TEXT,
+    TASKS_FORUM_TAGS,
+    HomeServerError,
+    reconcile,
+)
+from tests.plugins.home_server.conftest import TYPE_FORUM
+
+
+def _tasks_channel(discord):
+    return next(
+        (c for c in discord.channels.values() if c["name"] == "tasks"), None
+    )
+
+
+def _lounges_id(discord):
+    return next(
+        c["id"]
+        for c in discord.channels.values()
+        if c["name"] == "Lounges" and c["type"] == CHANNEL_TYPE_CATEGORY
+    )
+
+
+def test_tasks_channel_created_as_forum_with_tags(hermes, guild, make_discord, state):
+    discord = make_discord()
+    reconcile(http_fn=discord)
+
+    tasks = _tasks_channel(discord)
+    assert tasks is not None
+    assert tasks["type"] == TYPE_FORUM
+    assert tasks["parent_id"] == _lounges_id(discord)
+    tag_names = {t["name"] for t in tasks["available_tags"]}
+    assert tag_names == set(TASKS_FORUM_TAGS)
+
+    meta = state()["channel_meta"]["tasks"]
+    assert meta["id"] == tasks["id"]
+    assert meta["kind"] == CHANNEL_TYPE_FORUM
+    assert set(meta["tags"]) == set(TASKS_FORUM_TAGS)
+    assert all(meta["tags"].values())
+
+
+def test_forum_400_falls_back_to_text(hermes, guild, make_discord, state):
+    discord = make_discord()
+    discord.fail_forum_create = True
+    reconcile(http_fn=discord)
+
+    tasks = _tasks_channel(discord)
+    assert tasks is not None
+    assert tasks["type"] == CHANNEL_TYPE_TEXT
+    meta = state()["channel_meta"]["tasks"]
+    assert meta["kind"] == CHANNEL_TYPE_TEXT
+    assert meta["tags"] == {}
+
+
+
+def test_no_fallback_on_403(hermes, guild, make_discord):
+    discord = make_discord()
+
+    def forbidden(req, timeout=25.0):
+        method = (req.method or "GET").upper()
+        if method == "POST" and '"type": 15' in (req.data or b"").decode():
+            return 403, b'{"message": "Missing Permissions"}'
+        return discord(req, timeout)
+
+    with pytest.raises(HomeServerError) as excinfo:
+        reconcile(http_fn=forbidden)
+    assert excinfo.value.status == 403
+    assert _tasks_channel(discord) is None  # no silent text fallback
+
+
+def test_no_fallback_on_500(hermes, guild, make_discord):
+    discord = make_discord()
+
+    def broken(req, timeout=25.0):
+        method = (req.method or "GET").upper()
+        if method == "POST" and '"type": 15' in (req.data or b"").decode():
+            return 500, b'{"message": "boom"}'
+        return discord(req, timeout)
+
+    with pytest.raises(HomeServerError):
+        reconcile(http_fn=broken)
+    assert _tasks_channel(discord) is None
+
+
+def test_fallback_kind_is_sticky(hermes, guild, make_discord, state):
+    discord = make_discord()
+    discord.fail_forum_create = True
+    reconcile(http_fn=discord)
+    text_id = state()["channel_meta"]["tasks"]["id"]
+
+    # The guild "gains" forum support later: the recorded fallback stays.
+    discord.fail_forum_create = False
+    mutations = len(discord.mutations)
+    reconcile(http_fn=discord)
+
+    assert state()["channel_meta"]["tasks"]["id"] == text_id
+    assert state()["channel_meta"]["tasks"]["kind"] == CHANNEL_TYPE_TEXT
+    assert _tasks_channel(discord)["type"] == CHANNEL_TYPE_TEXT
+    assert len(discord.mutations) == mutations
+
+
+def test_tag_repair_merges_missing_and_keeps_user_tags(
+    hermes, guild, make_discord, state
+):
+    discord = make_discord()
+    reconcile(http_fn=discord)
+    tasks = _tasks_channel(discord)
+
+    # Simulate a guild that lost the tag set (or an older provision): only a
+    # user-made tag remains.
+    tasks["available_tags"] = [{"id": "u1", "name": "User tag"}]
+    reconcile(http_fn=discord)
+
+    names = {t["name"] for t in tasks["available_tags"]}
+    assert set(TASKS_FORUM_TAGS) | {"User tag"} == names
+    assert set(state()["channel_meta"]["tasks"]["tags"]) == set(TASKS_FORUM_TAGS)
+
+
+def test_channel_meta_survives_reconcile(hermes, guild, make_discord, state):
+    discord = make_discord()
+    reconcile(http_fn=discord)
+    meta_before = dict(state()["channel_meta"])
+
+    # A later reconcile (e.g. template bump elsewhere, or a module disabled)
+    # must not drop channel_meta — the tasks bridge keys off its presence.
+    reconcile(http_fn=discord)
+    assert state()["channel_meta"] == meta_before
+
+
+def test_channel_meta_survives_chat_module_disabled(
+    hermes, guild, make_discord, state, write_config
+):
+    discord = make_discord()
+    reconcile(http_fn=discord)
+    assert "tasks" in state()["channel_meta"]
+
+    write_config({"modules": {"chat": False}})
+    reconcile(http_fn=discord)
+    # reconcile never deletes: the channel AND the meta survive a disabled
+    # module — re-enabling picks up the same channel.
+    assert state()["channel_meta"]["tasks"]["id"] == _tasks_channel(discord)["id"]

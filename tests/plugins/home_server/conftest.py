@@ -1,5 +1,8 @@
 """Shared fixtures: an in-memory Discord REST guild for home_server tests.
 
+
+
+
 Follows the ``http_fn`` DI style of tests/plugins/quota_channels — no respx, no
 real network. Every mutating call is counted so idempotency can be asserted by
 call counts rather than snapshots.
@@ -26,6 +29,7 @@ FAKE_TOKEN_VALUE = "tok" + "en-fake"
 TYPE_TEXT = 0
 TYPE_VOICE = 2
 TYPE_CATEGORY = 4
+TYPE_FORUM = 15
 
 
 class FakeDiscord:
@@ -37,18 +41,29 @@ class FakeDiscord:
         self.webhooks = {}
         self.next_id = 5000
         self.mutations = []  # (verb, path) for every non-GET request
+        # When true, forum-channel creation answers 400 (guild without the
+        # feature); everything else behaves normally.
+        self.fail_forum_create = False
+        self._next_tag_id = 100
         for chan in existing or []:
             self.add_channel(**chan)
 
-    def add_channel(self, *, id, name, type, parent_id=None, position=0):
+    def add_channel(self, *, id, name, type, parent_id=None, position=0, available_tags=None):
         self.channels[str(id)] = {
             "id": str(id),
             "name": name,
             "type": type,
             "parent_id": parent_id,
             "position": position,
+            "available_tags": list(available_tags or []),
         }
         return self.channels[str(id)]
+
+    def _assign_tag_ids(self, chan):
+        for tag in chan["available_tags"]:
+            if "id" not in tag:
+                self._next_tag_id += 1
+                tag["id"] = str(self._next_tag_id)
 
     def count(self, verb, prefix=""):
         return sum(1 for v, p in self.mutations if v == verb and p.startswith(prefix))
@@ -68,14 +83,21 @@ class FakeDiscord:
 
         if method == "POST" and path == f"/guilds/{GUILD}/channels":
             self.mutations.append((method, path))
+            if self.fail_forum_create and body["type"] == TYPE_FORUM:
+                return 400, json.dumps(
+                    {"message": "Cannot create forum channel in this guild"}
+                ).encode()
             self.next_id += 1
+            tags = [dict(t) for t in body.get("available_tags", [])]
             chan = self.add_channel(
                 id=self.next_id,
                 name=body["name"],
                 type=body["type"],
                 parent_id=body.get("parent_id"),
                 position=body.get("position", 0),
+                available_tags=tags,
             )
+            self._assign_tag_ids(chan)
             return 201, json.dumps(chan).encode()
 
         parts = path.strip("/").split("/")
@@ -120,6 +142,9 @@ class FakeDiscord:
                 chan["parent_id"] = body["parent_id"]
             if "position" in body:
                 chan["position"] = body["position"]
+            if "available_tags" in body:
+                chan["available_tags"] = [dict(t) for t in body["available_tags"]]
+                self._assign_tag_ids(chan)
             # A position-only PATCH must not clobber the name.
             chan["name"] = body.get("name", chan["name"])
             return 200, json.dumps(chan).encode()
