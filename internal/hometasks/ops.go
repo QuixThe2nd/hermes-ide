@@ -348,15 +348,15 @@ func closeTask(e *Env, ref, text string, state string) (*CloseResult, error) {
 	const claimKey = "close"
 	// Phase 1: resolve + claim under the store lock.
 	var task Task
-	already, saved := false, false
+	var closed *CloseResult
+	saved := false
 	err := WithStore(e.Home, func(s *Store) (bool, error) {
 		t := s.ResolveTask(ref)
 		if t == nil {
 			return false, errf("no task with id or thread %q", ref)
 		}
 		if !t.Open() {
-			already = true
-			task = *t
+			closed = e.closeResult(s, t, true)
 			return false, nil
 		}
 		if t.OwnerID == "" {
@@ -387,15 +387,14 @@ func closeTask(e *Env, ref, text string, state string) (*CloseResult, error) {
 		}
 		return nil, err
 	}
-	if already {
-		return e.closeResult(task, true), nil
+	if closed != nil {
+		return closed, nil
 	}
 	if err := e.deliverClose(&task); err != nil {
 		e.releaseClaim(task.ID, claimKey)
 		return e.closeLater(task, err)
 	}
 	// Phase 3: finalize.
-	var final Task
 	err = WithStore(e.Home, func(s *Store) (bool, error) {
 		t := s.FindByID(task.ID)
 		if t == nil || !t.Open() || t.PendingClose != state || t.ThreadID != task.ThreadID {
@@ -410,41 +409,35 @@ func closeTask(e *Env, ref, text string, state string) (*CloseResult, error) {
 			t.Result = text
 		}
 		t.ReleaseClaim(claimKey)
-		final = *t
+		closed = e.closeResult(s, t, false)
 		return true, nil
 	})
 	if err != nil {
 		e.releaseClaim(task.ID, claimKey)
 		return e.closeLater(task, err)
 	}
-	return e.closeResult(final, false), nil
+	return closed, nil
 }
 
 // closeLater answers for a saved outcome that err kept from completing here.
 // Another process may have completed it meanwhile.
 func (e *Env) closeLater(task Task, err error) (*CloseResult, error) {
-	closed := false
+	result := e.closeResult(&Store{}, &task, false)
 	_ = WithStore(e.Home, func(s *Store) (bool, error) {
 		if t := s.FindByID(task.ID); t != nil && !t.Open() {
-			task, closed = *t, true
+			result, err = e.closeResult(s, t, true), nil
 		}
 		return false, nil
 	})
-	if closed {
-		err = nil
-	}
-	return e.closeResult(task, closed), err
+	return result, err
 }
 
-func (e *Env) closeResult(final Task, already bool) *CloseResult {
-	removeJob := ""
-	if pending := final.removal(); pending != nil {
-		removeJob = pending.JobID
+func (e *Env) closeResult(s *Store, t *Task, already bool) *CloseResult {
+	result := &CloseResult{Task: *t, ThreadURL: ThreadURL(e.GuildID, t.ThreadID), AlreadyDone: already}
+	for _, item := range s.removals(t.ID) {
+		result.RemoveJobID = item.JobID
 	}
-	return &CloseResult{
-		Task: final, ThreadURL: ThreadURL(e.GuildID, final.ThreadID), RemoveJobID: removeJob,
-		AlreadyDone: already,
-	}
+	return result
 }
 
 // A thread POST may have landed before we could save its ID. Never

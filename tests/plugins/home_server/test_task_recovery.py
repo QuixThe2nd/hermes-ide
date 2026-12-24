@@ -253,6 +253,55 @@ def test_job_that_outlives_its_closed_task(tasks, hermes, discord_server, monkey
     assert not jobs.load_jobs()
 
 
+def _shared_job(tasks, hermes):
+    """A job made for a first task and linked by a second one."""
+    from cron.jobs import load_jobs
+
+    first = _make_job_task(tasks, hermes)
+    job, = load_jobs()
+    second = _call(tasks, **_create_args(
+        task_type="waiting", wake={"kind": "existing_job", "job_id": job["id"]}))
+    return job["id"], [first["task_id"], second["task_id"]]
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids=["owner first", "owner last"])
+def test_shared_job_stays_until_its_last_task_closes(tasks, hermes, discord_server, order):
+    from cron.jobs import get_job, load_jobs
+
+    jid, ids = _shared_job(tasks, hermes)
+    first, last = (ids[n] for n in order)
+    closed = _call(tasks, action="finish", task_id=first, result="green")
+    assert closed["ok"] and closed["removed_job_id"] is None, closed
+    for _ in range(2):
+        tasks._tick_home(hermes)
+    assert get_job(jid)["enabled"]
+    task = _read_store(hermes)["tasks"][last]
+    assert task["state"] == "open" and not _pings(discord_server, task)
+    closed = _call(tasks, action="drop", task_id=last, reason="not needed")
+    assert closed["ok"] and closed["removed_job_id"] == jid, closed
+    assert load_jobs() == []
+
+
+def test_shared_job_is_removed_once_by_overlapping_closes(tasks, hermes, monkeypatch):
+    import threading
+
+    import cron.jobs as jobs
+
+    jid, ids = _shared_job(tasks, hermes)
+    together, send, remove = threading.Barrier(2), tasks._call_saving, jobs.remove_job
+    removed, results = [], []
+    monkeypatch.setattr(tasks, "_call_saving", lambda *args: together.wait(30) is not None and send(*args))
+    monkeypatch.setattr(jobs, "remove_job", lambda job_id: removed.append(job_id) or remove(job_id))
+    calls = [threading.Thread(target=lambda task_id=task_id: results.append(
+        _call(tasks, action="finish", task_id=task_id, result="green"))) for task_id in ids]
+    for call in calls:
+        call.start()
+    for call in calls:
+        call.join(60)
+    assert [r["ok"] for r in results] == [True, True], results
+    assert removed == [jid] and jobs.load_jobs() == []
+
+
 @pytest.mark.parametrize("busy", [False, True])
 def test_failed_link_cleanup(tasks, hermes, monkeypatch, busy):
     import cron.jobs as jobs

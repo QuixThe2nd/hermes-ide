@@ -177,18 +177,31 @@ func (t *Task) removal() *Removal {
 	return nil
 }
 
-func Removals(e *Env, taskID string) ([]Removal, error) {
-	var pending []Removal
-	err := WithStore(e.Home, func(s *Store) (bool, error) {
-		for i := range s.Tasks {
-			t := &s.Tasks[i]
-			if taskID != "" && taskID != t.ID {
-				continue
-			}
-			if item := t.removal(); item != nil {
-				pending = append(pending, *item)
-			}
+// removals returns the cron jobs that closed tasks leave behind and that no
+// open task links: all of them, or only those the given task linked as well.
+func (s *Store) removals(taskID string) (pending []Removal) {
+	linked := map[string]bool{}
+	for i := range s.Tasks {
+		if t := &s.Tasks[i]; t.Open() && t.Wake.JobID != "" {
+			linked[t.Wake.JobID] = true
 		}
+	}
+	task := s.FindByID(taskID)
+	for i := range s.Tasks {
+		item := s.Tasks[i].removal()
+		if item == nil || linked[item.JobID] {
+			continue
+		}
+		if taskID == "" || item.TaskID == taskID || (task != nil && item.JobID != "" && item.JobID == task.Wake.JobID) {
+			pending = append(pending, *item)
+		}
+	}
+	return pending
+}
+
+func Removals(e *Env, taskID string) (pending []Removal, err error) {
+	err = WithStore(e.Home, func(s *Store) (bool, error) {
+		pending = s.removals(taskID)
 		return false, nil
 	})
 	return pending, err

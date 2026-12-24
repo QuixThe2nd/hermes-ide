@@ -576,8 +576,8 @@ def _finish_or_drop(call: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Di
     if task.get("pending_close"):
         result["note"] = ("Outcome saved; the task closes at the next check. Do not repeat this call. "
                           + _redact(response["pending"]))
-    elif task["wake"]["kind"] == "job":
-        # Only a job this feature created is removed, never one that was linked.
+    elif task["wake"]["kind"] == "job" or response.get("remove_job_id"):
+        # Only a job this feature created is removed, with the last task that links it.
         try:
             result["removed_job_id"] = next(iter(_remove_watchers(home, task["id"])), None)
         except Exception as exc:
