@@ -27,6 +27,7 @@ import logging
 import os
 import shutil
 import subprocess
+import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -104,16 +105,18 @@ def _go_binary() -> Optional[str]:
             return None
         try:
             binary.parent.mkdir(parents=True, exist_ok=True)
-            staging = binary.with_suffix(".tmp")
-            build = subprocess.run(
-                ["go", "build", "-o", str(staging), "./cmd/hometasks"],
-                cwd=module_dir, capture_output=True, text=True,
-                timeout=_BUILD_TIMEOUT_SECONDS,
-            )
-            if build.returncode == 0 and staging.is_file():
-                os.replace(staging, binary)  # atomic: concurrent gateways converge
-                _binary_cache = str(binary)
-                return _binary_cache
+            # Another process may build the same binary, so never share a path.
+            with tempfile.TemporaryDirectory(dir=binary.parent) as staging_dir:
+                staging = Path(staging_dir) / binary.name
+                build = subprocess.run(
+                    ["go", "build", "-o", str(staging), "./cmd/hometasks"],
+                    cwd=module_dir, capture_output=True, text=True,
+                    timeout=_BUILD_TIMEOUT_SECONDS,
+                )
+                if build.returncode == 0 and staging.is_file():
+                    os.replace(staging, binary)  # atomic: concurrent gateways converge
+                    _binary_cache = str(binary)
+                    return _binary_cache
             logger.warning(
                 "hometasks build failed (go build exit %s): %s",
                 build.returncode, (build.stderr or "")[:200],
