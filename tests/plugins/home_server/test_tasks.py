@@ -457,14 +457,19 @@ def test_create_with_job_compensates_when_cron_fails(tasks, hermes, monkeypatch)
     assert only["state"] == "dropped"  # no open task without its wake
 
 
-def test_existing_job_missing_is_rejected(tasks, hermes):
-    args = _create_args(wake={"kind": "existing_job", "job_id": "nope"})
+@pytest.mark.parametrize("wake, detail", [
+    ({"kind": "existing_job", "job_id": "nope"}, "nope"),
+    ({"kind": "job", "prompt": "watch", "schedule": "not a schedule"}, "schedule"),
+    ({"kind": "job", "prompt": "watch", "schedule": _past(1440)}, "past"),
+])
+def test_invalid_watcher_leaves_nothing(tasks, hermes, discord_server, wake, detail):
+    args = _create_args(wake=wake)
     result = json.loads(tasks.handle_track_task(args))
     assert result["ok"] is False
-    assert "nope" in result["error"]
-    assert _read_store(hermes)["tasks"] == {} or all(
-        t["state"] == "dropped" for t in _read_store(hermes)["tasks"].values()
-    )
+    assert detail in result["error"].lower()
+    assert not (hermes / "home_server" / "tasks.json").exists()
+    assert set(discord_server.state.channels) == {_TASKS_CHANNEL_ID}
+    assert not (hermes / "cron" / "jobs.json").exists()
 
 
 # ---------------------------------------------------------------------------

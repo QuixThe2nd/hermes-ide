@@ -354,9 +354,33 @@ def _setup_watchers(home: Path, env: Dict[str, Any], task_id: str = "") -> None:
             _call_bridge(dict(env, op="activated", task_id=item["task_id"], link_job_id=job["id"]))
 
 
+def _validate_watcher(home: Path, wake: Dict[str, Any]) -> None:
+    if wake["kind"] not in ("existing_job", "job"):
+        return
+    from cron.jobs import _next_run_or_reject_past_oneshot, get_job, parse_schedule, use_cron_store
+    from cron.lifecycle_guard import check_gateway_lifecycle
+
+    with use_cron_store(home):
+        if wake["kind"] == "existing_job":
+            if get_job(wake["job_id"]) is None:
+                raise RuntimeError(f"track_task: no cron job {wake['job_id']!r} to attach")
+            return
+        check_gateway_lifecycle(wake["prompt"], None)
+        schedule = wake["schedule"]
+        try:
+            parsed = parse_schedule(schedule)
+            if parsed.get("minutes") == 0:
+                raise ValueError("interval must be positive")
+            if not _next_run_or_reject_past_oneshot(parsed, "task watcher", schedule, ""):
+                raise ValueError("no next run")
+        except (ValueError, OverflowError) as exc:
+            raise ValueError(f"Invalid watcher schedule: {exc}") from exc
+
+
 def _create(args: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Dict[str, Any]:
     _require(args, "title", "what", "hear_back", "stop_condition")
     wake = _build_wake(args)
+    _validate_watcher(home, wake)
     task_id = _call_bridge({"op": "next_id"})["id"]
     create_req = dict(_with_owner(env))
     create_req["op"] = "create"
@@ -381,18 +405,6 @@ def _create(args: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Dict[str, 
         result = {"task": saved, "pending": str(exc)}
     task = result.get("task") or {}
     thread_id = str(task.get("thread_id") or "")
-
-    if wake["kind"] == "existing_job":
-        # Verify the job exists at link time: tracking a job that is not
-        # there would silently sit broken until the first tick flags it.
-        from cron.jobs import get_job, use_cron_store
-
-        with use_cron_store(home):
-            if get_job(wake["job_id"]) is None:
-                _compensate_drop(env, task.get("id"), "linked job does not exist")
-                raise RuntimeError(
-                    f"track_task: no cron job {wake['job_id']!r} to attach"
-                )
 
     if result.get("pending"):
         return {"ok": True, "task_id": task_id, "state": task.get("state"),

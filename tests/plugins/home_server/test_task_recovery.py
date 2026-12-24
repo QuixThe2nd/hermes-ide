@@ -161,3 +161,11 @@ def test_failed_link_cleanup(tasks, hermes, monkeypatch, busy):
     if busy:
         tasks._tick_home(hermes)
     assert not jobs.load_jobs()
+
+
+def test_invalid_schedule_with_pending_display(tasks, hermes, discord_server):
+    discord_server.state.channels.pop("7001")
+    wake = {"kind": "job", "prompt": "watch", "schedule": "not a schedule"}
+    result = _call(tasks, **_create_args(wake=wake))
+    assert not result["ok"] and "schedule" in result["error"]
+    assert not (hermes / "home_server" / "tasks.json").exists()
