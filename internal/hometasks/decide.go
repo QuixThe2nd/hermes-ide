@@ -54,86 +54,114 @@ const (
 	FaultJobInterrupt   = "job_interrupted"
 )
 
-// JobFault classifies one linked job's health for an OPEN task. It returns
-// ("", "") for a healthy job — one that is running normally or sits inside
-// the scheduler's own retry window (not just a future recurrence).
-// The cause strings are the plain-language explanations posted to the user.
-func JobFault(j JobFacts, now time.Time) (key, cause string) {
-	if j.Unavailable {
-		return FaultJobUnavailable, "could not check its cron job; check the cron store and permissions"
-	}
-	if j.Interrupted || j.LatestExecutionStatus == "unknown" {
-		return FaultJobInterrupt, "its cron job was interrupted mid-run and did not recover"
-	}
-	running := j.LatestExecutionStatus == "claimed" || j.LatestExecutionStatus == "running"
-	if !j.Exists {
-		// The execution ledger proves a run, not why the job disappeared.
-		switch j.LatestExecutionStatus {
-		case "completed", "ok", "success":
-			return FaultJobMissing, "its cron job is gone; its last run succeeded, but the task is still open"
-		case "claimed", "running":
-			return "", ""
-		case "failed", "error":
-			cause := "its cron job is gone and its last run failed"
-			if j.LatestExecutionError != "" {
-				cause = "its cron job is gone; last error: " + j.LatestExecutionError
-			}
-			return FaultJobMissing, cause
-		}
-		return FaultJobMissing, "its cron job is gone (deleted or lost)"
-	}
-	if j.Paused || j.State == "paused" {
-		return FaultJobPaused, "its cron job is paused"
-	}
-	// Cron disables terminal jobs, including failed one-shots.
-	completed := j.State == "completed"
-	if !j.Enabled && !completed {
-		return FaultJobDisabled, "its cron job is disabled"
-	}
-	if j.LastDeliveryError != "" {
-		return FaultJobDelivery, "its cron job's last delivery failed: " + j.LastDeliveryError
-	}
-	next, nextErr := ParseTime(j.NextRunAt)
-	if running || (j.SchedulerRetry && nextErr == nil && now.Sub(next) <= OverdueGraceSeconds*time.Second) {
-		return "", ""
-	}
-	if j.State == "error" {
-		cause := "its cron job is in an error state"
-		if j.LastError != "" {
-			cause += ": " + j.LastError
-		}
-		return FaultJobError, cause
-	}
-	if j.LastStatus == "error" || j.FailureStreak > 0 || j.LatestExecutionStatus == "failed" {
-		cause := "its cron job is failing and has no scheduled retry"
-		if j.LatestExecutionError != "" {
-			cause += ": " + j.LatestExecutionError
-		} else if j.LastError != "" {
-			cause += ": " + j.LastError
-		}
-		return FaultJobFailing, cause
-	}
-	if completed {
-		return FaultJobCompleted, "its cron job completed, but the task is still open"
-	}
-	// Overdue: enabled, unpaused, nothing running, and next_run_at lags
-	// past the grace window — the scheduler should have fired it by now.
-	if nextErr == nil && !j.RunClaimLive && !j.FireClaimLive &&
-		now.Sub(next) > OverdueGraceSeconds*time.Second {
-		return FaultJobOverdue, "its cron job is overdue — the scheduler has not run it"
-	}
-	return "", ""
+// Fault is one cause that holds now, with the plain-language explanation
+// posted to the user.
+type Fault struct{ Key, Cause string }
+
+// faultKinds lists every cause in the order in which a display names them:
+// what keeps the job from running at all comes before what its runs reported.
+// settled says what ends an incident with that cause. Causes without it are
+// conditions, such as a paused job: they end once they are gone. A run that
+// went wrong is only put right by a later one that went well.
+var faultKinds = []struct {
+	key, text string
+	settled   func(JobFacts, time.Time) bool
+}{
+	{FaultJobUnavailable, "could not check its cron job; check the cron store and permissions", nil},
+	{faultSetup, "watcher setup failed", nil},
+	{FaultJobUnlinked, "its cron job was never linked; recreate the watcher", nil},
+	{FaultJobMissing, "its cron job is gone (deleted or lost)", nil},
+	{FaultJobPaused, "its cron job is paused", nil},
+	{FaultJobDisabled, "its cron job is disabled", nil},
+	{FaultJobInterrupt, "its cron job was interrupted mid-run and did not recover", JobFacts.succeededSince},
+	{FaultJobDelivery, "its cron job's last delivery failed", JobFacts.deliveredSince},
+	{FaultJobError, "its cron job is in an error state", JobFacts.succeededSince},
+	{FaultJobFailing, "its cron job is failing and has no scheduled retry", JobFacts.succeededSince},
+	{FaultJobCompleted, "its cron job completed, but the task is still open", nil},
+	{FaultJobOverdue, "its cron job is overdue — the scheduler has not run it", JobFacts.succeededSince},
 }
 
-// faultRecovery says what ends an incident with a given cause. Causes not
-// listed are conditions, such as a paused job: they end once they are gone.
-// A run that went wrong is only put right by a later one that went well.
-var faultRecovery = map[string]func(JobFacts, time.Time) bool{
-	FaultJobError:     JobFacts.succeededSince,
-	FaultJobFailing:   JobFacts.succeededSince,
-	FaultJobInterrupt: JobFacts.succeededSince,
-	FaultJobOverdue:   JobFacts.succeededSince,
-	FaultJobDelivery:  JobFacts.deliveredSince,
+// maxQuotedError keeps one long error from pushing the other causes out of a
+// message.
+const maxQuotedError = 400
+
+// faultOf is the fault with its usual wording and the error behind it, if any.
+func faultOf(key, quoted string) Fault {
+	fault := Fault{Key: key}
+	for _, kind := range faultKinds {
+		if kind.key == key {
+			fault.Cause = kind.text
+		}
+	}
+	if quoted != "" {
+		fault.Cause += ": " + truncate(quoted, maxQuotedError, "…")
+	}
+	return fault
+}
+
+// JobFaults returns every cause that keeps one linked job from doing its work
+// for an OPEN task, in display order. It is empty for a healthy job — one that
+// is running normally or sits inside the scheduler's own retry window (not
+// just a future recurrence).
+func JobFaults(j JobFacts, now time.Time) (held []Fault) {
+	if j.Unavailable {
+		return []Fault{faultOf(FaultJobUnavailable, "")}
+	}
+	add := func(holds bool, key, quoted string) {
+		if holds {
+			held = append(held, faultOf(key, quoted))
+		}
+	}
+	status := j.LatestExecutionStatus
+	interrupted := j.Interrupted || status == "unknown"
+	running := !interrupted && (status == "claimed" || status == "running")
+	if !j.Exists {
+		if !running {
+			held = append(held, j.missing())
+		}
+		add(interrupted, FaultJobInterrupt, "")
+		return held
+	}
+	// Cron disables paused and terminal jobs, including failed one-shots.
+	paused, completed := j.Paused || j.State == "paused", j.State == "completed"
+	disabled := !j.Enabled && !paused && !completed
+	add(paused, FaultJobPaused, "")
+	add(disabled, FaultJobDisabled, "")
+	add(interrupted, FaultJobInterrupt, "")
+	add(j.LastDeliveryError != "", FaultJobDelivery, j.LastDeliveryError)
+	next, nextErr := ParseTime(j.NextRunAt)
+	late := nextErr == nil && now.Sub(next) > OverdueGraceSeconds*time.Second
+	if running || (j.SchedulerRetry && nextErr == nil && !late) {
+		return held
+	}
+	failing := j.LastStatus == "error" || j.FailureStreak > 0 || status == "failed"
+	if failing {
+		add(j.State == "error", FaultJobError, "") // the error is the run's
+	} else {
+		add(j.State == "error", FaultJobError, j.LastError)
+	}
+	add(failing, FaultJobFailing, cmp.Or(j.LatestExecutionError, j.LastError))
+	add(completed && !failing, FaultJobCompleted, "")
+	// Overdue: nothing keeps the scheduler from running it, nothing is running,
+	// and next_run_at lags past the grace window.
+	add(late && !paused && !disabled && !completed && !j.RunClaimLive && !j.FireClaimLive, FaultJobOverdue, "")
+	return held
+}
+
+// missing words what the execution ledger can still tell about a job that is
+// gone. It proves a run, not why the job disappeared.
+func (j JobFacts) missing() Fault {
+	fault := faultOf(FaultJobMissing, "")
+	switch j.LatestExecutionStatus {
+	case "completed", "ok", "success":
+		fault.Cause = "its cron job is gone; its last run succeeded, but the task is still open"
+	case "failed", "error":
+		fault.Cause = "its cron job is gone and its last run failed"
+		if j.LatestExecutionError != "" {
+			fault.Cause = "its cron job is gone; last error: " + truncate(j.LatestExecutionError, maxQuotedError, "…")
+		}
+	}
+	return fault
 }
 
 func (j JobFacts) succeededSince(start time.Time) bool {

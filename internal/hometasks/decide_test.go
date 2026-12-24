@@ -20,6 +20,14 @@ func healthyJob() JobFacts {
 		Kind: "interval", NextRunAt: future(1)}
 }
 
+// JobFault is the cause a display names first.
+func JobFault(j JobFacts, now time.Time) (key, cause string) {
+	if held := JobFaults(j, now); len(held) > 0 {
+		return held[0].Key, held[0].Cause
+	}
+	return "", ""
+}
+
 func TestJobFaultTable(t *testing.T) {
 	cases := []struct {
 		name string
@@ -33,7 +41,7 @@ func TestJobFaultTable(t *testing.T) {
 			LatestExecutionStatus: "error", LatestExecutionError: "boom"}, FaultJobMissing},
 		{"gone, claimed", JobFacts{LatestExecutionStatus: "claimed"}, ""},
 		{"gone, running", JobFacts{LatestExecutionStatus: "running"}, ""},
-		{"gone, unknown", JobFacts{LatestExecutionStatus: "unknown"}, FaultJobInterrupt},
+		{"gone, unknown", JobFacts{LatestExecutionStatus: "unknown"}, FaultJobMissing},
 		{"failed execution", func() JobFacts { j := healthyJob(); j.LatestExecutionStatus = "failed"; return j }(), FaultJobFailing},
 		{"unknown execution", func() JobFacts { j := healthyJob(); j.LatestExecutionStatus = "unknown"; return j }(), FaultJobInterrupt},
 		{"ordinary recurrence is not a retry", func() JobFacts {

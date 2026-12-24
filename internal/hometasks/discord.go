@@ -311,21 +311,31 @@ func notifyOnly(userIDs ...string) map[string]any {
 // dedupes server-side. The full text always lives in the task record; the
 // display clips.
 func (c *Client) PostMessage(channelID, content, nonce string, notify ...string) (string, error) {
-	body := map[string]any{"content": ClipMessage(content), "allowed_mentions": notifyOnly(notify...)}
+	var nonces []string
 	if nonce != "" {
-		body["content"] = markedContent(content, nonce)
-		body["nonce"] = nonce
+		nonces = []string{nonce}
+	}
+	msg, err := c.post(channelID, content, nonces, notify...)
+	return msg.ID, err
+}
+
+// post sends one message that delivers every action in nonces. Discord dedupes
+// by the first only, so the message it returns can be an earlier one without
+// the others.
+func (c *Client) post(channelID, content string, nonces []string, notify ...string) (msg Message, err error) {
+	body := map[string]any{"content": markedContent(content, nonces), "allowed_mentions": notifyOnly(notify...)}
+	if len(nonces) > 0 {
+		body["nonce"] = nonces[0]
 		body["enforce_nonce"] = true
 	}
 	raw, err := c.do("POST", "/channels/"+channelID+"/messages", body)
 	if err != nil {
-		return "", err
+		return msg, err
 	}
-	var msg Message
 	if err := json.Unmarshal(raw, &msg); err != nil {
-		return "", errf("decoding message: %v", err)
+		return msg, errf("decoding message: %v", err)
 	}
-	return msg.ID, nil
+	return msg, nil
 }
 
 // EditMessage rewrites a message body (text-mode starter state display).
@@ -335,30 +345,44 @@ func (c *Client) EditMessage(channelID, messageID, content string) error {
 	return err
 }
 
-// Discord echoes the nonce on POST but omits it from history. Match the
-// corresponding marker only on our own messages, never on a user's copy.
+// MessageWithNonce finds the message we posted under a nonce.
 func (c *Client) MessageWithNonce(channelID, nonce string) (string, bool, error) {
 	if nonce == "" {
 		return "", false, nil
 	}
+	found, err := c.messagesWithNonces(channelID, []string{nonce})
+	return found[nonce], found[nonce] != "", err
+}
+
+// messagesWithNonces returns the latest message ID by nonce. Discord echoes
+// the nonce on POST but omits it from history. Match the corresponding marker
+// only on our own messages, never on a user's copy.
+func (c *Client) messagesWithNonces(channelID string, nonces []string) (map[string]string, error) {
 	raw, err := c.do("GET", "/channels/"+channelID+"/messages?limit=50", nil)
 	if err != nil {
-		return "", false, err
+		return nil, err
 	}
 	var messages []Message
 	if err := json.Unmarshal(raw, &messages); err != nil {
-		return "", false, errf("decoding messages: %v", err)
+		return nil, errf("decoding messages: %v", err)
 	}
-	marker := deliveryMarker(nonce)
+	found := map[string]string{}
 	for _, msg := range messages {
-		if strings.HasPrefix(msg.Content, marker) {
+		markers := leadingMarkers(msg.Content)
+		for _, nonce := range nonces {
+			if found[nonce] != "" || !slices.Contains(markers, deliveryMarker(nonce)) {
+				continue
+			}
 			ours, err := c.authored(msg)
-			if err != nil || ours {
-				return msg.ID, ours, err
+			if err != nil {
+				return nil, err
+			}
+			if ours {
+				found[nonce] = msg.ID
 			}
 		}
 	}
-	return "", false, nil
+	return found, nil
 }
 
 func (c *Client) authored(msg Message) (bool, error) {

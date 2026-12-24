@@ -133,7 +133,7 @@ func WatcherError(e *Env, taskID, reason string) error {
 	if t == nil || t.Wake.SetupKey == "" {
 		return nil
 	}
-	err := e.observeFault(t, faultSetup, "watcher setup failed: "+reason, JobFacts{}, &TickResult{})
+	err := e.observeFaults(t, []Fault{faultOf(faultSetup, reason)}, JobFacts{}, &TickResult{})
 	return errors.Join(err, e.syncDisplay(taskID))
 }
 

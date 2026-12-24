@@ -64,15 +64,18 @@ type Task struct {
 	Claims map[string]Claim `json:"claims,omitempty"`
 
 	// FaultSequence identifies the incident, not each cause. FaultSince is
-	// when it began. A false entry in Faults records an attempted delivery
-	// even if Discord never returns a reply.
-	FaultKey      string          `json:"fault_key,omitempty"`
-	FaultCause    string          `json:"fault_cause,omitempty"`
-	FaultPinged   bool            `json:"fault_pinged,omitempty"`
-	FaultSequence uint64          `json:"fault_sequence,omitempty"`
-	FaultSince    string          `json:"fault_since,omitempty"`
-	Faults        map[string]bool `json:"faults,omitempty"`
-	CheckByPinged bool            `json:"check_by_pinged,omitempty"`
+	// when it began. FaultKey and FaultCause are what the task shows now.
+	// Faults holds every cause seen in the incident; a false entry records an
+	// attempted delivery even if Discord never returns a reply. FaultCauses
+	// has their last text; older builds drop it.
+	FaultKey      string            `json:"fault_key,omitempty"`
+	FaultCause    string            `json:"fault_cause,omitempty"`
+	FaultPinged   bool              `json:"fault_pinged,omitempty"`
+	FaultSequence uint64            `json:"fault_sequence,omitempty"`
+	FaultSince    string            `json:"fault_since,omitempty"`
+	Faults        map[string]bool   `json:"faults,omitempty"`
+	FaultCauses   map[string]string `json:"fault_causes,omitempty"`
+	CheckByPinged bool              `json:"check_by_pinged,omitempty"`
 	// JobCheckedAt is when the last facts used for this task were read.
 	JobCheckedAt string `json:"job_checked_at,omitempty"`
 
@@ -165,6 +168,7 @@ func (s *Store) dropRawErrors() {
 	for i := range s.Tasks {
 		t := &s.Tasks[i]
 		t.FaultCause, _, _ = strings.Cut(t.FaultCause, ": ")
+		t.FaultCauses = nil
 		if strings.HasPrefix(t.CloseReason, createFailed+": ") {
 			t.CloseReason = createFailed
 		}

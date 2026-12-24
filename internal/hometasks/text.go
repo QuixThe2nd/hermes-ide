@@ -207,6 +207,11 @@ func ActionNonce(taskID, claimKey string) string {
 	return hex.EncodeToString(sum[:12])
 }
 
+// markerRunes are zero-width, and each takes three bytes in UTF-8.
+const markerRunes = "\u200b\u200c\u200d\u2060"
+
+const markerBytes = 48 * 3
+
 // Encode a fixed-width delivery ID in zero-width characters. Prefix it so
 // clipping a long body never drops the marker or changes the visible text.
 func deliveryMarker(nonce string) string {
@@ -214,13 +219,27 @@ func deliveryMarker(nonce string) string {
 	var b strings.Builder
 	for _, v := range sum[:12] {
 		for shift := 6; shift >= 0; shift -= 2 {
-			b.WriteRune([4]rune{'\u200b', '\u200c', '\u200d', '\u2060'}[(v>>shift)&3])
+			at := int((v>>shift)&3) * 3
+			b.WriteString(markerRunes[at : at+3])
 		}
 	}
 	return b.String()
 }
 
-func markedContent(content, nonce string) string {
-	marker := deliveryMarker(nonce)
-	return marker + truncate(content, MaxMessageChars-len([]rune(marker)), clipNotice)
+// markedContent clips content behind the markers of the actions it delivers.
+func markedContent(content string, nonces []string) string {
+	var markers strings.Builder
+	for _, nonce := range nonces {
+		markers.WriteString(deliveryMarker(nonce))
+	}
+	return markers.String() + truncate(content, MaxMessageChars-markers.Len()/3, clipNotice)
+}
+
+// leadingMarkers returns the delivery markers a message starts with.
+func leadingMarkers(content string) (markers []string) {
+	for len(content) >= markerBytes && strings.Trim(content[:markerBytes], markerRunes) == "" {
+		markers = append(markers, content[:markerBytes])
+		content = content[markerBytes:]
+	}
+	return markers
 }

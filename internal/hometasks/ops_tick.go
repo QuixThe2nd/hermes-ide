@@ -506,13 +506,19 @@ func (e *Env) finalizeReminder(taskID, claim, instanceKey string, sequence uint6
 // releaseClaim drops the claim of a FAILED Discord action so the next tick
 // retries immediately with the same nonce. Past Discord's dedup window,
 // recovery depends on the bot-authored marker remaining in recent history.
-func (e *Env) releaseClaim(taskID, key string) {
+func (e *Env) releaseClaim(taskID string, keys ...string) {
+	if len(keys) == 0 {
+		return
+	}
 	_ = WithStore(e.Home, func(s *Store) (bool, error) {
-		if t := s.FindByID(taskID); t != nil {
-			t.ReleaseClaim(key)
-			return true, nil
+		t := s.FindByID(taskID)
+		if t == nil {
+			return false, nil
 		}
-		return false, nil
+		for _, key := range keys {
+			t.ReleaseClaim(key)
+		}
+		return true, nil
 	})
 }
 
@@ -531,7 +537,7 @@ func (e *Env) checkJob(task *Task, jobs map[string]JobFacts, result *TickResult)
 		return
 	} // setup errors are surfaced by the cron executor
 	facts, checked := jobs[current.Wake.JobID]
-	var key, cause string
+	var held []Fault
 	if current.Wake.JobID == "" {
 		// Creation must persist the task and obtain a thread before cron
 		// can target it. A crash in that window cannot hide forever.
@@ -539,7 +545,7 @@ func (e *Env) checkJob(task *Task, jobs map[string]JobFacts, result *TickResult)
 		if created, err := ParseTime(current.CreatedAt); err == nil && e.now().Sub(created) < linkGrace {
 			return
 		}
-		key, cause = FaultJobUnlinked, "its cron job was never linked; recreate the watcher"
+		held = []Fault{faultOf(FaultJobUnlinked, "")}
 	} else if !checked {
 		return // linked after the bridge listed tasks, not confirmed missing
 	} else {
@@ -551,9 +557,9 @@ func (e *Env) checkJob(task *Task, jobs map[string]JobFacts, result *TickResult)
 				result.Retarget = append(result.Retarget, JobTarget{JobID: current.Wake.JobID, Previous: facts.Delivery, Delivery: target, URL: ThreadURL(e.GuildID, current.ThreadID)})
 			}
 		}
-		key, cause = JobFault(facts, e.now())
+		held = JobFaults(facts, e.now())
 	}
-	if err := e.observeFault(current, key, cause, facts, result); err != nil {
+	if err := e.observeFaults(current, held, facts, result); err != nil {
 		result.Errors = append(result.Errors, fmt.Sprintf("task %s: fault %v", current.ID, err))
 	}
 }

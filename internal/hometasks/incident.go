@@ -2,29 +2,72 @@ package hometasks
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
 // recovered reports whether a job that looks healthy again ends the incident.
 // Every cause seen during it must be settled.
 func (t *Task) recovered(j JobFacts) bool {
-	// A run in progress hides these two states from JobFault.
-	if !j.Exists || j.State == "completed" {
-		return false
-	}
+	// A run in progress hides these two states from JobFaults.
+	return j.Exists && j.State != "completed" && len(t.unsettled(j)) == 0
+}
+
+// unsettled returns the causes seen in this incident that only a later run can
+// put right, and that none has yet.
+func (t *Task) unsettled(j JobFacts) (left []Fault) {
 	// Older records do not say when the incident began, but it was no later
 	// than their last change. They may also hold only the last cause.
 	start, err := ParseTime(cmp.Or(t.FaultSince, t.UpdatedAt))
-	if err != nil {
-		return false
-	}
-	for cause, settled := range faultRecovery {
-		if _, seen := t.Faults[cause]; (seen || t.FaultKey == cause) && !settled(j, start) {
-			return false
+	for _, kind := range faultKinds {
+		_, seen := t.Faults[kind.key]
+		if (seen || t.FaultKey == kind.key) && kind.settled != nil && (err != nil || !kind.settled(j, start)) {
+			left = append(left, Fault{kind.key, cmp.Or(t.FaultCauses[kind.key], kind.text)})
 		}
 	}
-	return true
+	return left
+}
+
+// noteFaults adds the causes that hold now to the incident and shows them.
+// While none does, it shows those that still have to be put right.
+func (t *Task) noteFaults(held []Fault, facts JobFacts, now time.Time) {
+	if t.Faults == nil {
+		t.Faults = map[string]bool{}
+	}
+	if t.FaultCauses == nil {
+		t.FaultCauses = map[string]string{}
+	}
+	if t.FaultKey == "" {
+		t.FaultSince = cmp.Or(facts.CheckedAt, now.UTC().Format(time.RFC3339Nano))
+	} else if _, kept := t.FaultCauses[t.FaultKey]; !kept {
+		// Older builds kept the text of the shown cause only, and the first
+		// ones neither the other causes nor when the incident began.
+		t.Faults[t.FaultKey], t.FaultCauses[t.FaultKey] = t.FaultPinged, t.FaultCause
+		t.FaultSince = cmp.Or(t.FaultSince, t.UpdatedAt)
+	}
+	for _, fault := range held {
+		t.Faults[fault.Key] = t.Faults[fault.Key] // seen, even if no ping gets out
+		t.FaultCauses[fault.Key] = fault.Cause
+	}
+	shown := held
+	if len(shown) == 0 {
+		shown = t.unsettled(facts)
+	}
+	if len(shown) == 0 {
+		return // a run in progress hides whether the job is still gone or completed
+	}
+	t.FaultKey, t.FaultCause, t.FaultPinged = shown[0].Key, causesText(shown), t.Faults[shown[0].Key]
+	t.syncOpenState()
+}
+
+func causesText(faults []Fault) string {
+	causes := make([]string, len(faults))
+	for i, fault := range faults {
+		causes[i] = fault.Cause
+	}
+	return strings.Join(causes, "; ")
 }
 
 func (t *Task) faultClaim(key string) string {
@@ -42,7 +85,7 @@ func (t *Task) clearFault() {
 		t.ReleaseClaim(t.faultClaim(key))
 	}
 	t.FaultSequence++
-	t.Faults = nil
+	t.Faults, t.FaultCauses = nil, nil
 	t.FaultKey, t.FaultCause, t.FaultPinged, t.FaultSince = "", "", false, ""
 	t.syncOpenState()
 }
@@ -67,10 +110,10 @@ func (t *Task) acceptFacts(readAt string, now time.Time) bool {
 	return true
 }
 
-// observeFault records a cause of the current incident, or its end when key
-// is empty and the facts settle it. Facts older than the last ones used for
-// this task change nothing.
-func (e *Env) observeFault(current *Task, key, cause string, facts JobFacts, result *TickResult) error {
+// observeFaults records the causes that hold in the current incident, or its
+// end when there are none and the facts settle it. Facts older than the last
+// ones used for this task change nothing.
+func (e *Env) observeFaults(current *Task, held []Fault, facts JobFacts, result *TickResult) error {
 	var observed *Task
 	err := WithStore(e.Home, func(s *Store) (bool, error) {
 		t := s.FindByID(current.ID)
@@ -78,34 +121,20 @@ func (e *Env) observeFault(current *Task, key, cause string, facts JobFacts, res
 			t.Wake.JobID != current.Wake.JobID || t.Wake.SetupKey != current.Wake.SetupKey || t.FaultKey != current.FaultKey {
 			return false, nil
 		}
-		lastChecked := t.JobCheckedAt
+		before := *t
 		if !t.acceptFacts(facts.CheckedAt, e.now()) {
 			return false, nil
 		}
-		checked := t.JobCheckedAt != lastChecked
-		if key == "" && (t.FaultKey == "" || !t.recovered(facts)) {
+		checked := t.JobCheckedAt != before.JobCheckedAt
+		if len(held) == 0 && t.FaultKey == "" {
 			return checked, nil
 		}
 		observed = t
-		if t.FaultKey == key && t.FaultCause == cause {
-			return checked, nil
-		}
-		if key == "" {
+		if len(held) == 0 && t.recovered(facts) {
 			t.clearFault()
-		} else {
-			if t.Faults == nil {
-				t.Faults = make(map[string]bool)
-				// Older v1 records remember only the last reported cause.
-				if t.FaultKey != "" {
-					t.Faults[t.FaultKey] = t.FaultPinged
-				}
-			}
-			if t.FaultKey == "" {
-				t.FaultSince = cmp.Or(facts.CheckedAt, e.now().UTC().Format(time.RFC3339Nano))
-			}
-			t.FaultKey, t.FaultCause, t.FaultPinged = key, cause, t.Faults[key]
-			t.Faults[key] = t.FaultPinged
-			t.syncOpenState()
+		} else if t.noteFaults(held, facts, e.now()); t.FaultKey == before.FaultKey &&
+			t.FaultCause == before.FaultCause && before.FaultCauses != nil {
+			return checked, nil
 		}
 		t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
 		return true, nil
@@ -113,31 +142,56 @@ func (e *Env) observeFault(current *Task, key, cause string, facts JobFacts, res
 	if err != nil || observed == nil {
 		return err
 	}
-	if key == "" {
+	if observed.FaultKey == "" {
 		result.Actions = append(result.Actions, fmt.Sprintf("task %s: recovered", observed.ID))
 		return nil
 	}
-	if observed.FaultPinged {
+	return e.pingFaults(observed, held, result)
+}
+
+// pingFaults tells the owner about the causes that hold and that this incident
+// has not pinged yet, all in one message.
+func (e *Env) pingFaults(task *Task, held []Fault, result *TickResult) error {
+	owed := map[string]Fault{}
+	var claims []string
+	for _, fault := range held {
+		if !task.Faults[fault.Key] {
+			claim := task.faultClaim(fault.Key)
+			owed[claim], claims = fault, append(claims, claim)
+		}
+	}
+	if len(claims) == 0 {
 		return nil
 	}
-	claim := observed.faultClaim(key)
-	status, err := e.postOnce(observed, claim, FaultMessage(observed, cause), func(t *Task) bool {
-		return t.FaultSequence == observed.FaultSequence && t.FaultKey == key && !t.FaultPinged
+	faults := func(claims []string) (faults []Fault) {
+		for _, claim := range claims {
+			faults = append(faults, owed[claim])
+		}
+		return faults
+	}
+	delivered, _, err := e.postTogether(task, claims, func(claims []string) string {
+		return FaultMessage(task, causesText(faults(claims)))
+	}, func(t *Task, claim string) bool {
+		// A check with other findings since then sees to the ping itself.
+		return t.FaultSequence == task.FaultSequence && t.FaultKey == task.FaultKey &&
+			t.FaultCause == task.FaultCause && !t.Faults[owed[claim].Key]
 	})
-	if err != nil || status == skipped {
+	if len(delivered) == 0 {
 		return err
 	}
-	result.Actions = append(result.Actions, fmt.Sprintf("task %s: broken (%s)", observed.ID, key))
-	return WithStore(e.Home, func(s *Store) (bool, error) {
-		t := s.FindByID(observed.ID)
-		if t == nil || t.FaultSequence != observed.FaultSequence || t.Faults == nil {
+	for _, fault := range faults(delivered) {
+		result.Actions = append(result.Actions, fmt.Sprintf("task %s: broken (%s)", task.ID, fault.Key))
+	}
+	return errors.Join(err, WithStore(e.Home, func(s *Store) (bool, error) {
+		t := s.FindByID(task.ID)
+		if t == nil || t.FaultSequence != task.FaultSequence || t.Faults == nil {
 			return false, nil
 		}
-		t.Faults[key] = true
-		if t.FaultKey == key {
-			t.FaultPinged = true
+		for _, claim := range delivered {
+			t.Faults[owed[claim].Key] = true
+			t.ReleaseClaim(claim)
 		}
-		t.ReleaseClaim(claim)
+		t.FaultPinged = t.Faults[t.FaultKey]
 		return true, nil
-	})
+	}))
 }
