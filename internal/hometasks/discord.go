@@ -49,6 +49,7 @@ type Client struct {
 // APIError is a Discord non-2xx response.
 type APIError struct {
 	Status int
+	Code   int // Discord's own error code, when the body carries one
 	Body   string
 }
 
@@ -57,9 +58,20 @@ func (e *APIError) Error() string {
 }
 
 // IsNotFound reports a Discord 404 (deleted channel/thread/message).
-func IsNotFound(err error) bool {
+func IsNotFound(err error) bool { return hasStatus(err, 404) }
+
+// IsRateLimited reports a 429 that outlasted the client's one retry.
+func IsRateLimited(err error) bool { return hasStatus(err, 429) }
+
+// IsArchived reports an edit refused because its thread is archived.
+func IsArchived(err error) bool {
 	var apiErr *APIError
-	return errors.As(err, &apiErr) && apiErr.Status == 404
+	return errors.As(err, &apiErr) && apiErr.Code == 50083
+}
+
+func hasStatus(err error, status int) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.Status == status
 }
 
 // Channel is the subset of a Discord channel/thread object we read.
@@ -143,7 +155,11 @@ func (c *Client) do(method, path string, body any) (json.RawMessage, error) {
 		return nil, &APIError{Status: 403, Body: "missing permission (403): " + snippet(raw)}
 	}
 	if status < 200 || status > 299 {
-		return nil, &APIError{Status: status, Body: snippet(raw)}
+		var detail struct {
+			Code int `json:"code"`
+		}
+		_ = json.Unmarshal(raw, &detail)
+		return nil, &APIError{Status: status, Code: detail.Code, Body: snippet(raw)}
 	}
 	return raw, nil
 }
@@ -397,17 +413,9 @@ func (c *Client) SetAppliedTags(threadID string, tagIDs []string) error {
 	return err
 }
 
-// RenameThread renames a thread, tolerating Discord's strict rename rate
-// limit: a 429 skips the rename (state display lives on tags/starter) and
-// reports false.
-func (c *Client) RenameThread(threadID, name string) (bool, error) {
+// RenameThread renames a thread. Discord allows about two renames per ten
+// minutes, so callers treat a 429 as "later".
+func (c *Client) RenameThread(threadID, name string) error {
 	_, err := c.do("PATCH", "/channels/"+threadID, map[string]any{"name": name})
-	if err == nil {
-		return true, nil
-	}
-	var apiErr *APIError
-	if errors.As(err, &apiErr) && apiErr.Status == 429 {
-		return false, nil
-	}
-	return false, err
+	return err
 }

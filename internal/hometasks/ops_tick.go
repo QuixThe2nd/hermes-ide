@@ -38,6 +38,17 @@ func ensureDisplay(e *Env, taskID, claimKey string, preClaimed ...bool) error {
 			return false, nil
 		})
 	}
+	save := func(apply func(*Task)) error {
+		return WithStore(e.Home, func(s *Store) (bool, error) {
+			t := s.FindByID(taskID)
+			if t == nil {
+				return false, errf("task %q not found", taskID)
+			}
+			apply(t)
+			t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
+			return true, nil
+		})
+	}
 	step := func() (done bool, err error) {
 		var task Task
 		err = WithStore(e.Home, func(s *Store) (bool, error) {
@@ -79,49 +90,41 @@ func ensureDisplay(e *Env, taskID, claimKey string, preClaimed ...bool) error {
 		if task.ThreadID == "" {
 			if task.ChannelKind == ChannelKindForum {
 				threadID, firstID, err := e.findDisplay(&task)
-				if err == nil && threadID == "" {
-					threadID, firstID, err = client.CreateForumThread(task.ChannelID, name, FirstPost(&task), e.tagIDsFor(&task))
-				} else if err == nil {
-					task.ThreadID, task.FirstMessageID = threadID, firstID
-					e.refreshStateDisplay(&task)
-					_, _ = client.RenameThread(threadID, name)
-				}
 				if err != nil {
 					return false, err
 				}
-				return false, WithStore(e.Home, func(s *Store) (bool, error) {
-					t := s.FindByID(taskID)
-					if t == nil {
-						return false, errf("task %q not found", taskID)
+				created := threadID == ""
+				if created {
+					if threadID, firstID, err = client.CreateForumThread(task.ChannelID, name, FirstPost(&task), e.tagIDsFor(&task)); err != nil {
+						return false, err
 					}
-					t.ThreadID = threadID
-					t.FirstMessageID = firstID
-					t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
-					return true, nil
+				}
+				task.ThreadID, task.FirstMessageID = threadID, firstID
+				return false, save(func(t *Task) {
+					t.ThreadID, t.FirstMessageID = threadID, firstID
+					if created { // an adopted one may predate an edit
+						e.markShown(t, &task, showTag, showPost, showTitle)
+					}
 				})
 			}
 			// Text mode: starter message, then a thread hanging off it.
 			if task.StarterMessageID == "" {
 				starterNonce := ActionNonce(task.ID, generation+":starter")
-				if id, found, scanErr := client.MessageWithNonce(task.ChannelID, starterNonce); scanErr != nil {
-					return false, scanErr
-				} else if found {
-					task.StarterMessageID = id
-				} else {
-					id, postErr := client.PostMessage(task.ChannelID, StarterMessage(&task), starterNonce)
-					if postErr != nil {
-						return false, postErr
-					}
-					task.StarterMessageID = id
+				id, found, err := client.MessageWithNonce(task.ChannelID, starterNonce)
+				if err != nil {
+					return false, err
 				}
-				return false, WithStore(e.Home, func(s *Store) (bool, error) {
-					t := s.FindByID(taskID)
-					if t == nil {
-						return false, errf("task %q not found", taskID)
+				if !found {
+					if id, err = client.PostMessage(task.ChannelID, StarterMessage(&task), starterNonce); err != nil {
+						return false, err
 					}
-					t.StarterMessageID = task.StarterMessageID
-					t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
-					return true, nil
+				}
+				task.StarterMessageID = id
+				return false, save(func(t *Task) {
+					t.StarterMessageID = id
+					if !found { // a recovered one may predate an edit
+						e.markShown(t, &task, showStarter)
+					}
 				})
 			}
 			// Adopt the message's existing thread when a crash already
@@ -129,41 +132,32 @@ func ensureDisplay(e *Env, taskID, claimKey string, preClaimed ...bool) error {
 			if id, _, getErr := e.findDisplay(&task); getErr != nil {
 				return false, getErr
 			} else if id != "" {
-				return false, setThreadID(e, taskID, id)
+				return false, save(func(t *Task) { t.ThreadID = id })
 			}
 			threadID, createErr := client.CreateThreadFromMessage(task.ChannelID, task.StarterMessageID, name)
 			if createErr != nil {
 				return false, createErr
 			}
-			return false, setThreadID(e, taskID, threadID)
+			return false, save(func(t *Task) {
+				t.ThreadID = threadID
+				e.markShown(t, &task, showTitle)
+			})
 		}
 		// Thread exists; text mode still owes its first post inside it.
 		firstNonce := ActionNonce(task.ID, generation+":first")
 		if foundID, found, scanErr := client.MessageWithNonce(task.ThreadID, firstNonce); scanErr != nil {
 			return false, scanErr
 		} else if found {
-			return false, WithStore(e.Home, func(s *Store) (bool, error) {
-				t := s.FindByID(taskID)
-				if t == nil {
-					return false, errf("task %q not found", taskID)
-				}
-				t.FirstMessageID = foundID
-				t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
-				return true, nil
-			})
+			return false, save(func(t *Task) { t.FirstMessageID = foundID })
 		}
 		firstID, postErr := client.PostMessage(task.ThreadID, FirstPost(&task), firstNonce)
 		if postErr != nil {
 			return false, postErr
 		}
-		return false, WithStore(e.Home, func(s *Store) (bool, error) {
-			t := s.FindByID(taskID)
-			if t == nil {
-				return false, errf("task %q not found", taskID)
-			}
+		task.FirstMessageID = firstID
+		return false, save(func(t *Task) {
 			t.FirstMessageID = firstID
-			t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
-			return true, nil
+			e.markShown(t, &task, showPost)
 		})
 	}
 	for range 8 {
@@ -188,18 +182,6 @@ func displayComplete(t *Task) bool {
 		return false
 	}
 	return t.ChannelKind == ChannelKindForum || t.FirstMessageID != ""
-}
-
-func setThreadID(e *Env, taskID, threadID string) error {
-	return WithStore(e.Home, func(s *Store) (bool, error) {
-		t := s.FindByID(taskID)
-		if t == nil {
-			return false, errf("task %q not found", taskID)
-		}
-		t.ThreadID = threadID
-		t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
-		return true, nil
-	})
 }
 
 // tagIDsFor resolves the task's state tag to forum tag ids ("" tag or
@@ -268,6 +250,9 @@ func Tick(e *Env, jobs map[string]JobFacts) (*TickResult, error) {
 					result.Errors = append(result.Errors, err.Error())
 				}
 			}
+		}
+		if err := e.syncDisplay(task.ID); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("task %s: display: %v", task.ID, err))
 		}
 	}
 	return result, nil
@@ -406,7 +391,7 @@ func (t *Task) resetDisplay(channel ChannelMeta) {
 		t.DisplayKey = "repair:" + t.ThreadID
 	}
 	t.ChannelID, t.ChannelKind = channel.ID, channel.Kind
-	t.ThreadID, t.StarterMessageID, t.FirstMessageID = "", "", ""
+	t.ThreadID, t.StarterMessageID, t.FirstMessageID, t.Shown = "", "", "", nil
 }
 
 // checkReminder posts a due reminder straight from the record — no cron job,
@@ -547,7 +532,6 @@ func (e *Env) checkByDeadline(task *Task, result *TickResult) {
 }
 
 func (e *Env) finalizeCheckBy(taskID, claim string, sequence uint64) {
-	var finalized *Task
 	_ = WithStore(e.Home, func(s *Store) (bool, error) {
 		t := s.FindByID(taskID)
 		if t == nil || !t.Open() || t.WakeSequence != sequence || t.CheckByPinged {
@@ -557,30 +541,6 @@ func (e *Env) finalizeCheckBy(taskID, claim string, sequence uint64) {
 		t.syncOpenState()
 		t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
 		t.ReleaseClaim(claim)
-		finalized = t
 		return true, nil
 	})
-	if finalized != nil {
-		e.refreshStateDisplay(finalized)
-	}
-}
-
-// refreshStateDisplay shows the new state on the thread: forum threads get
-// the state tag, text-mode threads get their starter message edited. Thread
-// renames are NOT done here — Discord rate-limits them strictly.
-// Best-effort: display drift heals on the next transition; the store is truth.
-func (e *Env) refreshStateDisplay(t *Task) {
-	client := e.discord()
-	if t.ChannelKind == ChannelKindForum && t.ThreadID != "" {
-		if ids := e.tagIDsFor(t); len(ids) > 0 {
-			_ = client.SetAppliedTags(t.ThreadID, ids)
-		}
-		if t.FirstMessageID != "" {
-			_ = client.EditMessage(t.ThreadID, t.FirstMessageID, FirstPost(t))
-		}
-		return
-	}
-	if t.StarterMessageID != "" {
-		_ = client.EditMessage(t.ChannelID, t.StarterMessageID, StarterMessage(t))
-	}
 }

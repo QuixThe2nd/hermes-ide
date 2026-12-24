@@ -127,6 +127,14 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// refuseArchived answers as Discord does for edits in an archived thread.
+func refuseArchived(w http.ResponseWriter, ch *fakeChannel) bool {
+	if ch.Archived {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"message": "Thread is archived", "code": 50083})
+	}
+	return ch.Archived
+}
+
 func (f *fakeDiscord) handle(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	r.Body = io.NopCloser(bytes.NewReader(body))
@@ -238,6 +246,7 @@ func (f *fakeDiscord) handle(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		ch.Archived = false // measured: a post reopens an archived thread
 		msg := fakeMessage{ID: f.mintID(), Nonce: body.Nonce, Content: body.Content}
 		ch.Messages = append(ch.Messages, msg)
 		if f.EatPostResponse {
@@ -251,6 +260,9 @@ func (f *fakeDiscord) handle(w http.ResponseWriter, r *http.Request) {
 		ch := f.channels[parts[1]]
 		if ch == nil {
 			writeJSON(w, http.StatusNotFound, map[string]any{"message": "unknown channel"})
+			return
+		}
+		if refuseArchived(w, ch) {
 			return
 		}
 		var body struct {
@@ -352,6 +364,11 @@ func (f *fakeDiscord) handle(w http.ResponseWriter, r *http.Request) {
 		ch := f.channels[parts[1]]
 		if ch == nil {
 			writeJSON(w, http.StatusNotFound, map[string]any{"message": "unknown channel"})
+			return
+		}
+		var only map[string]json.RawMessage
+		_ = json.Unmarshal(body, &only)
+		if _, reopens := only["archived"]; !reopens && refuseArchived(w, ch) {
 			return
 		}
 		var body struct {

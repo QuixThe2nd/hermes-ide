@@ -1,5 +1,7 @@
 package hometasks
 
+import "errors"
+
 // WatcherWork is re-read under the cron lock. The unique pause reason lets
 // a new process find a job saved just before a crash without trusting names.
 type WatcherWork struct {
@@ -42,12 +44,14 @@ func WatcherError(e *Env, taskID, reason string) error {
 	if t == nil || t.Wake.SetupKey == "" {
 		return nil
 	}
-	return e.observeFault(t, faultSetup, "watcher setup failed: "+reason, &TickResult{})
+	err := e.observeFault(t, faultSetup, "watcher setup failed: "+reason, &TickResult{})
+	return errors.Join(err, e.syncDisplay(taskID))
 }
 
+// Activated runs under the cron store's lock, so it must not call Discord.
+// The next tick shows the recovery.
 func Activated(e *Env, taskID, jobID string) error {
-	var recovered *Task
-	err := WithStore(e.Home, func(s *Store) (bool, error) {
+	return WithStore(e.Home, func(s *Store) (bool, error) {
 		t := s.FindByID(taskID)
 		if t == nil || t.Wake.Kind != WakeJob || !t.Wake.JobOwned || t.Wake.JobID != jobID {
 			return false, errf("watcher %q is not linked to task %q", jobID, taskID)
@@ -55,14 +59,9 @@ func Activated(e *Env, taskID, jobID string) error {
 		t.Wake.SetupKey, t.Wake.Prompt, t.Wake.Schedule = "", "", ""
 		if t.FaultKey == faultSetup && t.Open() && t.PendingClose == "" {
 			t.clearFault()
-			recovered = t
 		}
 		return true, nil
 	})
-	if err == nil && recovered != nil {
-		e.refreshStateDisplay(recovered)
-	}
-	return err
 }
 
 // Closed records double as a cleanup queue. Before link, only an exact

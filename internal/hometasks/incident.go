@@ -39,7 +39,6 @@ func (e *Env) observeFault(current *Task, key, cause string, result *TickResult)
 		return nil
 	}
 	var observed *Task
-	changed := false
 	err := WithStore(e.Home, func(s *Store) (bool, error) {
 		t := s.FindByID(current.ID)
 		if t == nil || !t.Open() || t.PendingClose != "" || t.FaultSequence != current.FaultSequence ||
@@ -47,8 +46,7 @@ func (e *Env) observeFault(current *Task, key, cause string, result *TickResult)
 			return false, nil
 		}
 		observed = t
-		changed = t.FaultKey != key || t.FaultCause != cause
-		if !changed {
+		if t.FaultKey == key && t.FaultCause == cause {
 			return false, nil
 		}
 		if key == "" {
@@ -70,9 +68,6 @@ func (e *Env) observeFault(current *Task, key, cause string, result *TickResult)
 	})
 	if err != nil || observed == nil {
 		return err
-	}
-	if changed {
-		e.refreshStateDisplay(observed)
 	}
 	if key == "" {
 		result.Actions = append(result.Actions, fmt.Sprintf("task %s: recovered", observed.ID))

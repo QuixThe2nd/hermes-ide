@@ -216,7 +216,7 @@ func Update(e *Env, ref string, upd UpdateInput) (*Task, error) {
 	if err := validateEnv(e); err != nil {
 		return nil, err
 	}
-	var before, after Task
+	var after Task
 	err := WithStore(e.Home, func(s *Store) (bool, error) {
 		t := s.ResolveTask(ref)
 		if t == nil {
@@ -228,7 +228,6 @@ func Update(e *Env, ref string, upd UpdateInput) (*Task, error) {
 		if t.PendingClose != "" {
 			return false, errCloseBusy
 		}
-		before = *t
 		if t.OwnerID == "" {
 			t.OwnerID = e.OwnerID
 		}
@@ -295,19 +294,9 @@ func Update(e *Env, ref string, upd UpdateInput) (*Task, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Display refresh is best-effort: the store is the truth, a Discord
-	// hiccup must not roll the edit back.
-	client := e.discord()
-	if before.ThreadID != "" {
-		if before.State != after.State || before.ChannelKind == ChannelKindText {
-			e.refreshStateDisplay(&after)
-		} else if after.FirstMessageID != "" {
-			_ = client.EditMessage(after.ThreadID, after.FirstMessageID, FirstPost(&after))
-		}
-		if before.Title != after.Title {
-			_, _ = client.RenameThread(after.ThreadID, ThreadName(&after))
-		}
-	}
+	// The store is the truth, so a Discord hiccup must not fail the edit.
+	// Whatever is not shown yet stays owed and the tick retries it.
+	_ = e.syncDisplay(after.ID)
 	if upd.NeedsYou != nil && after.needPending() {
 		if err := e.deliverNeed(&after); err != nil {
 			return nil, err
@@ -358,7 +347,7 @@ func closeTask(e *Env, ref, text string, state string) (*CloseResult, error) {
 			return false, errf("task %q already has a pending %s outcome", t.ID, t.PendingClose)
 		}
 		for key := range t.Claims {
-			if t.ClaimHeld(key, e.now()) {
+			if key != displayClaim && t.ClaimHeld(key, e.now()) {
 				return false, errCloseBusy
 			}
 		}

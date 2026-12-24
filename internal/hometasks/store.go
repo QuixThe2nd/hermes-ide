@@ -38,6 +38,9 @@ type Task struct {
 	StarterMessageID string `json:"starter_message_id,omitempty"` // text mode
 	FirstMessageID   string `json:"first_message_id,omitempty"`
 	OwnerID          string `json:"owner_id,omitempty"`
+	// Shown is what Discord last confirmed, by display part. Anything that
+	// differs from the record is still owed; nil means unknown (older records).
+	Shown map[string]string `json:"shown,omitempty"`
 
 	// Reminder bookkeeping. LastPostedFor is the due instance (RFC3339) the
 	// last reminder post covered — the exactly-once watermark.
