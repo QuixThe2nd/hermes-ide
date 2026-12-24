@@ -10,18 +10,61 @@ import (
 // ThreadNameMax is Discord's thread-name limit.
 const ThreadNameMax = 100
 
+// DiscordNonceMaxChars is Discord's documented nonce limit (Create Message:
+// nonce "up to 25 characters"). A longer nonce is rejected with a 400, which
+// would surface as a task fault on every posting path.
+const DiscordNonceMaxChars = 25
+
+// MaxMessageChars is Discord's content limit for one message.
+const MaxMessageChars = 2000
+
+// clipNotice tails a clipped message: the full text always lives in the
+// task record (the store is the truth; Discord only displays it).
+const clipNotice = "\n… (full text in the task record)"
+
+// ClipMessage bounds a message body to Discord's content limit, rune-safely.
+// Applied at the client boundary so every posting path is covered; the
+// unclipped text stays in the task record.
+func ClipMessage(s string) string {
+	return truncate(s, MaxMessageChars, clipNotice)
+}
+
+// Count UTF-16 units conservatively: non-BMP characters take two.
+func truncate(s string, limit int, suffix string) string {
+	units := 0
+	cut := 0
+	keep := limit - len([]rune(suffix))
+	for i, r := range s {
+		if units <= keep {
+			cut = i
+		}
+		units++
+		if r > 0xffff {
+			units++
+		}
+		if units > limit {
+			return strings.TrimSpace(s[:cut]) + suffix
+		}
+	}
+	return s
+}
+
 // ThreadName builds the short plain-English title including the state, e.g.
 // "Uber refund · waiting". Discord strictly rate-limits renames, so callers
 // set this at creation and on explicit title edits only — never per state
 // change (forum tags / the starter message carry live state instead).
 func ThreadName(t *Task) string {
 	label := StateLabel(t)
-	room := ThreadNameMax - len(label) - 3 // " · "
-	title := t.Title
-	if room > 0 && len(title) > room {
-		title = strings.TrimSpace(title[:room-1]) + "…"
-	}
+	room := ThreadNameMax - len([]rune(label)) - 3 // " · "
+	title := truncate(t.Title, room, "…")
 	return fmt.Sprintf("%s · %s", title, label)
+}
+
+// TaskIDMarker is the ownership proof embedded in every first post. Thread
+// adoption scans for it so two tasks that happen to share a title never get
+// folded into one thread.
+func TaskIDMarker(taskID string) string {
+	return "Task ID: `" + taskID + "`"
 }
 
 // FirstPost is the body of the thread's first message: what is tracked, when
@@ -30,6 +73,7 @@ func ThreadName(t *Task) string {
 // answering a reply in the thread learns which task the thread is for.
 func FirstPost(t *Task) string {
 	var b strings.Builder
+	fmt.Fprintln(&b, TaskIDMarker(t.ID)) // preserve identity when the display clips
 	fmt.Fprintf(&b, "**%s** — %s\n", t.Title, StateLabel(t))
 	fmt.Fprintf(&b, "Tracking: %s\n", t.What)
 	fmt.Fprintf(&b, "You'll hear back: %s\n", t.HearBack)
@@ -37,8 +81,7 @@ func FirstPost(t *Task) string {
 	if t.SourceLink != "" {
 		fmt.Fprintf(&b, "Source: %s\n", t.SourceLink)
 	}
-	fmt.Fprintf(&b, "\nTask ID: `%s` — replies in this thread are about this task; "+
-		"use the `track_task` tool with this ID to update, finish, or drop it.", t.ID)
+	b.WriteString("\nReplies in this thread are about this task; use the `track_task` tool with this ID to update, finish, or drop it.")
 	return b.String()
 }
 
@@ -133,9 +176,10 @@ Rules for this run:
 
 // ActionNonce is the deterministic Discord nonce for one (task, action)
 // pair. Crash-after-send and cross-process retries reuse it; with
-// enforce_nonce the Discord side dedupes, and the nonce scan self-heals
-// past Discord's dedup window.
+// enforce_nonce Discord dedupes for a few minutes. After that recovery
+// requires the optional nonce to still appear in recent message history.
 func ActionNonce(taskID, claimKey string) string {
 	sum := sha256.Sum256([]byte("hometasks:" + taskID + ":" + claimKey))
-	return hex.EncodeToString(sum[:16])
+	// 24 hex chars: inside Discord's documented 25-char nonce limit.
+	return hex.EncodeToString(sum[:12])
 }

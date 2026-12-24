@@ -238,9 +238,10 @@ func (c *Client) FindActiveThread(guildID, parentID, name string) *Channel {
 }
 
 // PostMessage posts content to a channel/thread. A non-empty nonce is sent
-// with enforce_nonce so a retried send dedupes server-side.
+// with enforce_nonce so a retried send dedupes server-side. The full text
+// always lives in the task record; the display clips.
 func (c *Client) PostMessage(channelID, content, nonce string) (string, error) {
-	body := map[string]any{"content": content}
+	body := map[string]any{"content": ClipMessage(content)}
 	if nonce != "" {
 		body["nonce"] = nonce
 		body["enforce_nonce"] = true
@@ -259,7 +260,7 @@ func (c *Client) PostMessage(channelID, content, nonce string) (string, error) {
 // EditMessage rewrites a message body (text-mode starter state display).
 func (c *Client) EditMessage(channelID, messageID, content string) error {
 	_, err := c.do("PATCH", "/channels/"+channelID+"/messages/"+messageID,
-		map[string]any{"content": content})
+		map[string]any{"content": ClipMessage(content)})
 	return err
 }
 
@@ -288,7 +289,7 @@ func (c *Client) MessageWithNonce(channelID, nonce string) (string, bool, error)
 // CreateForumThread creates a forum post (thread + first message in one
 // call) with the state tag applied. Returns thread and first-message ids.
 func (c *Client) CreateForumThread(channelID, name, content string, tagIDs []string, nonce string) (string, string, error) {
-	message := map[string]any{"content": content}
+	message := map[string]any{"content": ClipMessage(content)}
 	if nonce != "" {
 		message["nonce"] = nonce
 		message["enforce_nonce"] = true

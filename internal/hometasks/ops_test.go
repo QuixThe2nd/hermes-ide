@@ -206,6 +206,31 @@ func TestTickReminderExactlyOnce(t *testing.T) {
 	}
 }
 
+func TestCreateClipsLongFirstPost(t *testing.T) {
+	f := newFakeDiscord(t, "g1")
+	f.addChannel("chan1", ChannelKindForum)
+	e := testEnv(t, f, "chan1", ChannelKindForum)
+	in := baseCreate()
+	in.What = strings.Repeat("very long detail ", 400) // ~6800 chars
+	res := createOK(t, e, in)
+	msgs := f.messages(res.Task.ThreadID)
+	if len(msgs) != 1 {
+		t.Fatalf("first post must exist: %+v", msgs)
+	}
+	if got := len([]rune(msgs[0].Content)); got > MaxMessageChars {
+		t.Fatalf("posted content over Discord's %d-char limit: %d", MaxMessageChars, got)
+	}
+	if !strings.Contains(msgs[0].Content, res.Task.ID) {
+		t.Fatal("clipping lost the task ID")
+	}
+	if !strings.Contains(msgs[0].Content, "full text in the task record") {
+		t.Fatal("a clipped post must point at the record for the full text")
+	}
+	if task := loadTask(t, e.Home, res.Task.ID); task.What != in.What {
+		t.Fatal("the record must keep the full text — only the display clips")
+	}
+}
+
 func TestTickReminderCrashAfterSendHeals(t *testing.T) {
 	f := newFakeDiscord(t, "g1")
 	f.addChannel("chan1", ChannelKindForum)

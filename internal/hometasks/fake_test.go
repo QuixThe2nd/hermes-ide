@@ -47,6 +47,10 @@ type fakeDiscord struct {
 	// EatPostResponse, when true, stores a posted message but answers 500 —
 	// the crash-after-send shape the nonce self-heal exists for.
 	EatPostResponse bool
+	// FailPosts, when > 0, fails the next N message posts with a 500 WITHOUT
+	// storing anything — a clean Discord failure the tick must survive and
+	// retry immediately (no 15-minute claim stall).
+	FailPosts int
 }
 
 func newFakeDiscord(t *testing.T, guildID string) *fakeDiscord {
@@ -189,6 +193,21 @@ func (f *fakeDiscord) handle(w http.ResponseWriter, r *http.Request) {
 		if !decode(&body) {
 			return
 		}
+		if len(body.Nonce) > DiscordNonceMaxChars {
+			writeJSON(w, http.StatusBadRequest,
+				map[string]any{"message": "nonce too long (Discord rejects >25 chars)"})
+			return
+		}
+		if len([]rune(body.Content)) > MaxMessageChars {
+			writeJSON(w, http.StatusBadRequest,
+				map[string]any{"message": "content over 2000 characters"})
+			return
+		}
+		if f.FailPosts > 0 {
+			f.FailPosts--
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"message": "boom"})
+			return
+		}
 		if body.EnforceNonce && body.Nonce != "" {
 			for _, m := range ch.Messages {
 				if m.Nonce == body.Nonce {
@@ -219,6 +238,11 @@ func (f *fakeDiscord) handle(w http.ResponseWriter, r *http.Request) {
 		if !decode(&body) {
 			return
 		}
+		if len([]rune(body.Content)) > MaxMessageChars {
+			writeJSON(w, http.StatusBadRequest,
+				map[string]any{"message": "content over 2000 characters"})
+			return
+		}
 		for i, m := range ch.Messages {
 			if m.ID == parts[3] {
 				ch.Messages[i].Content = body.Content
@@ -239,6 +263,11 @@ func (f *fakeDiscord) handle(w http.ResponseWriter, r *http.Request) {
 			Name string `json:"name"`
 		}
 		if !decode(&body) {
+			return
+		}
+		if len([]rune(body.Name)) > ThreadNameMax {
+			writeJSON(w, http.StatusBadRequest,
+				map[string]any{"message": "thread name over 100 characters"})
 			return
 		}
 		th := &fakeChannel{ID: f.mintID(), Name: body.Name, Type: 11,
@@ -262,6 +291,21 @@ func (f *fakeDiscord) handle(w http.ResponseWriter, r *http.Request) {
 			} `json:"message"`
 		}
 		if !decode(&body) {
+			return
+		}
+		if len([]rune(body.Name)) > ThreadNameMax {
+			writeJSON(w, http.StatusBadRequest,
+				map[string]any{"message": "thread name over 100 characters"})
+			return
+		}
+		if len([]rune(body.Message.Content)) > MaxMessageChars {
+			writeJSON(w, http.StatusBadRequest,
+				map[string]any{"message": "content over 2000 characters"})
+			return
+		}
+		if len(body.Message.Nonce) > DiscordNonceMaxChars {
+			writeJSON(w, http.StatusBadRequest,
+				map[string]any{"message": "nonce too long (Discord rejects >25 chars)"})
 			return
 		}
 		th := &fakeChannel{ID: f.mintID(), Name: body.Name, Type: 11,
