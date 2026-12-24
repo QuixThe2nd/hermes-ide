@@ -367,46 +367,20 @@ func (e *Env) checkReminder(task *Task, result *TickResult) {
 	}
 	instanceKey := instance.UTC().Format(time.RFC3339)
 	claimKey := claimKey("reminder", instanceKey)
-	client := e.discord()
-	nonce := ActionNonce(current.ID, claimKey)
-	// Self-heal BEFORE claiming: if a previous attempt's post landed (crash
-	// after send, past Discord's dedup window), just record the watermark.
-	// This runs claim-free so a still-fresh claim can never block the heal.
-	if _, found, err := client.MessageWithNonce(current.ThreadID, nonce); err != nil {
-		result.Errors = append(result.Errors, fmt.Sprintf("task %s: reminder history: %v", current.ID, err))
-		return
-	} else if found {
-		e.finalizeReminder(current.ID, claimKey, instanceKey)
-		result.Actions = append(result.Actions,
-			fmt.Sprintf("task %s: reminder already posted (recovered claim)", current.ID))
-		return
-	}
-	claimed := false
-	_ = WithStore(e.Home, func(s *Store) (bool, error) {
-		t := s.FindByID(current.ID)
-		if t == nil || !t.Open() {
-			return false, nil
-		}
-		// Re-check the watermark under lock: another process may have posted.
-		if t.LastPostedFor >= instanceKey {
-			return false, nil
-		}
-		if _, ok := t.AcquireClaim(claimKey, e.now()); !ok {
-			return false, nil
-		}
-		claimed = true
-		return true, nil
+	status, err := e.postOnce(current, claimKey, ReminderMessage(current, instanceKey, late), func(t *Task) bool {
+		return t.LastPostedFor < instanceKey
 	})
-	if !claimed {
-		return
+	if err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("task %s: reminder %v", current.ID, err))
 	}
-	if _, err := client.PostMessage(current.ThreadID, ReminderMessage(current, instanceKey, late), nonce); err != nil {
-		result.Errors = append(result.Errors, fmt.Sprintf("task %s: reminder post: %v", current.ID, err))
-		e.releaseClaim(current.ID, claimKey)
+	if status == skipped {
 		return
 	}
 	e.finalizeReminder(current.ID, claimKey, instanceKey)
-	if late {
+	if status == recovered {
+		result.Actions = append(result.Actions,
+			fmt.Sprintf("task %s: reminder already posted (recovered claim)", current.ID))
+	} else if late {
 		result.Actions = append(result.Actions, fmt.Sprintf("task %s: reminder posted (late)", current.ID))
 	} else {
 		result.Actions = append(result.Actions, fmt.Sprintf("task %s: reminder posted", current.ID))
@@ -503,44 +477,22 @@ func (e *Env) checkJob(task *Task, jobs map[string]JobFacts, result *TickResult)
 	if current.FaultSequence != 0 {
 		claimKeyFor = claimKey(claimKeyFor, fmt.Sprint(current.FaultSequence))
 	}
-	client := e.discord()
-	nonce := ActionNonce(current.ID, claimKeyFor)
-	// Scan before claiming so a still-fresh claim can't block the heal.
-	if _, found, err := client.MessageWithNonce(current.ThreadID, nonce); err != nil {
-		result.Errors = append(result.Errors, fmt.Sprintf("task %s: fault history: %v", current.ID, err))
+	status, err := e.postOnce(current, claimKeyFor, FaultMessage(current, cause), func(t *Task) bool {
+		return t.FaultSequence == current.FaultSequence && t.Wake.JobID == current.Wake.JobID &&
+			(t.FaultKey != key || !t.FaultPinged)
+	})
+	if err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("task %s: fault %v", current.ID, err))
+	}
+	if status == skipped {
 		return
-	} else if found {
-		e.finalizeFault(current.ID, claimKeyFor, key, current.FaultSequence)
+	}
+	e.finalizeFault(current.ID, claimKeyFor, key, current.FaultSequence)
+	if status == recovered {
 		result.Actions = append(result.Actions,
 			fmt.Sprintf("task %s: fault %s already reported (recovered claim)", current.ID, key))
 		return
 	}
-	claimed := false
-	_ = WithStore(e.Home, func(s *Store) (bool, error) {
-		t := s.FindByID(current.ID)
-		if t == nil || !t.Open() || t.FaultSequence != current.FaultSequence || t.Wake.JobID != current.Wake.JobID {
-			return false, nil
-		}
-		if t.FaultKey == key && t.FaultPinged {
-			return false, nil
-		}
-		if _, ok := t.AcquireClaim(claimKeyFor, e.now()); !ok {
-			return false, nil
-		}
-		claimed = true
-		return true, nil
-	})
-	if !claimed {
-		return
-	}
-	if current.ThreadID != "" {
-		if _, err := client.PostMessage(current.ThreadID, FaultMessage(current, cause), nonce); err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("task %s: fault post: %v", current.ID, err))
-			e.releaseClaim(current.ID, claimKeyFor)
-			return
-		}
-	}
-	e.finalizeFault(current.ID, claimKeyFor, key, current.FaultSequence)
 	result.Actions = append(result.Actions, fmt.Sprintf("task %s: broken (%s)", current.ID, key))
 }
 
@@ -568,40 +520,19 @@ func (e *Env) checkByDeadline(task *Task, result *TickResult) {
 		return
 	}
 	claim := "checkby"
-	client := e.discord()
-	nonce := ActionNonce(current.ID, claim)
-	// Scan before claiming so a still-fresh claim can't block the heal.
-	if _, found, err := client.MessageWithNonce(current.ThreadID, nonce); err != nil {
-		result.Errors = append(result.Errors, fmt.Sprintf("task %s: checkpoint history: %v", current.ID, err))
-		return
-	} else if found {
-		e.finalizeCheckBy(current.ID, claim)
-		return
-	}
-	claimed := false
-	_ = WithStore(e.Home, func(s *Store) (bool, error) {
-		t := s.FindByID(current.ID)
-		if t == nil || t.CheckByPinged || !t.Open() {
-			return false, nil
-		}
-		if _, ok := t.AcquireClaim(claim, e.now()); !ok {
-			return false, nil
-		}
-		claimed = true
-		return true, nil
+	status, err := e.postOnce(current, claim, NeedsYouMessage(current), func(t *Task) bool {
+		return !t.CheckByPinged
 	})
-	if !claimed {
-		return
+	if err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("task %s: checkpoint %v", current.ID, err))
 	}
-	if current.ThreadID != "" {
-		if _, err := client.PostMessage(current.ThreadID, NeedsYouMessage(current), nonce); err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("task %s: needs-you post: %v", current.ID, err))
-			e.releaseClaim(current.ID, claim)
-			return
-		}
+	if status == skipped {
+		return
 	}
 	e.finalizeCheckBy(current.ID, claim)
-	result.Actions = append(result.Actions, fmt.Sprintf("task %s: needs you (check-by passed)", current.ID))
+	if status == posted {
+		result.Actions = append(result.Actions, fmt.Sprintf("task %s: needs you (check-by passed)", current.ID))
+	}
 }
 
 func (e *Env) finalizeCheckBy(taskID, claim string) {

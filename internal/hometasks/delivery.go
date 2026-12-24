@@ -1,0 +1,41 @@
+package hometasks
+
+import "fmt"
+
+type delivery int
+
+const (
+	skipped delivery = iota
+	posted
+	recovered
+)
+
+// postOnce scans before claiming: a live claim left by a crashed sender
+// must not block recovery. Recheck eligibility under lock after the scan.
+// The caller commits the watermark and releases the claim together.
+func (e *Env) postOnce(task *Task, key, body string, pending func(*Task) bool) (delivery, error) {
+	client := e.discord()
+	nonce := ActionNonce(task.ID, key)
+	if _, found, err := client.MessageWithNonce(task.ThreadID, nonce); err != nil {
+		return skipped, fmt.Errorf("history: %w", err)
+	} else if found {
+		return recovered, nil
+	}
+	claimed := false
+	err := WithStore(e.Home, func(s *Store) (bool, error) {
+		t := s.FindByID(task.ID)
+		if t == nil || !t.Open() || !pending(t) {
+			return false, nil
+		}
+		_, claimed = t.AcquireClaim(key, e.now())
+		return claimed, nil
+	})
+	if err != nil || !claimed {
+		return skipped, err
+	}
+	if _, err := client.PostMessage(task.ThreadID, body, nonce); err != nil {
+		e.releaseClaim(task.ID, key)
+		return skipped, fmt.Errorf("post: %w", err)
+	}
+	return posted, nil
+}
