@@ -421,3 +421,8 @@ func TestBinaryStoppingNotifyWireContract(t *testing.T) {
 		})
 	}
 }
+
+func TestBinaryNotifyAccessWireContract(t *testing.T) {
+	bin := buildBinary(t)
+	assertJSONOutput(t, bin, `{"op":"notify_access"}`, `{"directive":"all"}`)
+}
