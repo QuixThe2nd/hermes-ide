@@ -32,6 +32,18 @@ func TestJobFaultTable(t *testing.T) {
 			LatestExecutionStatus: "ok"}, FaultJobCompleted},
 		{"gone, last run failed", JobFacts{Exists: false,
 			LatestExecutionStatus: "error", LatestExecutionError: "boom"}, FaultJobMissing},
+		{"gone, claimed", JobFacts{LatestExecutionStatus: "claimed"}, ""},
+		{"gone, running", JobFacts{LatestExecutionStatus: "running"}, ""},
+		{"gone, unknown", JobFacts{LatestExecutionStatus: "unknown"}, FaultJobInterrupt},
+		{"failed execution", func() JobFacts { j := healthyJob(); j.LatestExecutionStatus = "failed"; return j }(), FaultJobFailing},
+		{"unknown execution", func() JobFacts { j := healthyJob(); j.LatestExecutionStatus = "unknown"; return j }(), FaultJobInterrupt},
+		{"ordinary recurrence is not a retry", func() JobFacts {
+			j := healthyJob()
+			j.LastStatus, j.FailureStreak = "error", 3
+			return j
+		}(), FaultJobFailing},
+		{"gone, completed", JobFacts{LatestExecutionStatus: "completed"}, FaultJobCompleted},
+		{"gone, failed", JobFacts{LatestExecutionStatus: "failed", LatestExecutionError: "boom"}, FaultJobMissing},
 		{"interrupted", func() JobFacts { j := healthyJob(); j.Interrupted = true; return j }(),
 			FaultJobInterrupt},
 		{"paused", func() JobFacts { j := healthyJob(); j.Paused = true; return j }(),
@@ -55,11 +67,13 @@ func TestJobFaultTable(t *testing.T) {
 		{"error state with future retry is healthy", func() JobFacts {
 			j := healthyJob()
 			j.State = "error" // future NextRunAt already set by healthyJob
+			j.SchedulerRetry = true
 			return j
 		}(), ""},
 		{"failing with future retry is healthy", func() JobFacts {
 			j := healthyJob()
 			j.LastStatus, j.FailureStreak = "error", 3
+			j.SchedulerRetry = true
 			return j
 		}(), ""},
 		{"failing without retry", func() JobFacts {

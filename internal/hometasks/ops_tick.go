@@ -424,8 +424,21 @@ func (e *Env) checkJob(task *Task, jobs map[string]JobFacts, result *TickResult)
 	if current.Wake.Kind != WakeJob && current.Wake.Kind != WakeExistingJob {
 		return
 	}
-	facts := jobs[current.Wake.JobID]
-	key, cause := JobFault(facts, e.now())
+	facts, checked := jobs[current.Wake.JobID]
+	var key, cause string
+	if current.Wake.JobID == "" {
+		// Creation must persist the task and obtain a thread before cron
+		// can target it. A crash in that window cannot hide forever.
+		const linkGrace = 15 * time.Minute
+		if created, err := ParseTime(current.CreatedAt); err == nil && e.now().Sub(created) < linkGrace {
+			return
+		}
+		key, cause = FaultJobUnlinked, "its cron job was never linked; recreate the watcher"
+	} else if !checked {
+		return // linked after the bridge listed tasks, not confirmed missing
+	} else {
+		key, cause = JobFault(facts, e.now())
+	}
 	if key == "" {
 		if current.FaultKey != "" {
 			// Recovery: quiet — clear the fault and return to open.

@@ -195,6 +195,8 @@ def _gather_job_facts(job_ids: List[str]) -> Dict[str, Any]:
     """Health facts for linked cron jobs, from the currently scoped store."""
     from cron.constants import FIRE_CLAIM_TTL_SECONDS
     from cron.executions import latest_execution
+    from cron.quota_hold import hold_active
+    from cron.unreachable_retry import STATE_KEY
     from cron.jobs import (
         _claim_is_live,
         _oneshot_run_claim_ttl_seconds,
@@ -206,13 +208,14 @@ def _gather_job_facts(job_ids: List[str]) -> Dict[str, Any]:
     facts: Dict[str, Any] = {}
     for job_id in job_ids:
         job = get_job(job_id)
+        latest = latest_execution(job_id) or {}
+        status = str(latest.get("status") or "")
+        execution = {
+            "latest_execution_status": status,
+            "latest_execution_error": str(latest.get("error") or ""),
+        }
         if job is None:
-            latest = latest_execution(job_id) or {}
-            facts[job_id] = {
-                "exists": False,
-                "latest_execution_status": str(latest.get("status") or ""),
-                "latest_execution_error": str(latest.get("error") or ""),
-            }
+            facts[job_id] = {"exists": False, **execution}
             continue
         run_claim = job.get("run_claim")
         fire_claim = job.get("fire_claim")
@@ -234,8 +237,11 @@ def _gather_job_facts(job_ids: List[str]) -> Dict[str, Any]:
             "last_run_at": str(job.get("last_run_at") or ""),
             "run_claim_live": run_live,
             "fire_claim_live": fire_live,
-            # A claim present but not live = crashed worker mid-run.
-            "interrupted": bool((run_claim or fire_claim) and not (run_live or fire_live)),
+            **execution,
+            "scheduler_retry": bool((job.get(STATE_KEY) or {}).get("attempt"))
+            or hold_active(job, now),
+            "interrupted": bool((run_claim or fire_claim) and not (run_live or fire_live)
+                                and status not in ("completed", "failed")),
         }
     return facts
 

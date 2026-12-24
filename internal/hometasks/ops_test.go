@@ -567,3 +567,39 @@ func TestFailedWakePostsRetryNextTick(t *testing.T) {
 		})
 	}
 }
+func TestJobLinkWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		linked bool
+		age    time.Duration
+		facts  map[string]JobFacts
+		want   string
+	}{
+		{"awaiting link", false, time.Minute, nil, ""},
+		{"abandoned", false, time.Hour, nil, "job_unlinked"},
+		{"linked after list", true, time.Hour, map[string]JobFacts{}, ""},
+		{"confirmed missing", true, time.Hour, map[string]JobFacts{"j": {Exists: false}}, FaultJobMissing},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeDiscord(t, "g1")
+			f.addChannel("c", ChannelKindForum)
+			e := testEnv(t, f, "c", ChannelKindForum)
+			in := baseCreate()
+			in.Wake = Wake{Kind: WakeJob}
+			a := createOK(t, e, in).Task
+			if tc.linked {
+				if _, err := LinkJob(e, a.ID, "j"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e.Now = e.Now.Add(tc.age)
+			tickOK(t, e, tc.facts)
+			tickOK(t, e, tc.facts)
+			got := loadTask(t, e.Home, a.ID)
+			n := len(f.messages(a.ThreadID))
+			if got.FaultKey != tc.want || (tc.want == "" && (got.State != StateOpen || n != 1)) || (tc.want != "" && (got.State != StateBroken || n != 2)) {
+				t.Fatalf("fault %q state %s messages %d", got.FaultKey, got.State, n)
+			}
+		})
+	}
+}

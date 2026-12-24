@@ -25,9 +25,8 @@ type JobFacts struct {
 	FireClaimLive bool `json:"fire_claim_live"`
 	// Interrupted marks a job whose run/fire claim went stale mid-run
 	// (crashed worker) — the scheduler cannot see it anymore.
-	Interrupted bool `json:"interrupted"`
-	// LatestExecution carries the executions-ledger row for jobs whose
-	// record vanished (completed/wedged one-shots can leave only that).
+	Interrupted           bool   `json:"interrupted"`
+	SchedulerRetry        bool   `json:"scheduler_retry"`
 	LatestExecutionStatus string `json:"latest_execution_status"`
 	LatestExecutionError  string `json:"latest_execution_error"`
 }
@@ -36,6 +35,7 @@ type JobFacts struct {
 // recovered, and a different fault always does.
 const (
 	FaultJobMissing   = "job_missing"
+	FaultJobUnlinked  = "job_unlinked"
 	FaultJobDisabled  = "job_disabled"
 	FaultJobPaused    = "job_paused"
 	FaultJobCompleted = "job_completed"
@@ -48,16 +48,22 @@ const (
 
 // JobFault classifies one linked job's health for an OPEN task. It returns
 // ("", "") for a healthy job — one that is running normally or sits inside
-// the scheduler's own retry window (a future next_run_at after a failure).
+// the scheduler's own retry window (not just a future recurrence).
 // The cause strings are the plain-language explanations posted to the user.
 func JobFault(j JobFacts, now time.Time) (key, cause string) {
+	if j.Interrupted || j.LatestExecutionStatus == "unknown" {
+		return FaultJobInterrupt, "its cron job was interrupted mid-run and did not recover"
+	}
+	running := j.LatestExecutionStatus == "claimed" || j.LatestExecutionStatus == "running"
 	if !j.Exists {
 		// A completed one-shot can vanish from the job list leaving only an
 		// executions row; the row decides which side of done/broken it fell.
-		if j.LatestExecutionStatus != "" {
-			if j.LatestExecutionStatus == "ok" || j.LatestExecutionStatus == "success" {
-				return FaultJobCompleted, "its cron job finished, but the task is still open"
-			}
+		switch j.LatestExecutionStatus {
+		case "completed", "ok", "success":
+			return FaultJobCompleted, "its cron job finished, but the task is still open"
+		case "claimed", "running":
+			return "", ""
+		case "failed", "error":
 			cause := "its cron job is gone and its last run failed"
 			if j.LatestExecutionError != "" {
 				cause = "its cron job is gone; last error: " + j.LatestExecutionError
@@ -65,9 +71,6 @@ func JobFault(j JobFacts, now time.Time) (key, cause string) {
 			return FaultJobMissing, cause
 		}
 		return FaultJobMissing, "its cron job is gone (deleted or lost)"
-	}
-	if j.Interrupted {
-		return FaultJobInterrupt, "its cron job was interrupted mid-run and did not recover"
 	}
 	if j.Paused || j.State == "paused" {
 		return FaultJobPaused, "its cron job is paused"
@@ -82,19 +85,21 @@ func JobFault(j JobFacts, now time.Time) (key, cause string) {
 		return FaultJobDelivery, "its cron job's last delivery failed: " + j.LastDeliveryError
 	}
 	next, nextErr := ParseTime(j.NextRunAt)
-	nextFuture := nextErr == nil && next.After(now)
-	// A recurring job in state "error" with a future next run is inside the
-	// scheduler's own retry/recompute path — not a fault yet.
-	if j.State == "error" && !nextFuture {
+	if running || (j.SchedulerRetry && nextErr == nil && next.After(now)) {
+		return "", ""
+	}
+	if j.State == "error" {
 		cause := "its cron job is in an error state"
 		if j.LastError != "" {
 			cause += ": " + j.LastError
 		}
 		return FaultJobError, cause
 	}
-	if (j.LastStatus == "error" || j.FailureStreak > 0) && !nextFuture {
+	if j.LastStatus == "error" || j.FailureStreak > 0 || j.LatestExecutionStatus == "failed" {
 		cause := "its cron job is failing and has no scheduled retry"
-		if j.LastError != "" {
+		if j.LatestExecutionError != "" {
+			cause += ": " + j.LatestExecutionError
+		} else if j.LastError != "" {
 			cause += ": " + j.LastError
 		}
 		return FaultJobFailing, cause

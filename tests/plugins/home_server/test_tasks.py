@@ -773,3 +773,24 @@ def test_prompt_section_gated_on_channel_meta(tasks, hermes):
 
     save_state({"guild_id": GUILD, "channel_meta": {}})
     assert tasks_mod._tasks_prompt_section({}) == ""
+
+
+def test_retry_markers_and_execution_ledger(tasks, hermes):
+    from cron.executions import create_execution, finish_execution
+    from cron.jobs import create_job, update_job, use_cron_store
+
+    with use_cron_store(hermes):
+        jid = create_job(prompt="watch", schedule="every 1h")["id"]
+        run = create_execution(jid, source="test")
+        finish_execution(run["id"], success=False, error="lost build")
+        facts = tasks._gather_job_facts([jid])[jid]
+        assert facts["latest_execution_error"] == "lost build"
+        assert not facts["scheduler_retry"]
+        update_job(jid, {"quota_hold_until": _future()})
+        assert tasks._gather_job_facts([jid])[jid]["scheduler_retry"]
+        update_job(jid, {"quota_hold_until": _past(), "unreachable_retry": {"attempt": 1}})
+        assert tasks._gather_job_facts([jid])[jid]["scheduler_retry"]
+        run = create_execution(jid, source="test")
+        finish_execution(run["id"], success=True)
+        update_job(jid, {"run_claim": {"claimed_at": _past(1440)}})
+        assert not tasks._gather_job_facts([jid])[jid]["interrupted"]
