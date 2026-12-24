@@ -32,7 +32,7 @@ func TestMovedCheckBy(t *testing.T) {
 	tickOK(t, e, nil)
 	tickOK(t, e, nil)
 	msgs := f.messages(a.ThreadID)
-	if len(msgs) != 3 || msgs[1].Nonce == msgs[2].Nonce || !strings.Contains(msgs[2].Content, next) {
+	if len(msgs) != 3 || msgs[1].Nonce == msgs[2].Nonce || !strings.Contains(msgs[2].Content, zoned(next)) {
 		t.Fatalf("expected one distinct ping per deadline, got %+v", msgs[1:])
 	}
 }
@@ -61,7 +61,7 @@ func TestUnchangedCheckBy(t *testing.T) {
 	if _, err := Update(e, a.ID, UpdateInput{CheckBy: &later}); err != nil {
 		t.Fatal(err)
 	}
-	if starter := f.messages("c")[0].Content; !strings.Contains(starter, "waiting") || !strings.Contains(starter, later) {
+	if starter := f.messages("c")[0].Content; !strings.Contains(starter, "waiting") || !strings.Contains(starter, zoned(later)) {
 		t.Fatalf("stale starter: %s", starter)
 	}
 }

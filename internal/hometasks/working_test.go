@@ -71,7 +71,7 @@ func TestWorkIsLateWithoutBlamingTheOwner(t *testing.T) {
 	eachMode(t, func(t *testing.T, kind int) {
 		f, e, task := startWork(t, kind)
 		posts := func() []fakeMessage { return f.messages(task.ThreadID)[1:] }
-		expected, late := "Expected to finish by "+future(2), "Running late: was expected to finish by "+future(2)
+		expected, late := "Expected to finish by "+zoned(future(2)), "Running late: was expected to finish by "+zoned(future(2))
 		workDisplay(t, f, e, task.ID, []string{expected, "Progress: Reading the sources"}, []string{"Running late"})
 		tickAt(t, e, 1.9)
 		workDisplay(t, f, e, task.ID, []string{expected}, []string{"Running late"})
@@ -87,7 +87,7 @@ func TestWorkIsLateWithoutBlamingTheOwner(t *testing.T) {
 
 		// A new time takes it back.
 		updateOK(t, e, task.ID, UpdateInput{CheckBy: ptr(future(4))})
-		workDisplay(t, f, e, task.ID, []string{"Expected to finish by " + future(4)}, []string{"Running late", future(2)})
+		workDisplay(t, f, e, task.ID, []string{"Expected to finish by " + zoned(future(4))}, []string{"Running late", zoned(future(2))})
 		tickAt(t, e, 4.5)
 		if len(posts()) != 0 {
 			t.Fatalf("the hour must start at the new time, got %+v", posts())
@@ -104,7 +104,7 @@ func TestWorkIsLateWithoutBlamingTheOwner(t *testing.T) {
 				t.Fatalf("want %d stall pings, got %+v", i+1, pings)
 			}
 			ping := pings[i].Content
-			for _, want := range []string{"<@owner-1>", "may have stalled", "I expected to finish it by " + missed} {
+			for _, want := range []string{"<@owner-1>", "may have stalled", "I expected to finish it by " + zoned(missed)} {
 				if !strings.Contains(ping, want) {
 					t.Errorf("ping %q lacks %q", ping, want)
 				}
@@ -112,10 +112,10 @@ func TestWorkIsLateWithoutBlamingTheOwner(t *testing.T) {
 			if strings.Contains(ping, "eeds you") {
 				t.Errorf("ping blames the owner: %q", ping)
 			}
-			workDisplay(t, f, e, task.ID, []string{"Running late: was expected to finish by " + missed}, nil)
+			workDisplay(t, f, e, task.ID, []string{"Running late: was expected to finish by " + zoned(missed)}, nil)
 			if next != "" {
 				updateOK(t, e, task.ID, UpdateInput{CheckBy: &next})
-				workDisplay(t, f, e, task.ID, []string{"Expected to finish by " + next}, []string{"Running late"})
+				workDisplay(t, f, e, task.ID, []string{"Expected to finish by " + zoned(next)}, []string{"Running late"})
 			}
 		}
 	})
@@ -178,7 +178,7 @@ func TestNewLateWorkIsNotStalled(t *testing.T) {
 	in := baseCreate()
 	in.Type, in.Wake = TypeWorking, Wake{Kind: WakeCheckBy, CheckBy: past(5)}
 	task := createOK(t, e, in).Task
-	late := []string{"Running late: was expected to finish by " + past(5)}
+	late := []string{"Running late: was expected to finish by " + zoned(past(5))}
 	workDisplay(t, f, e, task.ID, late, nil)
 	tickAt(t, e, 0.5)
 	workDisplay(t, f, e, task.ID, late, nil)
@@ -257,7 +257,7 @@ func TestLongTextsKeepTheProgress(t *testing.T) {
 			task.Progress = "Step 3 of 5: " + longText
 			lengthen(task)
 			for _, text := range []string{ClipMessage(FirstPost(task)), ClipMessage(StarterMessage(task))} {
-				for _, want := range []string{"finish by " + future(2) + "\n", "Progress: Step 3 of 5: ", "…\n"} {
+				for _, want := range []string{"finish by " + zoned(future(2)) + "\n", "Progress: Step 3 of 5: ", "…\n"} {
 					if !strings.Contains(text, want) {
 						t.Errorf("long %s, late %v: lost %q", name, late, want)
 					}
@@ -267,7 +267,7 @@ func TestLongTextsKeepTheProgress(t *testing.T) {
 				}
 			}
 			ping := markedContent(StalledMessage(task), []string{"1"})
-			if !strings.Contains(ping, future(2)) || !strings.Contains(ping, "may have stalled") {
+			if !strings.Contains(ping, zoned(future(2))) || !strings.Contains(ping, "may have stalled") {
 				t.Errorf("long %s: ping lost its reason: %q", name, ping)
 			}
 		}

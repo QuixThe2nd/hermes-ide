@@ -43,6 +43,10 @@ func truncate(s string, limit int, suffix string) string {
 			units++
 		}
 		if units > limit {
+			// The last "<" kept may open a time that ends past the cut.
+			if open := strings.LastIndexByte(s[:cut], '<'); open >= 0 && open+len(timeMarkup.FindString(s[open:])) > cut {
+				cut = open
+			}
 			return strings.TrimSpace(s[:cut]) + suffix
 		}
 	}
@@ -86,18 +90,21 @@ func TaskIDMarker(taskID string) string {
 }
 
 // FirstPost is the body of the thread's first message: what is tracked, when
-// the user will hear back, and when it stops. It doubles as the seeded
-// opening of the thread's session, so it carries the task ID — an agent
+// the user will hear back, and when it stops.
+func FirstPost(t *Task) string { return opening(t, shownTime) }
+
+// opening is the first post with its times written by at. It doubles as the
+// seeded opening of the thread's session, so it carries the task ID — an agent
 // answering a reply in the thread learns which task the thread is for.
 // What must survive clipping comes before the task's own text.
-func FirstPost(t *Task) string {
+func opening(t *Task, at func(stored string) string) string {
 	var b strings.Builder
 	fmt.Fprintln(&b, TaskIDMarker(t.ID))
 	if cause := shownFault(t); cause != "" {
 		fmt.Fprintf(&b, "Broken: %s\n", cause)
 	}
 	fmt.Fprintf(&b, "**%s** — %s\n", t.shortTitle(), StateLabel(t))
-	b.WriteString(workLines(t))
+	b.WriteString(workLines(t, at))
 	if t.Wake.PromptEdited && t.Open() && t.PendingClose == "" {
 		b.WriteString("Its cron job's prompt may have been edited by hand, so the job does not follow changes to this task.\n")
 	}
@@ -127,7 +134,7 @@ func StarterMessage(t *Task) string {
 		return fmt.Sprintf("Broken: %s\n**%s** — %s", cause, t.shortTitle(), t.What)
 	}
 	state := StateLabel(t)
-	if work := workLines(t); work != "" {
+	if work := workLines(t, shownTime); work != "" {
 		state += "\n" + strings.TrimSpace(work)
 	} else if t.Open() && t.PendingClose == "" {
 		state += " · " + wakeSummary(t)
@@ -139,13 +146,13 @@ func wakeSummary(t *Task) string {
 	switch t.Wake.Kind {
 	case WakeDue:
 		if t.Wake.RepeatEverySeconds > 0 {
-			return fmt.Sprintf("reminder due %s, repeating", t.Wake.DueAt)
+			return fmt.Sprintf("reminder due %s, repeating", shownTime(t.Wake.DueAt))
 		}
-		return fmt.Sprintf("reminder due %s", t.Wake.DueAt)
+		return fmt.Sprintf("reminder due %s", shownTime(t.Wake.DueAt))
 	case WakeJob, WakeExistingJob:
 		return fmt.Sprintf("watching cron job `%s`", t.Wake.JobID)
 	case WakeCheckBy:
-		return fmt.Sprintf("check by %s", t.Wake.CheckBy)
+		return fmt.Sprintf("check by %s", shownTime(t.Wake.CheckBy))
 	}
 	return ""
 }
@@ -157,7 +164,7 @@ func ReminderMessage(t *Task, instance string, late bool) string {
 	b.WriteString(OwnerPing(t.OwnerID))
 	fmt.Fprintf(&b, "⏰ **Reminder: %s**\n", t.shortTitle())
 	if late {
-		fmt.Fprintf(&b, "(was due %s — posted late after downtime)\n", instance)
+		fmt.Fprintf(&b, "(was due %s — posted late after downtime)\n", shownTime(instance))
 	}
 	b.WriteString(t.What)
 	b.WriteString("\nReply here when done, or ask to drop it.")
@@ -173,7 +180,7 @@ func FaultMessage(t *Task, cause string) string {
 // NeedsYouMessage is the check-by ping, posted once.
 func NeedsYouMessage(t *Task) string {
 	return fmt.Sprintf("%s🔔 **%s** needs you: its check-by time (%s) passed.\n%s",
-		OwnerPing(t.OwnerID), t.shortTitle(), t.Wake.CheckBy, t.What)
+		OwnerPing(t.OwnerID), t.shortTitle(), shownTime(t.Wake.CheckBy), t.What)
 }
 
 // FinishMessage posts the result with an owner ping before the thread closes.

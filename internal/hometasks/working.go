@@ -90,8 +90,9 @@ func (e *Env) checkWork(task *Task, result *TickResult) {
 	}
 }
 
-// workLines say when open work is expected to finish and where it stands.
-func workLines(t *Task) string {
+// workLines say when open work is expected to finish, a time written by at,
+// and where it stands.
+func workLines(t *Task, at func(stored string) string) string {
 	if t.Type != TypeWorking || !t.Open() || t.PendingClose != "" {
 		return ""
 	}
@@ -99,22 +100,15 @@ func workLines(t *Task) string {
 	if t.Late {
 		lines = "Running late: was expected to finish by "
 	}
-	lines += finishTime(t) + "\n"
+	lines += at(t.Wake.CheckBy) + "\n"
 	if t.Progress != "" {
 		lines += "Progress: " + truncate(t.Progress, maxProgress, "…") + "\n"
 	}
 	return lines
 }
 
-func finishTime(t *Task) string {
-	if finish, err := ParseTime(t.Wake.CheckBy); err == nil {
-		return slotKey(finish)
-	}
-	return t.Wake.CheckBy
-}
-
 // StalledMessage is the ping about late work without a sign of life.
 func StalledMessage(t *Task) string {
 	return fmt.Sprintf("%s⚠️ **%s** may have stalled. I expected to finish it by %s, and there has been no update for an hour.\nReply here and I'll check on it.",
-		OwnerPing(t.OwnerID), t.shortTitle(), finishTime(t))
+		OwnerPing(t.OwnerID), t.shortTitle(), shownTime(t.Wake.CheckBy))
 }

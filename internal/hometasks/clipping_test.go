@@ -75,8 +75,8 @@ func TestLongTextsKeepThePingsReason(t *testing.T) {
 		lengthen(task)
 		for message, wants := range map[string][]string{
 			ReminderMessage(task, due, false):                       {"Reminder: "},
-			ReminderMessage(task, due, true):                        {"Reminder: ", "was due " + due, "late after downtime"},
-			NeedsYouMessage(task):                                   {"needs you: its check-by time (" + due + ") passed"},
+			ReminderMessage(task, due, true):                        {"Reminder: ", "was due " + zoned(due), "late after downtime"},
+			NeedsYouMessage(task):                                   {"needs you: its check-by time (" + zoned(due) + ") passed"},
 			FinishMessage(task, "the build is green. "+longText):    {"done", "the build is green"},
 			FaultMessage(task, faultOf(FaultJobPaused, "").Cause):   {"is broken: its cron job is paused"},
 			FaultMessage(task, causesText(everyFault())):            {"is broken: ", "fix the cron job or drop the task"},

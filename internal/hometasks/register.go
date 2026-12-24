@@ -25,7 +25,7 @@ func Unregistered(e *Env) ([]NewThread, error) {
 			}
 			owed = append(owed, NewThread{
 				TaskID: t.ID, ThreadID: t.ThreadID, ThreadName: ThreadName(&t),
-				OpeningText: FirstPost(&t), Marker: TaskIDMarker(t.ID),
+				OpeningText: opening(&t, recordTime), Marker: TaskIDMarker(t.ID),
 			})
 		}
 		return false, nil

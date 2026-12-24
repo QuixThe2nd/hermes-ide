@@ -1,6 +1,7 @@
 package hometasks
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -65,8 +66,12 @@ func TestRepeatChangedAfterDueTime(t *testing.T) {
 				tickOK(t, e, nil)
 				for _, m := range f.messages(task.ThreadID)[seen:] {
 					ping := e.Now.Format("15:04")
-					if _, slot, late := strings.Cut(m.Content, "was due 2026-12-24T"); late {
-						ping += "<" + slot[:5]
+					if _, shown, late := strings.Cut(m.Content, "was due <t:"); late {
+						var slot int64
+						if _, err := fmt.Sscanf(shown, "%d:f>", &slot); err != nil {
+							t.Fatal(err)
+						}
+						ping += "<" + time.Unix(slot, 0).UTC().Format("15:04")
 					}
 					pings = append(pings, ping)
 				}

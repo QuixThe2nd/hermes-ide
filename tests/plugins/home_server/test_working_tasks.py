@@ -1,5 +1,7 @@
 """A long job the agent does itself, from the tool to the thread."""
 
+from datetime import datetime
+
 from tests.plugins.home_server.test_task_args import _call
 from tests.plugins.home_server.test_tasks import (
     _TAGS, _create_args, _past, discord_server, go_binary, tasks,  # noqa: F401
@@ -21,7 +23,8 @@ def test_working_task_through_the_tool(tasks, hermes, discord_server):
     assert updated["ok"], updated
     tasks._tick_home(hermes)
     post, = messages  # everything so far was an edit
-    assert f"Running late: was expected to finish by {missed}\nProgress: Writing the report\n" in post["content"]
+    shown = f"<t:{int(datetime.fromisoformat(missed).timestamp())}:f>"
+    assert f"Running late: was expected to finish by {shown}\nProgress: Writing the report\n" in post["content"]
     assert thread["applied_tags"] == [_TAGS["Working"]]
 
     finished = _call(tasks, action="finish", task_id=created["task_id"], result="Report sent")
