@@ -27,8 +27,9 @@ discord_home_server:
     # priority until recovery. Moving a due or check-by time rearms its ping.
     # A cron job created for a task gets the task's new text on update. If its
     # prompt was edited by hand it is left alone, and the thread says so until
-    # the edit is undone. Jobs linked with existing_job are never changed. The
-    # created job goes with the last open task that links it.
+    # the edit is undone. A job you made yourself is never changed. The
+    # created job goes with the last open task that links it. If its own task
+    # closes before that, it delivers to another open task's thread.
     # Saved but pending? Keep the task ID; do not create it again. Ticks
     # retry thread setup, owner lookup, pending closes and watcher cleanup.
     # A crashed sender's claim can take 15 minutes to expire. After Discord's
