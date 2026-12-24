@@ -47,6 +47,7 @@ type Client struct {
 	Sleep func(time.Duration)
 	// Deadline, when set, ends every request: a tick shares its time fairly.
 	Deadline time.Time
+	clock    func() time.Time // what Deadline is measured against
 	botID    string
 }
 
@@ -114,6 +115,7 @@ func NewClient(token, baseURL string) *Client {
 		BaseURL: strings.TrimRight(baseURL, "/"),
 		HTTP:    &http.Client{Timeout: 8 * time.Second},
 		Sleep:   time.Sleep,
+		clock:   time.Now,
 	}
 }
 
@@ -162,7 +164,7 @@ func (c *Client) do(method, path string, body any) (json.RawMessage, error) {
 	if status == 429 {
 		// A long wait is the caller's to schedule: renames can be refused for
 		// ten minutes, and retrying early would only fail again.
-		if wait := retryAfter(raw); wait <= maxRetryAfter && (c.Deadline.IsZero() || time.Until(c.Deadline) > wait) {
+		if wait := retryAfter(raw); wait <= maxRetryAfter && (c.Deadline.IsZero() || c.Deadline.Sub(c.clock()) > wait) {
 			c.Sleep(wait)
 			if status, raw, err = attempt(); err != nil {
 				return nil, err

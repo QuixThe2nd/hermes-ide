@@ -233,9 +233,8 @@ func Tick(e *Env, jobs map[string]JobFacts) (*TickResult, error) {
 	if err := validateEnv(e); err != nil {
 		return nil, err
 	}
-	limits := cmp.Or(e.limits, defaultLimits)
-	end := time.Now().Add(limits.tick)
 	client := e.discord()
+	end := client.clock().Add(tickLimit)
 	client.Deadline = end
 	defer func() { client.Deadline = time.Time{} }()
 	result := &TickResult{}
@@ -264,14 +263,14 @@ func Tick(e *Env, jobs map[string]JobFacts) (*TickResult, error) {
 	}
 	for i := range open {
 		task := open[(first+i)%len(open)]
-		turn := time.Now().Add(limits.task)
+		turn := client.clock().Add(taskLimit)
 		short := turn.After(end)
 		if short {
 			turn = end
 		}
 		client.Deadline = turn
 		e.tickTask(task, jobs, result)
-		if time.Now().Before(turn) {
+		if client.clock().Before(turn) {
 			continue
 		}
 		// Saved at once, so that even a killed tick moves on. A task that got
@@ -286,7 +285,7 @@ func Tick(e *Env, jobs map[string]JobFacts) (*TickResult, error) {
 		}); err != nil {
 			return nil, err
 		}
-		if waiting := len(open) - i - 1; waiting > 0 && !time.Now().Before(end) {
+		if waiting := len(open) - i - 1; waiting > 0 && !client.clock().Before(end) {
 			result.Errors = append(result.Errors, fmt.Sprintf("out of time: %d tasks wait for the next check", waiting))
 			break
 		}

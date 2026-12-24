@@ -26,16 +26,16 @@ type Env struct {
 	Now     time.Time
 
 	client *Client
-	limits limits
 }
 
-// limits bound the time a tick may spend on Discord, so a few hanging threads
+// These bound the time a tick may spend on Discord, so a few hanging threads
 // cannot hold up everyone else. The bridge kills a call after 120 s; a tick
 // must end well before that to report its results. One task's share covers
 // two requests that hang, so a broken lookup cannot hold back its reminder.
-type limits struct{ task, tick time.Duration }
-
-var defaultLimits = limits{task: 20 * time.Second, tick: 80 * time.Second}
+const (
+	taskLimit = 20 * time.Second
+	tickLimit = 80 * time.Second
+)
 
 func (e *Env) discord() *Client {
 	if e.client == nil {
