@@ -27,10 +27,15 @@ const (
 	recovered
 )
 
+var errOwnerPending = errf("owner lookup unavailable; retrying requires the bot owner's Discord ID")
+
 // postOnce scans before claiming: a live claim left by a crashed sender
 // must not block recovery. Recheck eligibility under lock after the scan.
 // The caller commits the watermark and releases the claim together.
 func (e *Env) postOnce(task *Task, key, body string, pending func(*Task) bool) (delivery, error) {
+	if task.OwnerID == "" {
+		return skipped, errOwnerPending
+	}
 	client := e.discord()
 	nonce := ActionNonce(task.ID, key)
 	if _, found, err := client.MessageWithNonce(task.ThreadID, nonce); err != nil {

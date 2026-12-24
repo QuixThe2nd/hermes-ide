@@ -223,6 +223,9 @@ func Update(e *Env, ref string, upd UpdateInput) (*Task, error) {
 			return false, errf("task %q is closed (%s); create a new one", t.ID, t.State)
 		}
 		before = *t
+		if t.OwnerID == "" {
+			t.OwnerID = e.OwnerID
+		}
 		if upd.Title != nil && *upd.Title != "" {
 			t.Title = *upd.Title
 		}
@@ -339,6 +342,12 @@ func closeTask(e *Env, ref, text string, state string) (*CloseResult, error) {
 			already = true
 			task = *t
 			return false, nil
+		}
+		if t.OwnerID == "" {
+			t.OwnerID = e.OwnerID
+		}
+		if state == StateDone && t.OwnerID == "" {
+			return false, errOwnerPending
 		}
 		if _, ok := t.AcquireClaim(claimKey, e.now()); !ok {
 			return false, errf("task %q is being closed by another process; retry shortly", t.ID)

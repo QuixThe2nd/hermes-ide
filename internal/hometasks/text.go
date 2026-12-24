@@ -142,8 +142,7 @@ func DropMessage(t *Task) string {
 	return fmt.Sprintf("🗑️ **%s** — dropped without a result.", t.Title)
 }
 
-// OwnerPing renders the owner mention, or nothing when the owner is unknown
-// (lookup failed and no persisted fallback — the post still lands).
+// OwnerPing renders the owner mention. Delivery waits for a known owner.
 func OwnerPing(ownerID string) string {
 	if ownerID == "" {
 		return ""

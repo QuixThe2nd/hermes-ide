@@ -222,10 +222,15 @@ func Tick(e *Env, jobs map[string]JobFacts) (*TickResult, error) {
 	result := &TickResult{}
 	var open []Task
 	if err := WithStore(e.Home, func(s *Store) (bool, error) {
+		changed := false
 		for _, t := range s.OpenTasks() {
+			if t.OwnerID == "" && e.OwnerID != "" {
+				t.OwnerID = e.OwnerID
+				changed = true
+			}
 			open = append(open, *t)
 		}
-		return false, nil
+		return changed, nil
 	}); err != nil {
 		return nil, err
 	}

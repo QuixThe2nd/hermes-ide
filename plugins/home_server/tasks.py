@@ -323,23 +323,23 @@ def _seed_thread(thread_id: str, thread_name: str, opening_text: str) -> None:
         logger.warning("task thread %s seeding failed", thread_id, exc_info=True)
 
 
-def _create(args: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Dict[str, Any]:
-    _require(args, "title", "what", "hear_back", "stop_condition")
-    wake = _build_wake(args)
-    wake_spec = args.get("wake") or {}
-    # The owner ping rides on every reminder/fault message the task will
-    # ever post — resolve it once at creation (persisted fallback inside
-    # hermes_starts covers a failed lookup) and let the record carry it.
+def _with_owner(env: Dict[str, Any]) -> Dict[str, Any]:
     try:
         from plugins.hermes_starts import _resolve_ping_targets
 
         decision = _resolve_ping_targets(env["token"])
         if decision.get("ok") and decision.get("owner"):
-            env = dict(env, owner_id=str(decision["owner"]))
+            return dict(env, owner_id=str(decision["owner"]))
     except Exception:
-        logger.warning("owner ping resolution failed; task will post unpinged",
-                       exc_info=True)
-    create_req = dict(env)
+        logger.warning("Task owner resolution failed; will retry", exc_info=True)
+    return env
+
+
+def _create(args: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Dict[str, Any]:
+    _require(args, "title", "what", "hear_back", "stop_condition")
+    wake = _build_wake(args)
+    wake_spec = args.get("wake") or {}
+    create_req = dict(_with_owner(env))
     create_req["op"] = "create"
     create_req["create"] = {
         "title": str(args["title"]).strip(),
@@ -416,6 +416,8 @@ def _finish_or_drop(args: Dict[str, Any], home: Path, env: Dict[str, Any], op: s
         raise RuntimeError("track_task: task_id or thread_id is required")
     text_key = "result" if op == "finish" else "reason"
     _require(args, text_key)
+    if op == "finish":
+        env = _with_owner(env)
     response = _call_bridge(
         dict(env, op=op, ref=ref, **{text_key: str(args[text_key])})
     )
@@ -457,6 +459,8 @@ def handle_track_task(args: Dict[str, Any], **_kwargs: Any) -> str:
             ref = str(args.get("task_id") or args.get("thread_id") or "")
             if not ref:
                 raise RuntimeError("track_task: task_id or thread_id is required")
+            if updates.get("needs_you"):
+                env = _with_owner(env)
             response = _call_bridge(dict(env, op="update", ref=ref, update=updates))
             result = {"ok": True, "task": response.get("task")}
         elif action in ("finish", "drop"):
@@ -649,6 +653,8 @@ def _tick_home(home: Path) -> None:
             _task_incident("")
             return
         env = _bridge_env(home)
+        if any(not task.get("owner_id") for task in listed["tasks"]):
+            env = _with_owner(env)
         job_ids = [
             str((task.get("wake") or {}).get("job_id"))
             for task in listed.get("tasks") or []
