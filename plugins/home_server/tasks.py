@@ -196,7 +196,7 @@ def _bridge_env(home: Path) -> Dict[str, Any]:
 def _gather_job_facts(job_ids: List[str]) -> Dict[str, Any]:
     """Health facts for linked cron jobs, from the currently scoped store."""
     from cron.constants import FIRE_CLAIM_TTL_SECONDS
-    from cron.executions import latest_execution
+    from cron.executions import list_executions
     from cron.quota_hold import hold_active
     from cron.unreachable_retry import STATE_KEY
     from cron.jobs import (
@@ -210,7 +210,8 @@ def _gather_job_facts(job_ids: List[str]) -> Dict[str, Any]:
     facts: Dict[str, Any] = {}
     for job_id in job_ids:
         job = get_job(job_id)
-        latest = latest_execution(job_id) or {}
+        runs = list_executions(job_id=job_id)  # newest first
+        latest = runs[0] if runs else {}
         status = str(latest.get("status") or "")
         execution = {
             "latest_execution_status": status,
@@ -227,6 +228,10 @@ def _gather_job_facts(job_ids: List[str]) -> Dict[str, Any]:
         schedule: Dict[str, Any] = raw_schedule if isinstance(raw_schedule, dict) else {}
         facts[job_id] = {
             "exists": True,
+            "checked_at": now.isoformat(),
+            # A quiet run delivers nothing, so look past it to the last delivery.
+            "delivered_at": None if latest.get("delivery_outcome") is None else next(
+                (run["finished_at"] for run in runs if run["delivery_outcome"] == "delivered"), ""),
             "enabled": bool(job.get("enabled", True)),
             "paused": effective_job_state(job) == "paused",
             "state": effective_job_state(job),

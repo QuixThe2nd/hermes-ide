@@ -31,6 +31,10 @@ type JobFacts struct {
 	SchedulerRetry        bool   `json:"scheduler_retry"`
 	LatestExecutionStatus string `json:"latest_execution_status"`
 	LatestExecutionError  string `json:"latest_execution_error"`
+	// CheckedAt is when these facts were read. DeliveredAt is when a run last
+	// delivered something; nil means no delivery outcome was recorded.
+	CheckedAt   string  `json:"checked_at"`
+	DeliveredAt *string `json:"delivered_at"`
 }
 
 // Fault keys — stable identifiers so the same fault never re-pings until it
@@ -120,12 +124,40 @@ func JobFault(j JobFacts, now time.Time) (key, cause string) {
 	return "", ""
 }
 
-func (j JobFacts) succeeded() bool {
+// faultRecovery says what ends an incident with a given cause. Causes not
+// listed are conditions, such as a paused job: they end once they are gone.
+// A run that went wrong is only put right by a later one that went well.
+var faultRecovery = map[string]func(JobFacts, time.Time) bool{
+	FaultJobError:     JobFacts.succeededSince,
+	FaultJobFailing:   JobFacts.succeededSince,
+	FaultJobInterrupt: JobFacts.succeededSince,
+	FaultJobOverdue:   JobFacts.succeededSince,
+	FaultJobDelivery:  JobFacts.deliveredSince,
+}
+
+func (j JobFacts) succeededSince(start time.Time) bool {
 	status := j.LatestExecutionStatus
 	if status == "" {
 		status = j.LastStatus
 	}
-	return !j.SchedulerRetry && (status == "completed" || status == "success" || status == "ok")
+	if j.SchedulerRetry || (status != "completed" && status != "success" && status != "ok") {
+		return false
+	}
+	// The cron store dates every run; without a date there is only the status.
+	return j.LastRunAt == "" || isAfter(j.LastRunAt, start)
+}
+
+// A run may succeed and deliver nothing, which proves nothing about delivery.
+func (j JobFacts) deliveredSince(start time.Time) bool {
+	if j.DeliveredAt == nil {
+		return j.succeededSince(start)
+	}
+	return isAfter(*j.DeliveredAt, start)
+}
+
+func isAfter(at string, start time.Time) bool {
+	t, err := ParseTime(at)
+	return err == nil && t.After(start)
 }
 
 // ReminderDue reports whether a reminder post is owed for the task right

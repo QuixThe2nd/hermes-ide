@@ -561,16 +561,10 @@ func (e *Env) checkJob(task *Task, jobs map[string]JobFacts, result *TickResult)
 		}
 		key, cause = JobFault(facts, e.now())
 	}
-	if key == "" {
-		if current.FaultKey == "" || facts.SchedulerRetry || facts.RunClaimLive || facts.FireClaimLive ||
-			facts.LatestExecutionStatus == "claimed" || facts.LatestExecutionStatus == "running" {
-			return
-		}
-		if current.needsSuccessfulRun() && !facts.succeeded() {
-			return
-		}
+	if key == "" && (current.FaultKey == "" || !current.recovered(facts)) {
+		return
 	}
-	if err := e.observeFault(current, key, cause, result); err != nil {
+	if err := e.observeFault(current, key, cause, facts.CheckedAt, result); err != nil {
 		result.Errors = append(result.Errors, fmt.Sprintf("task %s: fault %v", current.ID, err))
 	}
 }

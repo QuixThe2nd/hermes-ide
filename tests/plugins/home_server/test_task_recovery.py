@@ -5,7 +5,7 @@ import json
 import pytest
 
 from tests.plugins.home_server.test_tasks import (
-    _create_args, _make_job_task, _past, _read_store,
+    _create_args, _future, _make_job_task, _past, _read_store,
     discord_server, go_binary, tasks,  # noqa: F401
 )
 
@@ -202,3 +202,36 @@ def test_setup_failure_is_local_and_retryable(tasks, hermes, discord_server, mon
     assert records[first]["state"] == "open"
     assert {r["wake"]["job_id"] for r in records.values()} == {j["id"] for j in jobs.load_jobs()}
     assert _pings(discord_server, records[first]) == [problem]
+
+
+def test_incident_ends_by_its_cause(tasks, hermes, discord_server):
+    from cron.executions import create_execution, finish_execution
+    from cron.jobs import create_job, mark_job_run, pause_job, resume_job, update_job, use_cron_store
+
+    with use_cron_store(hermes):
+        jid = create_job(prompt="watch", schedule="every 1h", deliver="discord:1:2")["id"]
+    created = _call(tasks, **_create_args(
+        task_type="waiting", wake={"kind": "existing_job", "job_id": jid}))
+
+    def run(outcome, error=None):
+        execution = create_execution(jid, source="test")
+        mark_job_run(jid, True, delivery_error=error)
+        finish_execution(execution["id"], success=True, delivery_outcome=outcome)
+
+    seen = []
+    for step in (
+        lambda: pause_job(jid), lambda: resume_job(jid), lambda: pause_job(jid), lambda: resume_job(jid),
+        lambda: run("failed", "404"), lambda: run("suppressed"), lambda: run("delivered"),
+        lambda: update_job(jid, {"next_run_at": _past(60)}), lambda: update_job(jid, {"next_run_at": _future()}),
+        lambda: run("suppressed"),
+    ):
+        with use_cron_store(hermes):
+            step()
+        tasks._tick_home(hermes)
+        state = _read_store(hermes)["tasks"][created["task_id"]]["state"]
+        seen.append((state, len(_pings(discord_server, created))))
+    assert seen == [
+        ("broken", 1), ("open", 1), ("broken", 2), ("open", 2),
+        ("broken", 3), ("broken", 3), ("open", 3),
+        ("broken", 4), ("broken", 4), ("open", 4),
+    ]

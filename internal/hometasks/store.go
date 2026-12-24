@@ -56,12 +56,14 @@ type Task struct {
 	// claim means another process owns the action right now.
 	Claims map[string]Claim `json:"claims,omitempty"`
 
-	// FaultSequence identifies the incident, not each cause. A false entry
-	// records an attempted delivery even if Discord never returns a reply.
+	// FaultSequence identifies the incident, not each cause. FaultSince is
+	// when it began. A false entry in Faults records an attempted delivery
+	// even if Discord never returns a reply.
 	FaultKey      string          `json:"fault_key,omitempty"`
 	FaultCause    string          `json:"fault_cause,omitempty"`
 	FaultPinged   bool            `json:"fault_pinged,omitempty"`
 	FaultSequence uint64          `json:"fault_sequence,omitempty"`
+	FaultSince    string          `json:"fault_since,omitempty"`
 	Faults        map[string]bool `json:"faults,omitempty"`
 	CheckByPinged bool            `json:"check_by_pinged,omitempty"`
 

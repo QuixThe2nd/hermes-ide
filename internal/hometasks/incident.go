@@ -1,17 +1,30 @@
 package hometasks
 
 import (
+	"cmp"
 	"fmt"
 	"time"
 )
 
-func (t *Task) needsSuccessfulRun() bool {
-	for _, key := range []string{FaultJobFailing, FaultJobError} {
-		if _, seen := t.Faults[key]; seen || t.FaultKey == key {
-			return true
+// recovered reports whether a job that looks healthy again ends the incident.
+// Every cause seen during it must be settled.
+func (t *Task) recovered(j JobFacts) bool {
+	// A run in progress hides these two states from JobFault.
+	if !j.Exists || j.State == "completed" {
+		return false
+	}
+	// Older records do not say when the incident began, but it was no later
+	// than their last change. They may also hold only the last cause.
+	start, err := ParseTime(cmp.Or(t.FaultSince, t.UpdatedAt))
+	if err != nil {
+		return false
+	}
+	for cause, settled := range faultRecovery {
+		if _, seen := t.Faults[cause]; (seen || t.FaultKey == cause) && !settled(j, start) {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 func (t *Task) faultClaim(key string) string {
@@ -30,11 +43,13 @@ func (t *Task) clearFault() {
 	}
 	t.FaultSequence++
 	t.Faults = nil
-	t.FaultKey, t.FaultCause, t.FaultPinged = "", "", false
+	t.FaultKey, t.FaultCause, t.FaultPinged, t.FaultSince = "", "", false, ""
 	t.syncOpenState()
 }
 
-func (e *Env) observeFault(current *Task, key, cause string, result *TickResult) error {
+// observeFault records a cause of the current incident, or its end when key
+// is empty. since is when the facts behind it were read, if not just now.
+func (e *Env) observeFault(current *Task, key, cause, since string, result *TickResult) error {
 	if current.FaultKey == key && current.FaultCause == cause && current.FaultPinged {
 		return nil
 	}
@@ -58,6 +73,9 @@ func (e *Env) observeFault(current *Task, key, cause string, result *TickResult)
 				if t.FaultKey != "" {
 					t.Faults[t.FaultKey] = t.FaultPinged
 				}
+			}
+			if t.FaultKey == "" {
+				t.FaultSince = cmp.Or(since, e.now().UTC().Format(time.RFC3339Nano))
 			}
 			t.FaultKey, t.FaultCause, t.FaultPinged = key, cause, t.Faults[key]
 			t.Faults[key] = t.FaultPinged
