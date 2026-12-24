@@ -142,6 +142,91 @@ def test_cleanup_retry(tasks, hermes, discord_server, monkeypatch, retry):
     assert len(_pings(discord_server, created)) == 1
 
 
+@pytest.mark.parametrize("trouble", ["owner unknown", "Discord down", "reply lost", "killed after saving"])
+@pytest.mark.parametrize("action,text,state,outcome", [
+    ("finish", {"result": "green"}, "done", "green"),
+    ("drop", {"reason": "not needed"}, "dropped", "dropped without a result"),
+], ids=["finish", "drop"])
+def test_saved_outcome_is_a_success(
+    tasks, hermes, discord_server, monkeypatch, action, text, state, outcome, trouble,
+):
+    import cron.jobs as jobs
+    import plugins.hermes_starts as hs
+
+    bridge = tasks._call_bridge
+
+    def lose_reply(req):
+        result = bridge(req)
+        if req["op"] == action:
+            raise RuntimeError("bridge timed out")
+        return result
+
+    def refuse(handler):
+        handler._body()
+        handler._send(503, {"message": "down"})
+
+    with monkeypatch.context() as m:
+        if trouble == "owner unknown":
+            m.setattr(hs, "_resolve_ping_targets", lambda token: {"ok": False})
+        created = _make_job_task(tasks, hermes)
+        if trouble in ("Discord down", "killed after saving"):
+            m.setattr(discord_server.RequestHandlerClass, "do_POST", refuse)
+        if trouble in ("reply lost", "killed after saving"):
+            m.setattr(tasks, "_call_bridge", lose_reply)
+        # A drop pings nobody, so it needs no owner.
+        closes = trouble == "reply lost" or (action, trouble) == ("drop", "owner unknown")
+        for _ in range(2):
+            result = _call(tasks, action=action, task_id=created["thread_id"], **text)
+            assert result["ok"] and result["task_id"] == created["task_id"], result
+            assert (result["state"] == state) == closes
+            note = result.get("note", "")
+            assert closes or all(part in note for part in ("saved", "next check", "not repeat")), note
+        assert bool(jobs.load_jobs()) != closes
+    tasks._tick_home(hermes)
+    tasks._tick_home(hermes)  # the job goes one check after its task
+    task = _read_store(hermes)["tasks"][created["task_id"]]
+    assert (task["state"], task["close_reason"]) == (state, *text.values())
+    assert discord_server.state.channels[created["thread_id"]]["thread_metadata"]["archived"]
+    posts = discord_server.state.messages[created["thread_id"]]
+    assert len([m for m in posts if outcome in m["content"]]) == 1
+    assert not jobs.load_jobs()
+
+
+@pytest.mark.parametrize("action", ["create", "finish"])
+def test_refused_call_names_its_reason(tasks, hermes, monkeypatch, action):
+    created = _call(tasks, **_create_args())
+    before = _read_store(hermes)
+    bridge = tasks._call_bridge
+
+    def gone(req):
+        if req["op"] == action:
+            raise RuntimeError("bridge killed before saving")
+        if req["op"] == "list":
+            raise RuntimeError("no list either")
+        return bridge(req)
+
+    monkeypatch.setattr(tasks, "_call_bridge", gone)
+    args = {"create": _create_args(),
+            "finish": {"action": "finish", "task_id": created["task_id"], "result": "green"}}[action]
+    result = _call(tasks, **args)
+    assert not result["ok"] and "bridge killed before saving" in result["error"], result
+    assert _read_store(hermes) == before
+
+
+def test_job_that_outlives_its_closed_task(tasks, hermes, discord_server, monkeypatch):
+    import cron.jobs as jobs
+
+    created = _make_job_task(tasks, hermes)
+    with monkeypatch.context() as m:
+        m.setattr(jobs, "remove_job", lambda job_id: False)
+        result = _call(tasks, action="finish", task_id=created["task_id"], result="green")
+    assert result["ok"] and result["state"] == "done" and not result["removed_job_id"], result
+    assert "cron job" in result["note"] and "next check" in result["note"]
+    assert jobs.load_jobs()
+    tasks._tick_home(hermes)
+    assert not jobs.load_jobs()
+
+
 @pytest.mark.parametrize("busy", [False, True])
 def test_failed_link_cleanup(tasks, hermes, monkeypatch, busy):
     import cron.jobs as jobs

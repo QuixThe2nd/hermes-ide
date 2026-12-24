@@ -165,11 +165,11 @@ func dispatch(req *request) (map[string]any, error) {
 		} else {
 			res, err = hometasks.Finish(env, req.Ref, req.Result)
 		}
-		if err != nil {
+		if res == nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "task": res.Task, "thread_url": res.ThreadURL,
-			"remove_job_id": res.RemoveJobID, "already_done": res.AlreadyDone}, nil
+		return saved(map[string]any{"task": res.Task, "thread_url": res.ThreadURL,
+			"remove_job_id": res.RemoveJobID, "already_done": res.AlreadyDone}, err), nil
 	case "tick":
 		res, err := hometasks.Tick(env, req.Jobs)
 		if err != nil {
@@ -187,11 +187,18 @@ func create(env *hometasks.Env, raw []byte) (map[string]any, error) {
 		return nil, err
 	}
 	res, err := hometasks.Create(env, in)
-	if err != nil {
-		if res != nil {
-			return map[string]any{"ok": true, "task": res.Task, "pending": err.Error()}, nil
-		}
+	if res == nil {
 		return nil, err
 	}
-	return map[string]any{"ok": true, "task": res.Task, "thread_url": res.ThreadURL}, nil
+	return saved(map[string]any{"task": res.Task, "thread_url": res.ThreadURL}, err), nil
+}
+
+// saved answers for a change that is in the store. err is what the next check
+// still has to complete, so the caller must not read it as a refusal.
+func saved(answer map[string]any, err error) map[string]any {
+	answer["ok"] = true
+	if err != nil {
+		answer["pending"] = err.Error()
+	}
+	return answer
 }

@@ -251,7 +251,7 @@ func Update(e *Env, ref string, upd UpdateInput) (*Task, error) {
 			return false, errf("task %q is closed (%s); create a new one", t.ID, t.State)
 		}
 		if t.PendingClose != "" {
-			return false, errCloseBusy
+			return false, errTaskBusy
 		}
 		if t.OwnerID == "" {
 			t.OwnerID = e.OwnerID
@@ -331,8 +331,13 @@ func Drop(e *Env, ref, reason string) (*CloseResult, error) {
 	return closeTask(e, ref, reason, StateDropped)
 }
 
-var errCloseBusy = errf("task has an action in progress; retry shortly")
+var (
+	errTaskBusy  = errf("task has an action in progress; retry shortly") // nothing was saved
+	errCloseBusy = errf("another action on the task is in progress")
+)
 
+// closeTask saves the outcome before it delivers it. An error that comes with
+// a result is only about the delivery, which the next check completes.
 func closeTask(e *Env, ref, text string, state string) (*CloseResult, error) {
 	if err := validateEnv(e); err != nil {
 		return nil, err
@@ -343,7 +348,7 @@ func closeTask(e *Env, ref, text string, state string) (*CloseResult, error) {
 	const claimKey = "close"
 	// Phase 1: resolve + claim under the store lock.
 	var task Task
-	already := false
+	already, saved := false, false
 	err := WithStore(e.Home, func(s *Store) (bool, error) {
 		t := s.ResolveTask(ref)
 		if t == nil {
@@ -360,10 +365,16 @@ func closeTask(e *Env, ref, text string, state string) (*CloseResult, error) {
 		if t.PendingClose != "" && (t.PendingClose != state || t.CloseReason != text) {
 			return false, errf("task %q already has a pending %s outcome", t.ID, t.PendingClose)
 		}
+		saved = t.PendingClose != ""
+		task = *t
 		for key := range t.Claims {
-			if key != displayClaim && t.ClaimHeld(key, e.now()) {
+			if key == displayClaim || !t.ClaimHeld(key, e.now()) {
+				continue
+			}
+			if saved {
 				return false, errCloseBusy
 			}
+			return false, errTaskBusy
 		}
 		t.PendingClose, t.CloseReason = state, text
 		t.AcquireClaim(claimKey, e.now())
@@ -371,6 +382,9 @@ func closeTask(e *Env, ref, text string, state string) (*CloseResult, error) {
 		return true, nil
 	})
 	if err != nil {
+		if saved {
+			return e.closeLater(task, err)
+		}
 		return nil, err
 	}
 	if already {
@@ -378,7 +392,7 @@ func closeTask(e *Env, ref, text string, state string) (*CloseResult, error) {
 	}
 	if err := e.deliverClose(&task); err != nil {
 		e.releaseClaim(task.ID, claimKey)
-		return nil, err
+		return e.closeLater(task, err)
 	}
 	// Phase 3: finalize.
 	var final Task
@@ -400,9 +414,26 @@ func closeTask(e *Env, ref, text string, state string) (*CloseResult, error) {
 		return true, nil
 	})
 	if err != nil {
-		return nil, err
+		e.releaseClaim(task.ID, claimKey)
+		return e.closeLater(task, err)
 	}
 	return e.closeResult(final, false), nil
+}
+
+// closeLater answers for a saved outcome that err kept from completing here.
+// Another process may have completed it meanwhile.
+func (e *Env) closeLater(task Task, err error) (*CloseResult, error) {
+	closed := false
+	_ = WithStore(e.Home, func(s *Store) (bool, error) {
+		if t := s.FindByID(task.ID); t != nil && !t.Open() {
+			task, closed = *t, true
+		}
+		return false, nil
+	})
+	if closed {
+		err = nil
+	}
+	return e.closeResult(task, closed), err
 }
 
 func (e *Env) closeResult(final Task, already bool) *CloseResult {

@@ -31,7 +31,7 @@ import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from hermes_constants import (
     get_hermes_home,
@@ -467,15 +467,7 @@ def _validate_watcher(home: Path, wake: Dict[str, Any]) -> None:
 def _create(call: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Dict[str, Any]:
     wake, task_id = call["create"]["wake"], call["create"]["id"]
     _validate_watcher(home, wake)
-    try:
-        result = _call_bridge({**_with_owner(env), **call})
-    except Exception as exc:
-        # The subprocess can die after saving but before returning the ID.
-        records = _call_bridge(dict(env, op="list", include_closed=True))
-        saved = next((t for t in records.get("tasks") or [] if t["id"] == task_id), None)
-        if not saved:
-            raise
-        result = {"task": saved, "pending": str(exc)}
+    result = _call_saving(_with_owner(env), call, lambda t: t["id"] == task_id)
     task = result.get("task") or {}
     thread_id = str(task.get("thread_id") or "")
 
@@ -505,20 +497,23 @@ def _create(call: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Dict[str, 
 def _compensate_drop(env: Dict[str, Any], task_id: str, reason: str) -> str:
     """Undo a create whose watcher failed, and say what became of the task."""
     try:
-        _call_bridge(dict(env, op="drop", ref=task_id, reason=reason))
-        _remove_watchers(Path(env["home"]), task_id)
+        done = "note" not in _finish_or_drop({"op": "drop", "ref": task_id, "reason": reason}, Path(env["home"]), env)
     except Exception:
         logger.warning("compensation pending for task %s", task_id, exc_info=True)
+        done = False
+    if not done:
         return f"Task {task_id} saved; cleanup pending. Check before retrying."
     return f"Task {task_id} was dropped again and its thread closed."
 
 
-def _remove_watchers(home: Path, task_id: str = "") -> None:
+def _remove_watchers(home: Path, task_id: str = "") -> List[str]:
+    """Remove the cron jobs closed tasks leave behind. Returns their IDs."""
     from cron.jobs import _jobs_lock, get_job, load_jobs, remove_job, use_cron_store
 
     request = {"op": "removals", "home": str(home), "task_id": task_id}
     if not _call_bridge(request).get("pending"):
-        return
+        return []
+    removed = []
     with use_cron_store(home), _jobs_lock():
         # Re-read after locking: another process may already have acknowledged it.
         for item in _call_bridge(request).get("pending") or []:
@@ -531,28 +526,58 @@ def _remove_watchers(home: Path, task_id: str = "") -> None:
                 if not remove_job(job_id) or get_job(job_id) is not None:
                     raise RuntimeError(f"Watcher cleanup pending for task {item['task_id']}")
             _call_bridge({"op": "removed", "home": str(home), "removal": item})
+            removed.append(job_id)
+    return list(filter(None, removed))
+
+
+def _call_saving(env: Dict[str, Any], call: Dict[str, Any], accepted: Callable[[Dict[str, Any]], bool]) -> Dict[str, Any]:
+    """Send a call that saves before it delivers.
+
+    The bridge can die after saving but before it answers. The record then
+    tells whether the call was accepted.
+    """
+    try:
+        return _call_bridge({**env, **call})
+    except Exception as exc:
+        try:
+            records = _call_bridge(dict(env, op="list", include_closed=True)).get("tasks") or []
+        except Exception:
+            logger.warning("could not check what was saved", exc_info=True)
+            raise exc
+        saved = next(filter(accepted, records), None)
+        if saved is None:
+            raise
+        logger.warning("task %s was saved, but the answer was lost: %s", saved["id"], _redact(exc))
+        return {"task": saved, "pending": str(exc)}
 
 
 def _finish_or_drop(call: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Dict[str, Any]:
+    state, text = "dropped", call.get("reason")
     if call["op"] == "finish":
         env = _with_owner(env)
-    response = _call_bridge({**env, **call})
-    # The bridge only flags feature-created jobs; a pre-existing linked job
-    # is never touched.
-    remove_job_id = str(response.get("remove_job_id") or "")
-    if remove_job_id or response["task"]["wake"].get("setup_key"):
-        try:
-            _remove_watchers(home, response["task"]["id"])
-        except Exception as exc:
-            raise RuntimeError(f"Task {response['task']['id']} closed; watcher cleanup pending: {exc}") from exc
-    return {
+        state, text = "done", call.get("result")
+    response = _call_saving(env, call, lambda t: call["ref"] in (t["id"], t.get("thread_id"))
+                            and state in (t["state"], t.get("pending_close")) and t.get("close_reason") == text)
+    task = response["task"]
+    result = {
         "ok": True,
-        "task_id": (response.get("task") or {}).get("id"),
-        "state": (response.get("task") or {}).get("state"),
+        "task_id": task["id"],
+        "state": task["state"],
         "already_done": bool(response.get("already_done")),
         "thread_url": response.get("thread_url"),
-        "removed_job_id": remove_job_id or None,
+        "removed_job_id": None,
     }
+    if task.get("pending_close"):
+        result["note"] = ("Outcome saved; the task closes at the next check. Do not repeat this call. "
+                          + _redact(response["pending"]))
+    elif task["wake"]["kind"] == "job":
+        # Only a job this feature created is removed, never one that was linked.
+        try:
+            result["removed_job_id"] = next(iter(_remove_watchers(home, task["id"])), None)
+        except Exception as exc:
+            result["note"] = ("Task closed; its cron job is removed at the next check. Do not repeat this call. "
+                              + _redact(exc))
+    return result
 
 
 def handle_track_task(args: Dict[str, Any], **_kwargs: Any) -> str:

@@ -127,6 +127,38 @@ func TestBridgeCreateThenFinish(t *testing.T) {
 	}
 }
 
+// The outcome is in the store, so a post Discord refuses is no refusal.
+func TestBridgeFinishPending(t *testing.T) {
+	srv := bridgeServer(t)
+	defer srv.Close()
+	req := baseReq(t, srv, "create")
+	req["create"] = map[string]any{
+		"title": "Build watch", "type": "reminder",
+		"what": "nightly build", "hear_back": "build result",
+		"stop_condition": "build reported",
+		"wake":           map[string]any{"kind": "due", "due_at": "2026-12-25T09:00:00Z"},
+	}
+	resp, _ := call(t, req)
+	down := httptest.NewServer(http.NotFoundHandler())
+	defer down.Close()
+	fin := baseReq(t, down, "finish")
+	fin["home"], fin["ref"], fin["result"] = req["home"], resp["task"].(map[string]any)["id"], "green"
+	for range 2 {
+		resp, code := call(t, fin)
+		if code != 0 || resp["ok"] != true || resp["pending"] == nil || resp["task"].(map[string]any)["pending_close"] != "done" {
+			t.Fatalf("finish: code=%d resp=%v", code, resp)
+		}
+	}
+	fin["result"] = "red"
+	if resp, _ := call(t, fin); resp["ok"] != false || resp["error"] == nil {
+		t.Fatalf("another result: %v", resp)
+	}
+	fin["result"], fin["api_base"] = "green", srv.URL
+	if resp, _ := call(t, fin); resp["ok"] != true || resp["pending"] != nil || resp["task"].(map[string]any)["state"] != "done" {
+		t.Fatalf("finish at last: %v", resp)
+	}
+}
+
 func TestBridgeDropDoesNotFinishFirst(t *testing.T) {
 	srv := bridgeServer(t)
 	defer srv.Close()
