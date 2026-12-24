@@ -466,6 +466,10 @@ func (e *Env) checkJob(task *Task, jobs map[string]JobFacts, result *TickResult)
 		key, cause = JobFault(facts, e.now())
 	}
 	if key == "" {
+		// A claim or scheduled retry is not a successful execution.
+		if (current.FaultKey == FaultJobFailing || current.FaultKey == FaultJobError) && !facts.succeeded() {
+			return
+		}
 		if current.FaultKey != "" {
 			// Recovery is quiet even if a question remains unanswered.
 			_ = WithStore(e.Home, func(s *Store) (bool, error) {

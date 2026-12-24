@@ -114,6 +114,14 @@ func JobFault(j JobFacts, now time.Time) (key, cause string) {
 	return "", ""
 }
 
+func (j JobFacts) succeeded() bool {
+	status := j.LatestExecutionStatus
+	if status == "" {
+		status = j.LastStatus
+	}
+	return !j.SchedulerRetry && (status == "completed" || status == "success" || status == "ok")
+}
+
 // ReminderDue reports whether a reminder post is owed for the task right
 // now, which due instance it covers, and whether that post is late (found
 // after downtime). The watermark (LastPostedFor) makes each instance
