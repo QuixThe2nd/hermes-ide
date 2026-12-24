@@ -413,11 +413,49 @@ func (e *Env) closeResult(final Task, already bool) *CloseResult {
 	}
 }
 
+// A thread POST may have landed before we could save its ID. Never
+// create a replacement during drop or use a title as proof of ownership.
+func (e *Env) findDisplay(t *Task) (string, string, error) {
+	client := e.discord()
+	if t.ChannelKind == ChannelKindForum {
+		return client.FindActiveThread(e.GuildID, t.ChannelID, "", t.ID)
+	}
+	if t.StarterMessageID == "" {
+		return "", "", nil // persisted before attempting a text thread
+	}
+	msg, err := client.GetMessage(t.ChannelID, t.StarterMessageID)
+	if err != nil || msg.Thread == nil {
+		return "", "", err
+	}
+	return msg.Thread.ID, "", nil
+}
+
 // A vanished display suffices for a quiet drop, never for a result.
 func (e *Env) deliverClose(t *Task) error {
 	finish := t.PendingClose == StateDone
 	if finish && t.OwnerID == "" {
 		return errOwnerPending
+	}
+	if !finish && t.ThreadID == "" {
+		id, first, err := e.findDisplay(t)
+		if IsNotFound(err) {
+			return nil
+		}
+		if err != nil || id == "" {
+			return err
+		}
+		// Save before archiving: archived forum threads disappear from discovery.
+		if err := WithStore(e.Home, func(s *Store) (bool, error) {
+			live := s.FindByID(t.ID)
+			if live == nil || live.PendingClose != StateDropped || live.ThreadID != "" {
+				return false, errCloseBusy
+			}
+			live.ThreadID, live.FirstMessageID = id, first
+			*t = *live
+			return true, nil
+		}); err != nil {
+			return err
+		}
 	}
 	if t.ThreadID != "" && (!finish || displayComplete(t)) {
 		err := e.postAndArchive(t)

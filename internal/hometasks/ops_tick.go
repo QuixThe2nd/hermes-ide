@@ -78,7 +78,7 @@ func ensureDisplay(e *Env, taskID, claimKey string, preClaimed ...bool) error {
 		name := ThreadName(&task)
 		if task.ThreadID == "" {
 			if task.ChannelKind == ChannelKindForum {
-				threadID, firstID, err := client.FindActiveThread(e.GuildID, task.ChannelID, "", task.ID)
+				threadID, firstID, err := e.findDisplay(&task)
 				if err == nil && threadID == "" {
 					threadID, firstID, err = client.CreateForumThread(task.ChannelID, name, FirstPost(&task), e.tagIDsFor(&task))
 				} else if err == nil {
@@ -126,10 +126,10 @@ func ensureDisplay(e *Env, taskID, claimKey string, preClaimed ...bool) error {
 			}
 			// Adopt the message's existing thread when a crash already
 			// created one (Discord allows one thread per message).
-			if msg, getErr := client.GetMessage(task.ChannelID, task.StarterMessageID); getErr != nil {
+			if id, _, getErr := e.findDisplay(&task); getErr != nil {
 				return false, getErr
-			} else if msg.Thread != nil {
-				return false, setThreadID(e, taskID, msg.Thread.ID)
+			} else if id != "" {
+				return false, setThreadID(e, taskID, id)
 			}
 			threadID, createErr := client.CreateThreadFromMessage(task.ChannelID, task.StarterMessageID, name)
 			if createErr != nil {
