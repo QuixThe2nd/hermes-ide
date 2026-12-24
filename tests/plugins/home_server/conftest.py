@@ -117,6 +117,7 @@ class FakeDiscord:
                 "id": self.next_id,
                 "channel_id": parts[1],
                 "embeds": body.get("embeds", []),
+                "allowed_mentions": body.get("allowed_mentions"),
             }
             return 200, json.dumps({"id": self.next_id}).encode()
 

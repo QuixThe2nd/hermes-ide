@@ -892,6 +892,7 @@ def test_task_incident_visible_once(tasks, hermes, discord_server, make_discord,
         assert len(discord.messages) == incident
         notice = list(discord.messages.values())[-1]
         assert notice["channel_id"] == "987"
+        assert notice["allowed_mentions"] == {"parse": []}
         assert ("tasks.json" if failure == "corrupt" else "/sethomeserver") in str(notice)
         if failure == "corrupt":
             assert path.read_bytes() == b"{bad"

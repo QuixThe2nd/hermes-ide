@@ -591,9 +591,8 @@ class DiscordClient:
         return payload
 
     def post_embed(self, channel_id: str, embed: Mapping[str, Any]) -> str:
-        payload = self._request(
-            "POST", f"/channels/{channel_id}/messages", {"embeds": [dict(embed)]}
-        )
+        payload = self._request("POST", f"/channels/{channel_id}/messages",
+                                {"embeds": [dict(embed)], "allowed_mentions": {"parse": []}})
         return str(payload.get("id") or "")
 
     def channel_name(self, channel_id: str) -> str:
