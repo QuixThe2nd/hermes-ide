@@ -36,6 +36,10 @@ type JobFacts struct {
 	// delivered something; nil means no delivery outcome was recorded.
 	CheckedAt   string  `json:"checked_at"`
 	DeliveredAt *string `json:"delivered_at"`
+	// SchedulerRanAt is when the scheduler last got through this home's jobs,
+	// read before the job itself; "" means it never did, nil that the bridge
+	// does not say.
+	SchedulerRanAt *string `json:"scheduler_ran_at"`
 }
 
 // Fault keys — stable identifiers so the same fault never re-pings until it
@@ -129,9 +133,8 @@ func JobFaults(j JobFacts, now time.Time) (held []Fault) {
 	add(disabled, FaultJobDisabled, "")
 	add(interrupted, FaultJobInterrupt, "")
 	add(j.LastDeliveryError != "", FaultJobDelivery, j.LastDeliveryError)
-	next, nextErr := ParseTime(j.NextRunAt)
-	late := nextErr == nil && now.Sub(next) > OverdueGraceSeconds*time.Second
-	if running || (j.SchedulerRetry && nextErr == nil && !late) {
+	late := j.late(now) && j.attended()
+	if _, err := ParseTime(j.NextRunAt); running || (j.SchedulerRetry && err == nil && !late) {
 		return held
 	}
 	failing := j.LastStatus == "error" || j.FailureStreak > 0 || status == "failed"
@@ -146,6 +149,29 @@ func JobFaults(j JobFacts, now time.Time) (held []Fault) {
 	// and next_run_at lags past the grace window.
 	add(late && !paused && !disabled && !completed && !j.RunClaimLive && !j.FireClaimLive, FaultJobOverdue, "")
 	return held
+}
+
+// lateAt is when the scheduler is past being a little behind with the job's
+// next run. It is the zero time for a job without one.
+func (j JobFacts) lateAt() time.Time {
+	next, err := ParseTime(j.NextRunAt)
+	if err != nil {
+		return time.Time{}
+	}
+	return next.Add(OverdueGraceSeconds * time.Second)
+}
+
+func (j JobFacts) late(now time.Time) bool {
+	at := j.lateAt()
+	return !at.IsZero() && now.After(at)
+}
+
+// attended reports whether the scheduler was there after the job became late,
+// so that it passed the job over. Otherwise it may have been down as well, and
+// catches up once it runs. A run since then shows that it was up too: every
+// run plans the next one.
+func (j JobFacts) attended() bool {
+	return j.SchedulerRanAt == nil || isAfter(*j.SchedulerRanAt, j.lateAt()) || isAfter(j.LastRunAt, j.lateAt())
 }
 
 // missing words what the execution ledger can still tell about a job that is

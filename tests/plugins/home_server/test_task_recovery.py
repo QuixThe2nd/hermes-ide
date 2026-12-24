@@ -390,6 +390,58 @@ def test_incident_ends_by_its_cause(tasks, hermes, discord_server):
     ]
 
 
+@pytest.mark.parametrize("earlier", [None, 41], ids=["never ran", "ran before the slot"])
+@pytest.mark.parametrize("scheduler, want", [
+    ("catches up", [0, 0, 0, 0, 0, 0]),
+    ("passes the job over", [0, 1, 1, 1, 1, 1]),
+    ("never comes back", [0, 0, 0, 0, 1, 1]),
+])
+def test_overdue_waits_for_the_scheduler(tasks, hermes, discord_server, monkeypatch, scheduler, want, earlier):
+    """The gateway was down over the job's slot. Each check but the first
+    follows a pass of the real scheduler loop, if there is one."""
+    import threading
+    import time
+
+    from cron import scheduler as cron_scheduler
+    from cron.jobs import create_job, update_job, use_cron_store
+    from cron.scheduler_provider import InProcessCronScheduler
+
+    with use_cron_store(hermes):
+        jid = create_job(prompt="watch", schedule="every 1h", deliver="discord:1:2")["id"]
+        update_job(jid, {"next_run_at": _past(40)})
+    if earlier:
+        (hermes / "cron" / "ticker_last_success").write_text(str(time.time() - earlier * 60))
+    created = _call(tasks, **_create_args(
+        task_type="waiting", wake={"kind": "existing_job", "job_id": jid}))
+
+    runs, tick = [], cron_scheduler.tick
+    monkeypatch.setattr(cron_scheduler, "_launch_external_cron_worker", lambda job: False)
+    monkeypatch.setattr(cron_scheduler, "run_job", lambda job, **kw: runs.append(job["id"]) or (True, "doc", "ok", None))
+    monkeypatch.setattr(cron_scheduler, "_deliver_result", lambda *args, **kw: None)
+
+    def one_pass():
+        stop = threading.Event()
+
+        def last_tick(**kw):
+            stop.set()
+            return tick(**dict(kw, sync=True)) if scheduler == "catches up" else 0
+
+        monkeypatch.setattr(cron_scheduler, "tick", last_tick)
+        with use_cron_store(hermes):
+            InProcessCronScheduler().start(stop, interval=0)
+
+    seen = []
+    for check in range(len(want)):
+        if check and scheduler != "never comes back":
+            one_pass()
+        tasks._tick_home(hermes)
+        seen.append(len(_pings(discord_server, created)))
+    assert seen == want
+    task = _read_store(hermes)["tasks"][created["task_id"]]
+    assert (task["state"], task.get("fault_key")) == (("broken", "job_overdue") if want[-1] else ("open", None))
+    assert runs == ([jid] if scheduler == "catches up" else [])
+
+
 def test_skipped_start_is_not_a_run(tasks, hermes, discord_server):
     from cron.executions import create_execution, finish_execution, mark_execution_running
     from cron.jobs import claim_job_for_fire, create_job, mark_job_run, use_cron_store

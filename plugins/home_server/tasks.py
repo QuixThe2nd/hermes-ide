@@ -29,7 +29,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -246,8 +246,13 @@ def _job_facts(job_id: str, now: datetime) -> Dict[str, Any]:
         _oneshot_run_claim_ttl_seconds,
         effective_job_state,
         get_job,
+        get_ticker_success_age,
     )
 
+    # Read before the job: a pass that ended by then and left the job late really
+    # passed it over.
+    idle = get_ticker_success_age()
+    ran = "" if idle is None else (datetime.now(timezone.utc) - timedelta(seconds=idle)).isoformat()
     job = get_job(job_id)
     # Newest first. An attempt that never started says nothing about the job.
     runs = list_executions(job_id=job_id, include_unstarted=False)
@@ -287,6 +292,7 @@ def _job_facts(job_id: str, now: datetime) -> Dict[str, Any]:
         "run_claim_live": run_live,
         "fire_claim_live": fire_live,
         **execution,
+        "scheduler_ran_at": ran,
         "scheduler_retry": bool((job.get(STATE_KEY) or {}).get("attempt"))
         or hold_active(job, now),
         "interrupted": abandoned and (status in ("running", "unknown") or latest_execution(job_id) is None),

@@ -78,6 +78,10 @@ type Task struct {
 	CheckByPinged bool              `json:"check_by_pinged,omitempty"`
 	// JobCheckedAt is when the last facts used for this task were read.
 	JobCheckedAt string `json:"job_checked_at,omitempty"`
+	// LateChecks counts the checks that found the job late with no sign of the
+	// scheduler since. Unlike a time it leaves out how long the gateway was
+	// down, yet it survives restarts.
+	LateChecks int `json:"late_checks,omitempty"`
 
 	// An unanswered agent request is independent of job health and wakes.
 	NeedsYou     string `json:"needs_you,omitempty"`

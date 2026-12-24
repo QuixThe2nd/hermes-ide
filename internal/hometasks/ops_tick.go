@@ -557,7 +557,11 @@ func (e *Env) checkJob(task *Task, jobs map[string]JobFacts, result *TickResult)
 				result.Retarget = append(result.Retarget, JobTarget{JobID: current.Wake.JobID, Previous: facts.Delivery, Delivery: target, URL: ThreadURL(e.GuildID, current.ThreadID)})
 			}
 		}
-		held = JobFaults(facts, e.now())
+		judged := facts
+		if current.lateChecks(facts, e.now()) >= overdueChecks {
+			judged.SchedulerRanAt = nil // it had its chance
+		}
+		held = JobFaults(judged, e.now())
 	}
 	if err := e.observeFaults(current, held, facts, result); err != nil {
 		result.Errors = append(result.Errors, fmt.Sprintf("task %s: fault %v", current.ID, err))

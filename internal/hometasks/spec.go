@@ -85,11 +85,14 @@ const (
 // a reminder may post before it is marked late (i.e. posted after downtime);
 // ClaimTTL is how long a durable claim blocks another process before the
 // action may be retried (the nonce makes the retry safe).
+// overdueChecks is how many checks may find a job late before a scheduler that
+// shows no sign of having run since then counts as one that never will.
 const (
 	OverdueGraceSeconds = 900  // 15 minutes
 	LateAfterSeconds    = 300  // 5 minutes
 	ClaimTTLSeconds     = 900  // 15 minutes
 	ThreadAutoArchive   = 4320 // 3 days, matching hermes_starts threads
+	overdueChecks       = 5
 )
 
 // errf is the package's single error constructor.

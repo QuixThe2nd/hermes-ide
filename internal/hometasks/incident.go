@@ -95,6 +95,17 @@ func (t *Task) clearFault() {
 // step does not let old ones through; at worst checks pause for this long.
 const clockStep = 5 * time.Minute
 
+// lateChecks is what LateChecks becomes with a check that found these facts.
+func (t *Task) lateChecks(j JobFacts, now time.Time) int {
+	if !j.late(now) || j.attended() {
+		return 0
+	}
+	if !isAfter(t.JobCheckedAt, j.lateAt()) {
+		return 1 // the checks before it were about an earlier run
+	}
+	return t.LateChecks + 1
+}
+
 // acceptFacts reports whether facts read at that time may still be used, and
 // remembers them as the last ones if so. Ticks can overlap, and the child of a
 // killed gateway can outlive it with facts from before the current state.
@@ -125,7 +136,8 @@ func (e *Env) observeFaults(current *Task, held []Fault, facts JobFacts, result 
 		if !t.acceptFacts(facts.CheckedAt, e.now()) {
 			return false, nil
 		}
-		checked := t.JobCheckedAt != before.JobCheckedAt
+		t.LateChecks = before.lateChecks(facts, e.now())
+		checked := t.JobCheckedAt != before.JobCheckedAt || t.LateChecks != before.LateChecks
 		if len(held) == 0 && t.FaultKey == "" {
 			return checked, nil
 		}
