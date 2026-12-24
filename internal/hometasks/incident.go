@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -22,15 +23,19 @@ func (t *Task) unsettled(j JobFacts) (left []Fault) {
 	start, err := ParseTime(cmp.Or(t.FaultSince, t.UpdatedAt))
 	for _, kind := range faultKinds {
 		_, seen := t.Faults[kind.key]
-		if (seen || t.FaultKey == kind.key) && kind.settled != nil && (err != nil || !kind.settled(j, start)) {
+		if !(seen || t.FaultKey == kind.key) || kind.settled == nil {
+			continue
+		}
+		// What the ledger has on a job that cannot be read is undated.
+		if err != nil || !j.Exists || !kind.settled(j, start) {
 			left = append(left, Fault{kind.key, cmp.Or(t.FaultCauses[kind.key], kind.text)})
 		}
 	}
 	return left
 }
 
-// noteFaults adds the causes that hold now to the incident and shows them.
-// While none does, it shows those that still have to be put right.
+// noteFaults adds the causes that hold now to the incident and shows them,
+// together with those that still have to be put right.
 func (t *Task) noteFaults(held []Fault, facts JobFacts, now time.Time) {
 	if t.Faults == nil {
 		t.Faults = map[string]bool{}
@@ -50,9 +55,12 @@ func (t *Task) noteFaults(held []Fault, facts JobFacts, now time.Time) {
 		t.Faults[fault.Key] = t.Faults[fault.Key] // seen, even if no ping gets out
 		t.FaultCauses[fault.Key] = fault.Cause
 	}
-	shown := held
-	if len(shown) == 0 {
-		shown = t.unsettled(facts)
+	found := append(slices.Clone(held), t.unsettled(facts)...) // the text found now comes first
+	var shown []Fault
+	for _, kind := range faultKinds {
+		if i := slices.IndexFunc(found, func(f Fault) bool { return f.Key == kind.key }); i >= 0 {
+			shown = append(shown, found[i])
+		}
 	}
 	if len(shown) == 0 {
 		return // a run in progress hides whether the job is still gone or completed

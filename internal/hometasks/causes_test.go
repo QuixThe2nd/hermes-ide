@@ -46,6 +46,14 @@ func (a causeCase) excludes(b causeCase) bool {
 	return strings.Contains(a.never, b.key) || strings.Contains(b.never, a.key)
 }
 
+// unsettled is the cause if it stays on display once it no longer holds.
+func (a causeCase) unsettled() []causeCase {
+	if a.settled == byAbsence {
+		return nil
+	}
+	return []causeCase{a}
+}
+
 // causeCheck runs one check a minute and compares what the user can see.
 type causeCheck struct {
 	t      *testing.T
@@ -135,8 +143,8 @@ func factsWith(causes ...causeCase) JobFacts {
 	return j
 }
 
-// Two causes in one incident, whichever comes first: each is shown while it
-// holds and pinged once, and both must be settled to end the incident.
+// Two causes in one incident, whichever comes first: each is shown until it is
+// gone or settled and pinged once, and both must be settled to end the incident.
 func TestEveryPairOfCauses(t *testing.T) {
 	for i, a := range causeCases {
 		for k, b := range causeCases {
@@ -145,7 +153,7 @@ func TestEveryPairOfCauses(t *testing.T) {
 			}
 			t.Run(a.key+" then "+b.key, func(t *testing.T) {
 				c := newCauseCheck(t)
-				both, shown := factsWith(b), []causeCase{b}
+				both, shown := factsWith(b), append(a.unsettled(), b)
 				if !a.excludes(b) {
 					// Missing replaces the facts, so it has to be set last.
 					both, shown = factsWith(a, b), []causeCase{a, b}
@@ -158,7 +166,7 @@ func TestEveryPairOfCauses(t *testing.T) {
 				c.check("second", both, 2, shown...)
 				c.lastPing("second", b)
 				c.check("still", both, 2, shown...)
-				c.check("first alone again", factsWith(a), 2, a)
+				c.check("first alone again", factsWith(a), 2, append(b.unsettled(), a)...)
 				c.check("both again", both, 2, shown...)
 				c.recover(2, a, b)
 			})
@@ -189,7 +197,7 @@ func TestSharedPingLostReply(t *testing.T) {
 	}
 	c.f.EatPostResponse = false
 	restartSender(t, c.f, c.e, loadTask(t, c.e.Home, c.taskID))
-	c.check("failing alone", factsWith(failing), 1, failing)
+	c.check("failing alone", factsWith(failing), 1, undelivered, failing) // no delivery since
 	restartSender(t, c.f, c.e, loadTask(t, c.e.Home, c.taskID))
 	c.check("all three", factsWith(paused, undelivered, failing), 2, paused, undelivered, failing)
 	c.lastPing("all three", paused)
