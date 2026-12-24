@@ -104,6 +104,10 @@ type Wake struct {
 	// feature created (only those are removed on finish/drop).
 	JobID    string `json:"job_id,omitempty"`
 	JobOwned bool   `json:"job_owned,omitempty"`
+	// Retain setup inputs until the linked cron job is activated.
+	Prompt   string `json:"prompt,omitempty"`
+	Schedule string `json:"schedule,omitempty"`
+	SetupKey string `json:"setup_key,omitempty"`
 	// WakeCheckBy: RFC3339 checkpoint after which the task needs the user.
 	CheckBy string `json:"check_by,omitempty"`
 }

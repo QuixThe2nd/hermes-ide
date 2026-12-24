@@ -98,7 +98,7 @@ func dispatch(req *request) (map[string]any, error) {
 	switch req.Op {
 	case "next_id":
 		return map[string]any{"ok": true, "id": hometasks.NextID()}, nil
-	case "create", "link_job", "job_prompt", "list", "update", "finish", "drop", "tick":
+	case "create", "link_job", "job_prompt", "watchers", "activated", "list", "update", "finish", "drop", "tick":
 	default:
 		return nil, fmt.Errorf("hometasks: unknown op %q", req.Op)
 	}
@@ -113,10 +113,18 @@ func dispatch(req *request) (map[string]any, error) {
 		}
 		res, err := hometasks.Create(env, *req.Create)
 		if err != nil {
+			if res != nil {
+				return map[string]any{"ok": true, "task": res.Task, "pending": err.Error()}, nil
+			}
 			return nil, err
 		}
 		return map[string]any{"ok": true, "task": res.Task,
 			"thread_url": res.ThreadURL, "opening_text": res.OpeningText}, nil
+	case "watchers":
+		work, err := hometasks.Watchers(env, req.TaskID)
+		return map[string]any{"ok": true, "work": work}, err
+	case "activated":
+		return map[string]any{"ok": true}, hometasks.Activated(env, req.TaskID, req.LinkJobID)
 	case "link_job":
 		task, err := hometasks.LinkJob(env, req.TaskID, req.LinkJobID)
 		if err != nil {

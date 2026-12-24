@@ -116,20 +116,21 @@ func Create(e *Env, in CreateInput) (*CreateResult, error) {
 	if task.ID == "" {
 		task.ID = NextID()
 	}
-	var created *Task
+	if task.Wake.Kind == WakeJob && task.Wake.Prompt != "" && task.Wake.Schedule != "" {
+		task.Wake.SetupKey = NextID()
+	}
 	err := WithStore(e.Home, func(s *Store) (bool, error) {
 		if s.FindByID(task.ID) != nil {
 			return false, errf("task id %q already exists", task.ID)
 		}
 		s.Tasks = append(s.Tasks, task)
-		created = &s.Tasks[len(s.Tasks)-1]
 		return true, nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	if err := ensureDisplay(e, task.ID, "create"); err != nil {
-		return nil, err // record stays "creating"; tick resumes it
+		return &CreateResult{Task: task}, err
 	}
 	var final Task
 	if err := WithStore(e.Home, func(s *Store) (bool, error) {
@@ -145,9 +146,8 @@ func Create(e *Env, in CreateInput) (*CreateResult, error) {
 		final = *t
 		return true, nil
 	}); err != nil {
-		return nil, err
+		return &CreateResult{Task: task}, err
 	}
-	_ = created
 	return &CreateResult{
 		Task:        final,
 		ThreadURL:   ThreadURL(e.GuildID, final.ThreadID),
@@ -166,6 +166,9 @@ func LinkJob(e *Env, taskID, jobID string) (*Task, error) {
 		}
 		if t.Wake.Kind != WakeJob {
 			return false, errf("task %q does not take a new-job wake", taskID)
+		}
+		if !t.Open() || t.PendingClose != "" || !displayComplete(t) || jobID == "" || (t.Wake.JobID != "" && t.Wake.JobID != jobID) {
+			return false, errf("task %q cannot accept watcher %q", taskID, jobID)
 		}
 		t.Wake.JobID = jobID
 		t.Wake.JobOwned = true

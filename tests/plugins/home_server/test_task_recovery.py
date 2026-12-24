@@ -64,3 +64,58 @@ def test_owner_unavailable(tasks, hermes, discord_server, monkeypatch):
         assert len(discord_server.state.messages[created["thread_id"]]) == 1
     tasks._tick_home(hermes)
     assert len(_pings(discord_server, created)) == 1
+
+
+def test_saved_pending_watcher(tasks, hermes, discord_server):
+    from cron.jobs import load_jobs
+
+    channel = discord_server.state.channels.pop("7001")
+    created = _make_job_task(tasks, hermes)
+    assert created["ok"] and created["task_id"] and "pending" in created["note"].lower(), created
+    assert not created.get("thread_url") and not load_jobs()
+    discord_server.state.channels[channel["id"]] = channel
+    for _ in range(2):
+        tasks._tick_home(hermes)
+    task = _read_store(hermes)["tasks"][created["task_id"]]
+    job, = load_jobs()
+    thread, = discord_server.state.threads()
+    assert job["id"] == task["wake"]["job_id"]
+    assert job["deliver"].endswith(":" + thread["id"])
+    assert "is the build green?" in job["prompt"]
+
+
+def test_lost_create_reply(tasks, hermes, monkeypatch):
+    bridge = tasks._call_bridge
+
+    def lost(req):
+        result = bridge(req)
+        if req["op"] == "create":
+            raise RuntimeError("bridge response lost")
+        return result
+
+    monkeypatch.setattr(tasks, "_call_bridge", lost)
+    created = _call(tasks, **_create_args())
+    task, = _read_store(hermes)["tasks"].values()
+    assert created["ok"] and created["task_id"] == task["id"]
+
+
+def test_restart_before_link(tasks, hermes, monkeypatch):
+    import cron.jobs as jobs
+
+    bridge = tasks._call_bridge
+
+    def interrupted(req):
+        if req["op"] == "link_job":
+            raise SystemExit
+        return bridge(req)
+
+    with monkeypatch.context() as m:
+        m.setattr(tasks, "_call_bridge", interrupted)
+        with pytest.raises(SystemExit):
+            _make_job_task(tasks, hermes)
+    original, = jobs.load_jobs()
+    tasks._tick_home(hermes)
+    task, = _read_store(hermes)["tasks"].values()
+    recovered, = jobs.load_jobs()
+    assert task["wake"].get("job_id") == original["id"] == recovered["id"]
+    assert recovered["enabled"]

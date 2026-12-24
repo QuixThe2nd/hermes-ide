@@ -484,6 +484,9 @@ func (e *Env) checkJob(task *Task, jobs map[string]JobFacts, result *TickResult)
 	if current.Wake.Kind != WakeJob && current.Wake.Kind != WakeExistingJob {
 		return
 	}
+	if current.Wake.SetupKey != "" {
+		return
+	} // setup errors are surfaced by the cron executor
 	facts, checked := jobs[current.Wake.JobID]
 	var key, cause string
 	if current.Wake.JobID == "" {

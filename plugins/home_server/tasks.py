@@ -296,7 +296,7 @@ def _build_wake(args: Dict[str, Any]) -> Dict[str, Any]:
         return out
     if kind == "job":
         _require(wake, "prompt", "schedule")
-        return {"kind": "job"}
+        return {"kind": "job", "prompt": str(wake["prompt"]), "schedule": str(wake["schedule"])}
     if kind == "existing_job":
         _require(wake, "job_id")
         return {"kind": "existing_job", "job_id": str(wake["job_id"])}
@@ -335,13 +335,37 @@ def _with_owner(env: Dict[str, Any]) -> Dict[str, Any]:
     return env
 
 
+def _setup_watchers(home: Path, env: Dict[str, Any], task_id: str = "") -> None:
+    from cron.jobs import _jobs_lock, create_job, get_job, load_jobs, resume_job, use_cron_store
+
+    with use_cron_store(home), _jobs_lock():
+        plan = _call_bridge(dict(env, op="watchers", task_id=task_id))
+        for item in plan.get("work") or []:
+            reason = item["pause_reason"]
+            if item["job_id"]:
+                job = get_job(item["job_id"])
+                if not job:
+                    raise RuntimeError("linked watcher disappeared during setup")
+            else:
+                job = next((j for j in load_jobs() if j.get("paused_reason") == reason), None)
+                if not job:
+                    job = create_job(prompt=item["prompt"], schedule=item["schedule"],
+                                     deliver=item["delivery"], name=f"task-{item['task_id']}",
+                                     paused=True, paused_reason=reason)
+                _call_bridge(dict(env, op="link_job", task_id=item["task_id"], link_job_id=job["id"]))
+            if job.get("paused_reason") == reason and not resume_job(job["id"]):
+                raise RuntimeError("could not activate linked watcher")
+            _call_bridge(dict(env, op="activated", task_id=item["task_id"], link_job_id=job["id"]))
+
+
 def _create(args: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Dict[str, Any]:
     _require(args, "title", "what", "hear_back", "stop_condition")
     wake = _build_wake(args)
-    wake_spec = args.get("wake") or {}
+    task_id = _call_bridge({"op": "next_id"})["id"]
     create_req = dict(_with_owner(env))
     create_req["op"] = "create"
     create_req["create"] = {
+        "id": task_id,
         "title": str(args["title"]).strip(),
         "type": str(args.get("task_type") or "reminder"),
         "what": str(args["what"]).strip(),
@@ -350,7 +374,15 @@ def _create(args: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Dict[str, 
         "source_link": str(args.get("source_link") or ""),
         "wake": wake,
     }
-    result = _call_bridge(create_req)
+    try:
+        result = _call_bridge(create_req)
+    except Exception as exc:
+        # The subprocess can die after saving but before returning the ID.
+        records = _call_bridge(dict(env, op="list", include_closed=True))
+        saved = next((t for t in records.get("tasks") or [] if t["id"] == task_id), None)
+        if not saved:
+            raise
+        result = {"task": saved, "pending": str(exc)}
     task = result.get("task") or {}
     thread_id = str(task.get("thread_id") or "")
 
@@ -366,27 +398,13 @@ def _create(args: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Dict[str, 
                     f"track_task: no cron job {wake['job_id']!r} to attach"
                 )
 
-    if wake["kind"] == "job":
-        # The job's delivery targets the thread, so the thread must exist
-        # first; then the job; then the link. Any failure drops the task.
-        try:
-            prompt_resp = _call_bridge(
-                dict(env, op="job_prompt", task_id=str(task.get("id")),
-                     job_instructions=str(wake_spec["prompt"]))
-            )
-            from cron.jobs import create_job, use_cron_store
+    if result.get("pending"):
+        return {"ok": True, "task_id": task_id, "state": task.get("state"),
+                "note": f"Task saved, thread confirmation pending. Do not recreate. {result['pending']}"}
 
-            with use_cron_store(home):
-                job = create_job(
-                    prompt=str(prompt_resp.get("prompt") or ""),
-                    schedule=str(wake_spec.get("schedule")),
-                    name=f"task-{task.get('id')}",
-                    deliver=f"discord:{env['channel']['id']}:{thread_id}",
-                )
-            _call_bridge(
-                dict(env, op="link_job", task_id=str(task.get("id")),
-                     link_job_id=str(job.get("id")))
-            )
+    if wake["kind"] == "job":
+        try:
+            _setup_watchers(home, env, task_id)
         except Exception as exc:
             _compensate_drop(env, task.get("id"), f"cron job creation failed: {exc}")
             raise
@@ -673,6 +691,8 @@ def _tick_home(home: Path) -> None:
                         logger.warning("Cannot check cron job %s: %s", job_id, exc)
                         facts[job_id] = {"unavailable": True}
         result = _call_bridge(dict(env, op="tick", jobs=facts))
+        if any((task.get("wake") or {}).get("setup_key") for task in listed["tasks"]):
+            _setup_watchers(home, env)
         for new_thread in result.get("new_threads") or []:
             _seed_thread(
                 str(new_thread.get("thread_id") or ""),
