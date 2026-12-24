@@ -152,10 +152,11 @@ func wakeSummary(t *Task) string {
 func ReminderMessage(t *Task, instance string, late bool) string {
 	var b strings.Builder
 	b.WriteString(OwnerPing(t.OwnerID))
-	fmt.Fprintf(&b, "⏰ **Reminder: %s**\n%s", t.Title, t.What)
+	fmt.Fprintf(&b, "⏰ **Reminder: %s**\n", t.shortTitle())
 	if late {
-		fmt.Fprintf(&b, "\n(was due %s — posted late after downtime)", instance)
+		fmt.Fprintf(&b, "(was due %s — posted late after downtime)\n", instance)
 	}
+	b.WriteString(t.What)
 	b.WriteString("\nReply here when done, or ask to drop it.")
 	return b.String()
 }
@@ -163,23 +164,23 @@ func ReminderMessage(t *Task, instance string, late bool) string {
 // FaultMessage is the broken-task ping, posted once per distinct fault.
 func FaultMessage(t *Task, cause string) string {
 	return fmt.Sprintf("%s⚠️ **%s** is broken: %s.\nI'll keep watching it; fix the cron job or drop the task.",
-		OwnerPing(t.OwnerID), t.Title, cause)
+		OwnerPing(t.OwnerID), t.shortTitle(), cause)
 }
 
 // NeedsYouMessage is the check-by ping, posted once.
 func NeedsYouMessage(t *Task) string {
 	return fmt.Sprintf("%s🔔 **%s** needs you: its check-by time (%s) passed.\n%s",
-		OwnerPing(t.OwnerID), t.Title, t.Wake.CheckBy, t.What)
+		OwnerPing(t.OwnerID), t.shortTitle(), t.Wake.CheckBy, t.What)
 }
 
 // FinishMessage posts the result with an owner ping before the thread closes.
 func FinishMessage(t *Task, result string) string {
-	return fmt.Sprintf("%s✅ **%s** — done.\n%s", OwnerPing(t.OwnerID), t.Title, result)
+	return fmt.Sprintf("%s✅ **%s** — done.\n%s", OwnerPing(t.OwnerID), t.shortTitle(), result)
 }
 
 // DropMessage closes quietly: a note for thread readers, no owner ping.
 func DropMessage(t *Task) string {
-	return fmt.Sprintf("🗑️ **%s** — dropped without a result.", t.Title)
+	return fmt.Sprintf("🗑️ **%s** — dropped without a result.", t.shortTitle())
 }
 
 // OwnerPing renders the owner mention. Delivery waits for a known owner.
