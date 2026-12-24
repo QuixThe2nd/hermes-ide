@@ -344,7 +344,10 @@ func (e *Env) checkReminder(task *Task, result *TickResult) {
 	// Self-heal BEFORE claiming: if a previous attempt's post landed (crash
 	// after send, past Discord's dedup window), just record the watermark.
 	// This runs claim-free so a still-fresh claim can never block the heal.
-	if _, found, err := client.MessageWithNonce(current.ThreadID, nonce); err == nil && found {
+	if _, found, err := client.MessageWithNonce(current.ThreadID, nonce); err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("task %s: reminder history: %v", current.ID, err))
+		return
+	} else if found {
 		e.finalizeReminder(current.ID, claimKey, instanceKey)
 		result.Actions = append(result.Actions,
 			fmt.Sprintf("task %s: reminder already posted (recovered claim)", current.ID))
@@ -371,7 +374,8 @@ func (e *Env) checkReminder(task *Task, result *TickResult) {
 	}
 	if _, err := client.PostMessage(current.ThreadID, ReminderMessage(current, instanceKey, late), nonce); err != nil {
 		result.Errors = append(result.Errors, fmt.Sprintf("task %s: reminder post: %v", current.ID, err))
-		return // claim stays; retried next tick with the same nonce
+		e.releaseClaim(current.ID, claimKey)
+		return
 	}
 	e.finalizeReminder(current.ID, claimKey, instanceKey)
 	if late {
@@ -394,12 +398,27 @@ func (e *Env) finalizeReminder(taskID, claim, instanceKey string) {
 	})
 }
 
+// releaseClaim drops the claim of a FAILED Discord action so the next tick
+// retries immediately instead of waiting out the claim TTL. Safe because the
+// nonce is deterministic per (task, claim key): the retry re-sends the same
+// nonce, Discord dedupes within its window, and the nonce scan self-heals
+// past it.
+func (e *Env) releaseClaim(taskID, key string) {
+	_ = WithStore(e.Home, func(s *Store) (bool, error) {
+		if t := s.FindByID(taskID); t != nil {
+			t.ReleaseClaim(key)
+			return true, nil
+		}
+		return false, nil
+	})
+}
+
 // checkJob compares the linked cron job with the task. A fault marks the
 // task Broken and pings once per distinct fault; recovery clears Broken
 // quietly. A healthy or retrying job posts nothing.
 func (e *Env) checkJob(task *Task, jobs map[string]JobFacts, result *TickResult) {
 	current := e.reloadTask(task.ID)
-	if current == nil {
+	if current == nil || current.ThreadID == "" {
 		return
 	}
 	if current.Wake.Kind != WakeJob && current.Wake.Kind != WakeExistingJob {
@@ -464,6 +483,7 @@ func (e *Env) checkJob(task *Task, jobs map[string]JobFacts, result *TickResult)
 	if current.ThreadID != "" {
 		if _, err := client.PostMessage(current.ThreadID, FaultMessage(current, cause), nonce); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("task %s: fault post: %v", current.ID, err))
+			e.releaseClaim(current.ID, claimKeyFor)
 			return
 		}
 	}
@@ -490,7 +510,7 @@ func (e *Env) finalizeFault(taskID, claim, key string) {
 // checkByDeadline marks a task Needs you once its check-by time passes.
 func (e *Env) checkByDeadline(task *Task, result *TickResult) {
 	current := e.reloadTask(task.ID)
-	if current == nil || !CheckByDue(current, e.now()) {
+	if current == nil || current.ThreadID == "" || !CheckByDue(current, e.now()) {
 		return
 	}
 	claim := "checkby"
@@ -521,6 +541,7 @@ func (e *Env) checkByDeadline(task *Task, result *TickResult) {
 	if current.ThreadID != "" {
 		if _, err := client.PostMessage(current.ThreadID, NeedsYouMessage(current), nonce); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("task %s: needs-you post: %v", current.ID, err))
+			e.releaseClaim(current.ID, claim)
 			return
 		}
 	}

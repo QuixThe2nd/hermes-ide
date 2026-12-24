@@ -206,6 +206,59 @@ func TestTickReminderExactlyOnce(t *testing.T) {
 	}
 }
 
+func TestFailedReminderPostRetriesNextTick(t *testing.T) {
+	f := newFakeDiscord(t, "g1")
+	f.addChannel("chan1", ChannelKindForum)
+	e := testEnv(t, f, "chan1", ChannelKindForum)
+	in := baseCreate()
+	in.Wake.DueAt = past(1)
+	res := createOK(t, e, in)
+	threadID := res.Task.ThreadID
+
+	// Discord cleanly refuses the reminder post. The failure must NOT hold
+	// the claim for the TTL — the very next tick retries.
+	f.FailPosts = 1
+	first, err := Tick(e, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Errors) == 0 {
+		t.Fatal("failed post must surface as a tick error")
+	}
+	if n := len(f.messages(threadID)); n != 1 {
+		t.Fatalf("failed post must not store a message, got %d", n)
+	}
+	tickOK(t, e, nil)
+	if n := len(f.messages(threadID)); n != 2 {
+		t.Fatalf("next tick must retry the failed reminder, got %d messages", n)
+	}
+	if task := loadTask(t, e.Home, res.Task.ID); task.LastPostedFor == "" {
+		t.Fatal("retried reminder must record the watermark")
+	}
+}
+
+func TestFailedFinishPostRetriesImmediately(t *testing.T) {
+	f := newFakeDiscord(t, "g1")
+	f.addChannel("chan1", ChannelKindForum)
+	e := testEnv(t, f, "chan1", ChannelKindForum)
+	res := createOK(t, e, baseCreate())
+
+	f.FailPosts = 1
+	if _, err := Finish(e, res.Task.ID, "all good"); err == nil {
+		t.Fatal("finish must report the failed close post")
+	}
+	if task := loadTask(t, e.Home, res.Task.ID); task.State == StateDone {
+		t.Fatal("a failed close post must leave the task open")
+	}
+	// Immediate retry must not be blocked by the failed attempt's claim.
+	if _, err := Finish(e, res.Task.ID, "all good"); err != nil {
+		t.Fatalf("retry after a failed close post must not be claim-blocked: %v", err)
+	}
+	if task := loadTask(t, e.Home, res.Task.ID); task.State != StateDone {
+		t.Fatalf("retried finish must close the task: %+v", task)
+	}
+}
+
 func TestCreateClipsLongFirstPost(t *testing.T) {
 	f := newFakeDiscord(t, "g1")
 	f.addChannel("chan1", ChannelKindForum)
@@ -488,5 +541,29 @@ func TestListOpenVsClosed(t *testing.T) {
 	all, err := List(e, true)
 	if err != nil || len(all) != 2 {
 		t.Fatalf("full list: %v", err)
+	}
+}
+
+func TestFailedWakePostsRetryNextTick(t *testing.T) {
+	for _, wake := range []Wake{{Kind: WakeCheckBy, CheckBy: past(1)}, {Kind: WakeExistingJob, JobID: "job"}} {
+		t.Run(wake.Kind, func(t *testing.T) {
+			f := newFakeDiscord(t, "g1")
+			f.addChannel("c", ChannelKindForum)
+			e := testEnv(t, f, "c", ChannelKindForum)
+			in := baseCreate()
+			in.Wake = wake
+			in.Type = TypeWaiting
+			a := createOK(t, e, in).Task
+			jobs := map[string]JobFacts{"job": {Exists: false}}
+			f.FailPosts = 1
+			if r, err := Tick(e, jobs); err != nil || len(r.Errors) != 1 {
+				t.Fatalf("expected a failed wake: %v %v", r, err)
+			}
+			tickOK(t, e, jobs)
+			tickOK(t, e, jobs)
+			if len(f.messages(a.ThreadID)) != 2 {
+				t.Fatal("expected one wake after retry")
+			}
+		})
 	}
 }

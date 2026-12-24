@@ -337,12 +337,19 @@ func closeTask(e *Env, ref, text string, state string) (*CloseResult, error) {
 		if state == StateDone {
 			body = FinishMessage(&task, text)
 		}
-		if _, found, scanErr := client.MessageWithNonce(task.ThreadID, nonce); scanErr == nil && !found {
+		_, found, scanErr := client.MessageWithNonce(task.ThreadID, nonce)
+		if scanErr != nil && !IsNotFound(scanErr) {
+			e.releaseClaim(task.ID, claimKey)
+			return nil, scanErr
+		}
+		if scanErr == nil && !found {
 			if _, postErr := client.PostMessage(task.ThreadID, body, nonce); postErr != nil && !IsNotFound(postErr) {
+				e.releaseClaim(task.ID, claimKey)
 				return nil, postErr
 			}
 		}
 		if err := client.ArchiveThread(task.ThreadID, true); err != nil && !IsNotFound(err) {
+			e.releaseClaim(task.ID, claimKey)
 			return nil, errf("closing thread: %v", err)
 		}
 	}
