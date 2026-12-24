@@ -1059,8 +1059,9 @@ def _reconcile_module(
     performs is the declared legacy-category migration (Quotas -> Models,
     Chat -> Lounges, Honcho Memory/Memories -> Memories), which patches the
     category name in place. Nothing is
-    ever deleted. ``disabled_channels`` are left alone: neither created, moved
-    nor recorded, so they are not wired either.
+    ever deleted. ``disabled_channels`` are left alone: neither created nor
+    moved. A saved ID stays recorded, so switching one on again finds the same
+    channel instead of searching by name.
     """
     category_id = _find_channel(
         channels, name=spec.category, kind=CHANNEL_TYPE_CATEGORY, parent_id=None
@@ -1134,10 +1135,12 @@ def _reconcile_module(
     prior = dict(prior_channels or {})
     known_ids = {str(c.get("id")) for c in channels}
     for index, channel_spec in enumerate(spec.channels):
+        stored = str(prior.get(channel_spec.name) or "").strip()
         if channel_spec.name in disabled_channels:
+            if stored:
+                resolved[channel_spec.name] = stored
             continue
         channel_id = None
-        stored = str(prior.get(channel_spec.name) or "").strip()
         if channel_spec.name == "tasks" and preserve_tasks_id:
             stored = preserve_tasks_id
             if stored not in known_ids:
@@ -1319,6 +1322,7 @@ def _apply_positions(
     modules: Mapping[str, bool],
     state: Mapping[str, Any],
     report: Dict[str, Any],
+    disabled_channels: Mapping[str, frozenset[str]],
 ) -> None:
     """Seat the managed categories and their channels in template order.
 
@@ -1329,7 +1333,7 @@ def _apply_positions(
     positions untouched (Discord may shift them around ours — that is fine, we
     just never write to them). A channel whose current position already equals
     the desired one is skipped, so a second reconcile against an in-order
-    guild issues no mutating calls at all.
+    guild issues no mutating calls at all. ``disabled_channels`` have no seat.
     """
     def seat(channel_id: str, position: int, label: str) -> None:
         if not channel_id:
@@ -1357,6 +1361,8 @@ def _apply_positions(
         )
         module_channels = state["channels"].get(key) or {}
         for index, channel_spec in enumerate(spec.channels):
+            if channel_spec.name in disabled_channels.get(key, ()):
+                continue
             seat(
                 str(module_channels.get(channel_spec.name) or ""),
                 index,
@@ -1425,6 +1431,15 @@ def _reconcile(config, http_fn: HttpFn, sleep_fn: SleepFn, now_fn: NowFn,
         state["task_incident"] = prior["task_incident"]
     recorded = (state["channel_meta"].get("tasks") or {}).get("id") or (
         state["channels"].get("chat") or {}).get("tasks")
+    # Hide the saved channel of a switched-off entry, so that nothing below can
+    # claim or move it by name. One that an enabled entry saved too stays visible.
+    disabled = config["disabled_channels"]
+    active, idle = set(), set()
+    for key, saved in state["channels"].items():
+        for name, channel_id in (saved or {}).items():
+            (idle if name in disabled.get(key, ()) else active).add(str(channel_id))
+    hidden = idle - active
+    channels = [c for c in channels if str(c.get("id")) not in hidden]
 
     category_positions = _enabled_module_positions(modules)
     for key in MODULE_KEYS:
@@ -1440,7 +1455,7 @@ def _reconcile(config, http_fn: HttpFn, sleep_fn: SleepFn, now_fn: NowFn,
             prior_channels=(prior.get("channels") or {}).get(key) or {},
             category_position=category_positions[key],
             preserve_tasks_id="" if restore_tasks else str(recorded or ""),
-            disabled_channels=config["disabled_channels"].get(key, frozenset()),
+            disabled_channels=disabled.get(key, frozenset()),
         )
         state["categories"][key] = outcome["category_id"]
         state["channels"][key] = outcome["channels"]
@@ -1470,7 +1485,7 @@ def _reconcile(config, http_fn: HttpFn, sleep_fn: SleepFn, now_fn: NowFn,
 
     # Every module is resolved now — seat the managed categories and channels
     # in template order (Notifications at the top of the managed block).
-    _apply_positions(client, channels, modules, state, report)
+    _apply_positions(client, channels, modules, state, report, disabled)
 
     # Persist before wiring: the hermes_starts hook discovers the shared inbox
     # by reading this state file, so it must exist on the very first run too.
