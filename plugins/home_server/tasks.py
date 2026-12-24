@@ -364,7 +364,8 @@ def _create(args: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Dict[str, 
         # first; then the job; then the link. Any failure drops the task.
         try:
             prompt_resp = _call_bridge(
-                dict(env, op="job_prompt", task_id=str(task.get("id")))
+                dict(env, op="job_prompt", task_id=str(task.get("id")),
+                     job_instructions=str(wake_spec["prompt"]))
             )
             from cron.jobs import create_job, use_cron_store
 

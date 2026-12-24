@@ -413,7 +413,7 @@ def test_create_with_job_creates_and_links_cron_job(tasks, hermes):
         title="Watch the deploy",
         wake={
             "kind": "job",
-            "prompt": "check whether the deploy finished",
+            "prompt": "check whether the deploy finished using the nightly dashboard",
             "schedule": "10m",
         },
     )
@@ -429,6 +429,7 @@ def test_create_with_job_creates_and_links_cron_job(tasks, hermes):
     assert job["name"] == f"task-{result['task_id']}"
     assert job["deliver"] == f"discord:{_TASKS_CHANNEL_ID}:{result['thread_id']}"
     assert "deploy" in job["prompt"].lower()
+    assert args["wake"]["prompt"] in job["prompt"]
     assert result["thread_url"] in job["prompt"]
 
     stored = _read_store(hermes)["tasks"][result["task_id"]]

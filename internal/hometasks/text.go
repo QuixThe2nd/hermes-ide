@@ -160,18 +160,20 @@ func ThreadURL(guildID, threadID string) string {
 // It carries the task ID, tells the run to call track_task finish when the
 // stop condition is met, and to stay silent when nothing changed ([SILENT]
 // is the scheduler's delivery-suppression marker).
-func JobPrompt(t *Task, threadURL string) string {
+func JobPrompt(t *Task, threadURL, instructions string) string {
 	return fmt.Sprintf(`You are the watcher for tracked task %s ("%s").
 
 What is being tracked: %s
 Stop condition: %s
+Watcher instructions: %s
 
 Rules for this run:
 - Check on the task. If nothing changed, reply with exactly [SILENT] and nothing else.
 - If the stop condition is met, call the track_task tool with action="finish", task_id=%q, and a result summarising the outcome. That posts the result, pings the owner, and closes the tracking thread.
+- After a successful finish, reply with exactly [SILENT] so the scheduler does not deliver the result twice.
 - If you need the user, call track_task with action="update" on task %q instead of improvising a new reminder.
 - The task's Discord thread is %s — updates about this task belong there (track_task handles that); do not post about it anywhere else.`,
-		t.ID, t.Title, t.What, t.StopCondition, t.ID, t.ID, threadURL)
+		t.ID, t.Title, t.What, t.StopCondition, instructions, t.ID, t.ID, threadURL)
 }
 
 // ActionNonce is the deterministic Discord nonce for one (task, action)

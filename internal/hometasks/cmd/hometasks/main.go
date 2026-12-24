@@ -31,15 +31,16 @@ type request struct {
 
 	Channel hometasks.ChannelMeta `json:"channel,omitempty"`
 
-	TaskID        string                        `json:"task_id,omitempty"`
-	Ref           string                        `json:"ref,omitempty"` // task id OR thread id
-	Create        *hometasks.CreateInput        `json:"create,omitempty"`
-	Update        *hometasks.UpdateInput        `json:"update,omitempty"`
-	Result        string                        `json:"result,omitempty"`
-	Reason        string                        `json:"reason,omitempty"`
-	IncludeClosed bool                          `json:"include_closed,omitempty"`
-	LinkJobID     string                        `json:"link_job_id,omitempty"`
-	Jobs          map[string]hometasks.JobFacts `json:"jobs,omitempty"`
+	TaskID          string                        `json:"task_id,omitempty"`
+	Ref             string                        `json:"ref,omitempty"` // task id OR thread id
+	Create          *hometasks.CreateInput        `json:"create,omitempty"`
+	Update          *hometasks.UpdateInput        `json:"update,omitempty"`
+	Result          string                        `json:"result,omitempty"`
+	Reason          string                        `json:"reason,omitempty"`
+	IncludeClosed   bool                          `json:"include_closed,omitempty"`
+	LinkJobID       string                        `json:"link_job_id,omitempty"`
+	JobInstructions string                        `json:"job_instructions,omitempty"`
+	Jobs            map[string]hometasks.JobFacts `json:"jobs,omitempty"`
 }
 
 func main() {
@@ -123,7 +124,7 @@ func dispatch(req *request) (map[string]any, error) {
 		}
 		return map[string]any{"ok": true, "task": task}, nil
 	case "job_prompt":
-		return jobPrompt(env, req.TaskID)
+		return jobPrompt(env, req.TaskID, req.JobInstructions)
 	case "list":
 		tasks, err := hometasks.List(env, req.IncludeClosed)
 		if err != nil {
@@ -163,7 +164,7 @@ func dispatch(req *request) (map[string]any, error) {
 	return nil, fmt.Errorf("hometasks: unhandled op %q", req.Op)
 }
 
-func jobPrompt(env *hometasks.Env, taskID string) (map[string]any, error) {
+func jobPrompt(env *hometasks.Env, taskID, instructions string) (map[string]any, error) {
 	tasks, err := hometasks.List(env, true)
 	if err != nil {
 		return nil, err
@@ -172,7 +173,7 @@ func jobPrompt(env *hometasks.Env, taskID string) (map[string]any, error) {
 		if tasks[i].ID == taskID {
 			t := &tasks[i]
 			return map[string]any{"ok": true, "prompt": hometasks.JobPrompt(
-				t, hometasks.ThreadURL(env.GuildID, t.ThreadID))}, nil
+				t, hometasks.ThreadURL(env.GuildID, t.ThreadID), instructions)}, nil
 		}
 	}
 	return nil, fmt.Errorf("hometasks: no task %q", taskID)

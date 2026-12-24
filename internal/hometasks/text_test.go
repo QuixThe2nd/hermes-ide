@@ -125,8 +125,8 @@ func TestFaultMessagePings(t *testing.T) {
 
 func TestJobPromptContract(t *testing.T) {
 	task := textTask()
-	prompt := JobPrompt(task, ThreadURL("g1", task.ThreadID))
-	for _, want := range []string{task.ID, "track_task", "finish", "[SILENT]"} {
+	prompt := JobPrompt(task, ThreadURL("g1", task.ThreadID), "check the nightly build")
+	for _, want := range []string{task.ID, "track_task", "finish", "[SILENT]", "check the nightly build"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("job prompt must carry %q:\n%s", want, prompt)
 		}
