@@ -4,9 +4,9 @@
 // and errors are written so the token is never logged.
 //
 // Ops: read_args, create, link_job, watchers, watcher_error, activated,
-// removals, removed, list, update, finish, drop, tick. Exit codes: 0 —
-// response delivered (check "ok" for business failures); 2 — malformed
-// request.
+// removals, removed, unregistered, registered, list, update, finish, drop,
+// tick. Exit codes: 0 — response delivered (check "ok" for business
+// failures); 2 — malformed request.
 package main
 
 import (
@@ -33,6 +33,7 @@ type request struct {
 
 	Args          json.RawMessage               `json:"args,omitempty"` // the track_task tool's own arguments
 	TaskID        string                        `json:"task_id,omitempty"`
+	ThreadID      string                        `json:"thread_id,omitempty"`
 	Ref           string                        `json:"ref,omitempty"` // task id OR thread id
 	Create        json.RawMessage               `json:"create,omitempty"`
 	Update        json.RawMessage               `json:"update,omitempty"`
@@ -97,7 +98,8 @@ func (r *request) env() (*hometasks.Env, error) {
 
 func dispatch(req *request) (map[string]any, error) {
 	switch req.Op {
-	case "read_args", "create", "link_job", "watchers", "watcher_error", "activated", "removals", "removed", "list", "update", "finish", "drop", "tick":
+	case "read_args", "create", "link_job", "watchers", "watcher_error", "activated", "removals", "removed",
+		"unregistered", "registered", "list", "update", "finish", "drop", "tick":
 	default:
 		return nil, fmt.Errorf("hometasks: unknown op %q", req.Op)
 	}
@@ -116,6 +118,11 @@ func dispatch(req *request) (map[string]any, error) {
 		return map[string]any{"ok": true, "pending": pending}, err
 	case "removed":
 		return map[string]any{"ok": true}, hometasks.Removed(env, req.Removal)
+	case "unregistered":
+		threads, err := hometasks.Unregistered(env)
+		return map[string]any{"ok": true, "threads": threads}, err
+	case "registered":
+		return map[string]any{"ok": true}, hometasks.Registered(env, req.TaskID, req.ThreadID)
 	case "watchers":
 		work, err := hometasks.Watchers(env, req.TaskID)
 		return map[string]any{"ok": true, "work": work}, err
@@ -164,8 +171,7 @@ func dispatch(req *request) (map[string]any, error) {
 			return nil, err
 		}
 		return map[string]any{"ok": true, "actions": res.Actions,
-			"retarget": res.Retarget,
-			"errors":   res.Errors, "new_threads": res.NewThreads}, nil
+			"retarget": res.Retarget, "errors": res.Errors}, nil
 	}
 	return nil, fmt.Errorf("hometasks: unhandled op %q", req.Op)
 }
@@ -182,6 +188,5 @@ func create(env *hometasks.Env, raw []byte) (map[string]any, error) {
 		}
 		return nil, err
 	}
-	return map[string]any{"ok": true, "task": res.Task,
-		"thread_url": res.ThreadURL, "opening_text": res.OpeningText}, nil
+	return map[string]any{"ok": true, "task": res.Task, "thread_url": res.ThreadURL}, nil
 }

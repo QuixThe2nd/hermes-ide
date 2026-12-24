@@ -36,6 +36,7 @@ type Task struct {
 	ChannelID        string `json:"channel_id"`
 	ChannelKind      int    `json:"channel_kind"`
 	ThreadID         string `json:"thread_id,omitempty"`
+	RegisteredThread string `json:"registered_thread,omitempty"`  // the thread the agent is known to answer in
 	DisplayKey       string `json:"display_key,omitempty"`        // nonce generation for resumable repairs
 	StarterMessageID string `json:"starter_message_id,omitempty"` // text mode
 	FirstMessageID   string `json:"first_message_id,omitempty"`

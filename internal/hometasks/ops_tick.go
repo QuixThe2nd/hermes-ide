@@ -369,14 +369,8 @@ func (e *Env) checkThread(task *Task, result *TickResult) {
 					}
 					return false, nil
 				})
-				resumed.State = StateOpen
-				resumed.syncOpenState()
 			}
 			result.Actions = append(result.Actions, fmt.Sprintf("task %s: thread created", current.ID))
-			result.NewThreads = append(result.NewThreads, NewThread{
-				TaskID: resumed.ID, ThreadID: resumed.ThreadID,
-				ThreadName: ThreadName(resumed), OpeningText: FirstPost(resumed),
-			})
 		}
 		return
 	}
@@ -444,10 +438,6 @@ func (e *Env) replaceDisplay(current *Task, result *TickResult) {
 	}
 	if recreated := e.reloadTask(current.ID); recreated != nil {
 		result.Actions = append(result.Actions, fmt.Sprintf("task %s: recreated thread", current.ID))
-		result.NewThreads = append(result.NewThreads, NewThread{
-			TaskID: recreated.ID, ThreadID: recreated.ThreadID,
-			ThreadName: ThreadName(recreated), OpeningText: FirstPost(recreated),
-		})
 	}
 }
 

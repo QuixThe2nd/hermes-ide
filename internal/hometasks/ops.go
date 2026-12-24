@@ -53,9 +53,8 @@ func (e *Env) now() time.Time {
 
 // CreateResult is what the tool hands back to the model.
 type CreateResult struct {
-	Task        Task   `json:"task"`
-	ThreadURL   string `json:"thread_url"`
-	OpeningText string `json:"opening_text"` // Python seeds the thread session with this
+	Task      Task   `json:"task"`
+	ThreadURL string `json:"thread_url"`
 }
 
 // CloseResult covers finish and drop.
@@ -68,10 +67,9 @@ type CloseResult struct {
 
 // TickResult summarises one check pass for the bridge to log.
 type TickResult struct {
-	Actions    []string    `json:"actions"`
-	Errors     []string    `json:"errors,omitempty"`
-	NewThreads []NewThread `json:"new_threads,omitempty"`
-	Retarget   []JobTarget `json:"retarget,omitempty"`
+	Actions  []string    `json:"actions"`
+	Errors   []string    `json:"errors,omitempty"`
+	Retarget []JobTarget `json:"retarget,omitempty"`
 }
 
 // JobTarget repairs only feature-owned watchers, never user-linked jobs.
@@ -80,15 +78,6 @@ type JobTarget struct {
 	Previous string `json:"previous"`
 	Delivery string `json:"delivery"`
 	URL      string `json:"url"`
-}
-
-// NewThread tells the Python side a thread was (re)created so it can mark
-// participation and seed the thread session for the new thread id.
-type NewThread struct {
-	TaskID      string `json:"task_id"`
-	ThreadID    string `json:"thread_id"`
-	ThreadName  string `json:"thread_name"`
-	OpeningText string `json:"opening_text"`
 }
 
 // validateEnv refuses ops against an unprovisioned or unconfigured home.
@@ -163,11 +152,7 @@ func Create(e *Env, in CreateInput) (*CreateResult, error) {
 	}); err != nil {
 		return &CreateResult{Task: task}, err
 	}
-	return &CreateResult{
-		Task:        final,
-		ThreadURL:   ThreadURL(e.GuildID, final.ThreadID),
-		OpeningText: FirstPost(&final),
-	}, nil
+	return &CreateResult{Task: final, ThreadURL: ThreadURL(e.GuildID, final.ThreadID)}, nil
 }
 
 // LinkJob records the cron job created for a WakeJob task after the thread

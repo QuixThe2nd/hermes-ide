@@ -125,13 +125,13 @@ func TestCreateDiscordDownLeavesCreatingForTickResume(t *testing.T) {
 	}
 	// Discord recovers: the tick builds the display and opens the task.
 	f.addChannel("chan1", ChannelKindForum)
-	res := tickOK(t, e, nil)
+	tickOK(t, e, nil)
 	task := loadTask(t, e.Home, store.Tasks[0].ID)
 	if task.State != StateOpen || task.ThreadID == "" {
 		t.Fatalf("tick must resume creation: %+v", task)
 	}
-	if len(res.NewThreads) != 1 {
-		t.Fatalf("resume must report a new thread for session seeding: %+v", res.NewThreads)
+	if owed := unregistered(t, e); len(owed) != 1 || owed[0].ThreadID != task.ThreadID {
+		t.Fatalf("resume must queue the new thread for session seeding: %+v", owed)
 	}
 }
 
@@ -425,13 +425,13 @@ func TestTickRecreatesDeletedThread(t *testing.T) {
 	res := createOK(t, e, baseCreate())
 	f.deleteChannel(res.Task.ThreadID)
 
-	tickRes := tickOK(t, e, nil)
+	tickOK(t, e, nil)
 	task := loadTask(t, e.Home, res.Task.ID)
 	if task.ThreadID == "" || task.ThreadID == res.Task.ThreadID {
 		t.Fatalf("tick must recreate the deleted thread: %+v", task)
 	}
-	if len(tickRes.NewThreads) != 1 || tickRes.NewThreads[0].ThreadID != task.ThreadID {
-		t.Fatalf("recreation must report the new thread: %+v", tickRes.NewThreads)
+	if owed := unregistered(t, e); len(owed) != 1 || owed[0].ThreadID != task.ThreadID {
+		t.Fatalf("recreation must queue the new thread: %+v", owed)
 	}
 	if f.channel(task.ThreadID) == nil {
 		t.Fatal("new thread must exist on the fake")
@@ -654,10 +654,10 @@ func TestReprovisionMovesOpenTasks(t *testing.T) {
 	f.deleteChannel(a.ThreadID)
 	f.addChannel("new", ChannelKindText)
 	e.Channel = ChannelMeta{ID: "new", Kind: ChannelKindText}
-	r := tickOK(t, e, nil)
+	tickOK(t, e, nil)
 	tickOK(t, e, nil)
 	got := loadTask(t, e.Home, a.ID)
-	if got.ChannelID != "new" || got.ChannelKind != ChannelKindText || len(r.NewThreads) != 1 || len(f.messages("new")) != 1 || len(f.messages(got.ThreadID)) != 2 {
+	if got.ChannelID != "new" || got.ChannelKind != ChannelKindText || len(unregistered(t, e)) != 1 || len(f.messages("new")) != 1 || len(f.messages(got.ThreadID)) != 2 {
 		t.Fatalf("expected one replacement and one reminder: %+v", got)
 	}
 }

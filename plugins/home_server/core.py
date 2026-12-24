@@ -335,12 +335,15 @@ def _env_path() -> Path:
     return _hermes_home() / ".env"
 
 
-@contextmanager
 def state_lock():
     """Serialize Discord discovery through state commit, including across gateways."""
-    path = state_path().with_suffix(".lock")
-    path.parent.mkdir(parents=True, exist_ok=True)
     # Lock a stable sibling: save_state replaces the JSON inode.
+    return file_lock(state_path().with_suffix(".lock"))
+
+
+@contextmanager
+def file_lock(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as handle:
         if os.name == "nt":
             import msvcrt

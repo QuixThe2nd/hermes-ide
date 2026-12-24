@@ -269,21 +269,50 @@ def tool_available() -> bool:
         return False
 
 
-def _seed_thread(thread_id: str, thread_name: str, opening_text: str) -> None:
-    """Mark participation + seed the thread session (shared hermes_starts code)."""
-    if not thread_id:
-        return
+def _seed_thread(thread_id: str, thread_name: str, opening_text: str, marker: str) -> bool:
+    """Mark participation + seed the thread session (shared hermes_starts code).
+    True only once both are known to have landed."""
     try:
-        from plugins.hermes_starts import (
-            _mark_participated_thread,
-            _seed_thread_session,
-        )
+        import plugins.hermes_starts as starts
 
-        _mark_participated_thread(thread_id)
-        if _seed_thread_session(thread_id, thread_name, opening_text) is None:
-            logger.warning("task thread %s session seed did not land", thread_id)
+        starts._mark_participated_thread(thread_id)
+        if _session_mentions(thread_id, marker) or starts._seed_thread_session(thread_id, thread_name, opening_text):
+            return True
+        logger.warning("task thread %s session seed did not land", thread_id)
     except Exception:
         logger.warning("task thread %s seeding failed", thread_id, exc_info=True)
+    return False
+
+
+def _session_mentions(thread_id: str, marker: str) -> bool:
+    """Whether the thread's conversation has already been opened with this task.
+    The opening's text follows the task, so compare the marker, and look past
+    compaction, which moves the opening out of the live transcript."""
+    from hermes_state_registry import acquire, release_or_close
+
+    db = acquire()
+    try:
+        session_id = db.find_session_by_origin(platform="discord", chat_id=thread_id, thread_id=thread_id)
+        return bool(session_id) and any(marker in str(row.get("content")) for row in db.get_messages_as_conversation(
+            session_id, include_ancestors=True, include_compacted=True))
+    finally:
+        release_or_close(db)
+
+
+def _register_threads(home: Path) -> None:
+    """Make replies reach the agent in every task thread that still needs it.
+    Whatever fails or is cut short here stays owed and is retried next tick."""
+    from .core import file_lock
+
+    try:
+        # A create and the tick must not both open the same session.
+        with file_lock(home / "home_server" / ".threads.lock"):
+            for item in _call_bridge({"op": "unregistered", "home": str(home)})["threads"]:
+                if _seed_thread(item["thread_id"], item["thread_name"], item["opening_text"], item["marker"]):
+                    _call_bridge({"op": "registered", "home": str(home),
+                                  "task_id": item["task_id"], "thread_id": item["thread_id"]})
+    except Exception as exc:
+        logger.warning("Task thread registration pending for %s: %s", home, exc)
 
 
 def _with_owner(env: Dict[str, Any]) -> Dict[str, Any]:
@@ -389,8 +418,7 @@ def _create(call: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Dict[str, 
             _compensate_drop(env, task.get("id"), f"cron job creation failed: {exc}")
             raise
 
-    task["thread_name"] = str(result.get("thread_url") or "").rsplit("/", 1)[-1]
-    _seed_thread(thread_id, str(task["title"]), str(result.get("opening_text") or ""))
+    _register_threads(home)
     return {
         "ok": True,
         "task_id": task.get("id"),
@@ -645,8 +673,8 @@ def _retarget_watcher(target: Dict[str, str]) -> None:
 
 
 def _tick_home(home: Path) -> None:
-    """One tick for one home: gather cron facts, run the Go tick, seed any
-    threads the tick (re)created."""
+    """One tick for one home: gather cron facts, run the Go tick, register
+    any threads still waiting for it."""
     if not (home / "home_server" / "tasks.json").is_file():
         return
     token = set_hermes_home_override(str(home))
@@ -682,12 +710,6 @@ def _tick_home(home: Path) -> None:
                         logger.warning("Cannot check cron job %s: %s", job_id, exc)
                         facts[job_id] = {"unavailable": True}
         result = _call_bridge(dict(env, op="tick", jobs=facts))
-        for new_thread in result.get("new_threads") or []:
-            _seed_thread(
-                str(new_thread.get("thread_id") or ""),
-                str(new_thread.get("thread_name") or ""),
-                str(new_thread.get("opening_text") or ""),
-            )
         if any((task.get("wake") or {}).get("setup_key") for task in listed["tasks"]):
             errors = _setup_watchers(home, env)
             if errors:
@@ -711,7 +733,11 @@ def _tick_home(home: Path) -> None:
             _task_incident("Task tracking is interrupted. Check the tasks channel and bot "
                            "permissions, then run /sethomeserver. Reminders may be late.")
     finally:
-        reset_hermes_home_override(token)
+        # Even a tick that failed or timed out may have made threads.
+        try:
+            _register_threads(home)
+        finally:
+            reset_hermes_home_override(token)
 
 
 def _tick_loop() -> None:
