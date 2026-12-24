@@ -328,7 +328,7 @@ def test_incognito_memory_card_omits_stale_recalled_count():
         if call.args[:3] == ("context.injected", "context", None)
     ]
     assert cards
-    assert all(card["recalled_count"] is None for card in cards)
+    assert all("recalled_count" not in card for card in cards)
 
 
 def test_non_incognito_memory_card_keeps_recalled_count():

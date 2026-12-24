@@ -40,6 +40,12 @@ func TestRunDecodesEveryOpShape(t *testing.T) {
 			`["🗂️ Injecting pkg/AGENTS.md"]`,
 		},
 		{
+			"heading_saved_notes_ignores_recalled_count",
+			`{"op":"heading","kinds":["saved_notes"],"memory_sourced":true,` +
+				`"recalled_count":2}`,
+			`["📌 Injecting saved notes"]`,
+		},
+		{
 			"continuation",
 			`{"op":"continuation","kinds":["spillover"],"meta":{"spillover":"result.txt"},` +
 				`"default":"📦 Large tool result saved to disk (result.txt)"}`,

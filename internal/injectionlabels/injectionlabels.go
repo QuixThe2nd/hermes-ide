@@ -63,6 +63,9 @@ const SpilloverContinuationLabel = "📄 Large tool result saved to disk (contin
 //     clean user message;
 //   - session — the once-per-session inventory of what the system prompt
 //     carries (identity, context files, skills index, workspace, …);
+//   - saved_notes — the standing MEMORY / USER PROFILE blocks the system
+//     prompt carries; never counted, because a recall count describes the
+//     memories recalled for one turn, which ride the memory kind;
 //   - goal / skill — the current user message was assembled by the
 //     standing-goal loop or a skill slash command, not typed by the user;
 //   - compaction — a conversation summary replaced pruned history;
@@ -79,6 +82,7 @@ var KindLabels = map[string]string{
 	"process":        "🖥️ Injecting process info",
 	"code_delta":     "📝 Injecting code delta",
 	"session":        "🗺️ Injecting session context",
+	"saved_notes":    "📌 Injecting saved notes",
 	"goal":           "🎯 Injecting standing goal",
 	"skill":          "📚 Injecting skill",
 	"compaction":     "🗜️ Injecting conversation summary",

@@ -680,6 +680,38 @@ func TestNegativeCountRendersPlain(t *testing.T) {
 	}
 }
 
+// TestSavedNotesHeadingIsNeverCounted: the standing notes card is
+// memory-sourced, so a stray recall count could reach its payload; whatever
+// that count is, the card keeps its own label and never reads as a recall.
+func TestSavedNotesHeadingIsNeverCounted(t *testing.T) {
+	want := []string{KindLabels["saved_notes"]}
+	for _, count := range []int{-1, 0, 1, 2, 3} {
+		for _, memorySourced := range []bool{true, false} {
+			got := HeadingLines([]string{"saved_notes"}, memorySourced, count, nil)
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("memorySourced=%v count=%d: got %q, want %q", memorySourced, count, got, want)
+			}
+		}
+		if heading := MemoryHeading(count); heading == want[0] {
+			t.Errorf("saved_notes label %q collides with the recall heading for %d", heading, count)
+		}
+	}
+}
+
+// TestStandingAndRecallCardsStayDistinct renders the two cards a first turn
+// can emit: standing notes carry no count, recalled memories arrive as the
+// memory kind with theirs. Exactly one of them speaks the count.
+func TestStandingAndRecallCardsStayDistinct(t *testing.T) {
+	got := append(
+		HeadingLines([]string{"saved_notes"}, true, 0, nil),
+		HeadingLines([]string{KindMemory}, true, 2, nil)...,
+	)
+	want := []string{"📌 Injecting saved notes", "🧠 Injecting 2 memories"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("first-turn cards = %q, want %q", got, want)
+	}
+}
+
 // TestClassifierAnchorsMatchProducerBytes pins the anchors against the exact
 // template bytes the producers emit, so a template edit upstream fails HERE
 // (and in the Python twin) rather than silently un-classifying every goal

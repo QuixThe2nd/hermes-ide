@@ -30,6 +30,7 @@ CONTEXT_INJECTION_KIND_LABELS = {
     "process": "🖥️ Injecting process info",
     "code_delta": "📝 Injecting code delta",
     "session": "🗺️ Injecting session context",
+    "saved_notes": "📌 Injecting saved notes",
     "goal": "🎯 Injecting standing goal",
     "skill": "📚 Injecting skill",
     "compaction": "🗜️ Injecting conversation summary",
