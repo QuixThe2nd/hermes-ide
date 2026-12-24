@@ -127,8 +127,8 @@ func TestBridgeCreateThenFinish(t *testing.T) {
 	}
 }
 
-// The outcome is in the store, so a post Discord refuses is no refusal.
-func TestBridgeFinishPending(t *testing.T) {
+// A change that is in the store is no refusal when Discord refuses the post.
+func TestBridgeSavedButPending(t *testing.T) {
 	srv := bridgeServer(t)
 	defer srv.Close()
 	req := baseReq(t, srv, "create")
@@ -141,8 +141,21 @@ func TestBridgeFinishPending(t *testing.T) {
 	resp, _ := call(t, req)
 	down := httptest.NewServer(http.NotFoundHandler())
 	defer down.Close()
+	upd := baseReq(t, down, "update")
+	upd["home"], upd["ref"] = req["home"], resp["task"].(map[string]any)["id"]
+	upd["update"] = map[string]any{"needs_you": "Which build?"}
+	for range 2 {
+		resp, code := call(t, upd)
+		if code != 0 || resp["ok"] != true || resp["pending"] == nil || resp["task"].(map[string]any)["needs_you"] != "Which build?" {
+			t.Fatalf("update: code=%d resp=%v", code, resp)
+		}
+	}
+	upd["update"] = map[string]any{"needs_you": "Which build?", "due_at": "never"}
+	if resp, _ := call(t, upd); resp["ok"] != false || resp["error"] == nil {
+		t.Fatalf("a refused update: %v", resp)
+	}
 	fin := baseReq(t, down, "finish")
-	fin["home"], fin["ref"], fin["result"] = req["home"], resp["task"].(map[string]any)["id"], "green"
+	fin["home"], fin["ref"], fin["result"] = upd["home"], upd["ref"], "green"
 	for range 2 {
 		resp, code := call(t, fin)
 		if code != 0 || resp["ok"] != true || resp["pending"] == nil || resp["task"].(map[string]any)["pending_close"] != "done" {

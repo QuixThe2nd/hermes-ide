@@ -192,6 +192,32 @@ def test_saved_outcome_is_a_success(
     assert not jobs.load_jobs()
 
 
+def test_saved_question_is_a_success(tasks, hermes, discord_server, monkeypatch):
+    from cron.jobs import load_jobs, update_job
+
+    def refuse(handler):
+        handler._body()
+        handler._send(503, {"message": "down"})
+
+    created = _make_job_task(tasks, hermes)
+    update_job(load_jobs()[0]["id"], {"prompt": "my own words"})
+    args = dict(action="update", task_id=created["task_id"], updates={"needs_you": "Which build?", "what": "Parcel B"})
+    with monkeypatch.context() as m:
+        m.setattr(discord_server.RequestHandlerClass, "do_POST", refuse)
+        # Only the first call changes the job's text, so only it has a note on that.
+        for about_the_job in ("edited by hand", ""):
+            result = _call(tasks, **args)
+            assert result["ok"] and result["task"]["needs_you"] == "Which build?", result
+            assert "pending" not in result, "the raw reason belongs in the note, redacted"
+            for part in ("saved", "next check", "not repeat", "503", about_the_job):
+                assert part in result["note"]
+    assert not _pings(discord_server, created)
+    for _ in range(2):
+        tasks._tick_home(hermes)
+    ping, = _pings(discord_server, created)
+    assert "Which build?" in ping
+
+
 @pytest.mark.parametrize("action", ["create", "finish"])
 def test_refused_call_names_its_reason(tasks, hermes, monkeypatch, action):
     created = _call(tasks, **_create_args())

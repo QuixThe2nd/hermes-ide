@@ -153,10 +153,10 @@ func dispatch(req *request) (map[string]any, error) {
 			return nil, err
 		}
 		task, err := hometasks.Update(env, req.Ref, upd)
-		if err != nil {
+		if task == nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "task": task}, nil
+		return saved(map[string]any{"task": task}, err), nil
 	case "finish", "drop":
 		var res *hometasks.CloseResult
 		var err error

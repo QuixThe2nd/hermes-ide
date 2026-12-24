@@ -236,7 +236,9 @@ func (t *Task) edit(upd UpdateInput) error {
 
 // Update edits a task's record and refreshes the thread's state display. The
 // thread is renamed only when the title itself changed — Discord strictly
-// rate-limits renames, so state changes ride tags/starter edits instead.
+// rate-limits renames, so state changes ride tags/starter edits instead. An
+// error that comes with a task is only about pinging its saved question,
+// which the next check retries.
 func Update(e *Env, ref string, upd UpdateInput) (*Task, error) {
 	if err := validateEnv(e); err != nil {
 		return nil, err
@@ -312,11 +314,9 @@ func Update(e *Env, ref string, upd UpdateInput) (*Task, error) {
 	// Whatever is not shown yet stays owed and the tick retries it.
 	_ = e.syncDisplay(after.ID)
 	if upd.NeedsYou != nil && after.needPending() {
-		if err := e.deliverNeed(&after); err != nil {
-			return nil, err
-		}
+		err = e.deliverNeed(&after)
 	}
-	return &after, nil
+	return &after, err
 }
 
 // Finish posts the result with an owner ping, closes the thread, and reports

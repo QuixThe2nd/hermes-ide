@@ -600,14 +600,20 @@ def handle_track_task(args: Dict[str, Any], **_kwargs: Any) -> str:
             if (call.get("update") or {}).get("needs_you"):
                 env = _with_owner(env)
             result = _call_bridge({**env, **call})
+            notes = []
+            if pending := result.pop("pending", None):
+                notes.append("Question saved; it is posted at the next check. Do not repeat this call. "
+                             + _redact(pending))
             if plan["job_prompt"] and result["task"]["wake"].get("job_owned"):
                 job_id = result["task"]["wake"]["job_id"]
                 failed, edited = _sync_job_text(home, env, [job_id])
                 if failed:
-                    result["note"] = f"Task updated. Its cron job gets the new text at the next check. {failed[job_id]}"
+                    notes.append(f"Task updated. Its cron job gets the new text at the next check. {failed[job_id]}")
                 elif edited:
-                    result["note"] = (f"Task updated, but its cron job {job_id} keeps its prompt, which may have been "
-                                      "edited by hand. Edit the job itself if it should change too.")
+                    notes.append(f"Task updated, but its cron job {job_id} keeps its prompt, which may have been "
+                                 "edited by hand. Edit the job itself if it should change too.")
+            if notes:
+                result["note"] = " ".join(notes)
     except Exception as exc:
         return json.dumps({"ok": False, "error": _redact(exc)})
     return json.dumps(result)
