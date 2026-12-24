@@ -128,14 +128,16 @@ func TestFindActiveThread(t *testing.T) {
 	f.mu.Lock()
 	f.channels["th1"].ParentID = "c1"
 	f.channels["th1"].Name = "wanted"
+	f.channels["th1"].Messages = []fakeMessage{{ID: "first", Content: TaskIDMarker("task") + "\npost"}}
 	f.channels["th2"] = &fakeChannel{ID: "th2", Name: "wanted", ParentID: "c1", Archived: true}
+	f.channels["th2"].Messages = f.channels["th1"].Messages
 	f.mu.Unlock()
 	c := NewClient("tok", f.baseURL())
-	found := c.FindActiveThread("g1", "c1", "wanted")
-	if found == nil || found.ID != "th1" {
+	found, first, err := c.FindActiveThread("g1", "c1", "wanted", "task")
+	if err != nil || found != "th1" || first != "first" {
 		t.Fatalf("archived threads must not be adopted: %+v", found)
 	}
-	if c.FindActiveThread("g1", "c1", "other") != nil {
+	if id, _, err := c.FindActiveThread("g1", "c1", "other", "task"); id != "" || err != nil {
 		t.Fatal("name mismatch must miss")
 	}
 }

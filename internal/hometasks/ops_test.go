@@ -159,12 +159,16 @@ func TestCrashBetweenThreadCreateAndSaveAdopts(t *testing.T) {
 	f.mu.Lock()
 	f.channels["th-orphan"] = &fakeChannel{ID: "th-orphan", Name: ThreadName(orphan),
 		Type: 11, ParentID: "chan1"}
+	f.channels["th-orphan"].Messages = []fakeMessage{{ID: "first", Content: FirstPost(orphan)}}
 	f.mu.Unlock()
 
 	tickOK(t, e, nil)
 	task := loadTask(t, e.Home, in.ID)
 	if task.ThreadID != "th-orphan" {
 		t.Fatalf("tick must adopt the orphan thread, got %q", task.ThreadID)
+	}
+	if task.FirstMessageID != "first" || len(f.messages(task.ThreadID)) != 1 {
+		t.Fatal("adoption must retain the original first post")
 	}
 	// Exactly one thread total — no duplicate.
 	f.mu.Lock()
@@ -601,5 +605,34 @@ func TestJobLinkWindow(t *testing.T) {
 				t.Fatalf("fault %q state %s messages %d", got.FaultKey, got.State, n)
 			}
 		})
+	}
+}
+
+func TestSameTitleSeparateThreads(t *testing.T) {
+	for _, kind := range []int{ChannelKindForum, ChannelKindText} {
+		f := newFakeDiscord(t, "g1")
+		f.addChannel("c", kind)
+		e := testEnv(t, f, "c", kind)
+		a := createOK(t, e, baseCreate()).Task
+		b := createOK(t, e, baseCreate()).Task
+		if a.ThreadID == b.ThreadID || len(f.messages(a.ThreadID)) != 1 {
+			t.Errorf("kind %d: second task took over thread %s", kind, a.ThreadID)
+		}
+	}
+}
+
+func TestOverlappingDisplayClaim(t *testing.T) {
+	f := newFakeDiscord(t, "g1")
+	f.addChannel("c", ChannelKindForum)
+	e := testEnv(t, f, "c", ChannelKindForum)
+	a := Task{ID: "a", State: StateCreating, ChannelID: "c", ChannelKind: ChannelKindForum}
+	a.AcquireClaim("create", e.Now)
+	if err := WithStore(e.Home, func(s *Store) (bool, error) { s.Tasks = append(s.Tasks, a); return true, nil }); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := ensureDisplay(e, a.ID, "create"); err == nil {
+			t.Fatal("contender stole display claim")
+		}
 	}
 }

@@ -6,10 +6,10 @@ import (
 )
 
 // ensureDisplay makes the Discord display of one task match its record:
-// adopts a matching live thread (crash recovery — never a duplicate), or
+// adopts a matching live thread (crash recovery), or
 // creates the missing pieces step by step, persisting after each step so a
-// crash mid-way resumes instead of restarting. claimKey scopes the durable
-// claim: "create" for first creation, "repair:<oldThreadID>" for recreates.
+// crash mid-way resumes instead of restarting. All generations share one
+// claim; a persisted display key distinguishes their message nonces.
 //
 // The caller must have verified the task has no live thread (create: never
 // had one; repair: the old one 404'd).
@@ -24,6 +24,9 @@ func ensureDisplay(e *Env, taskID, claimKey string, preClaimed ...bool) error {
 	// store transaction.
 	held := len(preClaimed) > 0 && preClaimed[0]
 	release := func() {
+		if !held {
+			return
+		}
 		held = false
 		_ = WithStore(e.Home, func(s *Store) (bool, error) {
 			if t := s.FindByID(taskID); t != nil {
@@ -35,7 +38,6 @@ func ensureDisplay(e *Env, taskID, claimKey string, preClaimed ...bool) error {
 	}
 	step := func() (done bool, err error) {
 		var task Task
-		var nonce string
 		err = WithStore(e.Home, func(s *Store) (bool, error) {
 			t := s.FindByID(taskID)
 			if t == nil {
@@ -46,13 +48,10 @@ func ensureDisplay(e *Env, taskID, claimKey string, preClaimed ...bool) error {
 				return false, nil
 			}
 			if !held {
-				n, ok := t.AcquireClaim(claimKey, e.now())
+				_, ok := t.AcquireClaim(claimKey, e.now())
 				if !ok {
 					return false, errf("task %q display is being built by another process", taskID)
 				}
-				nonce = n
-			} else {
-				nonce = ActionNonce(taskID, claimKey)
 			}
 			task = *t
 			return !held, nil // persist a fresh acquire; no-op save otherwise
@@ -60,21 +59,24 @@ func ensureDisplay(e *Env, taskID, claimKey string, preClaimed ...bool) error {
 		if err != nil {
 			return false, err
 		}
-		held = true
 		if displayComplete(&task) {
 			release()
 			return true, nil
+		}
+		held = true
+		generation := task.DisplayKey
+		if generation == "" {
+			generation = claimKey
 		}
 		// Adoption first: a crash between the Discord create and our save
 		// left a live thread we must reuse, not duplicate.
 		name := ThreadName(&task)
 		if task.ThreadID == "" {
-			if existing := client.FindActiveThread(e.GuildID, task.ChannelID, name); existing != nil {
-				return false, setThreadID(e, taskID, claimKey, existing.ID)
-			}
 			if task.ChannelKind == ChannelKindForum {
-				threadID, firstID, err := client.CreateForumThread(
-					task.ChannelID, name, FirstPost(&task), e.tagIDsFor(&task), nonce)
+				threadID, firstID, err := client.FindActiveThread(e.GuildID, task.ChannelID, name, task.ID)
+				if err == nil && threadID == "" {
+					threadID, firstID, err = client.CreateForumThread(task.ChannelID, name, FirstPost(&task), e.tagIDsFor(&task))
+				}
 				if err != nil {
 					return false, err
 				}
@@ -91,8 +93,10 @@ func ensureDisplay(e *Env, taskID, claimKey string, preClaimed ...bool) error {
 			}
 			// Text mode: starter message, then a thread hanging off it.
 			if task.StarterMessageID == "" {
-				starterNonce := ActionNonce(task.ID, claimKey+":starter")
-				if id, found, scanErr := client.MessageWithNonce(task.ChannelID, starterNonce); scanErr == nil && found {
+				starterNonce := ActionNonce(task.ID, generation+":starter")
+				if id, found, scanErr := client.MessageWithNonce(task.ChannelID, starterNonce); scanErr != nil {
+					return false, scanErr
+				} else if found {
 					task.StarterMessageID = id
 				} else {
 					id, postErr := client.PostMessage(task.ChannelID, StarterMessage(&task), starterNonce)
@@ -113,18 +117,22 @@ func ensureDisplay(e *Env, taskID, claimKey string, preClaimed ...bool) error {
 			}
 			// Adopt the message's existing thread when a crash already
 			// created one (Discord allows one thread per message).
-			if msg, getErr := client.GetMessage(task.ChannelID, task.StarterMessageID); getErr == nil && msg.Thread != nil {
-				return false, setThreadID(e, taskID, claimKey, msg.Thread.ID)
+			if msg, getErr := client.GetMessage(task.ChannelID, task.StarterMessageID); getErr != nil {
+				return false, getErr
+			} else if msg.Thread != nil {
+				return false, setThreadID(e, taskID, msg.Thread.ID)
 			}
 			threadID, createErr := client.CreateThreadFromMessage(task.ChannelID, task.StarterMessageID, name)
 			if createErr != nil {
 				return false, createErr
 			}
-			return false, setThreadID(e, taskID, claimKey, threadID)
+			return false, setThreadID(e, taskID, threadID)
 		}
 		// Thread exists; text mode still owes its first post inside it.
-		firstNonce := ActionNonce(task.ID, claimKey+":first")
-		if foundID, found, scanErr := client.MessageWithNonce(task.ThreadID, firstNonce); scanErr == nil && found {
+		firstNonce := ActionNonce(task.ID, generation+":first")
+		if foundID, found, scanErr := client.MessageWithNonce(task.ThreadID, firstNonce); scanErr != nil {
+			return false, scanErr
+		} else if found {
 			return false, WithStore(e.Home, func(s *Store) (bool, error) {
 				t := s.FindByID(taskID)
 				if t == nil {
@@ -173,7 +181,7 @@ func displayComplete(t *Task) bool {
 	return t.ChannelKind == ChannelKindForum || t.FirstMessageID != ""
 }
 
-func setThreadID(e *Env, taskID, claimKey, threadID string) error {
+func setThreadID(e *Env, taskID, threadID string) error {
 	return WithStore(e.Home, func(s *Store) (bool, error) {
 		t := s.FindByID(taskID)
 		if t == nil {
@@ -181,7 +189,6 @@ func setThreadID(e *Env, taskID, claimKey, threadID string) error {
 		}
 		t.ThreadID = threadID
 		t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
-		t.ReleaseClaim(claimKey)
 		return true, nil
 	})
 }
@@ -249,7 +256,7 @@ func (e *Env) checkThread(task *Task, result *TickResult) {
 		return
 	}
 	client := e.discord()
-	if current.State == StateCreating || current.ThreadID == "" {
+	if current.State == StateCreating || !displayComplete(current) {
 		if err := ensureDisplay(e, current.ID, "create"); err != nil {
 			result.Errors = append(result.Errors,
 				fmt.Sprintf("task %s: thread create resume: %v", current.ID, err))
@@ -296,23 +303,29 @@ func (e *Env) checkThread(task *Task, result *TickResult) {
 	}
 	// Deleted thread: recreate from the record. The claim key names the dead
 	// thread so a second deletion gets fresh nonces.
-	repairKey := "repair:" + current.ThreadID
+	acquired := false
 	if err := WithStore(e.Home, func(s *Store) (bool, error) {
 		t := s.FindByID(current.ID)
-		if t == nil || !t.Open() {
+		if t == nil || !t.Open() || t.ThreadID != current.ThreadID || t.ChannelID != current.ChannelID {
 			return false, nil
 		}
-		if _, ok := t.AcquireClaim(repairKey, e.now()); !ok {
-			return false, errf("held")
+		if _, ok := t.AcquireClaim("create", e.now()); !ok {
+			return false, nil
 		}
+		acquired = true
+		t.DisplayKey = "repair:" + current.ThreadID
 		t.ThreadID = ""
 		t.StarterMessageID = ""
 		t.FirstMessageID = ""
 		return true, nil
 	}); err != nil {
-		return // another process holds the repair
+		result.Errors = append(result.Errors, err.Error())
+		return
 	}
-	if err := ensureDisplay(e, current.ID, repairKey, true); err != nil {
+	if !acquired {
+		return
+	}
+	if err := ensureDisplay(e, current.ID, "create", true); err != nil {
 		result.Errors = append(result.Errors,
 			fmt.Sprintf("task %s: recreate thread: %v", current.ID, err))
 		return

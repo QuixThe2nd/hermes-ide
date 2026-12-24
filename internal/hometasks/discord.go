@@ -72,9 +72,10 @@ type Channel struct {
 
 // Message is the subset of a Discord message object we read.
 type Message struct {
-	ID     string   `json:"id"`
-	Nonce  string   `json:"nonce"`
-	Thread *Channel `json:"thread,omitempty"`
+	ID      string   `json:"id"`
+	Content string   `json:"content"`
+	Nonce   string   `json:"nonce"`
+	Thread  *Channel `json:"thread,omitempty"`
 }
 
 // NewClient builds a production client.
@@ -220,21 +221,30 @@ func (c *Client) ListActiveThreads(guildID string) ([]Channel, error) {
 	return threads, nil
 }
 
-// FindActiveThread locates a live thread by parent channel and exact name —
-// the adoption pass that keeps a crash mid-creation from duplicating a
-// thread.
-func (c *Client) FindActiveThread(guildID, parentID, name string) *Channel {
+// FindActiveThread checks the opening post, not arbitrary replies. Forum
+// creation has no documented nonce protection. Only a visible, active
+// orphan with an intact marker can be recovered this way.
+func (c *Client) FindActiveThread(guildID, parentID, name, taskID string) (string, string, error) {
 	threads, err := c.ListActiveThreads(guildID)
 	if err != nil {
-		return nil
+		return "", "", err
 	}
 	for _, thread := range threads {
 		if thread.ParentID == parentID && thread.Name == name {
-			t := thread
-			return &t
+			raw, err := c.do("GET", "/channels/"+thread.ID+"/messages?after=0&limit=1", nil)
+			if err != nil {
+				return "", "", err
+			}
+			var first []Message
+			if err := json.Unmarshal(raw, &first); err != nil {
+				return "", "", err
+			}
+			if len(first) > 0 && strings.HasPrefix(first[0].Content, TaskIDMarker(taskID)+"\n") {
+				return thread.ID, first[0].ID, nil
+			}
 		}
 	}
-	return nil
+	return "", "", nil
 }
 
 // PostMessage posts content to a channel/thread. A non-empty nonce is sent
@@ -288,12 +298,8 @@ func (c *Client) MessageWithNonce(channelID, nonce string) (string, bool, error)
 
 // CreateForumThread creates a forum post (thread + first message in one
 // call) with the state tag applied. Returns thread and first-message ids.
-func (c *Client) CreateForumThread(channelID, name, content string, tagIDs []string, nonce string) (string, string, error) {
+func (c *Client) CreateForumThread(channelID, name, content string, tagIDs []string) (string, string, error) {
 	message := map[string]any{"content": ClipMessage(content)}
-	if nonce != "" {
-		message["nonce"] = nonce
-		message["enforce_nonce"] = true
-	}
 	body := map[string]any{
 		"name":                  name,
 		"auto_archive_duration": ThreadAutoArchive,

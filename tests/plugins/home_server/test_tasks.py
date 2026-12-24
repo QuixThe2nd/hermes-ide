@@ -185,15 +185,6 @@ class _FakeDiscordHandler(BaseHTTPRequestHandler):
                     return self._send(404, {"message": "Unknown Channel"})
                 message = body.get("message") or {}
                 nonce = str(message.get("nonce") or "")
-                # Forum posts dedupe by nonce too (crash mid-create).
-                if nonce and message.get("enforce_nonce"):
-                    for thread in state.channels.values():
-                        if (
-                            thread.get("parent_id") == parts[1]
-                            and thread.get("nonce") == nonce
-                        ):
-                            first = state.find_message_by_nonce(thread["id"], nonce)
-                            return self._send(200, {**thread, "message": first or {}})
                 thread = {
                     "id": state.new_id(),
                     "name": str(body.get("name") or ""),
