@@ -456,14 +456,16 @@ func (e *Env) checkReminder(task *Task, result *TickResult) {
 	if current == nil || current.ThreadID == "" {
 		return
 	}
-	due, instance, late := ReminderDue(current, e.now())
+	now := e.now()
+	due, instance, late := ReminderDue(current, now)
 	if !due {
 		return
 	}
-	instanceKey := instance.UTC().Format(time.RFC3339)
+	instanceKey := slotKey(instance)
 	claimKey := current.wakeClaim(claimKey("reminder", instanceKey))
 	status, err := e.postOnce(current, claimKey, ReminderMessage(current, instanceKey, late), func(t *Task) bool {
-		return t.WakeSequence == current.WakeSequence && t.LastPostedFor < instanceKey
+		slot, owed := t.owedSlot(now)
+		return t.WakeSequence == current.WakeSequence && owed && slotKey(slot) == instanceKey
 	})
 	if err != nil {
 		result.Errors = append(result.Errors, fmt.Sprintf("task %s: reminder %v", current.ID, err))
@@ -492,8 +494,9 @@ func (e *Env) finalizeReminder(taskID, claim, instanceKey string, sequence uint6
 		if t.WakeSequence != sequence {
 			return true, nil
 		}
-		if t.LastPostedFor < instanceKey {
-			t.LastPostedFor = instanceKey
+		t.LastPostedFor = max(t.LastPostedFor, instanceKey)
+		if t.OwedSlot <= instanceKey {
+			t.OwedSlot = ""
 		}
 		t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
 		return true, nil

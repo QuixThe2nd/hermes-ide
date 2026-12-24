@@ -162,31 +162,65 @@ func isAfter(at string, start time.Time) bool {
 
 // ReminderDue reports whether a reminder post is owed for the task right
 // now, which due instance it covers, and whether that post is late (found
-// after downtime). The watermark (LastPostedFor) makes each instance
-// exactly-once; a repeating due time owes only the latest missed instance.
+// after downtime).
 func ReminderDue(t *Task, now time.Time) (due bool, instance time.Time, late bool) {
-	if t.Wake.Kind != WakeDue || !t.Open() || t.State == StateCreating {
+	if !t.Open() || t.State == StateCreating {
 		return false, time.Time{}, false
 	}
-	base, err := ParseTime(t.Wake.DueAt)
-	if err != nil || base.After(now) {
-		return false, time.Time{}, false
+	slot, owed := t.owedSlot(now)
+	return owed, slot, owed && now.Sub(slot) > LateAfterSeconds*time.Second
+}
+
+// latestSlot is the last time up to now at which a reminder was to be posted.
+func (w Wake) latestSlot(now time.Time) (time.Time, bool) {
+	base, err := ParseTime(w.DueAt)
+	if w.Kind != WakeDue || err != nil || base.After(now) {
+		return time.Time{}, false
 	}
-	instance = base
-	if step := t.Wake.RepeatEverySeconds; step > 0 {
-		// Jump directly to the latest slot, even after long downtime.
-		elapsed := now.Unix() - base.Unix()
-		if now.Nanosecond() < base.Nanosecond() {
-			elapsed--
-		}
-		instance = time.Unix(base.Unix()+elapsed/step*step, int64(base.Nanosecond())).UTC()
-		if last, err := ParseTime(t.LastPostedFor); err == nil && !instance.After(last) {
-			return false, time.Time{}, false
-		}
-	} else if t.LastPostedFor != "" {
-		return false, time.Time{}, false // one-shot already posted
+	step := w.RepeatEverySeconds
+	if step <= 0 {
+		return base, true
 	}
-	return true, instance, now.Sub(instance) > LateAfterSeconds*time.Second
+	// Jump directly to the latest slot, even after long downtime.
+	elapsed := now.Unix() - base.Unix()
+	if now.Nanosecond() < base.Nanosecond() {
+		elapsed--
+	}
+	return time.Unix(base.Unix()+elapsed/step*step, int64(base.Nanosecond())).UTC(), true
+}
+
+// owedSlot is the slot that still has to be posted. The watermark
+// (LastPostedFor) makes each exactly-once; after downtime only the latest
+// missed one is owed.
+func (t *Task) owedSlot(now time.Time) (time.Time, bool) {
+	slot, passed := t.Wake.latestSlot(now)
+	if !passed {
+		return time.Time{}, false
+	}
+	if last, err := ParseTime(t.LastPostedFor); err != nil || slot.Truncate(time.Second).After(last) {
+		return slot, true
+	}
+	slot, err := ParseTime(t.OwedSlot)
+	return slot, err == nil
+}
+
+// slotKey names a slot in the record and in its claim.
+func slotKey(slot time.Time) string { return slot.UTC().Format(time.RFC3339) }
+
+// setRepeat changes the interval from now on. The slots the new one would
+// have had before now were never scheduled, so they count as covered; the
+// slot still owed under the old one stays owed.
+func (t *Task) setRepeat(seconds int64, now time.Time) {
+	if seconds == t.Wake.RepeatEverySeconds {
+		return
+	}
+	if slot, owed := t.owedSlot(now); owed {
+		t.OwedSlot = slotKey(slot)
+	}
+	t.Wake.RepeatEverySeconds = seconds
+	if slot, passed := t.Wake.latestSlot(now); passed {
+		t.LastPostedFor = slotKey(slot)
+	}
 }
 
 // CheckByDue reports whether the check-by wake has passed without the user

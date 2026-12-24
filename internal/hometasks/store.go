@@ -48,9 +48,11 @@ type Task struct {
 	// differs from the record is still owed; nil means unknown (older records).
 	Shown map[string]string `json:"shown,omitempty"`
 
-	// Reminder bookkeeping. LastPostedFor is the due instance (RFC3339) the
-	// last reminder post covered — the exactly-once watermark.
+	// Reminder bookkeeping. LastPostedFor is the due instance (RFC3339) that
+	// is covered, with all before it — the exactly-once watermark. OwedSlot is
+	// an uncovered one from before the repeat interval changed.
 	LastPostedFor string `json:"last_posted_for,omitempty"`
+	OwedSlot      string `json:"owed_slot,omitempty"`
 	WakeSequence  uint64 `json:"wake_sequence,omitempty"` // incremented on real deadline moves, not retries
 
 	// Claims serialises in-flight Discord actions across processes; a fresh
