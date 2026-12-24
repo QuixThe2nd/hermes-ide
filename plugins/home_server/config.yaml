@@ -27,7 +27,8 @@ discord_home_server:
     # priority until recovery. Moving a due or check-by time rearms its ping.
     # A cron job created for a task gets the task's new text on update. If its
     # prompt was edited by hand it is left alone, and the thread says so until
-    # the edit is undone. Jobs linked with existing_job are never changed.
+    # the edit is undone. Jobs linked with existing_job are never changed. The
+    # created job goes with the last open task that links it.
     # Saved but pending? Keep the task ID; do not create it again. Ticks
     # retry thread setup, owner lookup, pending closes and watcher cleanup.
     # A crashed sender's claim can take 15 minutes to expire. After Discord's
@@ -36,7 +37,7 @@ discord_home_server:
     # may repeat. Forum adoption needs a visible active thread and its opener.
     # Back up tasks.json and cron/jobs.json together before rollback. Version
     # 1 adds optional fields; old writers discard pending close, watcher setup,
-    # cleanup, request and deadline data. Drain pending work first and check
+    # cleanup, request, fault and deadline data. Drain pending work first; check
     # paused watchers against the backup. Do not mix old and new writers.
     chat: true          # Lounges: inbox, outbox, tasks (forum or text fallback)
     memory: true        # Category "Memories": text channels explicit-facts, deductions, patterns, contradictions (renames legacy "Honcho Memory"/"Honcho Memories" in place)
