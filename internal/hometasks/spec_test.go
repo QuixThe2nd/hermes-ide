@@ -33,6 +33,9 @@ func TestValidateCreateTable(t *testing.T) {
 	}{
 		{"due ok", nil, ""},
 		{"repeat ok", func(in *CreateInput) { in.Wake.RepeatEverySeconds = 3600 }, ""},
+		{"repeat of a minute ok", func(in *CreateInput) { in.Wake.RepeatEverySeconds = 60 }, ""},
+		{"repeat faster than the checks", func(in *CreateInput) { in.Wake.RepeatEverySeconds = 59 }, "at least 60 seconds"},
+		{"negative repeat", func(in *CreateInput) { in.Wake.RepeatEverySeconds = -60 }, "at least 60 seconds"},
 		{"job ok", func(in *CreateInput) { in.Wake = Wake{Kind: WakeJob} }, ""},
 		{"existing job ok", func(in *CreateInput) { in.Wake = Wake{Kind: WakeExistingJob, JobID: "j1"} }, ""},
 		{"existing job needs id", func(in *CreateInput) { in.Wake = Wake{Kind: WakeExistingJob} }, "job_id"},

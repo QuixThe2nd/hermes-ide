@@ -940,7 +940,7 @@ _TOOL_SCHEMA = {
                         "description": "due = remind at a time; job = new cron job watches; existing_job = watch a job the user already has; check_by = needs the user after a deadline",
                     },
                     "at": {"type": "string", "description": "RFC3339 timestamp or duration like 30m/2h/1d (due, check_by)"},
-                    "repeat_seconds": {"type": "integer", "description": "repeat interval in seconds (due, optional)"},
+                    "repeat_seconds": {"type": "integer", "description": "repeat interval in seconds, at least 60 (due, optional)"},
                     "prompt": {"type": "string", "description": "what the new cron job checks (job)"},
                     "schedule": {"type": "string", "description": "cron schedule: 30m, every 2h, 0 9 * * *, ... (job)"},
                     "job_id": {"type": "string", "description": "id of the user's existing cron job (existing_job)"},
@@ -960,7 +960,7 @@ _TOOL_SCHEMA = {
                     "stop_condition": {"type": "string"},
                     "source_link": {"type": "string"},
                     "due_at": {"type": "string"},
-                    "repeat_every_seconds": {"type": "integer"},
+                    "repeat_every_seconds": {"type": "integer", "description": "at least 60; 0 stops repeating"},
                     "check_by": {"type": "string"},
                     "needs_you": {
                         "type": "string",

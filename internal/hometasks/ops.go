@@ -263,8 +263,11 @@ func Update(e *Env, ref string, upd UpdateInput) (*Task, error) {
 		}
 		// Before due_at: a new due time starts the schedule afresh.
 		if upd.RepeatEverySeconds != nil {
-			if t.Wake.Kind != WakeDue || !validRepeat(*upd.RepeatEverySeconds) {
-				return false, errf("repeat_every_seconds requires a due wake and an interval in range")
+			if t.Wake.Kind != WakeDue {
+				return false, errf("repeat_every_seconds requires a due wake, not %s", t.Wake.Kind)
+			}
+			if err := checkRepeat(*upd.RepeatEverySeconds); err != nil {
+				return false, errf("updates: repeat_every_seconds: %v", err)
 			}
 			t.setRepeat(*upd.RepeatEverySeconds, e.now())
 		}

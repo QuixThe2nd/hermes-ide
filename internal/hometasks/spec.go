@@ -160,8 +160,8 @@ func ValidateCreate(in CreateInput) error {
 		if _, err := ParseTime(in.Wake.DueAt); err != nil {
 			return errf("create refused: due wake needs a valid due_at time: %v", err)
 		}
-		if !validRepeat(in.Wake.RepeatEverySeconds) {
-			return errf("create refused: repeat interval out of range")
+		if err := checkRepeat(in.Wake.RepeatEverySeconds); err != nil {
+			return errf("create refused: %v", err)
 		}
 	case WakeJob:
 		// JobID may still be empty at record time (the job is created after
@@ -184,10 +184,20 @@ func ValidateCreate(in CreateInput) error {
 	return nil
 }
 
-const maxDuration = time.Duration(1<<63 - 1)
+const (
+	maxDuration = time.Duration(1<<63 - 1)
+	// minRepeat is how often the gateway checks tasks, in seconds.
+	minRepeat = 60
+)
 
-func validRepeat(seconds int64) bool {
-	return seconds >= 0 && seconds <= int64(maxDuration/time.Second)
+// checkRepeat judges a requested repeat interval; 0 means no repeat. Tasks
+// saved with a shorter one keep it and get one reminder per check.
+func checkRepeat(seconds int64) error {
+	if seconds != 0 && (seconds < minRepeat || seconds > int64(maxDuration/time.Second)) {
+		return fmt.Errorf("repeat interval must be 0 (no repeat) or at least %d seconds, because reminders "+
+			"are checked once a minute, and at most %d; got %d", minRepeat, int64(maxDuration/time.Second), seconds)
+	}
+	return nil
 }
 
 // time.Parse also accepts single-digit hours, comma fractions, truncated

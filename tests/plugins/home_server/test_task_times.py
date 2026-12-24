@@ -16,7 +16,7 @@ def test_invalid_relative_time(tasks, hermes, value):
 
 
 def test_invalid_repeat_not_coerced(tasks, hermes):
-    for repeat in (-1, 0.5, True, 10_000_000_000):
+    for repeat in (-1, 0.5, True, 1, 59, 10_000_000_000):
         wake = {"kind": "due", "at": "1d", "repeat_seconds": repeat}
         result = json.loads(tasks.handle_track_task(_create_args(wake=wake)))
         assert not result["ok"] and "repeat" in result["error"]
