@@ -647,7 +647,8 @@ def ensure_tasks_channel_at_startup(home: Path) -> bool:
     Gates, in order: guild configured, a state file exists (the first
     provision is always an explicit /sethomeserver), the chat module is
     enabled, and no tasks channel meta is recorded. The meta's presence is
-    the gate: a user-deleted tasks channel is never recreated here.
+    the gate: a user-deleted tasks channel is never recreated here. A recorded
+    forum only gains the state tags it was set up without.
     """
     from plugins.home_server.core import state_path
 
@@ -656,6 +657,29 @@ def ensure_tasks_channel_at_startup(home: Path) -> bool:
         return state_path().is_file() and _provision_tasks_channel(home)
     finally:
         reset_hermes_home_override(token)
+
+
+def _add_new_forum_tags(state: Dict[str, Any], recorded: Dict[str, Any]) -> bool:
+    from plugins.home_server.core import (
+        CHANNEL_TYPE_FORUM,
+        TASKS_FORUM_TAGS,
+        HomeServerError,
+        discord_client,
+        save_state,
+    )
+
+    known = recorded.get("tags") or {}
+    if recorded.get("kind") != CHANNEL_TYPE_FORUM or set(TASKS_FORUM_TAGS) <= set(known):
+        return False
+    try:
+        offered = discord_client().ensure_forum_tags(str(recorded["id"]), TASKS_FORUM_TAGS)
+    except HomeServerError as exc:
+        if exc.status != 404:
+            raise
+        return False  # the user deleted it
+    recorded["tags"] = {name: offered[name] for name in TASKS_FORUM_TAGS if name in offered}
+    save_state(state)
+    return True
 
 
 def _provision_tasks_channel(home: Path) -> bool:
@@ -678,12 +702,14 @@ def _provision_tasks_channel(home: Path) -> bool:
         state = load_state()
         if not state:
             return False
+        guild_id = str(state.get("guild_id") or "")
+        if guild_id != config["guild_id"]:
+            return False
         meta = state.setdefault("channel_meta", {})
         if meta.get("tasks"):
-            return False
+            return _add_new_forum_tags(state, meta["tasks"])
         category_id = str((state.get("categories") or {}).get("chat") or "")
-        guild_id = str(state.get("guild_id") or "")
-        if not category_id or guild_id != config["guild_id"]:
+        if not category_id:
             return False
         client = discord_client()
         # A create may have landed before a lost response or state save.
@@ -913,13 +939,19 @@ _TASKS_PROMPT = """## Tracked tasks
 
 When the user asks you to remind them of something, keep track of it, or tell them when it's done, use the `track_task` tool — never answer with a bare verbal promise or a cron job alone. `track_task` creates a durable task with its own thread in the home server's tasks channel; a background loop posts due reminders, watches any linked cron job, and repairs the thread if it is archived or deleted. When you create a task, link its thread in your reply. Recurring digests and reports still belong in cron, not `track_task`. Do not import past to-dos or assemble a backlog unless the user asks.
 
+Track your own long work too, without being asked. When work you are doing will continue after your reply, for example in a background delegation or process, call `track_task` with action="create", task_type="working" and wake={"kind": "check_by", "at": "when you expect to finish"}, and link the thread in that reply. If an open task already covers the work, keep using it instead of creating a second one; action="list" shows the open tasks. Keep a working task current with updates={"progress": "one short line"}, which edits its opening post without a ping. As soon as you know that the finish time moves, set the new one with updates={"check_by": "new time"}. When the work ends, finish the task with the result, also if it failed. Work you complete within the turn gets no task.
+
 If a task needs input, call `track_task` with action="update", task_id and updates={"needs_you": "your specific question"}. This pings the owner once in the thread without stopping the wake. Reuse the same wording for the same need. When answered, clear it with updates={"needs_you": ""}."""
 
-_TOOL_SCHEMA = {
+_TOOL_SCHEMA: Dict[str, Any] = {
     "name": "track_task",
     "description": (
         "Track something the user asked to be reminded about, kept an eye on, "
-        "or told about when done. Creates a durable task with its own Discord "
+        "or told about when done. Also track your own work, without being asked, "
+        "whenever it will continue after your reply (for example a background "
+        "delegation or process): create a working task, or reuse the open task for "
+        "that work, link its thread, and finish it when the work ends. Work completed "
+        "within the turn gets no task. Creates a durable task with its own Discord "
         "thread; a background loop posts reminders and watches linked cron jobs."
     ),
     "parameters": {
@@ -933,13 +965,14 @@ _TOOL_SCHEMA = {
             "title": {"type": "string", "description": "short task title (create)"},
             "task_type": {
                 "type": "string",
-                "enum": ["reminder", "waiting"],
-                "description": "reminder = you owe the user a ping; waiting = waiting on someone/something (create)",
+                "enum": ["reminder", "waiting", "working"],
+                "description": "reminder = you owe the user a ping; waiting = waiting on someone/something; working = you are doing the work yourself, needs a check_by wake (create)",
             },
             "what": {"type": "string", "description": "what is being tracked (create)"},
             "hear_back": {"type": "string", "description": "when the user will hear back (create)"},
             "stop_condition": {"type": "string", "description": "when tracking ends (create)"},
             "source_link": {"type": "string", "description": "optional link back to the source (create)"},
+            "progress": {"type": "string", "description": "where the work stands, one short line (create, working only)"},
             "wake": {
                 "type": "object",
                 "description": "what wakes this task — required on create",
@@ -947,7 +980,7 @@ _TOOL_SCHEMA = {
                     "kind": {
                         "type": "string",
                         "enum": ["due", "job", "existing_job", "check_by"],
-                        "description": "due = remind at a time; job = new cron job watches; existing_job = watch a job the user already has; check_by = needs the user after a deadline",
+                        "description": "due = remind at a time; job = new cron job watches; existing_job = watch a job the user already has; check_by = needs the user after a deadline, or for a working task the time you expect to finish",
                     },
                     "at": {"type": "string", "description": "RFC3339 timestamp or duration like 30m/2h/1d (due, check_by)"},
                     "repeat_seconds": {"type": "integer", "description": "repeat interval in seconds, at least 60 (due, optional)"},
@@ -971,7 +1004,11 @@ _TOOL_SCHEMA = {
                     "source_link": {"type": "string"},
                     "due_at": {"type": "string"},
                     "repeat_every_seconds": {"type": "integer", "description": "at least 60; 0 stops repeating"},
-                    "check_by": {"type": "string"},
+                    "check_by": {"type": "string", "description": "new deadline, or new expected finish time of a working task"},
+                    "progress": {
+                        "type": "string",
+                        "description": "Where your work stands, one short line (working tasks only). Edits the opening post without a ping; empty string clears it.",
+                    },
                     "needs_you": {
                         "type": "string",
                         "description": "Question to ping the owner once in the task thread. Reuse wording until the need changes; empty string clears it after an answer. Omit to leave unchanged.",

@@ -36,6 +36,7 @@ _TASKS_CHANNEL_ID = "7001"
 _TAGS = {
     "Reminder": "101",
     "Waiting on someone": "102",
+    "Working": "105",
     "Needs you": "103",
     "Broken": "104",
 }

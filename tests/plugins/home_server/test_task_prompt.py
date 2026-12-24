@@ -1,3 +1,5 @@
+import json
+import re
 import shutil
 
 import pytest
@@ -108,3 +110,16 @@ def test_task_prompt_is_stable_when_the_bridge_disappears(session, go_binary, mo
     # Compression re-renders; the session still carries the tool, so the text stays too.
     invalidate_system_prompt(agent)
     assert _advertised(agent) == (True, True)
+
+
+def test_calls_shown_in_the_prompt_fit_the_schema():
+    from plugins.home_server import tasks as engine
+
+    fields = engine._TOOL_SCHEMA["parameters"]["properties"]
+    shown = {name: [json.loads(example) for example in re.findall(name + r"=(\{.*?\})", engine._TASKS_PROMPT)]
+             for name in ("wake", "updates")}
+    assert all(shown.values())
+    for name, examples in shown.items():
+        assert set().union(*examples) <= set(fields[name]["properties"])
+    for name in ("action", "task_type"):
+        assert set(re.findall(name + r'="(\w+)"', engine._TASKS_PROMPT)) <= set(fields[name]["enum"])

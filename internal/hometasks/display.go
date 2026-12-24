@@ -42,12 +42,12 @@ func (e *Env) displayParts(t *Task) []displayPart {
 	}
 	var parts []displayPart
 	if t.ChannelKind == ChannelKindForum {
-		// A closed task has no tag, which has to be sent too.
-		if ids := e.tagIDsFor(t); len(ids) > 0 || StateTag(t) == "" {
-			parts = append(parts, displayPart{showTag, cmp.Or(strings.Join(ids, ","), "none"), func() error {
-				return client.SetAppliedTags(t.ThreadID, ids)
-			}})
-		}
+		// No tag has to be sent too: a closed task has none, and one this
+		// forum does not have yet must not leave an older state's tag behind.
+		ids := e.tagIDsFor(t)
+		parts = append(parts, displayPart{showTag, cmp.Or(strings.Join(ids, ","), "none"), func() error {
+			return client.SetAppliedTags(t.ThreadID, ids)
+		}})
 	} else if t.StarterMessageID != "" {
 		parts = append(parts, message(showStarter, t.ChannelID, t.StarterMessageID, StarterMessage(t)))
 	}

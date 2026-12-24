@@ -452,7 +452,7 @@ func testEnv(t *testing.T, f *fakeDiscord, channelID string, kind int) *Env {
 		GuildID: f.guildID,
 		OwnerID: "owner-1",
 		Channel: ChannelMeta{ID: channelID, Kind: kind,
-			Tags: map[string]string{TagReminder: "tag-rem", TagWaiting: "tag-wait",
+			Tags: map[string]string{TagReminder: "tag-rem", TagWaiting: "tag-wait", TagWorking: "tag-work",
 				TagNeedsYou: "tag-needs", TagBroken: "tag-broken"}},
 		Now: time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC),
 	}

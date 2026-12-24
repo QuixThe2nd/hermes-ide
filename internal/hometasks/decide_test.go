@@ -240,6 +240,9 @@ func TestStateLabelAndTag(t *testing.T) {
 		{StateDone, TypeReminder, "done", ""},
 		{StateDropped, TypeReminder, "dropped", ""},
 	}
+	for _, state := range []string{StateCreating, StateOpen} {
+		pairs = append(pairs, struct{ state, typ, label, tag string }{state, TypeWorking, "working", TagWorking})
+	}
 	for _, p := range pairs {
 		task := &Task{State: p.state, Type: p.typ}
 		if got := StateLabel(task); got != p.label {

@@ -15,7 +15,7 @@ func (t *Task) syncOpenState() {
 	switch {
 	case t.FaultKey != "":
 		t.State = StateBroken
-	case t.NeedsYou != "" || t.CheckByPinged:
+	case t.NeedsYou != "" || (t.CheckByPinged && t.Type != TypeWorking):
 		t.State = StateNeedsYou
 	default:
 		t.State = StateOpen

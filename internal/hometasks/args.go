@@ -67,7 +67,8 @@ func ReadCreate(raw []byte) (CreateInput, error) {
 	var wake json.RawMessage
 	err := readFields(raw, "create", fields{
 		"id": &in.ID, "title": &in.Title, "type": &in.Type, "what": &in.What, "hear_back": &in.HearBack,
-		"stop_condition": &in.StopCondition, "source_link": &in.SourceLink, "owner_id": &in.OwnerID, "wake": &wake,
+		"stop_condition": &in.StopCondition, "source_link": &in.SourceLink, "progress": &in.Progress,
+		"owner_id": &in.OwnerID, "wake": &wake,
 	})
 	if err != nil || wake == nil {
 		return in, err // ValidateCreate explains a missing wake
@@ -87,7 +88,7 @@ func ReadUpdate(raw []byte) (UpdateInput, error) {
 	into := fields{
 		"title": &upd.Title, "what": &upd.What, "hear_back": &upd.HearBack, "stop_condition": &upd.StopCondition,
 		"source_link": &upd.SourceLink, "due_at": &upd.DueAt, "repeat_every_seconds": &upd.RepeatEverySeconds,
-		"check_by": &upd.CheckBy, "needs_you": &upd.NeedsYou,
+		"check_by": &upd.CheckBy, "progress": &upd.Progress, "needs_you": &upd.NeedsYou,
 	}
 	err := readFields(raw, "updates", into)
 	if err == nil && upd == (UpdateInput{}) {
@@ -118,7 +119,7 @@ func ReadArgs(e *Env, raw []byte) (call *Call, jobPrompt string, err error) {
 	err = readVariant(raw, "track_task", "action", &call.Op, map[string]fields{
 		"create": {
 			"title": &in.Title, "task_type": &in.Type, "what": &in.What, "hear_back": &in.HearBack,
-			"stop_condition": &in.StopCondition, "source_link": &in.SourceLink, "wake": &wake,
+			"stop_condition": &in.StopCondition, "source_link": &in.SourceLink, "progress": &in.Progress, "wake": &wake,
 		},
 		"list":   {"include_closed": &call.IncludeClosed},
 		"update": {"task_id": &taskID, "thread_id": &threadID, "updates": &updates},

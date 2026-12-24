@@ -36,6 +36,10 @@ _BAD_CREATE = [
     ({"what": ["bread"]}, "what", ""),
     ({"source_link": ""}, "source_link", ""),
     ({"task_type": "chore"}, "type", "waiting"),
+    ({"task_type": "working"}, "check_by", "expect to finish"),
+    ({"task_type": "working", "wake": {"kind": "existing_job", "job_id": "x"}}, "check_by", "expect to finish"),
+    ({"task_type": "working", "wake": {"kind": "check_by", "at": "2h"}, "progress": " "}, "progress", ""),
+    ({"progress": "Half way"}, "progress", "working"),
 ]
 
 
@@ -57,6 +61,7 @@ def test_bad_create_is_refused(tasks, hermes, discord_server, change, field, val
     ({"needs_you": None}, "needs_you", ""),
     ({"due_at": ""}, "due_at", ""),
     ({"check_by": "2h"}, "check_by", "due"),
+    ({"progress": "Half way"}, "progress", "working"),
 ])
 def test_bad_update_is_refused(tasks, hermes, updates, field, valid):
     task_id = _call(tasks, **_create_args())["task_id"]

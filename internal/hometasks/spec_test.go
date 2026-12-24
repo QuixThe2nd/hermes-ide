@@ -46,6 +46,15 @@ func TestValidateCreateTable(t *testing.T) {
 		{"no title", func(in *CreateInput) { in.Title = "" }, "title"},
 		{"no what", func(in *CreateInput) { in.What = "" }, "what"},
 		{"bad type", func(in *CreateInput) { in.Type = "quest" }, "type"},
+		{"bad type names the good ones", func(in *CreateInput) { in.Type = "quest" }, "reminder, waiting, working"},
+		{"working ok", func(in *CreateInput) {
+			in.Type, in.Progress, in.Wake = TypeWorking, "reading", Wake{Kind: WakeCheckBy, CheckBy: "2026-12-25T09:00:00Z"}
+		}, ""},
+		{"working with a due time", func(in *CreateInput) { in.Type = TypeWorking }, "check_by"},
+		{"working with a job", func(in *CreateInput) { in.Type, in.Wake = TypeWorking, Wake{Kind: WakeJob} }, "check_by"},
+		{"working without a wake", func(in *CreateInput) { in.Type, in.Wake = TypeWorking, Wake{} }, "expect to finish"},
+		{"working without a time", func(in *CreateInput) { in.Type, in.Wake = TypeWorking, Wake{Kind: WakeCheckBy} }, "check_by"},
+		{"progress on a reminder", func(in *CreateInput) { in.Progress = "reading" }, "progress"},
 		{"bad due time", func(in *CreateInput) { in.Wake.DueAt = "soon-ish" }, "due_at"},
 	}
 	for _, tc := range cases {

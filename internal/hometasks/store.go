@@ -77,6 +77,13 @@ type Task struct {
 	Faults        map[string]bool   `json:"faults,omitempty"`
 	FaultCauses   map[string]string `json:"fault_causes,omitempty"`
 	CheckByPinged bool              `json:"check_by_pinged,omitempty"`
+
+	// Working tasks only. Late is saved, not derived from the clock, so that
+	// what was drawn can be compared with it. ReportedAt is the last update.
+	Progress   string `json:"progress,omitempty"`
+	Late       bool   `json:"late,omitempty"`
+	ReportedAt string `json:"reported_at,omitempty"`
+
 	// JobCheckedAt is when the last facts used for this task were read.
 	JobCheckedAt string `json:"job_checked_at,omitempty"`
 	// LateChecks counts the checks that found the job late with no sign of the

@@ -309,6 +309,7 @@ func (e *Env) tickTask(task Task, jobs map[string]JobFacts, result *TickResult) 
 	}
 	e.checkReminder(&task, result)
 	e.checkJob(&task, jobs, result)
+	e.checkWork(&task, result)
 	e.checkByDeadline(&task, result)
 	if task.needPending() {
 		if current := e.reloadTask(task.ID); current != nil && current.needPending() {
@@ -580,15 +581,20 @@ func (e *Env) checkJob(task *Task, jobs map[string]JobFacts, result *TickResult)
 	}
 }
 
-// checkByDeadline marks a task Needs you once its check-by time passes.
+// checkByDeadline pings once when a task's check-by time passes, or when late
+// work seems to have stalled.
 func (e *Env) checkByDeadline(task *Task, result *TickResult) {
 	current := e.reloadTask(task.ID)
 	if current == nil || current.ThreadID == "" || !CheckByDue(current, e.now()) {
 		return
 	}
+	body, action := NeedsYouMessage(current), "needs you (check-by passed)"
+	if current.Type == TypeWorking {
+		body, action = StalledMessage(current), "may have stalled"
+	}
 	claim := current.wakeClaim("checkby")
-	status, err := e.postOnce(current, claim, NeedsYouMessage(current), func(t *Task) bool {
-		return t.WakeSequence == current.WakeSequence && !t.CheckByPinged
+	status, err := e.postOnce(current, claim, body, func(t *Task) bool {
+		return t.WakeSequence == current.WakeSequence && CheckByDue(t, e.now())
 	})
 	if err != nil {
 		result.Errors = append(result.Errors, fmt.Sprintf("task %s: checkpoint %v", current.ID, err))
@@ -598,7 +604,7 @@ func (e *Env) checkByDeadline(task *Task, result *TickResult) {
 	}
 	e.finalizeCheckBy(current.ID, claim, current.WakeSequence)
 	if status == posted {
-		result.Actions = append(result.Actions, fmt.Sprintf("task %s: needs you (check-by passed)", current.ID))
+		result.Actions = append(result.Actions, fmt.Sprintf("task %s: %s", current.ID, action))
 	}
 }
 

@@ -219,3 +219,45 @@ def test_startup_overlap(hermes, startup, make_discord, state):
         b.result()
     assert discord.count("POST") == 1
     assert state()["channels"]["chat"]["tasks"] == _tasks_channel(discord)["id"]
+
+
+def _record_older_forum(discord, guild, user_tags=1, **recorded):
+    """A tasks channel that was set up before the Working tag existed."""
+    from plugins.home_server import core
+
+    tags = {name: f"t{i}" for i, name in enumerate(TASKS_FORUM_TAGS) if name != "Working"}
+    offered = [{"id": tid, "name": name} for name, tid in tags.items()]
+    offered += [{"id": f"u{i}", "name": f"User tag {i}"} for i in range(user_tags)]
+    discord.add_channel(id="a", name="tasks", type=CHANNEL_TYPE_FORUM, parent_id="6000", available_tags=offered)
+    meta = {"id": "a", "kind": CHANNEL_TYPE_FORUM, "tags": tags, **recorded}
+    core.save_state({"guild_id": guild, "categories": {"chat": "6000"}, "channel_meta": {"tasks": meta}})
+    return tags, offered
+
+
+@pytest.mark.parametrize("user_tags,fits", [(1, True), (15, True), (16, False)])
+def test_startup_gives_a_recorded_forum_its_new_tag(hermes, guild, startup, make_discord, state, user_tags, fits):
+    discord = make_discord()
+    tasks = startup(discord)
+    tags, offered = _record_older_forum(discord, guild, user_tags)
+    for _ in range(2):
+        tasks.ensure_tasks_channel_at_startup(hermes)
+    added = [t for t in _tasks_channel(discord)["available_tags"] if t not in offered]
+    assert [t["name"] for t in added] == ["Working"] * fits
+    assert len(_tasks_channel(discord)["available_tags"]) == len(offered) + fits
+    assert state()["channel_meta"]["tasks"]["tags"] == {**tags, **{t["name"]: t["id"] for t in added}}
+    assert discord.mutations == [("PATCH", "/channels/a")] * fits
+
+
+@pytest.mark.parametrize("change", ["text channel", "other guild", "deleted"])
+def test_startup_adds_no_tag_elsewhere(hermes, guild, startup, make_discord, state, change):
+    discord = make_discord()
+    tasks = startup(discord)
+    if change == "text channel":
+        _record_older_forum(discord, guild, kind=CHANNEL_TYPE_TEXT, tags={})
+    else:
+        _record_older_forum(discord, "other" if change == "other guild" else guild)
+    if change == "deleted":
+        del discord.channels["a"]
+    before = state()
+    assert not tasks.ensure_tasks_channel_at_startup(hermes)
+    assert not discord.mutations and state() == before

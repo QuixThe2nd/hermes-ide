@@ -307,42 +307,45 @@ func CheckByDue(t *Task, now time.Time) bool {
 	if err != nil {
 		return false
 	}
+	if t.Type == TypeWorking {
+		deadline = t.stallTime(deadline)
+	}
 	return !now.Before(deadline)
 }
 
-// StateLabel is the short plain-English state phrase used in thread titles
-// and text-mode starter messages. A closing task already shows its outcome.
-func StateLabel(t *Task) string {
-	switch cmp.Or(t.PendingClose, t.State) {
-	case StateCreating, StateOpen:
-		if t.Type == TypeReminder {
-			return "reminder set"
-		}
-		return "waiting"
-	case StateNeedsYou:
-		return "needs you"
-	case StateBroken:
-		return "broken"
-	case StateDone:
-		return "done"
-	case StateDropped:
-		return "dropped"
-	}
-	return t.State
+// look is how Discord names a task's state: a label in texts, a tag on forum
+// threads. A closed task has no tag.
+type look struct{ label, tag string }
+
+var typeLooks = map[string]look{
+	TypeReminder: {"reminder set", TagReminder},
+	TypeWaiting:  {"waiting", TagWaiting},
+	TypeWorking:  {"working", TagWorking},
 }
 
-// StateTag maps a task to its forum tag ("" = no tag for closed tasks).
-func StateTag(t *Task) string {
-	switch cmp.Or(t.PendingClose, t.State) {
-	case StateCreating, StateOpen:
-		if t.Type == TypeReminder {
-			return TagReminder
-		}
-		return TagWaiting
-	case StateNeedsYou:
-		return TagNeedsYou
-	case StateBroken:
-		return TagBroken
-	}
-	return ""
+var stateLooks = map[string]look{
+	StateNeedsYou: {"needs you", TagNeedsYou},
+	StateBroken:   {"broken", TagBroken},
+	StateDone:     {"done", ""},
+	StateDropped:  {"dropped", ""},
 }
+
+// look of a healthy open task depends on its type. A closing task already
+// shows its outcome.
+func (t *Task) look() look {
+	state := cmp.Or(t.PendingClose, t.State)
+	if state != StateCreating && state != StateOpen {
+		return stateLooks[state]
+	}
+	if of, known := typeLooks[t.Type]; known {
+		return of
+	}
+	return typeLooks[TypeWaiting]
+}
+
+// StateLabel is the short plain-English state phrase used in thread titles
+// and text-mode starter messages.
+func StateLabel(t *Task) string { return cmp.Or(t.look().label, t.State) }
+
+// StateTag maps a task to its forum tag ("" = no tag for closed tasks).
+func StateTag(t *Task) string { return t.look().tag }

@@ -29,7 +29,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -39,6 +41,7 @@ import (
 const (
 	TypeReminder = "reminder"
 	TypeWaiting  = "waiting"
+	TypeWorking  = "working" // the agent does the work itself, see working.go
 )
 
 // Task states. "creating" is the pre-persist phase of Create: a task that
@@ -58,7 +61,7 @@ const (
 	WakeDue         = "due"          // DueAt (+ optional RepeatEverySeconds)
 	WakeJob         = "job"          // cron job created by this feature
 	WakeExistingJob = "existing_job" // cron job the user already had
-	WakeCheckBy     = "check_by"     // human checkpoint time
+	WakeCheckBy     = "check_by"     // human checkpoint time, or when a working task should finish
 )
 
 // Forum tag names, created on the tasks forum channel and applied to threads
@@ -67,12 +70,13 @@ const (
 const (
 	TagReminder = "Reminder"
 	TagWaiting  = "Waiting on someone"
+	TagWorking  = "Working"
 	TagNeedsYou = "Needs you"
 	TagBroken   = "Broken"
 )
 
 // ForumTagNames is the canonical required-tag set, in display order.
-var ForumTagNames = []string{TagReminder, TagWaiting, TagNeedsYou, TagBroken}
+var ForumTagNames = []string{TagReminder, TagWaiting, TagWorking, TagNeedsYou, TagBroken}
 
 // Discord channel kinds this feature deals with.
 const (
@@ -120,7 +124,8 @@ type Wake struct {
 	// cron store is written. Any other text is PromptEdited and left alone.
 	PromptKeys   []string `json:"prompt_keys,omitempty"`
 	PromptEdited bool     `json:"prompt_edited,omitempty"`
-	// WakeCheckBy: RFC3339 checkpoint after which the task needs the user.
+	// WakeCheckBy: RFC3339 checkpoint after which the task needs the user, or
+	// for a working task when the agent expects to finish.
 	CheckBy string `json:"check_by,omitempty"`
 }
 
@@ -133,6 +138,7 @@ type CreateInput struct {
 	HearBack      string `json:"hear_back"`
 	StopCondition string `json:"stop_condition"`
 	SourceLink    string `json:"source_link,omitempty"`
+	Progress      string `json:"progress,omitempty"` // working tasks only
 	Wake          Wake   `json:"wake"`
 	OwnerID       string `json:"owner_id,omitempty"`
 }
@@ -143,8 +149,9 @@ func ValidateCreate(in CreateInput) error {
 	if strings.TrimSpace(in.Title) == "" {
 		return errf("create refused: title is required")
 	}
-	if in.Type != TypeReminder && in.Type != TypeWaiting {
-		return errf("create refused: type must be %q or %q", TypeReminder, TypeWaiting)
+	if _, known := typeLooks[in.Type]; !known {
+		return errf("create refused: unknown type %q; use one of: %s", in.Type,
+			strings.Join(slices.Sorted(maps.Keys(typeLooks)), ", "))
 	}
 	if strings.TrimSpace(in.What) == "" {
 		return errf("create refused: what is required (what is being tracked)")
@@ -154,6 +161,9 @@ func ValidateCreate(in CreateInput) error {
 	}
 	if strings.TrimSpace(in.StopCondition) == "" {
 		return errf("create refused: stop_condition is required (when tracking ends)")
+	}
+	if err := checkWorking(in); err != nil {
+		return err
 	}
 	switch in.Wake.Kind {
 	case WakeDue:

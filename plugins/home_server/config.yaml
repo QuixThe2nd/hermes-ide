@@ -25,6 +25,9 @@ discord_home_server:
     # A watcher can ask for input via track_task update (needs_you: question).
     # Clear it with needs_you: "" after answering. A broken job takes display
     # priority until recovery. Moving a due or check-by time rearms its ping.
+    # A working task is a long job of the agent itself, its check-by time the
+    # expected finish. Late is shown without a ping; an hour late with no
+    # update pings once. Tasks forums lacking a state tag get it at startup.
     # A cron job created for a task gets the task's new text on update. If its
     # prompt was edited by hand it is left alone, and the thread says so until
     # the edit is undone. A job you made yourself is never changed. The
@@ -39,8 +42,10 @@ discord_home_server:
     # archived, if the bot can read the thread list.
     # Back up tasks.json and cron/jobs.json together before rollback. Version
     # 1 adds optional fields; old writers discard pending close, watcher setup,
-    # cleanup, request, fault and deadline data. Drain pending work first; check
-    # paused watchers against the backup. Do not mix old and new writers.
+    # cleanup, request, fault, deadline and progress data. One that does not
+    # know working tasks shows them as waiting and says they need you once the
+    # finish time passes. Drain pending work first; check paused watchers
+    # against the backup. Do not mix old and new writers.
     chat: true          # Lounges: inbox, outbox, tasks (forum or text fallback)
     memory: true        # Category "Memories": text channels explicit-facts, deductions, patterns, contradictions (renames legacy "Honcho Memory"/"Honcho Memories" in place)
     quotas: true        # Category "Models": voice channels Codex, Kimi, z.ai, Grok, except providers set to false in quota_channels.enabled_providers

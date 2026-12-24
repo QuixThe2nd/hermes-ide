@@ -99,7 +99,8 @@ func validateEnv(e *Env) error {
 func (in CreateInput) task() Task {
 	return Task{
 		ID: in.ID, Title: in.Title, Type: in.Type, What: in.What, HearBack: in.HearBack,
-		StopCondition: in.StopCondition, SourceLink: in.SourceLink, Wake: in.Wake, OwnerID: in.OwnerID,
+		StopCondition: in.StopCondition, SourceLink: in.SourceLink, Progress: oneLine(in.Progress),
+		Wake: in.Wake, OwnerID: in.OwnerID,
 	}
 }
 
@@ -119,6 +120,7 @@ func Create(e *Env, in CreateInput) (*CreateResult, error) {
 	task := in.task()
 	task.State, task.ChannelID, task.ChannelKind = StateCreating, e.Channel.ID, e.Channel.Kind
 	task.NoOrphan, task.CreatedAt, task.UpdatedAt = true, now, now
+	task.Late = task.pastFinish(e.now())
 	if task.ID == "" {
 		task.ID = NextID()
 	}
@@ -208,6 +210,7 @@ type UpdateInput struct {
 	DueAt              *string `json:"due_at,omitempty"`
 	RepeatEverySeconds *int64  `json:"repeat_every_seconds,omitempty"`
 	CheckBy            *string `json:"check_by,omitempty"`
+	Progress           *string `json:"progress,omitempty"`
 	NeedsYou           *string `json:"needs_you,omitempty"`
 }
 
@@ -302,6 +305,9 @@ func Update(e *Env, ref string, upd UpdateInput) (*Task, error) {
 				t.CheckByPinged = false
 				t.syncOpenState()
 			}
+		}
+		if err := t.reportWork(upd, e.now()); err != nil {
+			return false, err
 		}
 		if upd.NeedsYou != nil {
 			if err := t.setNeed(*upd.NeedsYou); err != nil {

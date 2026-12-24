@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import tempfile
 import time
@@ -38,6 +39,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+logger = logging.getLogger(__name__)
 
 HttpFn = Callable[[urllib.request.Request, float], Tuple[int, bytes]]
 SleepFn = Callable[[float], None]
@@ -58,9 +61,12 @@ CHANNEL_TYPE_FORUM = 15
 TASKS_FORUM_TAGS: Tuple[str, ...] = (
     "Reminder",
     "Waiting on someone",
+    "Working",
     "Needs you",
     "Broken",
 )
+# Discord refuses a forum with more tags than this, the ones it has included.
+_MAX_FORUM_TAGS = 20
 
 STATE_DIRNAME = "home_server"
 STATE_FILENAME = "state.json"
@@ -590,11 +596,16 @@ class DiscordClient:
         """Ensure a forum channel offers every wanted tag; return name→id.
 
         Missing tags are merged in — tags the user added are never removed.
+        What does not fit beside them is left out: threads then lack that tag.
         """
         channel = self.get_channel(channel_id)
         existing = list(channel.get("available_tags") or [])
         names = {str(tag.get("name")) for tag in existing}
         missing = [name for name in wanted if name not in names]
+        room = max(_MAX_FORUM_TAGS - len(existing), 0)
+        if len(missing) > room:
+            logger.warning("Forum %s has no room for the tags: %s", channel_id, ", ".join(missing[room:]))
+            missing = missing[:room]
         if missing:
             merged = existing + [{"name": name} for name in missing]
             channel = self._request(

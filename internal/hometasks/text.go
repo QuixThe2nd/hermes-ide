@@ -97,6 +97,7 @@ func FirstPost(t *Task) string {
 		fmt.Fprintf(&b, "Broken: %s\n", cause)
 	}
 	fmt.Fprintf(&b, "**%s** — %s\n", t.shortTitle(), StateLabel(t))
+	b.WriteString(workLines(t))
 	if t.Wake.PromptEdited && t.Open() && t.PendingClose == "" {
 		b.WriteString("Its cron job's prompt may have been edited by hand, so the job does not follow changes to this task.\n")
 	}
@@ -126,7 +127,9 @@ func StarterMessage(t *Task) string {
 		return fmt.Sprintf("Broken: %s\n**%s** — %s", cause, t.shortTitle(), t.What)
 	}
 	state := StateLabel(t)
-	if t.Open() && t.PendingClose == "" {
+	if work := workLines(t); work != "" {
+		state += "\n" + strings.TrimSpace(work)
+	} else if t.Open() && t.PendingClose == "" {
 		state += " · " + wakeSummary(t)
 	}
 	return fmt.Sprintf("**%s** — %s\n%s", t.shortTitle(), state, t.What)
