@@ -9,6 +9,7 @@ import (
 // TTLs and the store). Go owns the decision over these facts; Python owns
 // only their collection.
 type JobFacts struct {
+	Unavailable       bool   `json:"unavailable"`
 	Exists            bool   `json:"exists"`
 	Enabled           bool   `json:"enabled"`
 	Paused            bool   `json:"paused"`
@@ -35,16 +36,17 @@ type JobFacts struct {
 // Fault keys — stable identifiers so the same fault never re-pings until it
 // recovered, and a different fault always does.
 const (
-	FaultJobMissing   = "job_missing"
-	FaultJobUnlinked  = "job_unlinked"
-	FaultJobDisabled  = "job_disabled"
-	FaultJobPaused    = "job_paused"
-	FaultJobCompleted = "job_completed"
-	FaultJobError     = "job_error"
-	FaultJobFailing   = "job_failing"
-	FaultJobDelivery  = "job_delivery_failed"
-	FaultJobOverdue   = "job_overdue"
-	FaultJobInterrupt = "job_interrupted"
+	FaultJobUnavailable = "job_unavailable"
+	FaultJobMissing     = "job_missing"
+	FaultJobUnlinked    = "job_unlinked"
+	FaultJobDisabled    = "job_disabled"
+	FaultJobPaused      = "job_paused"
+	FaultJobCompleted   = "job_completed"
+	FaultJobError       = "job_error"
+	FaultJobFailing     = "job_failing"
+	FaultJobDelivery    = "job_delivery_failed"
+	FaultJobOverdue     = "job_overdue"
+	FaultJobInterrupt   = "job_interrupted"
 )
 
 // JobFault classifies one linked job's health for an OPEN task. It returns
@@ -52,6 +54,9 @@ const (
 // the scheduler's own retry window (not just a future recurrence).
 // The cause strings are the plain-language explanations posted to the user.
 func JobFault(j JobFacts, now time.Time) (key, cause string) {
+	if j.Unavailable {
+		return FaultJobUnavailable, "could not check its cron job; check the cron store and permissions"
+	}
 	if j.Interrupted || j.LatestExecutionStatus == "unknown" {
 		return FaultJobInterrupt, "its cron job was interrupted mid-run and did not recover"
 	}

@@ -660,7 +660,12 @@ def _tick_home(home: Path) -> None:
             from cron.jobs import use_cron_store
 
             with use_cron_store(home):
-                facts = _gather_job_facts(job_ids)
+                for job_id in set(job_ids):
+                    try:
+                        facts.update(_gather_job_facts([job_id]))
+                    except Exception as exc:
+                        logger.warning("Cannot check cron job %s: %s", job_id, exc)
+                        facts[job_id] = {"unavailable": True}
         result = _call_bridge(dict(env, op="tick", jobs=facts))
         for new_thread in result.get("new_threads") or []:
             _seed_thread(
