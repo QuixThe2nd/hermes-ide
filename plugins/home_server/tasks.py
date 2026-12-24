@@ -897,17 +897,15 @@ _TOOL_SCHEMA = {
 }
 
 
-def _tasks_prompt_section(_session_info: Any) -> str:
-    """Static section, advertised only when a tasks channel is recorded —
-    the tool is unavailable without one, and naming an unavailable tool in
-    the prompt invites hallucinated calls. Empty string = section skipped.
+def _tasks_prompt_section(session_info: Any) -> str:
+    """Static section, present exactly when the session was given ``track_task``: naming an
+    absent tool invites hallucinated calls. A session's tools are resolved before its prompt,
+    so reading them never starts a bridge build here. Callers without a session share the
+    tool's own check. Empty string = section skipped.
     """
-    try:
-        if tasks_channel_meta() is not None:
-            return _TASKS_PROMPT
-    except Exception:
-        pass
-    return ""
+    names = session_info.get("tool_names")
+    offered = tool_available() if names is None else "track_task" in names
+    return _TASKS_PROMPT if offered else ""
 
 
 def register(ctx: Any) -> None:
