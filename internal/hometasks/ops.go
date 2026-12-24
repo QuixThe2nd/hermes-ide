@@ -243,13 +243,10 @@ func Update(e *Env, ref string, upd UpdateInput) (*Task, error) {
 			if perr != nil {
 				return false, perr
 			}
-			if t.Wake.Kind == WakeDue {
-				if newDue := parsed.UTC().Format(time.RFC3339); newDue != t.Wake.DueAt {
-					t.Wake.DueAt = newDue
-					// A moved one-shot must fire at the new time: the
-					// watermark from the old instance must not suppress it.
-					t.LastPostedFor = ""
-				}
+			if t.Wake.Kind == WakeDue && movedTime(t.Wake.DueAt, parsed) {
+				t.Wake.DueAt = parsed.UTC().Format(time.RFC3339Nano)
+				t.WakeSequence++
+				t.LastPostedFor = ""
 			}
 		}
 		if upd.RepeatEverySeconds != nil && t.Wake.Kind == WakeDue {
