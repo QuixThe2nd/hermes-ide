@@ -102,8 +102,9 @@ type Wake struct {
 	RepeatEverySeconds int64  `json:"repeat_every_seconds,omitempty"`
 	// WakeJob / WakeExistingJob: cron job id; JobOwned marks jobs this
 	// feature created (only those are removed on finish/drop).
-	JobID    string `json:"job_id,omitempty"`
-	JobOwned bool   `json:"job_owned,omitempty"`
+	JobID      string `json:"job_id,omitempty"`
+	JobOwned   bool   `json:"job_owned,omitempty"`
+	JobRemoved bool   `json:"job_removed,omitempty"`
 	// Retain setup inputs until the linked cron job is activated.
 	Prompt   string `json:"prompt,omitempty"`
 	Schedule string `json:"schedule,omitempty"`

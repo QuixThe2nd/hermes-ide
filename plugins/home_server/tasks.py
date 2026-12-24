@@ -424,8 +424,30 @@ def _create(args: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Dict[str, 
 def _compensate_drop(env: Dict[str, Any], task_id: Any, reason: str) -> None:
     try:
         _call_bridge(dict(env, op="drop", ref=str(task_id or ""), reason=reason))
+        _remove_watchers(Path(env["home"]), str(task_id))
     except Exception:
-        logger.warning("compensating drop of task %s failed", task_id, exc_info=True)
+        logger.warning("compensation pending for task %s", task_id, exc_info=True)
+        raise RuntimeError(f"Task {task_id} saved; cleanup pending. Check before retrying.")
+
+
+def _remove_watchers(home: Path, task_id: str = "") -> None:
+    from cron.jobs import _jobs_lock, get_job, load_jobs, remove_job, use_cron_store
+
+    request = {"op": "removals", "home": str(home), "task_id": task_id}
+    if not _call_bridge(request).get("pending"):
+        return
+    with use_cron_store(home), _jobs_lock():
+        # Re-read after locking: another process may already have acknowledged it.
+        for item in _call_bridge(request).get("pending") or []:
+            job_id = item["job_id"]
+            if not job_id:
+                job_id = next((j["id"] for j in load_jobs()
+                               if j.get("paused_reason") == item["pause_reason"]), "")
+            # remove_job also resolves names. Never pass it a vanished ID.
+            if job_id and get_job(job_id) is not None:
+                if not remove_job(job_id) or get_job(job_id) is not None:
+                    raise RuntimeError(f"Watcher cleanup pending for task {item['task_id']}")
+            _call_bridge({"op": "removed", "home": str(home), "removal": item})
 
 
 def _finish_or_drop(args: Dict[str, Any], home: Path, env: Dict[str, Any], op: str) -> Dict[str, Any]:
@@ -442,11 +464,11 @@ def _finish_or_drop(args: Dict[str, Any], home: Path, env: Dict[str, Any], op: s
     # The bridge only flags feature-created jobs; a pre-existing linked job
     # is never touched.
     remove_job_id = str(response.get("remove_job_id") or "")
-    if remove_job_id:
-        from cron.jobs import remove_job, use_cron_store
-
-        with use_cron_store(home):
-            remove_job(remove_job_id)
+    if remove_job_id or response["task"]["wake"].get("setup_key"):
+        try:
+            _remove_watchers(home, response["task"]["id"])
+        except Exception as exc:
+            raise RuntimeError(f"Task {response['task']['id']} closed; watcher cleanup pending: {exc}") from exc
     return {
         "ok": True,
         "task_id": (response.get("task") or {}).get("id"),
@@ -667,8 +689,14 @@ def _tick_home(home: Path) -> None:
     token = set_hermes_home_override(str(home))
     try:
         listed = _call_bridge({"home": str(home), "op": "list"})
+        cleanup_problem = ""
+        try:
+            _remove_watchers(home)
+        except Exception as exc:
+            logger.warning("Watcher cleanup pending: %s", exc)
+            cleanup_problem = "Task watcher cleanup pending. Check the cron store and permissions."
         if not listed.get("tasks"):
-            _task_incident("")
+            _task_incident(cleanup_problem)
             return
         env = _bridge_env(home)
         if any(not task.get("owner_id") for task in listed["tasks"]):
@@ -708,7 +736,7 @@ def _tick_home(home: Path) -> None:
         for error in result.get("errors") or []:
             logger.warning("hometasks tick: %s", error)
         problem = "Some task updates failed. Check Discord permissions and run /sethomeserver."
-        _task_incident(problem if result.get("errors") else "")
+        _task_incident(problem if result.get("errors") else cleanup_problem)
     except Exception as exc:
         logger.warning("Task processing failed for %s: %s", home, exc)
         if "store is corrupt" in str(exc):

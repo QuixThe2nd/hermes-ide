@@ -119,3 +119,45 @@ def test_restart_before_link(tasks, hermes, monkeypatch):
     recovered, = jobs.load_jobs()
     assert task["wake"].get("job_id") == original["id"] == recovered["id"]
     assert recovered["enabled"]
+
+
+@pytest.mark.parametrize("retry", ["finish", "tick"])
+def test_cleanup_retry(tasks, hermes, discord_server, monkeypatch, retry):
+    import cron.jobs as jobs
+
+    created = _make_job_task(tasks, hermes)
+    owned, = jobs.load_jobs()
+    user = jobs.create_job(prompt="mine", name=owned["id"], schedule="every 1h")
+    args = dict(action="finish", task_id=created["task_id"], result="green")
+    with monkeypatch.context() as m:
+        def busy(job_id):
+            raise OSError("busy")
+        m.setattr(jobs, "remove_job", busy)
+        _call(tasks, **args)
+    if retry == "finish":
+        assert _call(tasks, **args)["already_done"]
+    tasks._tick_home(hermes)
+    tasks._tick_home(hermes)
+    assert [j["id"] for j in jobs.load_jobs()] == [user["id"]]
+    assert len(_pings(discord_server, created)) == 1
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_failed_link_cleanup(tasks, hermes, monkeypatch, busy):
+    import cron.jobs as jobs
+
+    bridge = tasks._call_bridge
+
+    def lose_link(req):
+        if req["op"] == "link_job":
+            raise RuntimeError("link lost")
+        return bridge(req)
+
+    with monkeypatch.context() as m:
+        m.setattr(tasks, "_call_bridge", lose_link)
+        if busy:
+            m.setattr(jobs, "remove_job", lambda job_id: False)
+        assert not _make_job_task(tasks, hermes)["ok"]
+    if busy:
+        tasks._tick_home(hermes)
+    assert not jobs.load_jobs()

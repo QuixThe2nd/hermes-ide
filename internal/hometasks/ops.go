@@ -371,7 +371,7 @@ func closeTask(e *Env, ref, text string, state string) (*CloseResult, error) {
 		return nil, err
 	}
 	if already {
-		return &CloseResult{Task: task, ThreadURL: ThreadURL(e.GuildID, task.ThreadID), AlreadyDone: true}, nil
+		return e.closeResult(task, true), nil
 	}
 	if err := e.deliverClose(&task); err != nil {
 		e.releaseClaim(task.ID, claimKey)
@@ -399,13 +399,18 @@ func closeTask(e *Env, ref, text string, state string) (*CloseResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	return e.closeResult(final, false), nil
+}
+
+func (e *Env) closeResult(final Task, already bool) *CloseResult {
 	removeJob := ""
-	if final.Wake.Kind == WakeJob && final.Wake.JobOwned {
-		removeJob = final.Wake.JobID
+	if pending := final.removal(); pending != nil {
+		removeJob = pending.JobID
 	}
 	return &CloseResult{
 		Task: final, ThreadURL: ThreadURL(e.GuildID, final.ThreadID), RemoveJobID: removeJob,
-	}, nil
+		AlreadyDone: already,
+	}
 }
 
 // A vanished display suffices for a quiet drop, never for a result.

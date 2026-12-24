@@ -39,6 +39,7 @@ type request struct {
 	Reason          string                        `json:"reason,omitempty"`
 	IncludeClosed   bool                          `json:"include_closed,omitempty"`
 	LinkJobID       string                        `json:"link_job_id,omitempty"`
+	Removal         hometasks.Removal             `json:"removal,omitempty"`
 	JobInstructions string                        `json:"job_instructions,omitempty"`
 	Jobs            map[string]hometasks.JobFacts `json:"jobs,omitempty"`
 }
@@ -98,7 +99,7 @@ func dispatch(req *request) (map[string]any, error) {
 	switch req.Op {
 	case "next_id":
 		return map[string]any{"ok": true, "id": hometasks.NextID()}, nil
-	case "create", "link_job", "job_prompt", "watchers", "activated", "list", "update", "finish", "drop", "tick":
+	case "create", "link_job", "job_prompt", "watchers", "activated", "removals", "removed", "list", "update", "finish", "drop", "tick":
 	default:
 		return nil, fmt.Errorf("hometasks: unknown op %q", req.Op)
 	}
@@ -120,6 +121,11 @@ func dispatch(req *request) (map[string]any, error) {
 		}
 		return map[string]any{"ok": true, "task": res.Task,
 			"thread_url": res.ThreadURL, "opening_text": res.OpeningText}, nil
+	case "removals":
+		pending, err := hometasks.Removals(env, req.TaskID)
+		return map[string]any{"ok": true, "pending": pending}, err
+	case "removed":
+		return map[string]any{"ok": true}, hometasks.Removed(env, req.Removal)
 	case "watchers":
 		work, err := hometasks.Watchers(env, req.TaskID)
 		return map[string]any{"ok": true, "work": work}, err

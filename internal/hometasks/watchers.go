@@ -44,3 +44,58 @@ func Activated(e *Env, taskID, jobID string) error {
 		return true, nil
 	})
 }
+
+// Closed records double as a cleanup queue. Before link, only an exact
+// setup marker can identify the paused job. Afterwards use the owned ID.
+type Removal struct {
+	TaskID      string `json:"task_id"`
+	JobID       string `json:"job_id"`
+	PauseReason string `json:"pause_reason"`
+}
+
+func (t *Task) removal() *Removal {
+	w := &t.Wake
+	if t.Open() || w.Kind != WakeJob || w.JobRemoved {
+		return nil
+	}
+	if w.JobOwned && w.JobID != "" {
+		return &Removal{TaskID: t.ID, JobID: w.JobID}
+	}
+	if w.SetupKey != "" && w.JobID == "" {
+		return &Removal{TaskID: t.ID, PauseReason: "Awaiting task link: " + w.SetupKey}
+	}
+	return nil
+}
+
+func Removals(e *Env, taskID string) ([]Removal, error) {
+	var pending []Removal
+	err := WithStore(e.Home, func(s *Store) (bool, error) {
+		for i := range s.Tasks {
+			t := &s.Tasks[i]
+			if taskID != "" && taskID != t.ID {
+				continue
+			}
+			if item := t.removal(); item != nil {
+				pending = append(pending, *item)
+			}
+		}
+		return false, nil
+	})
+	return pending, err
+}
+
+func Removed(e *Env, item Removal) error {
+	return WithStore(e.Home, func(s *Store) (bool, error) {
+		t := s.FindByID(item.TaskID)
+		if t == nil {
+			return false, errf("no task %q", item.TaskID)
+		}
+		pending := t.removal()
+		if pending == nil || *pending != item {
+			return false, errf("watcher cleanup changed for %q", item.TaskID)
+		}
+		t.Wake.JobRemoved = true
+		t.Wake.SetupKey, t.Wake.Prompt, t.Wake.Schedule = "", "", ""
+		return true, nil
+	})
+}
