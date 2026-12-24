@@ -547,6 +547,7 @@ func (e *Env) checkByDeadline(task *Task, result *TickResult) {
 }
 
 func (e *Env) finalizeCheckBy(taskID, claim string, sequence uint64) {
+	var finalized *Task
 	_ = WithStore(e.Home, func(s *Store) (bool, error) {
 		t := s.FindByID(taskID)
 		if t == nil || !t.Open() || t.WakeSequence != sequence || t.CheckByPinged {
@@ -556,9 +557,12 @@ func (e *Env) finalizeCheckBy(taskID, claim string, sequence uint64) {
 		t.syncOpenState()
 		t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
 		t.ReleaseClaim(claim)
-		e.refreshStateDisplay(t)
+		finalized = t
 		return true, nil
 	})
+	if finalized != nil {
+		e.refreshStateDisplay(finalized)
+	}
 }
 
 // refreshStateDisplay shows the new state on the thread: forum threads get

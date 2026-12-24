@@ -6,8 +6,10 @@ package hometasks
 // crash-after-send coverage.
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -60,6 +62,9 @@ type fakeDiscord struct {
 	// storing anything — a clean Discord failure the tick must survive and
 	// retry immediately (no 15-minute claim stall).
 	FailPosts int
+	// Before sees every request ahead of the store lookup, outside f.mu.
+	// Returning true means it already answered (outage, refusal, delay).
+	Before func(w http.ResponseWriter, method, path string, body []byte) bool
 }
 
 func newFakeDiscord(t *testing.T, guildID string) *fakeDiscord {
@@ -123,9 +128,14 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func (f *fakeDiscord) handle(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	path := strings.TrimPrefix(r.URL.Path, "/api/v10")
+	if f.Before != nil && f.Before(w, r.Method, path, body) {
+		return
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	path := strings.TrimPrefix(r.URL.Path, "/api/v10")
 	parts := strings.Split(strings.Trim(path, "/"), "/")
 
 	decode := func(v any) bool {
