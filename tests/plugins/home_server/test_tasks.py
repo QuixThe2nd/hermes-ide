@@ -833,12 +833,13 @@ def test_prompt_section_gated_on_channel_meta(tasks, hermes):
 
 
 def test_retry_markers_and_execution_ledger(tasks, hermes):
-    from cron.executions import create_execution, finish_execution
+    from cron.executions import create_execution, finish_execution, mark_execution_running
     from cron.jobs import create_job, update_job, use_cron_store
 
     with use_cron_store(hermes):
         jid = create_job(prompt="watch", schedule="every 1h")["id"]
         run = create_execution(jid, source="test")
+        mark_execution_running(run["id"])
         finish_execution(run["id"], success=False, error="lost build")
         facts = tasks._gather_job_facts([jid])[jid]
         assert facts["latest_execution_error"] == "lost build"

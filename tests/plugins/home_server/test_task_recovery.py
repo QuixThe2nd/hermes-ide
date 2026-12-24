@@ -235,3 +235,79 @@ def test_incident_ends_by_its_cause(tasks, hermes, discord_server):
         ("broken", 3), ("broken", 3), ("open", 3),
         ("broken", 4), ("broken", 4), ("open", 4),
     ]
+
+
+def test_skipped_start_is_not_a_run(tasks, hermes, discord_server):
+    from cron.executions import create_execution, finish_execution, mark_execution_running
+    from cron.jobs import claim_job_for_fire, create_job, mark_job_run, use_cron_store
+    from cron.scheduler import _process_due_job
+
+    with use_cron_store(hermes):
+        job = create_job(prompt="watch", schedule="every 1h", deliver="discord:1:2")
+    jid = job["id"]
+    created = _call(tasks, **_create_args(
+        task_type="waiting", wake={"kind": "existing_job", "job_id": jid}))
+
+    def start():
+        run = create_execution(jid, source="test")
+        assert claim_job_for_fire(jid) and mark_execution_running(run["id"])
+        return run["id"]
+
+    def finish(run, error=None):
+        mark_job_run(jid, not error, error)
+        finish_execution(run, success=not error, error=error, delivery_outcome="delivered")
+
+    def skip(times=1):
+        """The ticker of another process meets the live run's claim."""
+        for _ in range(times):
+            run = create_execution(jid, source="builtin")
+            assert _process_due_job(dict(job, execution_id=run["id"]), None, None, False)
+
+    seen = []
+
+    def check():
+        tasks._tick_home(hermes)
+        task = _read_store(hermes)["tasks"][created["task_id"]]
+        seen.append((task["state"], len(_pings(discord_server, created))))
+
+    with use_cron_store(hermes):
+        run = start()
+        skip(60)  # more than a page of history
+        check()
+        finish(run)
+        check()
+        finish(start(), error="lost build")
+        check()
+        run = start()
+        skip()
+        check()  # the failure is still the last word
+        finish(run)
+        check()
+    assert seen == [("open", 0), ("open", 0), ("broken", 1), ("broken", 1), ("open", 1)]
+    problem, = _pings(discord_server, created)
+    assert "lost build" in problem
+
+
+@pytest.mark.parametrize("ending", ["failed", "interrupted"])
+def test_real_ending_shows_behind_a_skipped_start(tasks, hermes, discord_server, monkeypatch, ending):
+    import cron.executions as executions
+    from cron.jobs import create_job, use_cron_store
+
+    with use_cron_store(hermes):
+        jid = create_job(prompt="watch", schedule="every 1h", deliver="discord:1:2")["id"]
+        created = _call(tasks, **_create_args(
+            task_type="waiting", wake={"kind": "existing_job", "job_id": jid}))
+        run = executions.create_execution(jid, source="builtin")
+        executions.mark_execution_running(run["id"])
+        if ending == "failed":
+            executions.finish_execution(run["id"], success=False, error="lost build")
+        else:
+            with monkeypatch.context() as m:
+                m.setattr(executions, "_PROCESS_ID", "the next gateway")
+                m.setattr(executions, "_owner_is_live", lambda pid, started: False)
+                assert executions.recover_interrupted_executions() == 1
+        skipped = executions.create_execution(jid, source="builtin")
+        executions.finish_execution(skipped["id"], success=False, error="Fire claim was not acquired")
+        tasks._tick_home(hermes)
+    problem, = _pings(discord_server, created)
+    assert {"failed": "lost build", "interrupted": "interrupted"}[ending] in problem

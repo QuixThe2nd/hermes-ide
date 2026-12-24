@@ -213,7 +213,8 @@ def _gather_job_facts(job_ids: List[str]) -> Dict[str, Any]:
     facts: Dict[str, Any] = {}
     for job_id in job_ids:
         job = get_job(job_id)
-        runs = list_executions(job_id=job_id)  # newest first
+        # Newest first. A start that was skipped says nothing about the job.
+        runs = list_executions(job_id=job_id, include_unstarted=False)
         latest = runs[0] if runs else {}
         status = str(latest.get("status") or "")
         execution = {

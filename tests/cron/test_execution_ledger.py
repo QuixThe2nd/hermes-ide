@@ -515,3 +515,18 @@ def test_job_listing_exposes_latest_execution(monkeypatch, tmp_path):
     listed = jobs.list_jobs(include_disabled=True)
     assert listed[0]["latest_execution"]["id"] == record["id"]
     assert listed[0]["latest_execution"]["status"] == "running"
+
+
+def test_unstarted_attempts_can_be_left_out(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    ran = executions.create_execution("job", source="builtin")
+    executions.mark_execution_running(ran["id"])
+    executions.finish_execution(ran["id"], success=False, error="boom")
+    for _ in range(3):
+        skipped = executions.create_execution("job", source="builtin")
+        executions.finish_execution(skipped["id"], success=False, error="Fire claim was not acquired")
+    waiting = executions.create_execution("job", source="builtin")
+
+    runs = executions.list_executions(job_id="job", limit=2, include_unstarted=False)
+    assert [row["id"] for row in runs] == [waiting["id"], ran["id"]]
+    assert len(executions.list_executions(job_id="job")) == 5

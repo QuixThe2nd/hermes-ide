@@ -321,8 +321,14 @@ def recover_interrupted_executions() -> int:
 
 def list_executions(
     *, job_id: Optional[str] = None, limit: int = 50, before_claimed_at: Optional[str] = None,
+    include_unstarted: bool = True,
 ) -> List[Dict[str, Any]]:
-    """Return indexed, newest-first execution history with cursor pagination."""
+    """Return indexed, newest-first execution history with cursor pagination.
+
+    ``include_unstarted=False`` leaves out attempts closed before they began, such as a fire claim
+    lost to a run in another process. ``started_at`` is written by the one ``claimed`` → ``running``
+    step that every run must win first, so a failure without it had no run.
+    """
     clauses: List[str] = []
     params: List[Any] = []
     if job_id is not None:
@@ -331,6 +337,8 @@ def list_executions(
     if before_claimed_at is not None:
         clauses.append("claimed_at < ?")
         params.append(str(before_claimed_at))
+    if not include_unstarted:
+        clauses.append("NOT (status='failed' AND started_at IS NULL)")
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
     params.append(max(1, min(int(limit), 500)))
     with _transaction() as conn:
