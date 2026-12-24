@@ -170,3 +170,23 @@ func TestResolveTaskByIDOrThread(t *testing.T) {
 		t.Fatal("unknown ref must miss")
 	}
 }
+
+func TestRejectNonStores(t *testing.T) {
+	for _, text := range []string{`null`, `{}`, `{"jobs":[]}`, `{"version":1}`, `{"version":1,"tasks":null}`, `{"version":1,"tasks":[{}]}`, `{"version":2,"tasks":[]}`} {
+		t.Run(text, func(t *testing.T) {
+			home := t.TempDir()
+			path := StorePath(home)
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+				t.Fatal(err)
+			}
+			err := WithStore(home, func(s *Store) (bool, error) { return true, nil })
+			var corrupt *CorruptError
+			if raw, _ := os.ReadFile(path); !errors.As(err, &corrupt) || string(raw) != text {
+				t.Fatalf("not preserved: %s (%v)", raw, err)
+			}
+		})
+	}
+}

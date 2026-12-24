@@ -116,8 +116,16 @@ func LoadStore(home string) (*Store, error) {
 	if err := json.Unmarshal(raw, &store); err != nil {
 		return nil, &CorruptError{Path: path, Err: err}
 	}
-	if store.Tasks == nil {
-		store.Tasks = []Task{}
+	if store.Version != 1 || store.Tasks == nil {
+		return nil, &CorruptError{Path: path, Err: errors.New("expected version 1 and a tasks array")}
+	}
+	seen := make(map[string]bool, len(store.Tasks))
+	for i := range store.Tasks {
+		id := store.Tasks[i].ID
+		if id == "" || seen[id] {
+			return nil, &CorruptError{Path: path, Err: fmt.Errorf("missing or duplicate task id at index %d", i)}
+		}
+		seen[id] = true
 	}
 	return &store, nil
 }
@@ -128,6 +136,9 @@ func SaveStore(home string, store *Store) error {
 	path := StorePath(home)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return errf("creating task store dir: %v", err)
+	}
+	if store.Tasks == nil {
+		store.Tasks = []Task{}
 	}
 	raw, err := json.MarshalIndent(store, "", "  ")
 	if err != nil {
