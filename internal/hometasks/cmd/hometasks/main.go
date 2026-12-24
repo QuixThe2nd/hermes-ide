@@ -140,13 +140,12 @@ func dispatch(req *request) (map[string]any, error) {
 		}
 		return map[string]any{"ok": true, "task": task}, nil
 	case "finish", "drop":
-		text := req.Result
+		var res *hometasks.CloseResult
+		var err error
 		if req.Op == "drop" {
-			text = req.Reason
-		}
-		res, err := hometasks.Finish(env, req.Ref, text)
-		if req.Op == "drop" {
-			res, err = hometasks.Drop(env, req.Ref, text)
+			res, err = hometasks.Drop(env, req.Ref, req.Reason)
+		} else {
+			res, err = hometasks.Finish(env, req.Ref, req.Result)
 		}
 		if err != nil {
 			return nil, err

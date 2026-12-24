@@ -137,6 +137,37 @@ func TestBridgeCreateThenFinish(t *testing.T) {
 	}
 }
 
+func TestBridgeDropDoesNotFinishFirst(t *testing.T) {
+	srv := bridgeServer(t)
+	defer srv.Close()
+	req := baseReq(t, srv, "create")
+	req["create"] = map[string]any{
+		"title": "Build watch", "type": "reminder",
+		"what": "nightly build", "hear_back": "build result",
+		"stop_condition": "build reported",
+		"wake":           map[string]any{"kind": "due", "due_at": "2026-12-25T09:00:00Z"},
+	}
+	resp, code := call(t, req)
+	if code != 0 || resp["ok"] != true {
+		t.Fatalf("create: code=%d resp=%v", code, resp)
+	}
+	task := resp["task"].(map[string]any)
+
+	// Regression: the finish/drop dispatch once ran Finish before Drop, so a
+	// compensating drop left the task "done" and posted a finish message.
+	drop := baseReq(t, srv, "drop")
+	drop["home"] = req["home"]
+	drop["ref"] = task["id"]
+	drop["reason"] = "cron job creation failed"
+	resp, code = call(t, drop)
+	if code != 0 || resp["ok"] != true {
+		t.Fatalf("drop: code=%d resp=%v", code, resp)
+	}
+	if got := resp["task"].(map[string]any)["state"]; got != "dropped" {
+		t.Fatalf("drop must leave the task dropped, got %v", got)
+	}
+}
+
 func TestBridgeCreateRefusesWakeless(t *testing.T) {
 	srv := bridgeServer(t)
 	defer srv.Close()
