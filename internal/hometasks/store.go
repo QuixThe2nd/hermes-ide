@@ -38,6 +38,9 @@ type Task struct {
 	StarterMessageID string `json:"starter_message_id,omitempty"` // text mode
 	FirstMessageID   string `json:"first_message_id,omitempty"`
 	OwnerID          string `json:"owner_id,omitempty"`
+	// NoOrphan is set while every thread creation is accounted for. Without it
+	// (an answer was lost, or an older record) a thread may exist unrecorded.
+	NoOrphan bool `json:"no_orphan,omitempty"`
 	// Shown is what Discord last confirmed, by display part. Anything that
 	// differs from the record is still owed; nil means unknown (older records).
 	Shown map[string]string `json:"shown,omitempty"`

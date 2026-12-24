@@ -2,6 +2,7 @@ package hometasks
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -111,7 +112,15 @@ func ensureDisplay(e *Env, taskID, claimKey string, preClaimed ...bool) error {
 				}
 				created := threadID == ""
 				if created {
-					if threadID, firstID, err = client.CreateForumThread(task.ChannelID, name, FirstPost(&task), e.tagIDsFor(&task)); err != nil {
+					// Saved first: from here a crash or lost answer may leave a thread.
+					if err := save(func(t *Task) { t.NoOrphan = false }); err != nil {
+						return false, err
+					}
+					threadID, firstID, err = client.CreateForumThread(task.ChannelID, name, FirstPost(&task), e.tagIDsFor(&task))
+					if isRejected(err) {
+						return false, errors.Join(err, save(func(t *Task) { t.NoOrphan = true }))
+					}
+					if err != nil {
 						return false, err
 					}
 				}
@@ -411,6 +420,7 @@ func (t *Task) resetDisplay(channel ChannelMeta) {
 	}
 	t.ChannelID, t.ChannelKind = channel.ID, channel.Kind
 	t.ThreadID, t.StarterMessageID, t.FirstMessageID, t.Shown = "", "", "", nil
+	t.NoOrphan = true // nothing created under this key yet
 }
 
 // checkReminder posts a due reminder straight from the record — no cron job,

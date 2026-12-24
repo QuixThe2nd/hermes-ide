@@ -110,7 +110,7 @@ func Create(e *Env, in CreateInput) (*CreateResult, error) {
 		ID: in.ID, Title: in.Title, Type: in.Type, What: in.What,
 		HearBack: in.HearBack, StopCondition: in.StopCondition,
 		SourceLink: in.SourceLink, Wake: in.Wake, OwnerID: in.OwnerID,
-		State: StateCreating, ChannelID: e.Channel.ID, ChannelKind: e.Channel.Kind,
+		State: StateCreating, ChannelID: e.Channel.ID, ChannelKind: e.Channel.Kind, NoOrphan: true,
 		CreatedAt: now, UpdatedAt: now,
 	}
 	if task.ID == "" {
@@ -407,7 +407,21 @@ func (e *Env) closeResult(final Task, already bool) *CloseResult {
 func (e *Env) findDisplay(t *Task) (string, string, error) {
 	client := e.discord()
 	if t.ChannelKind == ChannelKindForum {
-		return client.FindActiveThread(e.GuildID, t.ChannelID, "", t.ID)
+		if t.NoOrphan {
+			return "", "", nil
+		}
+		var others []string
+		if err := WithStore(e.Home, func(s *Store) (bool, error) {
+			for i := range s.Tasks {
+				if other := &s.Tasks[i]; other.ID != t.ID && other.ThreadID != "" {
+					others = append(others, other.ThreadID)
+				}
+			}
+			return false, nil
+		}); err != nil {
+			return "", "", err
+		}
+		return client.FindActiveThread(e.GuildID, t.ChannelID, "", t.ID, others...)
 	}
 	if t.StarterMessageID == "" {
 		return "", "", nil // persisted before attempting a text thread

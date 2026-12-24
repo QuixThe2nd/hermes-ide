@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
@@ -67,6 +68,13 @@ func IsRateLimited(err error) bool { return hasStatus(err, 429) }
 func IsArchived(err error) bool {
 	var apiErr *APIError
 	return errors.As(err, &apiErr) && apiErr.Code == 50083
+}
+
+// isRejected reports a 4xx: Discord answered and did nothing. A 5xx or a lost
+// connection proves neither.
+func isRejected(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.Status >= 400 && apiErr.Status < 500
 }
 
 func hasStatus(err error, status int) bool {
@@ -242,32 +250,37 @@ func (c *Client) ListActiveThreads(guildID string) ([]Channel, error) {
 
 // FindActiveThread checks the opening post, not arbitrary replies. Forum
 // creation has no documented nonce protection. Only a visible, active
-// orphan with an intact marker can be recovered this way.
-func (c *Client) FindActiveThread(guildID, parentID, name, taskID string) (string, string, error) {
+// orphan with an intact marker can be recovered this way. Threads in skip
+// belong to other tasks. One unreadable thread does not end the search, but
+// without a match it leaves the answer unknown, which is an error: the
+// caller would otherwise create a duplicate.
+func (c *Client) FindActiveThread(guildID, parentID, name, taskID string, skip ...string) (string, string, error) {
 	threads, err := c.ListActiveThreads(guildID)
 	if err != nil {
 		return "", "", err
 	}
+	var unread []error
 	for _, thread := range threads {
-		if thread.ParentID == parentID && (name == "" || thread.Name == name) {
-			raw, err := c.do("GET", "/channels/"+thread.ID+"/messages?after=0&limit=1", nil)
-			if err != nil {
-				return "", "", err
-			}
-			var first []Message
-			if err := json.Unmarshal(raw, &first); err != nil {
-				return "", "", err
-			}
-			if len(first) > 0 && strings.HasPrefix(first[0].Content, TaskIDMarker(taskID)+"\n") {
-				ours, err := c.authored(first[0])
-				if err != nil {
-					return "", "", err
-				}
-				if ours {
-					return thread.ID, first[0].ID, nil
-				}
+		if thread.ParentID != parentID || (name != "" && thread.Name != name) || slices.Contains(skip, thread.ID) {
+			continue
+		}
+		var first []Message
+		raw, err := c.do("GET", "/channels/"+thread.ID+"/messages?after=0&limit=1", nil)
+		if err == nil {
+			err = json.Unmarshal(raw, &first)
+		}
+		if err == nil && len(first) > 0 && strings.HasPrefix(first[0].Content, TaskIDMarker(taskID)+"\n") {
+			var ours bool
+			if ours, err = c.authored(first[0]); ours {
+				return thread.ID, first[0].ID, nil
 			}
 		}
+		if err != nil && !IsNotFound(err) {
+			unread = append(unread, errf("thread %s: %v", thread.ID, err))
+		}
+	}
+	if len(unread) > 0 {
+		return "", "", errf("cannot tell whether this task already has a thread, so not creating another: %v", errors.Join(unread...))
 	}
 	return "", "", nil
 }
