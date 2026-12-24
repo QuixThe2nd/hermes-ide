@@ -1,0 +1,364 @@
+package hometasks
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// GetMessage fetches one message; the Thread field carries the thread
+// created from it, if any (Discord allows one thread per message — this is
+// how a crash between thread-create and save adopts instead of duplicating).
+func (c *Client) GetMessage(channelID, messageID string) (*Message, error) {
+	raw, err := c.do("GET", "/channels/"+channelID+"/messages/"+messageID, nil)
+	if err != nil {
+		return nil, err
+	}
+	var msg Message
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		return nil, errf("decoding message: %v", err)
+	}
+	return &msg, nil
+}
+
+// DefaultAPIBase is Discord's REST base; tests inject an httptest URL.
+const DefaultAPIBase = "https://discord.com/api/v10"
+
+const userAgent = "DiscordBot (https://github.com/hermes-agent, 1.0)"
+
+// maxRetryAfter caps the 429 backoff so one tick can never hang.
+const maxRetryAfter = 10 * time.Second
+
+// Client is a minimal Discord REST client for the task feature. The token
+// arrives inside the stdio request — never argv, never logged; no error
+// built here echoes an Authorization header.
+type Client struct {
+	Token   string
+	BaseURL string
+	HTTP    *http.Client
+	// Sleep is overridable in tests; production uses time.Sleep.
+	Sleep func(time.Duration)
+}
+
+// APIError is a Discord non-2xx response.
+type APIError struct {
+	Status int
+	Body   string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("discord returned %d: %s", e.Status, e.Body)
+}
+
+// IsNotFound reports a Discord 404 (deleted channel/thread/message).
+func IsNotFound(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.Status == 404
+}
+
+// Channel is the subset of a Discord channel/thread object we read.
+type Channel struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Type     int    `json:"type"`
+	ParentID string `json:"parent_id"`
+	Archived bool   `json:"archived"` // thread metadata flattened by our decode
+}
+
+// Message is the subset of a Discord message object we read.
+type Message struct {
+	ID     string   `json:"id"`
+	Nonce  string   `json:"nonce"`
+	Thread *Channel `json:"thread,omitempty"`
+}
+
+// NewClient builds a production client.
+func NewClient(token, baseURL string) *Client {
+	if baseURL == "" {
+		baseURL = DefaultAPIBase
+	}
+	return &Client{
+		Token:   token,
+		BaseURL: strings.TrimRight(baseURL, "/"),
+		HTTP:    &http.Client{Timeout: 30 * time.Second},
+		Sleep:   time.Sleep,
+	}
+}
+
+// do performs one request, retrying exactly once on 429 after retry_after.
+// It never includes the token in returned errors.
+func (c *Client) do(method, path string, body any) (json.RawMessage, error) {
+	var payload []byte
+	if body != nil {
+		var err error
+		payload, err = json.Marshal(body)
+		if err != nil {
+			return nil, errf("encoding request: %v", err)
+		}
+	}
+	attempt := func() (int, []byte, error) {
+		req, err := http.NewRequest(method, c.BaseURL+path, bytes.NewReader(payload))
+		if err != nil {
+			return 0, nil, errf("building request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bot "+c.Token)
+		req.Header.Set("User-Agent", userAgent)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := c.HTTP.Do(req)
+		if err != nil {
+			return 0, nil, errf("network error: %v", err)
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		if err != nil {
+			return 0, nil, errf("reading response: %v", err)
+		}
+		return resp.StatusCode, raw, nil
+	}
+	status, raw, err := attempt()
+	if err != nil {
+		return nil, err
+	}
+	if status == 429 {
+		c.Sleep(retryAfter(raw))
+		if status, raw, err = attempt(); err != nil {
+			return nil, err
+		}
+	}
+	if status == 401 {
+		return nil, errf("discord rejected the bot token (401)")
+	}
+	if status == 403 {
+		return nil, &APIError{Status: 403, Body: "missing permission (403): " + snippet(raw)}
+	}
+	if status < 200 || status > 299 {
+		return nil, &APIError{Status: status, Body: snippet(raw)}
+	}
+	return raw, nil
+}
+
+func retryAfter(raw []byte) time.Duration {
+	var parsed struct {
+		RetryAfter float64 `json:"retry_after"`
+	}
+	if json.Unmarshal(raw, &parsed) != nil || parsed.RetryAfter <= 0 {
+		return 0
+	}
+	d := time.Duration(parsed.RetryAfter * float64(time.Second))
+	if d > maxRetryAfter {
+		return maxRetryAfter
+	}
+	return d
+}
+
+func snippet(raw []byte) string {
+	s := string(raw)
+	if len(s) > 200 {
+		return s[:200]
+	}
+	return s
+}
+
+// decodeThread normalises Discord's thread object (archived lives under
+// thread_metadata) into Channel.
+func decodeThread(raw json.RawMessage) (*Channel, error) {
+	var wire struct {
+		ID       string `json:"id"`
+		Name     string `json:"name"`
+		Type     int    `json:"type"`
+		ParentID string `json:"parent_id"`
+		Meta     *struct {
+			Archived bool `json:"archived"`
+		} `json:"thread_metadata"`
+	}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return nil, errf("decoding thread: %v", err)
+	}
+	ch := &Channel{ID: wire.ID, Name: wire.Name, Type: wire.Type, ParentID: wire.ParentID}
+	if wire.Meta != nil {
+		ch.Archived = wire.Meta.Archived
+	}
+	return ch, nil
+}
+
+// GetChannel fetches a channel or thread; 404 surfaces as IsNotFound.
+func (c *Client) GetChannel(id string) (*Channel, error) {
+	raw, err := c.do("GET", "/channels/"+id, nil)
+	if err != nil {
+		return nil, err
+	}
+	return decodeThread(raw)
+}
+
+// ListActiveThreads returns the guild's active (unarchived) threads.
+func (c *Client) ListActiveThreads(guildID string) ([]Channel, error) {
+	raw, err := c.do("GET", "/guilds/"+guildID+"/threads/active", nil)
+	if err != nil {
+		return nil, err
+	}
+	var payload struct {
+		Threads []json.RawMessage `json:"threads"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, errf("decoding active threads: %v", err)
+	}
+	threads := make([]Channel, 0, len(payload.Threads))
+	for _, rawThread := range payload.Threads {
+		thread, err := decodeThread(rawThread)
+		if err != nil {
+			return nil, err
+		}
+		threads = append(threads, *thread)
+	}
+	return threads, nil
+}
+
+// FindActiveThread locates a live thread by parent channel and exact name —
+// the adoption pass that keeps a crash mid-creation from duplicating a
+// thread.
+func (c *Client) FindActiveThread(guildID, parentID, name string) *Channel {
+	threads, err := c.ListActiveThreads(guildID)
+	if err != nil {
+		return nil
+	}
+	for _, thread := range threads {
+		if thread.ParentID == parentID && thread.Name == name {
+			t := thread
+			return &t
+		}
+	}
+	return nil
+}
+
+// PostMessage posts content to a channel/thread. A non-empty nonce is sent
+// with enforce_nonce so a retried send dedupes server-side.
+func (c *Client) PostMessage(channelID, content, nonce string) (string, error) {
+	body := map[string]any{"content": content}
+	if nonce != "" {
+		body["nonce"] = nonce
+		body["enforce_nonce"] = true
+	}
+	raw, err := c.do("POST", "/channels/"+channelID+"/messages", body)
+	if err != nil {
+		return "", err
+	}
+	var msg Message
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		return "", errf("decoding message: %v", err)
+	}
+	return msg.ID, nil
+}
+
+// EditMessage rewrites a message body (text-mode starter state display).
+func (c *Client) EditMessage(channelID, messageID, content string) error {
+	_, err := c.do("PATCH", "/channels/"+channelID+"/messages/"+messageID,
+		map[string]any{"content": content})
+	return err
+}
+
+// MessageWithNonce scans recent messages for one we sent with this nonce —
+// the self-heal for a crash between Discord accepting a post and our save.
+func (c *Client) MessageWithNonce(channelID, nonce string) (string, bool, error) {
+	if nonce == "" {
+		return "", false, nil
+	}
+	raw, err := c.do("GET", "/channels/"+channelID+"/messages?limit=50", nil)
+	if err != nil {
+		return "", false, err
+	}
+	var messages []Message
+	if err := json.Unmarshal(raw, &messages); err != nil {
+		return "", false, errf("decoding messages: %v", err)
+	}
+	for _, msg := range messages {
+		if msg.Nonce == nonce {
+			return msg.ID, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+// CreateForumThread creates a forum post (thread + first message in one
+// call) with the state tag applied. Returns thread and first-message ids.
+func (c *Client) CreateForumThread(channelID, name, content string, tagIDs []string, nonce string) (string, string, error) {
+	message := map[string]any{"content": content}
+	if nonce != "" {
+		message["nonce"] = nonce
+		message["enforce_nonce"] = true
+	}
+	body := map[string]any{
+		"name":                  name,
+		"auto_archive_duration": ThreadAutoArchive,
+		"message":               message,
+	}
+	if len(tagIDs) > 0 {
+		body["applied_tags"] = tagIDs
+	}
+	raw, err := c.do("POST", "/channels/"+channelID+"/threads", body)
+	if err != nil {
+		return "", "", err
+	}
+	thread, err := decodeThread(raw)
+	if err != nil {
+		return "", "", err
+	}
+	var withMessage struct {
+		Message Message `json:"message"`
+	}
+	_ = json.Unmarshal(raw, &withMessage)
+	return thread.ID, withMessage.Message.ID, nil
+}
+
+// CreateThreadFromMessage opens a public thread (type 11) on an existing
+// starter message — the text-channel mode.
+func (c *Client) CreateThreadFromMessage(channelID, messageID, name string) (string, error) {
+	raw, err := c.do("POST",
+		"/channels/"+channelID+"/messages/"+messageID+"/threads",
+		map[string]any{
+			"name":                  name,
+			"type":                  11,
+			"auto_archive_duration": ThreadAutoArchive,
+		})
+	if err != nil {
+		return "", err
+	}
+	thread, err := decodeThread(raw)
+	if err != nil {
+		return "", err
+	}
+	return thread.ID, nil
+}
+
+// ArchiveThread sets a thread's archived flag (reopen when false).
+func (c *Client) ArchiveThread(threadID string, archived bool) error {
+	_, err := c.do("PATCH", "/channels/"+threadID, map[string]any{"archived": archived})
+	return err
+}
+
+// SetAppliedTags replaces a forum thread's applied tags.
+func (c *Client) SetAppliedTags(threadID string, tagIDs []string) error {
+	_, err := c.do("PATCH", "/channels/"+threadID, map[string]any{"applied_tags": tagIDs})
+	return err
+}
+
+// RenameThread renames a thread, tolerating Discord's strict rename rate
+// limit: a 429 skips the rename (state display lives on tags/starter) and
+// reports false.
+func (c *Client) RenameThread(threadID, name string) (bool, error) {
+	_, err := c.do("PATCH", "/channels/"+threadID, map[string]any{"name": name})
+	if err == nil {
+		return true, nil
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.Status == 429 {
+		return false, nil
+	}
+	return false, err
+}

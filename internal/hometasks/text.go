@@ -1,0 +1,141 @@
+package hometasks
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"strings"
+)
+
+// ThreadNameMax is Discord's thread-name limit.
+const ThreadNameMax = 100
+
+// ThreadName builds the short plain-English title including the state, e.g.
+// "Uber refund · waiting". Discord strictly rate-limits renames, so callers
+// set this at creation and on explicit title edits only — never per state
+// change (forum tags / the starter message carry live state instead).
+func ThreadName(t *Task) string {
+	label := StateLabel(t)
+	room := ThreadNameMax - len(label) - 3 // " · "
+	title := t.Title
+	if room > 0 && len(title) > room {
+		title = strings.TrimSpace(title[:room-1]) + "…"
+	}
+	return fmt.Sprintf("%s · %s", title, label)
+}
+
+// FirstPost is the body of the thread's first message: what is tracked, when
+// the user will hear back, and when it stops. It doubles as the seeded
+// opening of the thread's session, so it carries the task ID — an agent
+// answering a reply in the thread learns which task the thread is for.
+func FirstPost(t *Task) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "**%s** — %s\n", t.Title, StateLabel(t))
+	fmt.Fprintf(&b, "Tracking: %s\n", t.What)
+	fmt.Fprintf(&b, "You'll hear back: %s\n", t.HearBack)
+	fmt.Fprintf(&b, "This stops when: %s\n", t.StopCondition)
+	if t.SourceLink != "" {
+		fmt.Fprintf(&b, "Source: %s\n", t.SourceLink)
+	}
+	fmt.Fprintf(&b, "\nTask ID: `%s` — replies in this thread are about this task; "+
+		"use the `track_task` tool with this ID to update, finish, or drop it.", t.ID)
+	return b.String()
+}
+
+// StarterMessage is the text-mode channel message a task thread hangs off.
+// It shows the live state (edited on state changes — thread renames are
+// rate-limited, message edits are not).
+func StarterMessage(t *Task) string {
+	return fmt.Sprintf("**%s** — %s · %s\n%s", t.Title, StateLabel(t), wakeSummary(t), t.What)
+}
+
+func wakeSummary(t *Task) string {
+	switch t.Wake.Kind {
+	case WakeDue:
+		if t.Wake.RepeatEverySeconds > 0 {
+			return fmt.Sprintf("reminder due %s, repeating", t.Wake.DueAt)
+		}
+		return fmt.Sprintf("reminder due %s", t.Wake.DueAt)
+	case WakeJob, WakeExistingJob:
+		return fmt.Sprintf("watching cron job `%s`", t.Wake.JobID)
+	case WakeCheckBy:
+		return fmt.Sprintf("check by %s", t.Wake.CheckBy)
+	}
+	return ""
+}
+
+// ReminderMessage is the due-reminder post, pinging the owner. Late marks
+// reminders posted after downtime so the user knows the instant passed.
+func ReminderMessage(t *Task, instance string, late bool) string {
+	var b strings.Builder
+	b.WriteString(OwnerPing(t.OwnerID))
+	fmt.Fprintf(&b, "⏰ **Reminder: %s**\n%s", t.Title, t.What)
+	if late {
+		fmt.Fprintf(&b, "\n(was due %s — posted late after downtime)", instance)
+	}
+	b.WriteString("\nReply here when done, or ask to drop it.")
+	return b.String()
+}
+
+// FaultMessage is the broken-task ping, posted once per distinct fault.
+func FaultMessage(t *Task, cause string) string {
+	return fmt.Sprintf("%s⚠️ **%s** is broken: %s.\nI'll keep watching it; fix the cron job or drop the task.",
+		OwnerPing(t.OwnerID), t.Title, cause)
+}
+
+// NeedsYouMessage is the check-by ping, posted once.
+func NeedsYouMessage(t *Task) string {
+	return fmt.Sprintf("%s🔔 **%s** needs you: its check-by time (%s) passed.\n%s",
+		OwnerPing(t.OwnerID), t.Title, t.Wake.CheckBy, t.What)
+}
+
+// FinishMessage posts the result with an owner ping before the thread closes.
+func FinishMessage(t *Task, result string) string {
+	return fmt.Sprintf("%s✅ **%s** — done.\n%s", OwnerPing(t.OwnerID), t.Title, result)
+}
+
+// DropMessage closes quietly: a note for thread readers, no owner ping.
+func DropMessage(t *Task) string {
+	return fmt.Sprintf("🗑️ **%s** — dropped without a result.", t.Title)
+}
+
+// OwnerPing renders the owner mention, or nothing when the owner is unknown
+// (lookup failed and no persisted fallback — the post still lands).
+func OwnerPing(ownerID string) string {
+	if ownerID == "" {
+		return ""
+	}
+	return "<@" + ownerID + "> "
+}
+
+// ThreadURL links a thread back from the chat the task was created in.
+func ThreadURL(guildID, threadID string) string {
+	return fmt.Sprintf("https://discord.com/channels/%s/%s", guildID, threadID)
+}
+
+// JobPrompt is the prompt of a cron job this feature creates for a task.
+// It carries the task ID, tells the run to call track_task finish when the
+// stop condition is met, and to stay silent when nothing changed ([SILENT]
+// is the scheduler's delivery-suppression marker).
+func JobPrompt(t *Task, threadURL string) string {
+	return fmt.Sprintf(`You are the watcher for tracked task %s ("%s").
+
+What is being tracked: %s
+Stop condition: %s
+
+Rules for this run:
+- Check on the task. If nothing changed, reply with exactly [SILENT] and nothing else.
+- If the stop condition is met, call the track_task tool with action="finish", task_id=%q, and a result summarising the outcome. That posts the result, pings the owner, and closes the tracking thread.
+- If you need the user, call track_task with action="update" on task %q instead of improvising a new reminder.
+- The task's Discord thread is %s — updates about this task belong there (track_task handles that); do not post about it anywhere else.`,
+		t.ID, t.Title, t.What, t.StopCondition, t.ID, t.ID, threadURL)
+}
+
+// ActionNonce is the deterministic Discord nonce for one (task, action)
+// pair. Crash-after-send and cross-process retries reuse it; with
+// enforce_nonce the Discord side dedupes, and the nonce scan self-heals
+// past Discord's dedup window.
+func ActionNonce(taskID, claimKey string) string {
+	sum := sha256.Sum256([]byte("hometasks:" + taskID + ":" + claimKey))
+	return hex.EncodeToString(sum[:16])
+}

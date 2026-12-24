@@ -1,0 +1,378 @@
+package hometasks
+
+import "time"
+
+// ChannelMeta records how the tasks channel was actually provisioned: its
+// real kind (forum, or text when Discord refused a forum) and, for forums,
+// the tag name→id map used to show state.
+type ChannelMeta struct {
+	ID   string            `json:"id"`
+	Kind int               `json:"kind"`
+	Tags map[string]string `json:"tags,omitempty"`
+}
+
+// Env carries everything an op needs that the Python bridge gathers per
+// profile home. Token travels inside the stdio request — never argv.
+type Env struct {
+	Home    string
+	Token   string
+	APIBase string
+	GuildID string
+	OwnerID string
+	Channel ChannelMeta
+	Now     time.Time
+
+	client *Client
+}
+
+func (e *Env) discord() *Client {
+	if e.client == nil {
+		e.client = NewClient(e.Token, e.APIBase)
+	}
+	return e.client
+}
+
+func (e *Env) now() time.Time {
+	if e.Now.IsZero() {
+		return time.Now().UTC()
+	}
+	return e.Now
+}
+
+// CreateResult is what the tool hands back to the model.
+type CreateResult struct {
+	Task        Task   `json:"task"`
+	ThreadURL   string `json:"thread_url"`
+	OpeningText string `json:"opening_text"` // Python seeds the thread session with this
+}
+
+// CloseResult covers finish and drop.
+type CloseResult struct {
+	Task        Task   `json:"task"`
+	ThreadURL   string `json:"thread_url"`
+	RemoveJobID string `json:"remove_job_id,omitempty"` // set only for feature-created jobs
+	AlreadyDone bool   `json:"already_done,omitempty"`
+}
+
+// TickResult summarises one check pass for the bridge to log.
+type TickResult struct {
+	Actions    []string    `json:"actions"`
+	Errors     []string    `json:"errors,omitempty"`
+	NewThreads []NewThread `json:"new_threads,omitempty"`
+}
+
+// NewThread tells the Python side a thread was (re)created so it can mark
+// participation and seed the thread session for the new thread id.
+type NewThread struct {
+	TaskID      string `json:"task_id"`
+	ThreadID    string `json:"thread_id"`
+	ThreadName  string `json:"thread_name"`
+	OpeningText string `json:"opening_text"`
+}
+
+// validateEnv refuses ops against an unprovisioned or unconfigured home.
+func validateEnv(e *Env) error {
+	if e.Home == "" {
+		return errf("no home given")
+	}
+	if e.Channel.ID == "" {
+		return errf("no tasks channel recorded; run /sethomeserver first")
+	}
+	if e.Token == "" {
+		return errf("no Discord bot token available")
+	}
+	return nil
+}
+
+// Create validates, persists (state "creating"), then builds the Discord
+// display. A crash anywhere resumes via Tick's ensureDisplay, keyed on the
+// durable record — never a duplicate thread.
+func Create(e *Env, in CreateInput) (*CreateResult, error) {
+	if err := validateEnv(e); err != nil {
+		return nil, err
+	}
+	if err := ValidateCreate(in); err != nil {
+		return nil, err
+	}
+	now := e.now().UTC().Format(time.RFC3339)
+	if in.OwnerID == "" {
+		in.OwnerID = e.OwnerID
+	}
+	task := Task{
+		ID: in.ID, Title: in.Title, Type: in.Type, What: in.What,
+		HearBack: in.HearBack, StopCondition: in.StopCondition,
+		SourceLink: in.SourceLink, Wake: in.Wake, OwnerID: in.OwnerID,
+		State: StateCreating, ChannelID: e.Channel.ID, ChannelKind: e.Channel.Kind,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if task.ID == "" {
+		task.ID = NextID()
+	}
+	var created *Task
+	err := WithStore(e.Home, func(s *Store) (bool, error) {
+		if s.FindByID(task.ID) != nil {
+			return false, errf("task id %q already exists", task.ID)
+		}
+		s.Tasks = append(s.Tasks, task)
+		created = &s.Tasks[len(s.Tasks)-1]
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := ensureDisplay(e, task.ID, "create"); err != nil {
+		return nil, err // record stays "creating"; tick resumes it
+	}
+	var final Task
+	if err := WithStore(e.Home, func(s *Store) (bool, error) {
+		t := s.FindByID(task.ID)
+		if t == nil {
+			return false, errf("task %q vanished mid-create", task.ID)
+		}
+		t.State = StateOpen
+		t.UpdatedAt = now
+		final = *t
+		return true, nil
+	}); err != nil {
+		return nil, err
+	}
+	_ = created
+	return &CreateResult{
+		Task:        final,
+		ThreadURL:   ThreadURL(e.GuildID, final.ThreadID),
+		OpeningText: FirstPost(&final),
+	}, nil
+}
+
+// LinkJob records the cron job created for a WakeJob task after the thread
+// exists (the job's delivery targets the thread). Python owns cron writes.
+func LinkJob(e *Env, taskID, jobID string) (*Task, error) {
+	var out Task
+	err := WithStore(e.Home, func(s *Store) (bool, error) {
+		t := s.FindByID(taskID)
+		if t == nil {
+			return false, errf("no task %q", taskID)
+		}
+		if t.Wake.Kind != WakeJob {
+			return false, errf("task %q does not take a new-job wake", taskID)
+		}
+		t.Wake.JobID = jobID
+		t.Wake.JobOwned = true
+		t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
+		out = *t
+		return true, nil
+	})
+	return &out, err
+}
+
+// List returns tasks, open-only unless includeClosed.
+func List(e *Env, includeClosed bool) ([]Task, error) {
+	var out []Task
+	err := WithStore(e.Home, func(s *Store) (bool, error) {
+		for _, t := range s.SortedTasks() {
+			if includeClosed || t.Open() {
+				out = append(out, t)
+			}
+		}
+		return false, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// UpdateInput carries optional field edits; nil means unchanged.
+type UpdateInput struct {
+	Title              *string `json:"title,omitempty"`
+	What               *string `json:"what,omitempty"`
+	HearBack           *string `json:"hear_back,omitempty"`
+	StopCondition      *string `json:"stop_condition,omitempty"`
+	SourceLink         *string `json:"source_link,omitempty"`
+	DueAt              *string `json:"due_at,omitempty"`
+	RepeatEverySeconds *int64  `json:"repeat_every_seconds,omitempty"`
+	CheckBy            *string `json:"check_by,omitempty"`
+}
+
+// Update edits a task's record and refreshes the thread's state display. The
+// thread is renamed only when the title itself changed — Discord strictly
+// rate-limits renames, so state changes ride tags/starter edits instead.
+func Update(e *Env, ref string, upd UpdateInput) (*Task, error) {
+	if err := validateEnv(e); err != nil {
+		return nil, err
+	}
+	var before, after Task
+	err := WithStore(e.Home, func(s *Store) (bool, error) {
+		t := s.ResolveTask(ref)
+		if t == nil {
+			return false, errf("no task with id or thread %q", ref)
+		}
+		if !t.Open() {
+			return false, errf("task %q is closed (%s); create a new one", t.ID, t.State)
+		}
+		before = *t
+		if upd.Title != nil && *upd.Title != "" {
+			t.Title = *upd.Title
+		}
+		if upd.What != nil && *upd.What != "" {
+			t.What = *upd.What
+		}
+		if upd.HearBack != nil && *upd.HearBack != "" {
+			t.HearBack = *upd.HearBack
+		}
+		if upd.StopCondition != nil && *upd.StopCondition != "" {
+			t.StopCondition = *upd.StopCondition
+		}
+		if upd.SourceLink != nil {
+			t.SourceLink = *upd.SourceLink
+		}
+		if upd.DueAt != nil {
+			parsed, perr := ParseDueTime(*upd.DueAt, e.now())
+			if perr != nil {
+				return false, perr
+			}
+			if t.Wake.Kind == WakeDue {
+				if newDue := parsed.UTC().Format(time.RFC3339); newDue != t.Wake.DueAt {
+					t.Wake.DueAt = newDue
+					// A moved one-shot must fire at the new time: the
+					// watermark from the old instance must not suppress it.
+					t.LastPostedFor = ""
+				}
+			}
+		}
+		if upd.RepeatEverySeconds != nil && t.Wake.Kind == WakeDue {
+			t.Wake.RepeatEverySeconds = *upd.RepeatEverySeconds
+		}
+		if upd.CheckBy != nil {
+			parsed, perr := ParseDueTime(*upd.CheckBy, e.now())
+			if perr != nil {
+				return false, perr
+			}
+			if t.Wake.Kind == WakeCheckBy {
+				t.Wake.CheckBy = parsed.UTC().Format(time.RFC3339)
+				t.CheckByPinged = false // moved deadline re-arms the ping
+			}
+		}
+		t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
+		after = *t
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	// Display refresh is best-effort: the store is the truth, a Discord
+	// hiccup must not roll the edit back.
+	client := e.discord()
+	if before.ThreadID != "" {
+		if before.ChannelKind == ChannelKindForum {
+			if first := firstMessageID(&after); first != "" {
+				_ = client.EditMessage(after.ThreadID, first, FirstPost(&after))
+			}
+		} else if after.StarterMessageID != "" {
+			_ = client.EditMessage(after.ChannelID, after.StarterMessageID, StarterMessage(&after))
+		}
+		if before.Title != after.Title {
+			_, _ = client.RenameThread(after.ThreadID, ThreadName(&after))
+		}
+	}
+	return &after, nil
+}
+
+func firstMessageID(t *Task) string {
+	return t.FirstMessageID
+}
+
+// Finish posts the result with an owner ping, closes the thread, and reports
+// the owned job (if any) for the Python side to remove. Idempotent: a
+// second finish on a closed task returns AlreadyDone without re-posting.
+func Finish(e *Env, ref, result string) (*CloseResult, error) {
+	return closeTask(e, ref, result, StateDone)
+}
+
+// Drop closes without a result ping.
+func Drop(e *Env, ref, reason string) (*CloseResult, error) {
+	return closeTask(e, ref, reason, StateDropped)
+}
+
+func closeTask(e *Env, ref, text string, state string) (*CloseResult, error) {
+	if err := validateEnv(e); err != nil {
+		return nil, err
+	}
+	if state == StateDone && text == "" {
+		return nil, errf("finish needs a result to post")
+	}
+	claimKey := "close:" + state
+	// Phase 1: resolve + claim under the store lock.
+	var task Task
+	already := false
+	err := WithStore(e.Home, func(s *Store) (bool, error) {
+		t := s.ResolveTask(ref)
+		if t == nil {
+			return false, errf("no task with id or thread %q", ref)
+		}
+		if !t.Open() {
+			already = true
+			task = *t
+			return false, nil
+		}
+		if _, ok := t.AcquireClaim(claimKey, e.now()); !ok {
+			return false, errf("task %q is being closed by another process; retry shortly", t.ID)
+		}
+		task = *t
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if already {
+		return &CloseResult{Task: task, ThreadURL: ThreadURL(e.GuildID, task.ThreadID), AlreadyDone: true}, nil
+	}
+	// Phase 2: Discord. A missing thread is fine — the store is the truth and
+	// the thread is already gone. The close post reuses the claim nonce, so a
+	// crash after send re-sends a deduped message, never a duplicate.
+	client := e.discord()
+	nonce := ActionNonce(task.ID, claimKey)
+	if task.ThreadID != "" {
+		body := DropMessage(&task)
+		if state == StateDone {
+			body = FinishMessage(&task, text)
+		}
+		if _, found, scanErr := client.MessageWithNonce(task.ThreadID, nonce); scanErr == nil && !found {
+			if _, postErr := client.PostMessage(task.ThreadID, body, nonce); postErr != nil && !IsNotFound(postErr) {
+				return nil, postErr
+			}
+		}
+		if err := client.ArchiveThread(task.ThreadID, true); err != nil && !IsNotFound(err) {
+			return nil, errf("closing thread: %v", err)
+		}
+	}
+	// Phase 3: finalize.
+	var final Task
+	err = WithStore(e.Home, func(s *Store) (bool, error) {
+		t := s.FindByID(task.ID)
+		if t == nil {
+			return false, errf("task %q vanished mid-close", task.ID)
+		}
+		now := e.now().UTC().Format(time.RFC3339)
+		t.State = state
+		t.ClosedAt = now
+		t.UpdatedAt = now
+		t.CloseReason = text
+		if state == StateDone {
+			t.Result = text
+		}
+		t.ReleaseClaim(claimKey)
+		final = *t
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	removeJob := ""
+	if final.Wake.Kind == WakeJob && final.Wake.JobOwned {
+		removeJob = final.Wake.JobID
+	}
+	return &CloseResult{
+		Task: final, ThreadURL: ThreadURL(e.GuildID, final.ThreadID), RemoveJobID: removeJob,
+	}, nil
+}

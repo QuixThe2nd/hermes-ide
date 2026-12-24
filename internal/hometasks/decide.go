@@ -1,0 +1,192 @@
+package hometasks
+
+import (
+	"time"
+)
+
+// JobFacts is the health snapshot of one linked cron job, gathered by the
+// Python bridge from cron/jobs.py + cron/executions.py (which own the claim
+// TTLs and the store). Go owns the decision over these facts; Python owns
+// only their collection.
+type JobFacts struct {
+	Exists            bool   `json:"exists"`
+	Enabled           bool   `json:"enabled"`
+	Paused            bool   `json:"paused"`
+	State             string `json:"state"` // scheduled|paused|completed|error
+	Kind              string `json:"kind"`  // schedule kind: once|interval|cron
+	LastStatus        string `json:"last_status"`
+	LastError         string `json:"last_error"`
+	LastDeliveryError string `json:"last_delivery_error"`
+	FailureStreak     int    `json:"failure_streak"`
+	NextRunAt         string `json:"next_run_at"`
+	LastRunAt         string `json:"last_run_at"`
+	// Claim liveness is computed Python-side, where the TTL constants live.
+	RunClaimLive  bool `json:"run_claim_live"`
+	FireClaimLive bool `json:"fire_claim_live"`
+	// Interrupted marks a job whose run/fire claim went stale mid-run
+	// (crashed worker) — the scheduler cannot see it anymore.
+	Interrupted bool `json:"interrupted"`
+	// LatestExecution carries the executions-ledger row for jobs whose
+	// record vanished (completed/wedged one-shots can leave only that).
+	LatestExecutionStatus string `json:"latest_execution_status"`
+	LatestExecutionError  string `json:"latest_execution_error"`
+}
+
+// Fault keys — stable identifiers so the same fault never re-pings until it
+// recovered, and a different fault always does.
+const (
+	FaultJobMissing   = "job_missing"
+	FaultJobDisabled  = "job_disabled"
+	FaultJobPaused    = "job_paused"
+	FaultJobCompleted = "job_completed"
+	FaultJobError     = "job_error"
+	FaultJobFailing   = "job_failing"
+	FaultJobDelivery  = "job_delivery_failed"
+	FaultJobOverdue   = "job_overdue"
+	FaultJobInterrupt = "job_interrupted"
+)
+
+// JobFault classifies one linked job's health for an OPEN task. It returns
+// ("", "") for a healthy job — one that is running normally or sits inside
+// the scheduler's own retry window (a future next_run_at after a failure).
+// The cause strings are the plain-language explanations posted to the user.
+func JobFault(j JobFacts, now time.Time) (key, cause string) {
+	if !j.Exists {
+		// A completed one-shot can vanish from the job list leaving only an
+		// executions row; the row decides which side of done/broken it fell.
+		if j.LatestExecutionStatus != "" {
+			if j.LatestExecutionStatus == "ok" || j.LatestExecutionStatus == "success" {
+				return FaultJobCompleted, "its cron job finished, but the task is still open"
+			}
+			cause := "its cron job is gone and its last run failed"
+			if j.LatestExecutionError != "" {
+				cause = "its cron job is gone; last error: " + j.LatestExecutionError
+			}
+			return FaultJobMissing, cause
+		}
+		return FaultJobMissing, "its cron job is gone (deleted or lost)"
+	}
+	if j.Interrupted {
+		return FaultJobInterrupt, "its cron job was interrupted mid-run and did not recover"
+	}
+	if j.Paused || j.State == "paused" {
+		return FaultJobPaused, "its cron job is paused"
+	}
+	if !j.Enabled {
+		return FaultJobDisabled, "its cron job is disabled"
+	}
+	if j.State == "completed" {
+		return FaultJobCompleted, "its cron job completed, but the task is still open"
+	}
+	if j.LastDeliveryError != "" {
+		return FaultJobDelivery, "its cron job's last delivery failed: " + j.LastDeliveryError
+	}
+	next, nextErr := ParseTime(j.NextRunAt)
+	nextFuture := nextErr == nil && next.After(now)
+	// A recurring job in state "error" with a future next run is inside the
+	// scheduler's own retry/recompute path — not a fault yet.
+	if j.State == "error" && !nextFuture {
+		cause := "its cron job is in an error state"
+		if j.LastError != "" {
+			cause += ": " + j.LastError
+		}
+		return FaultJobError, cause
+	}
+	if (j.LastStatus == "error" || j.FailureStreak > 0) && !nextFuture {
+		cause := "its cron job is failing and has no scheduled retry"
+		if j.LastError != "" {
+			cause += ": " + j.LastError
+		}
+		return FaultJobFailing, cause
+	}
+	// Overdue: enabled, unpaused, nothing running, and next_run_at lags
+	// past the grace window — the scheduler should have fired it by now.
+	if nextErr == nil && !j.RunClaimLive && !j.FireClaimLive &&
+		now.Sub(next) > OverdueGraceSeconds*time.Second {
+		return FaultJobOverdue, "its cron job is overdue — the scheduler has not run it"
+	}
+	return "", ""
+}
+
+// ReminderDue reports whether a reminder post is owed for the task right
+// now, which due instance it covers, and whether that post is late (found
+// after downtime). The watermark (LastPostedFor) makes each instance
+// exactly-once; a repeating due time produces successive instances.
+func ReminderDue(t *Task, now time.Time) (due bool, instance time.Time, late bool) {
+	if t.Wake.Kind != WakeDue || !t.Open() || t.State == StateCreating {
+		return false, time.Time{}, false
+	}
+	base, err := ParseTime(t.Wake.DueAt)
+	if err != nil {
+		return false, time.Time{}, false
+	}
+	instance = base
+	if t.Wake.RepeatEverySeconds > 0 && t.LastPostedFor != "" {
+		if last, err := ParseTime(t.LastPostedFor); err == nil {
+			step := time.Duration(t.Wake.RepeatEverySeconds) * time.Second
+			// Next unposted instance strictly after the watermark.
+			for !instance.After(last) {
+				instance = instance.Add(step)
+			}
+		}
+	} else if t.LastPostedFor != "" && t.Wake.RepeatEverySeconds <= 0 {
+		return false, time.Time{}, false // one-shot already posted
+	}
+	if instance.After(now) {
+		return false, time.Time{}, false
+	}
+	return true, instance, now.Sub(instance) > LateAfterSeconds*time.Second
+}
+
+// CheckByDue reports whether the check-by wake has passed without the user
+// having been told yet.
+func CheckByDue(t *Task, now time.Time) bool {
+	if t.Wake.Kind != WakeCheckBy || !t.Open() || t.CheckByPinged {
+		return false
+	}
+	if t.State == StateCreating {
+		return false
+	}
+	deadline, err := ParseTime(t.Wake.CheckBy)
+	if err != nil {
+		return false
+	}
+	return !now.Before(deadline)
+}
+
+// StateLabel is the short plain-English state phrase used in thread titles
+// and text-mode starter messages.
+func StateLabel(t *Task) string {
+	switch t.State {
+	case StateCreating, StateOpen:
+		if t.Type == TypeReminder {
+			return "reminder set"
+		}
+		return "waiting"
+	case StateNeedsYou:
+		return "needs you"
+	case StateBroken:
+		return "broken"
+	case StateDone:
+		return "done"
+	case StateDropped:
+		return "dropped"
+	}
+	return t.State
+}
+
+// StateTag maps a task to its forum tag ("" = no tag for closed tasks).
+func StateTag(t *Task) string {
+	switch t.State {
+	case StateCreating, StateOpen:
+		if t.Type == TypeReminder {
+			return TagReminder
+		}
+		return TagWaiting
+	case StateNeedsYou:
+		return TagNeedsYou
+	case StateBroken:
+		return TagBroken
+	}
+	return ""
+}
