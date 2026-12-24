@@ -378,11 +378,7 @@ func (e *Env) replaceDisplay(current *Task, result *TickResult) {
 			return false, nil
 		}
 		acquired = true
-		t.DisplayKey = "repair:" + current.ThreadID
-		t.ChannelID, t.ChannelKind = e.Channel.ID, e.Channel.Kind
-		t.ThreadID = ""
-		t.StarterMessageID = ""
-		t.FirstMessageID = ""
+		t.resetDisplay(e.Channel)
 		return true, nil
 	}); err != nil {
 		result.Errors = append(result.Errors, err.Error())
@@ -403,6 +399,14 @@ func (e *Env) replaceDisplay(current *Task, result *TickResult) {
 			ThreadName: ThreadName(recreated), OpeningText: FirstPost(recreated),
 		})
 	}
+}
+
+func (t *Task) resetDisplay(channel ChannelMeta) {
+	if t.ThreadID != "" {
+		t.DisplayKey = "repair:" + t.ThreadID
+	}
+	t.ChannelID, t.ChannelKind = channel.ID, channel.Kind
+	t.ThreadID, t.StarterMessageID, t.FirstMessageID = "", "", ""
 }
 
 // checkReminder posts a due reminder straight from the record — no cron job,

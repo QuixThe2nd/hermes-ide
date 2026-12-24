@@ -2,6 +2,7 @@ package hometasks
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -24,6 +25,25 @@ func TestAdoptAfterEdit(t *testing.T) {
 		got := loadTask(t, e.Home, a.ID)
 		if got.ThreadID != a.ThreadID || got.FirstMessageID != a.FirstMessageID {
 			t.Errorf("%s: orphan not adopted", state)
+		}
+	}
+}
+
+func TestFinishDeletedThread(t *testing.T) {
+	for _, kind := range []int{ChannelKindForum, ChannelKindText} {
+		f := newFakeDiscord(t, "g")
+		f.addChannel("c", kind)
+		e := testEnv(t, f, "c", kind)
+		a := createOK(t, e, baseCreate()).Task
+		f.deleteChannel(a.ThreadID)
+		closed, err := Finish(e, a.ThreadID, "build green")
+		if err != nil {
+			t.Fatal(err)
+		}
+		thread := closed.Task.ThreadID
+		msgs := f.messages(thread)
+		if len(msgs) != 2 || !strings.Contains(msgs[1].Content, "build green") || !strings.Contains(msgs[1].Content, OwnerPing(e.OwnerID)) || !f.channel(thread).Archived {
+			t.Errorf("kind %d: missing result, ping or archive: %v", kind, msgs)
 		}
 	}
 }

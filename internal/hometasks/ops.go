@@ -370,35 +370,9 @@ func closeTask(e *Env, ref, text string, state string) (*CloseResult, error) {
 	if already {
 		return &CloseResult{Task: task, ThreadURL: ThreadURL(e.GuildID, task.ThreadID), AlreadyDone: true}, nil
 	}
-	// Phase 2: Discord. A missing thread is fine — the store is the truth and
-	// the thread is already gone. Reuse the nonce for Discord's bounded
-	// deduplication window and check recent history before resending.
-	client := e.discord()
-	nonce := ActionNonce(task.ID, "close:"+state)
-	if state == StateDone && task.OwnerID == "" {
+	if err := e.deliverClose(&task); err != nil {
 		e.releaseClaim(task.ID, claimKey)
-		return nil, errOwnerPending
-	}
-	if task.ThreadID != "" {
-		body := DropMessage(&task)
-		if state == StateDone {
-			body = FinishMessage(&task, text)
-		}
-		_, found, scanErr := client.MessageWithNonce(task.ThreadID, nonce)
-		if scanErr != nil && !IsNotFound(scanErr) {
-			e.releaseClaim(task.ID, claimKey)
-			return nil, scanErr
-		}
-		if scanErr == nil && !found {
-			if _, postErr := client.PostMessage(task.ThreadID, body, nonce); postErr != nil && !IsNotFound(postErr) {
-				e.releaseClaim(task.ID, claimKey)
-				return nil, postErr
-			}
-		}
-		if err := client.ArchiveThread(task.ThreadID, true); err != nil && !IsNotFound(err) {
-			e.releaseClaim(task.ID, claimKey)
-			return nil, errf("closing thread: %v", err)
-		}
+		return nil, err
 	}
 	// Phase 3: finalize.
 	var final Task
@@ -429,4 +403,72 @@ func closeTask(e *Env, ref, text string, state string) (*CloseResult, error) {
 	return &CloseResult{
 		Task: final, ThreadURL: ThreadURL(e.GuildID, final.ThreadID), RemoveJobID: removeJob,
 	}, nil
+}
+
+// A vanished display suffices for a quiet drop, never for a result.
+func (e *Env) deliverClose(t *Task) error {
+	finish := t.PendingClose == StateDone
+	if finish && t.OwnerID == "" {
+		return errOwnerPending
+	}
+	if t.ThreadID != "" && (!finish || displayComplete(t)) {
+		err := e.postAndArchive(t)
+		if !IsNotFound(err) {
+			return err
+		}
+	}
+	if !finish {
+		return nil
+	}
+	if _, err := e.discord().GetChannel(e.Channel.ID); err != nil {
+		return err
+	}
+	if err := WithStore(e.Home, func(s *Store) (bool, error) {
+		live := s.FindByID(t.ID)
+		if live == nil || live.PendingClose != StateDone || live.ThreadID != t.ThreadID {
+			return false, errCloseBusy
+		}
+		if _, ok := live.AcquireClaim("create", e.now()); !ok {
+			return false, errDisplayBusy
+		}
+		if displayComplete(live) || live.ChannelID != e.Channel.ID {
+			live.resetDisplay(e.Channel)
+		}
+		return true, nil
+	}); err != nil {
+		return err
+	}
+	if err := ensureDisplay(e, t.ID, "create", true); err != nil {
+		return err
+	}
+	if err := WithStore(e.Home, func(s *Store) (bool, error) {
+		live := s.FindByID(t.ID)
+		if live == nil || !displayComplete(live) || live.PendingClose != StateDone {
+			return false, errCloseBusy
+		}
+		*t = *live
+		return false, nil
+	}); err != nil {
+		return err
+	}
+	return e.postAndArchive(t)
+}
+
+func (e *Env) postAndArchive(t *Task) error {
+	client := e.discord()
+	nonce := ActionNonce(t.ID, "close:"+t.PendingClose)
+	_, found, err := client.MessageWithNonce(t.ThreadID, nonce)
+	if err != nil {
+		return err
+	}
+	if !found {
+		body := DropMessage(t)
+		if t.PendingClose == StateDone {
+			body = FinishMessage(t, t.CloseReason)
+		}
+		if _, err := client.PostMessage(t.ThreadID, body, nonce); err != nil {
+			return err
+		}
+	}
+	return client.ArchiveThread(t.ThreadID, true)
 }
