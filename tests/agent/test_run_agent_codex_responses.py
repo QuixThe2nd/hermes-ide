@@ -1404,6 +1404,78 @@ def test_run_conversation_bounds_persistent_interrupted_placeholders(monkeypatch
     )
 
 
+def _codex_completed_event_incomplete_stream(reason, items=()):
+    """``response.completed`` frame wrapping a ``status="incomplete"`` response: the shape
+    Chat-Completions-to-Responses bridges emit for every finish reason."""
+    return _FakeCreateStream([
+        SimpleNamespace(type="response.created"),
+        *(SimpleNamespace(type="response.output_item.done", item=item) for item in items),
+        SimpleNamespace(
+            type="response.completed",
+            response=SimpleNamespace(
+                status="incomplete",
+                incomplete_details={"reason": reason},
+                usage=SimpleNamespace(input_tokens=5, output_tokens=0, total_tokens=5),
+            ),
+        ),
+    ])
+
+
+def _codex_empty_message_item():
+    return SimpleNamespace(
+        type="message", status="completed", content=[SimpleNamespace(type="output_text", text="")],
+    )
+
+
+def _serve_codex_streams(monkeypatch, agent, streams):
+    """Fake the wire at the request client; returns the list of captured requests."""
+    requests, pending = [], iter(streams)
+    client = SimpleNamespace(
+        responses=SimpleNamespace(create=lambda **kwargs: requests.append(kwargs) or next(pending))
+    )
+    monkeypatch.setattr(agent, "_create_request_openai_client", lambda **kwargs: client)
+    monkeypatch.setattr(agent, "_close_request_openai_client", lambda *args, **kwargs: None)
+    monkeypatch.setattr(agent, "_abort_request_openai_client", lambda *args, **kwargs: None)
+    return requests
+
+
+@pytest.mark.parametrize("items", [(_codex_empty_message_item(),), ()], ids=["empty-message", "no-output"])
+def test_run_conversation_surfaces_refusal_reported_on_completed_event(monkeypatch, items):
+    """A content_filter stop is deterministic: one request, then a visible refusal, even when
+    the terminal frame's event type claims ``response.completed``."""
+    agent = _build_agent(monkeypatch)
+    requests = _serve_codex_streams(
+        monkeypatch, agent,
+        [_codex_completed_event_incomplete_stream("content_filter", items) for _ in range(4)],
+    )
+
+    result = agent.run_conversation("Summarize this thread")
+
+    assert "remained incomplete" not in (result["final_response"] or "")
+    assert len(requests) == 1
+    assert result["api_calls"] == 1
+    assert result["failure_reason"] == "content_policy_blocked"
+    assert "declined to respond to this request" in result["final_response"]
+
+
+def test_run_conversation_continues_max_output_reported_on_completed_event(monkeypatch):
+    """The same frame shape with ``max_output_tokens`` stays a continuation, and the preserved
+    reason lets the retry raise the exhausted output cap instead of resending it."""
+    agent = _build_copilot_agent(monkeypatch)
+    agent.max_tokens = 1000
+    requests = _serve_codex_streams(monkeypatch, agent, [
+        _codex_completed_event_incomplete_stream("max_output_tokens", (_codex_empty_message_item(),)),
+        _codex_text_stream("Here is the answer."),
+    ])
+
+    result = agent.run_conversation("Write an essay")
+
+    assert result["completed"] is True
+    assert result["final_response"] == "Here is the answer."
+    assert len(requests) == 2
+    assert requests[1]["max_output_tokens"] > requests[0]["max_output_tokens"]
+
+
 def test_codex_preflight_defangs_harmony_tokens_before_and_after_middleware(monkeypatch):
     """Both mutable request boundaries must reject literal Harmony wire tokens."""
     agent = _build_agent(monkeypatch)
