@@ -28,7 +28,7 @@ import os
 import shutil
 import subprocess
 import threading
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -263,14 +263,8 @@ def tool_available() -> bool:
 
 
 def _relative_to_rfc3339(value: str) -> str:
-    """Accept "30m"/"2h"/"1d" shorthands, converting to absolute RFC3339."""
-    value = value.strip()
-    if len(value) >= 2 and value[:-1].isdigit() and value[-1] in "smhd":
-        amount = int(value[:-1])
-        unit = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days"}[value[-1]]
-        at = datetime.now(timezone.utc) + timedelta(**{unit: amount})
-        return at.strftime("%Y-%m-%dT%H:%M:%SZ")
-    return value
+    """Use the same duration bounds and timestamp grammar as task edits."""
+    return _call_bridge({"op": "parse_time", "at": value.strip()})["at"]
 
 
 def _require(args: Dict[str, Any], *names: str) -> None:
@@ -290,7 +284,9 @@ def _build_wake(args: Dict[str, Any]) -> Dict[str, Any]:
     if kind == "due":
         _require(wake, "at")
         out: Dict[str, Any] = {"kind": "due", "due_at": _relative_to_rfc3339(str(wake["at"]))}
-        repeat = int(wake.get("repeat_seconds") or 0)
+        repeat = wake.get("repeat_seconds", 0)
+        if type(repeat) is not int or repeat < 0:
+            raise ValueError("repeat_seconds must be a non-negative integer")
         if repeat > 0:
             out["repeat_every_seconds"] = repeat
         return out

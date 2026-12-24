@@ -262,8 +262,8 @@ func Update(e *Env, ref string, upd UpdateInput) (*Task, error) {
 			}
 		}
 		if upd.RepeatEverySeconds != nil {
-			if t.Wake.Kind != WakeDue || *upd.RepeatEverySeconds < 0 {
-				return false, errf("repeat_every_seconds requires a due wake and a non-negative interval")
+			if t.Wake.Kind != WakeDue || !validRepeat(*upd.RepeatEverySeconds) {
+				return false, errf("repeat_every_seconds requires a due wake and an interval in range")
 			}
 			t.Wake.RepeatEverySeconds = *upd.RepeatEverySeconds
 		}

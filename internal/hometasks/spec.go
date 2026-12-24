@@ -29,6 +29,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"regexp"
+	"strconv"
 	"time"
 )
 
@@ -149,8 +151,8 @@ func ValidateCreate(in CreateInput) error {
 		if _, err := ParseTime(in.Wake.DueAt); err != nil {
 			return errf("create refused: due wake needs a valid due_at time: %v", err)
 		}
-		if in.Wake.RepeatEverySeconds < 0 {
-			return errf("create refused: repeat must not be negative")
+		if !validRepeat(in.Wake.RepeatEverySeconds) {
+			return errf("create refused: repeat interval out of range")
 		}
 	case WakeJob:
 		// JobID may still be empty at record time (the job is created after
@@ -173,13 +175,23 @@ func ValidateCreate(in CreateInput) error {
 	return nil
 }
 
+const maxDuration = time.Duration(1<<63 - 1)
+
+func validRepeat(seconds int64) bool {
+	return seconds >= 0 && seconds <= int64(maxDuration/time.Second)
+}
+
+// time.Parse also accepts single-digit hours, comma fractions, truncated
+// subnanoseconds and out-of-range zone offsets that normalize silently.
+var timestamp = regexp.MustCompile(`^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$`)
+
 // ParseTime parses the RFC3339 timestamps the store carries.
 func ParseTime(value string) (time.Time, error) {
 	if value == "" {
 		return time.Time{}, errf("empty timestamp")
 	}
 	t, err := time.Parse(time.RFC3339, value)
-	if err != nil {
+	if err != nil || !timestamp.MatchString(value) || t.Year() < 1 || t.UTC().Year() < 1 || t.UTC().Year() > 9999 {
 		return time.Time{}, errf("bad timestamp %q (want RFC3339)", value)
 	}
 	return t, nil
@@ -188,14 +200,18 @@ func ParseTime(value string) (time.Time, error) {
 // ParseDueTime accepts RFC3339 or a short relative duration ("30m", "2h",
 // "1d") meaning "from now", so the model can phrase a due time naturally.
 func ParseDueTime(value string, now time.Time) (time.Time, error) {
-	if t, err := time.Parse(time.RFC3339, value); err == nil {
+	if t, err := ParseTime(value); err == nil {
 		return t, nil
 	}
 	d, err := ParseDuration(value)
 	if err != nil {
 		return time.Time{}, errf("bad time %q (want RFC3339 or a duration like 30m/2h/1d)", value)
 	}
-	return now.Add(d), nil
+	at := now.Add(d).UTC()
+	if at.Year() < 1 || at.Year() > 9999 {
+		return time.Time{}, errf("time out of range")
+	}
+	return at, nil
 }
 
 // ParseDuration parses Go durations plus "d" for days.
@@ -204,8 +220,8 @@ func ParseDuration(value string) (time.Duration, error) {
 		return 0, errf("empty duration")
 	}
 	if n := len(value); n > 1 && value[n-1] == 'd' {
-		var days int64
-		if _, err := fmt.Sscanf(value[:n-1], "%d", &days); err != nil || days < 0 {
+		days, err := strconv.ParseUint(value[:n-1], 10, 64)
+		if err != nil || days > uint64(maxDuration/(24*time.Hour)) {
 			return 0, errf("bad duration %q", value)
 		}
 		return time.Duration(days) * 24 * time.Hour, nil

@@ -94,3 +94,25 @@ func TestNextID(t *testing.T) {
 		t.Fatalf("id shape: %q", a)
 	}
 }
+
+func TestRejectInvalidTaskTimes(t *testing.T) {
+	for _, value := range []string{"1.5d", "7dd", "2h30d", "200000d", "106752d", "999999999999999999999d", "999999999999h", "-1d"} {
+		if _, err := ParseDuration(value); err == nil {
+			t.Errorf("accepted duration %q", value)
+		}
+		if _, err := ParseDueTime(value, testNow); err == nil {
+			t.Errorf("accepted deadline %q", value)
+		}
+	}
+	for _, value := range []string{"2026-01-01T12:00:00+24:00", "2026-01-01T12:00:00-01:60", "9999-12-31T23:00:00-02:00", "0000-01-01T00:00:00Z", "2026-01-01T1:00:00Z"} {
+		if _, err := ParseTime(value); err == nil {
+			t.Errorf("accepted timestamp %q", value)
+		}
+		if _, err := ParseDueTime(value, testNow); err == nil {
+			t.Errorf("accepted update %q", value)
+		}
+	}
+	if d, err := ParseDuration("106751d"); err != nil || d != 106751*24*time.Hour {
+		t.Fatalf("last whole day: %v, %v", d, err)
+	}
+}

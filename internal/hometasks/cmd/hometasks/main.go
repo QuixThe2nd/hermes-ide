@@ -28,6 +28,7 @@ type request struct {
 	GuildID string `json:"guild_id,omitempty"`
 	OwnerID string `json:"owner_id,omitempty"`
 	Now     string `json:"now,omitempty"` // RFC3339 override (tests)
+	At      string `json:"at,omitempty"`
 
 	Channel hometasks.ChannelMeta `json:"channel,omitempty"`
 
@@ -86,7 +87,7 @@ func (r *request) env() (*hometasks.Env, error) {
 		GuildID: r.GuildID, OwnerID: r.OwnerID, Channel: r.Channel,
 	}
 	if r.Now != "" {
-		parsed, err := time.Parse(time.RFC3339, r.Now)
+		parsed, err := hometasks.ParseTime(r.Now)
 		if err != nil {
 			return nil, fmt.Errorf("hometasks: bad now %q", r.Now)
 		}
@@ -99,7 +100,7 @@ func dispatch(req *request) (map[string]any, error) {
 	switch req.Op {
 	case "next_id":
 		return map[string]any{"ok": true, "id": hometasks.NextID()}, nil
-	case "create", "link_job", "job_prompt", "watchers", "activated", "removals", "removed", "list", "update", "finish", "drop", "tick":
+	case "parse_time", "create", "link_job", "job_prompt", "watchers", "activated", "removals", "removed", "list", "update", "finish", "drop", "tick":
 	default:
 		return nil, fmt.Errorf("hometasks: unknown op %q", req.Op)
 	}
@@ -108,6 +109,16 @@ func dispatch(req *request) (map[string]any, error) {
 		return nil, err
 	}
 	switch req.Op {
+	case "parse_time":
+		now := env.Now
+		if now.IsZero() {
+			now = time.Now()
+		}
+		at, err := hometasks.ParseDueTime(req.At, now)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "at": at.UTC().Format(time.RFC3339Nano)}, nil
 	case "create":
 		if req.Create == nil {
 			return nil, fmt.Errorf("hometasks: create needs a create object")
