@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 )
 
@@ -60,14 +59,6 @@ func (t *Task) noteFaults(held []Fault, facts JobFacts, now time.Time) {
 	}
 	t.FaultKey, t.FaultCause, t.FaultPinged = shown[0].Key, causesText(shown), t.Faults[shown[0].Key]
 	t.syncOpenState()
-}
-
-func causesText(faults []Fault) string {
-	causes := make([]string, len(faults))
-	for i, fault := range faults {
-		causes[i] = fault.Cause
-	}
-	return strings.Join(causes, "; ")
 }
 
 func (t *Task) faultClaim(key string) string {

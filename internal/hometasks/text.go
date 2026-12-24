@@ -49,6 +49,24 @@ func truncate(s string, limit int, suffix string) string {
 	return s
 }
 
+// maxTitle and maxCauses keep a message's state and causes from being clipped
+// off: together with the other text around them they fit into one message.
+const (
+	maxTitle  = 200
+	maxCauses = 1200
+)
+
+func (t *Task) shortTitle() string { return truncate(t.Title, maxTitle, "…") }
+
+// causesText names every cause, whatever the length of the errors they quote.
+func causesText(faults []Fault) string {
+	causes := make([]string, len(faults))
+	for i, fault := range faults {
+		causes[i] = truncate(fault.Cause, maxCauses/len(faults)-len("; "), "…")
+	}
+	return strings.Join(causes, "; ")
+}
+
 // ThreadName builds the short plain-English title including the state, e.g.
 // "Uber refund · waiting". Discord strictly rate-limits renames, so callers
 // set this at creation and on explicit title edits only — never per state
@@ -71,21 +89,22 @@ func TaskIDMarker(taskID string) string {
 // the user will hear back, and when it stops. It doubles as the seeded
 // opening of the thread's session, so it carries the task ID — an agent
 // answering a reply in the thread learns which task the thread is for.
+// What must survive clipping comes before the task's own text.
 func FirstPost(t *Task) string {
 	var b strings.Builder
-	fmt.Fprintln(&b, TaskIDMarker(t.ID)) // preserve identity when the display clips
+	fmt.Fprintln(&b, TaskIDMarker(t.ID))
 	if cause := shownFault(t); cause != "" {
 		fmt.Fprintf(&b, "Broken: %s\n", cause)
 	}
-	fmt.Fprintf(&b, "**%s** — %s\n", t.Title, StateLabel(t))
+	fmt.Fprintf(&b, "**%s** — %s\n", t.shortTitle(), StateLabel(t))
+	if t.Wake.PromptEdited && t.Open() && t.PendingClose == "" {
+		b.WriteString("Its cron job's prompt may have been edited by hand, so the job does not follow changes to this task.\n")
+	}
 	fmt.Fprintf(&b, "Tracking: %s\n", t.What)
 	fmt.Fprintf(&b, "You'll hear back: %s\n", t.HearBack)
 	fmt.Fprintf(&b, "This stops when: %s\n", t.StopCondition)
 	if t.SourceLink != "" {
 		fmt.Fprintf(&b, "Source: %s\n", t.SourceLink)
-	}
-	if t.Wake.PromptEdited && t.Open() && t.PendingClose == "" {
-		b.WriteString("Its cron job's prompt may have been edited by hand, so the job does not follow changes to this task.\n")
 	}
 	b.WriteString("\nReplies in this thread are about this task; use the `track_task` tool with this ID to update, finish, or drop it.")
 	return b.String()
@@ -96,7 +115,7 @@ func shownFault(t *Task) string {
 	if !t.Open() || t.PendingClose != "" {
 		return ""
 	}
-	return t.FaultCause
+	return truncate(t.FaultCause, maxCauses, "…") // an older build may have saved a longer one
 }
 
 // StarterMessage is the text-mode channel message a task thread hangs off.
@@ -104,13 +123,13 @@ func shownFault(t *Task) string {
 // rate-limited, message edits are not).
 func StarterMessage(t *Task) string {
 	if cause := shownFault(t); cause != "" {
-		return fmt.Sprintf("Broken: %s\n**%s** — %s", cause, t.Title, t.What)
+		return fmt.Sprintf("Broken: %s\n**%s** — %s", cause, t.shortTitle(), t.What)
 	}
 	state := StateLabel(t)
 	if t.Open() && t.PendingClose == "" {
 		state += " · " + wakeSummary(t)
 	}
-	return fmt.Sprintf("**%s** — %s\n%s", t.Title, state, t.What)
+	return fmt.Sprintf("**%s** — %s\n%s", t.shortTitle(), state, t.What)
 }
 
 func wakeSummary(t *Task) string {
