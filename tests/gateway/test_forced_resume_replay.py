@@ -285,7 +285,7 @@ def test_mixed_batch_preserves_completed_and_replays_only_unresolved():
 def test_interrupted_replayable_call_retried_once_and_marker_not_final():
     history = [
         {"role": "user", "content": "advise me on the release"},
-        _assistant_batch([("call_moa", "moa_ask", '{"prompt": "should we ship?"}')]),
+        _assistant_batch([("call_moa", "delegate_moe_answerers", '{"prompt": "should we ship?"}')]),
         _tool_row("call_moa", _INTERRUPTED_RESULT),
     ]
 
@@ -302,8 +302,9 @@ def test_interrupted_replayable_call_retried_once_and_marker_not_final():
     )
 
     # Retried EXACTLY once with the original call id and arguments — with no
-    # whitelist, moa_ask needs no special case: it is just a victim call.
-    assert agent.executions == [("moa_ask", "call_moa", '{"prompt": "should we ship?"}')]
+    # whitelist, delegate_moe_answerers needs no special case: it is just a
+    # victim call.
+    assert agent.executions == [("delegate_moe_answerers", "call_moa", '{"prompt": "should we ship?"}')]
 
     # The stale interrupted marker is REPLACED in place — exactly one row
     # for the call id, and it is not an interrupted marker.
@@ -642,7 +643,7 @@ def test_replay_is_idempotent_across_restarts():
     run, so a second bounce cannot loop the replay."""
     history = [
         {"role": "user", "content": "advise"},
-        _assistant_batch([("call_moa", "moa_ask", '{"prompt": "q"}')]),
+        _assistant_batch([("call_moa", "delegate_moe_answerers", '{"prompt": "q"}')]),
         _tool_row("call_moa", _INTERRUPTED_RESULT),
     ]
     agent = RecordingAgent({"call_moa": "VERDICT"})
@@ -915,7 +916,7 @@ def _param_history_interrupted():
         {"role": "user", "content": "advise"},
         _assistant_batch(
             [
-                ("call_m", "moa_ask", '{"prompt": "q"}'),
+                ("call_m", "delegate_moe_answerers", '{"prompt": "q"}'),
                 ("call_d", "terminal", '{"command": "ls"}'),
             ]
         ),
@@ -992,7 +993,7 @@ def test_dedupe_tool_results_keep_last_prefers_replacement():
 def test_strip_interrupted_tool_tails_keeps_replacement_not_marker():
     history = [
         {"role": "user", "content": "advise"},
-        _assistant_batch([("call_m", "moa_ask", '{"prompt": "q"}')]),
+        _assistant_batch([("call_m", "delegate_moe_answerers", '{"prompt": "q"}')]),
         _tool_row("call_m", _INTERRUPTED_RESULT),
         _tool_row("call_m", "FRESH REPLACEMENT"),
     ]

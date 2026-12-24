@@ -84,7 +84,7 @@ def test_debate_two_rounds_happy_path(monkeypatch, configured_moa):
         ["use the existing proxy", "deploy a second stack", "reuse the proxy"],
     )
 
-    result = json.loads(moa_debate.moa_debate(question="Extend the proxy or not?"))
+    result = json.loads(moa_debate.delegate_moe_debaters(question="Extend the proxy or not?"))
 
     assert result["success"] is True
     assert result["partial"] is False
@@ -117,7 +117,7 @@ def test_debate_single_ok_proposal_degrades(monkeypatch, configured_moa):
         monkeypatch,
         ["only one answer", "[failed: boom]", "[skipped: no credits]"],
     )
-    result = json.loads(moa_debate.moa_debate(question="q"))
+    result = json.loads(moa_debate.delegate_moe_debaters(question="q"))
 
     assert result["success"] is True
     assert result["degraded"] is True
@@ -131,14 +131,14 @@ def test_debate_all_fail_is_error(monkeypatch, configured_moa):
     from tools import moa_debate
 
     _install_fakes(monkeypatch, ["[failed: x]", "[failed: y]", "[failed: z]"])
-    result = json.loads(moa_debate.moa_debate(question="q"))
+    result = json.loads(moa_debate.delegate_moe_debaters(question="q"))
     assert result["success"] is False
 
 
 def test_debate_empty_question_rejected(configured_moa):
     from tools import moa_debate
 
-    result = json.loads(moa_debate.moa_debate(question="   "))
+    result = json.loads(moa_debate.delegate_moe_debaters(question="   "))
     assert result["success"] is False
 
 
@@ -153,7 +153,7 @@ def test_debate_marks_answers_untrusted_and_anonymized(monkeypatch, configured_m
             "a third position",
         ],
     )
-    json.loads(moa_debate.moa_debate(question="q"))
+    json.loads(moa_debate.delegate_moe_debaters(question="q"))
 
     prompts = [messages[0]["content"] for _slot, messages in seen["critique_tasks"]]
     # The injector never sees its own answer, so the hostile text lands in
@@ -180,7 +180,7 @@ def test_debate_excludes_critics_own_answer(monkeypatch, configured_moa):
         monkeypatch,
         ["UNIQUE_MARKER_ALPHA position", "UNIQUE_MARKER_BETA position", "UNIQUE_MARKER_GAMMA"],
     )
-    json.loads(moa_debate.moa_debate(question="q"))
+    json.loads(moa_debate.delegate_moe_debaters(question="q"))
 
     prompts = [messages[0]["content"] for _slot, messages in seen["critique_tasks"]]
     # Each critic must not see exactly one of the three markers (its own);
@@ -202,12 +202,12 @@ def test_debate_redacts_secrets_before_embedding(monkeypatch, configured_moa):
         monkeypatch,
         [f"my key is {secret} oops", "second answer", "third answer"],
     )
-    json.loads(moa_debate.moa_debate(question="q"))
+    json.loads(moa_debate.delegate_moe_debaters(question="q"))
 
     for _slot, messages in seen["critique_tasks"]:
         assert secret not in messages[0]["content"]
     # and not in the returned result either
-    result = json.loads(moa_debate.moa_debate(question="q"))
+    result = json.loads(moa_debate.delegate_moe_debaters(question="q"))
     assert secret not in json.dumps(result)
 
 
@@ -226,7 +226,7 @@ def test_debate_partial_critique_failure(monkeypatch, configured_moa):
         ["alpha", "beta", "gamma"],
         critique_responder=responder,
     )
-    result = json.loads(moa_debate.moa_debate(question="q"))
+    result = json.loads(moa_debate.delegate_moe_debaters(question="q"))
 
     assert result["success"] is True
     assert result["partial"] is True
@@ -251,7 +251,7 @@ def test_debate_unparsed_critique_keeps_raw(monkeypatch, configured_moa):
         ["alpha", "beta", "gamma"],
         critique_responder=responder,
     )
-    result = json.loads(moa_debate.moa_debate(question="q"))
+    result = json.loads(moa_debate.delegate_moe_debaters(question="q"))
 
     first = result["critiques"][0]
     assert first["status"] == "unparsed"
@@ -268,11 +268,11 @@ def test_debate_revision_round_opt_in(monkeypatch, configured_moa):
         revision_text="STANCE: changed\nREASON: the objection was right\nNew position.",
     )
 
-    default_result = json.loads(moa_debate.moa_debate(question="q"))
+    default_result = json.loads(moa_debate.delegate_moe_debaters(question="q"))
     assert default_result["rounds_completed"] == 2
     assert seen["revision_tasks"] is None
 
-    result = json.loads(moa_debate.moa_debate(question="q", revision=True))
+    result = json.loads(moa_debate.delegate_moe_debaters(question="q", revision=True))
     assert result["rounds_completed"] == 3
     assert seen["revision_tasks"] is not None
     assert len(seen["revision_tasks"]) == 3
@@ -290,7 +290,7 @@ def test_debate_long_answers_truncated_when_embedded(monkeypatch, configured_moa
         monkeypatch,
         ["x" * 9000, "short answer", "another short one"],
     )
-    json.loads(moa_debate.moa_debate(question="q"))
+    json.loads(moa_debate.delegate_moe_debaters(question="q"))
 
     for _slot, messages in seen["critique_tasks"]:
         prompt = messages[0]["content"]
@@ -308,7 +308,7 @@ def test_debate_compact_detail_truncates_result(monkeypatch, configured_moa):
         monkeypatch,
         ["y" * 5000, "short", "shorter"],
     )
-    result = json.loads(moa_debate.moa_debate(question="q", detail="compact"))
+    result = json.loads(moa_debate.delegate_moe_debaters(question="q", detail="compact"))
     assert len(result["advisors"][0]["answer"]) <= 850
     assert result["advisors"][0]["answer"].endswith("[truncated]")
 
@@ -318,7 +318,7 @@ def test_debate_independence_warning_on_near_duplicates(monkeypatch, configured_
 
     dupe = "the quick brown fox jumps over the lazy dog near the old proxy"
     _install_fakes(monkeypatch, [dupe, dupe + " indeed", "a wholly different take on databases"])
-    result = json.loads(moa_debate.moa_debate(question="q"))
+    result = json.loads(moa_debate.delegate_moe_debaters(question="q"))
     assert result["agreement"]["independence_warning"] is True
 
 
@@ -332,7 +332,7 @@ def test_debate_disabled_preset_rejected(monkeypatch):
     monkeypatch.setattr("hermes_cli.config.load_config", lambda: config)
     from tools import moa_debate
 
-    result = json.loads(moa_debate.moa_debate(question="q"))
+    result = json.loads(moa_debate.delegate_moe_debaters(question="q"))
     assert result["success"] is False
 
 
@@ -341,9 +341,9 @@ def test_debate_registered(configured_moa):
     from toolsets import TOOLSETS, _HERMES_CORE_TOOLS
     import tools.moa_debate  # noqa: F401 - ensure registration ran
 
-    entry = registry.get_entry("moa_debate")
+    entry = registry.get_entry("delegate_moe_debaters")
     assert entry is not None
     assert entry.toolset == "moa"
-    assert "moa_debate" in _HERMES_CORE_TOOLS
-    assert "moa_debate" in TOOLSETS["moa"]["tools"]
+    assert "delegate_moe_debaters" in _HERMES_CORE_TOOLS
+    assert "delegate_moe_debaters" in TOOLSETS["moa"]["tools"]
     assert entry.schema["parameters"]["required"] == ["question"]
