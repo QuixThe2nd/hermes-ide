@@ -169,3 +169,36 @@ def test_invalid_schedule_with_pending_display(tasks, hermes, discord_server):
     result = _call(tasks, **_create_args(wake=wake))
     assert not result["ok"] and "schedule" in result["error"]
     assert not (hermes / "home_server" / "tasks.json").exists()
+
+
+def test_setup_failure_is_local_and_retryable(tasks, hermes, discord_server, monkeypatch):
+    import cron.jobs as jobs
+    from tests.plugins.home_server.test_tasks import _SEEDED
+
+    channel = discord_server.state.channels.pop("7001")
+    first, second = (_make_job_task(tasks, hermes)["task_id"] for _ in range(2))
+    discord_server.state.channels["7001"] = channel
+    create = jobs.create_job
+
+    def selective_failure(**kwargs):
+        if kwargs["name"] == f"task-{first}":
+            raise ValueError("Invalid schedule for build watcher")
+        return create(**kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(jobs, "create_job", selective_failure)
+        for _ in range(2):
+            tasks._tick_home(hermes)
+        records = _read_store(hermes)["tasks"]
+        job, = jobs.load_jobs()
+        assert records[second]["wake"]["job_id"] == job["id"] and job["enabled"]
+        assert {tid for tid, _, _ in _SEEDED} == {r["thread_id"] for r in records.values()}
+        assert records[first]["state"] == "broken"
+        problem, = _pings(discord_server, records[first])
+        assert "Invalid schedule for build watcher" in problem
+        assert not _pings(discord_server, records[second])
+    tasks._tick_home(hermes)
+    records = _read_store(hermes)["tasks"]
+    assert records[first]["state"] == "open"
+    assert {r["wake"]["job_id"] for r in records.values()} == {j["id"] for j in jobs.load_jobs()}
+    assert _pings(discord_server, records[first]) == [problem]

@@ -331,27 +331,48 @@ def _with_owner(env: Dict[str, Any]) -> Dict[str, Any]:
     return env
 
 
-def _setup_watchers(home: Path, env: Dict[str, Any], task_id: str = "") -> None:
-    from cron.jobs import _jobs_lock, create_job, get_job, load_jobs, resume_job, use_cron_store
+def _setup_watchers(home: Path, env: Dict[str, Any], task_id: str = "") -> List[str]:
+    from cron.jobs import _jobs_lock, use_cron_store
 
+    failures = []
     with use_cron_store(home), _jobs_lock():
         plan = _call_bridge(dict(env, op="watchers", task_id=task_id))
         for item in plan.get("work") or []:
-            reason = item["pause_reason"]
-            if item["job_id"]:
-                job = get_job(item["job_id"])
-                if not job:
-                    raise RuntimeError("linked watcher disappeared during setup")
-            else:
-                job = next((j for j in load_jobs() if j.get("paused_reason") == reason), None)
-                if not job:
-                    job = create_job(prompt=item["prompt"], schedule=item["schedule"],
-                                     deliver=item["delivery"], name=f"task-{item['task_id']}",
-                                     paused=True, paused_reason=reason)
-                _call_bridge(dict(env, op="link_job", task_id=item["task_id"], link_job_id=job["id"]))
-            if job.get("paused_reason") == reason and not resume_job(job["id"]):
-                raise RuntimeError("could not activate linked watcher")
-            _call_bridge(dict(env, op="activated", task_id=item["task_id"], link_job_id=job["id"]))
+            try:
+                _setup_watcher(env, item)
+            except Exception as exc:
+                if task_id:
+                    raise  # synchronous create compensates and returns the error
+                failures.append((item["task_id"], str(exc)))
+
+    # A failed notification must not block another watcher or hold cron's lock.
+    errors = []
+    for failed_id, reason in failures:
+        try:
+            _call_bridge(dict(env, op="watcher_error", task_id=failed_id, reason=reason))
+        except Exception as exc:
+            errors.append(f"Task {failed_id}: {reason}; could not report: {exc}")
+    return errors
+
+
+def _setup_watcher(env: Dict[str, Any], item: Dict[str, Any]) -> None:
+    from cron.jobs import create_job, get_job, load_jobs, resume_job
+
+    reason = item["pause_reason"]
+    if item["job_id"]:
+        job = get_job(item["job_id"])
+        if not job:
+            raise RuntimeError("linked watcher disappeared during setup")
+    else:
+        job = next((j for j in load_jobs() if j.get("paused_reason") == reason), None)
+        if not job:
+            job = create_job(prompt=item["prompt"], schedule=item["schedule"],
+                             deliver=item["delivery"], name=f"task-{item['task_id']}",
+                             paused=True, paused_reason=reason)
+        _call_bridge(dict(env, op="link_job", task_id=item["task_id"], link_job_id=job["id"]))
+    if job.get("paused_reason") == reason and not resume_job(job["id"]):
+        raise RuntimeError("could not activate linked watcher")
+    _call_bridge(dict(env, op="activated", task_id=item["task_id"], link_job_id=job["id"]))
 
 
 def _validate_watcher(home: Path, wake: Dict[str, Any]) -> None:
@@ -727,14 +748,16 @@ def _tick_home(home: Path) -> None:
                         logger.warning("Cannot check cron job %s: %s", job_id, exc)
                         facts[job_id] = {"unavailable": True}
         result = _call_bridge(dict(env, op="tick", jobs=facts))
-        if any((task.get("wake") or {}).get("setup_key") for task in listed["tasks"]):
-            _setup_watchers(home, env)
         for new_thread in result.get("new_threads") or []:
             _seed_thread(
                 str(new_thread.get("thread_id") or ""),
                 str(new_thread.get("thread_name") or ""),
                 str(new_thread.get("opening_text") or ""),
             )
+        if any((task.get("wake") or {}).get("setup_key") for task in listed["tasks"]):
+            errors = _setup_watchers(home, env)
+            if errors:
+                result["errors"] = (result.get("errors") or []) + errors
         if result.get("retarget"):
             from cron.jobs import use_cron_store
 

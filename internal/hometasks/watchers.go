@@ -34,15 +34,35 @@ func Watchers(e *Env, taskID string) ([]WatcherWork, error) {
 	return work, err
 }
 
+const faultSetup = "job_setup"
+
+// Setup can finish in another process before a queued error is reported.
+func WatcherError(e *Env, taskID, reason string) error {
+	t := e.reloadTask(taskID)
+	if t == nil || t.Wake.SetupKey == "" {
+		return nil
+	}
+	return e.observeFault(t, faultSetup, "watcher setup failed: "+reason, &TickResult{})
+}
+
 func Activated(e *Env, taskID, jobID string) error {
-	return WithStore(e.Home, func(s *Store) (bool, error) {
+	var recovered *Task
+	err := WithStore(e.Home, func(s *Store) (bool, error) {
 		t := s.FindByID(taskID)
 		if t == nil || t.Wake.Kind != WakeJob || !t.Wake.JobOwned || t.Wake.JobID != jobID {
 			return false, errf("watcher %q is not linked to task %q", jobID, taskID)
 		}
 		t.Wake.SetupKey, t.Wake.Prompt, t.Wake.Schedule = "", "", ""
+		if t.FaultKey == faultSetup && t.Open() && t.PendingClose == "" {
+			t.clearFault()
+			recovered = t
+		}
 		return true, nil
 	})
+	if err == nil && recovered != nil {
+		e.refreshStateDisplay(recovered)
+	}
+	return err
 }
 
 // Closed records double as a cleanup queue. Before link, only an exact
