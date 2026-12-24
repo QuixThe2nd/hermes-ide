@@ -28,8 +28,7 @@ func TestJobFaultTable(t *testing.T) {
 	}{
 		{"healthy", healthyJob(), ""},
 		{"gone entirely", JobFacts{Exists: false}, FaultJobMissing},
-		{"gone, one-shot finished ok", JobFacts{Exists: false,
-			LatestExecutionStatus: "ok"}, FaultJobCompleted},
+		{"gone after success", JobFacts{LatestExecutionStatus: "ok"}, FaultJobMissing},
 		{"gone, last run failed", JobFacts{Exists: false,
 			LatestExecutionStatus: "error", LatestExecutionError: "boom"}, FaultJobMissing},
 		{"gone, claimed", JobFacts{LatestExecutionStatus: "claimed"}, ""},
@@ -42,7 +41,7 @@ func TestJobFaultTable(t *testing.T) {
 			j.LastStatus, j.FailureStreak = "error", 3
 			return j
 		}(), FaultJobFailing},
-		{"gone, completed", JobFacts{LatestExecutionStatus: "completed"}, FaultJobCompleted},
+		{"gone, completed run", JobFacts{LatestExecutionStatus: "completed"}, FaultJobMissing},
 		{"gone, failed", JobFacts{LatestExecutionStatus: "failed", LatestExecutionError: "boom"}, FaultJobMissing},
 		{"interrupted", func() JobFacts { j := healthyJob(); j.Interrupted = true; return j }(),
 			FaultJobInterrupt},

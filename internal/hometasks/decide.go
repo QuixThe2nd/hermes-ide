@@ -62,11 +62,10 @@ func JobFault(j JobFacts, now time.Time) (key, cause string) {
 	}
 	running := j.LatestExecutionStatus == "claimed" || j.LatestExecutionStatus == "running"
 	if !j.Exists {
-		// A completed one-shot can vanish from the job list leaving only an
-		// executions row; the row decides which side of done/broken it fell.
+		// The execution ledger proves a run, not why the job disappeared.
 		switch j.LatestExecutionStatus {
 		case "completed", "ok", "success":
-			return FaultJobCompleted, "its cron job finished, but the task is still open"
+			return FaultJobMissing, "its cron job is gone; its last run succeeded, but the task is still open"
 		case "claimed", "running":
 			return "", ""
 		case "failed", "error":
@@ -81,11 +80,10 @@ func JobFault(j JobFacts, now time.Time) (key, cause string) {
 	if j.Paused || j.State == "paused" {
 		return FaultJobPaused, "its cron job is paused"
 	}
-	if !j.Enabled {
+	// Cron disables terminal jobs, including failed one-shots.
+	completed := j.State == "completed"
+	if !j.Enabled && !completed {
 		return FaultJobDisabled, "its cron job is disabled"
-	}
-	if j.State == "completed" {
-		return FaultJobCompleted, "its cron job completed, but the task is still open"
 	}
 	if j.LastDeliveryError != "" {
 		return FaultJobDelivery, "its cron job's last delivery failed: " + j.LastDeliveryError
@@ -109,6 +107,9 @@ func JobFault(j JobFacts, now time.Time) (key, cause string) {
 			cause += ": " + j.LastError
 		}
 		return FaultJobFailing, cause
+	}
+	if completed {
+		return FaultJobCompleted, "its cron job completed, but the task is still open"
 	}
 	// Overdue: enabled, unpaused, nothing running, and next_run_at lags
 	// past the grace window — the scheduler should have fired it by now.
