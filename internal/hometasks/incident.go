@@ -47,6 +47,11 @@ func (t *Task) clearFault() {
 	t.syncOpenState()
 }
 
+// clockStep is how far ahead the last read may lie before the clock must have
+// been set back. It is longer than a tick can hold on to its facts, so a small
+// step does not let old ones through; at worst checks pause for this long.
+const clockStep = 5 * time.Minute
+
 // acceptFacts reports whether facts read at that time may still be used, and
 // remembers them as the last ones if so. Ticks can overlap, and the child of a
 // killed gateway can outlive it with facts from before the current state.
@@ -55,8 +60,7 @@ func (t *Task) acceptFacts(readAt string, now time.Time) bool {
 	if err != nil {
 		return true // not read from a job, or by a bridge that gives no time
 	}
-	// A last time still to come means the clock was set back, not newer facts.
-	if last, err := ParseTime(t.JobCheckedAt); err == nil && read.Before(last) && !last.After(now) {
+	if last, err := ParseTime(t.JobCheckedAt); err == nil && read.Before(last) && !last.After(now.Add(clockStep)) {
 		return false
 	}
 	t.JobCheckedAt = readAt

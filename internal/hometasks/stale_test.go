@@ -54,7 +54,9 @@ func TestFactsOutOfOrder(t *testing.T) {
 		"read at an unknown time": {
 			{read(2), paused, FaultJobPaused, 1}, {"", healthy, "", 1}},
 		"clock set back": {
-			{testNow.Add(time.Hour).Format(time.RFC3339Nano), paused, FaultJobPaused, 1}, {read(1), healthy, "", 1}, {read(2), paused, FaultJobPaused, 2}},
+			{read(120), paused, FaultJobPaused, 1}, {read(1), healthy, "", 1}, {read(2), paused, FaultJobPaused, 2}},
+		"clock set back a little in an incident": {
+			{read(61), paused, FaultJobPaused, 1}, {read(59), healthy, FaultJobPaused, 1}, {read(62), healthy, "", 1}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f, e := legacyEnv(t)
