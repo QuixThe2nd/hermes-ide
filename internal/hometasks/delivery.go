@@ -46,7 +46,7 @@ func (e *Env) postOnce(task *Task, key, body string, pending func(*Task) bool) (
 	claimed := false
 	err := WithStore(e.Home, func(s *Store) (bool, error) {
 		t := s.FindByID(task.ID)
-		if t == nil || !t.Open() || !pending(t) {
+		if t == nil || !t.Open() || t.PendingClose != "" || t.ThreadID != task.ThreadID || !pending(t) {
 			return false, nil
 		}
 		_, claimed = t.AcquireClaim(key, e.now())

@@ -61,11 +61,12 @@ type Task struct {
 	NeedPinged   bool   `json:"need_pinged,omitempty"`
 	NeedSequence uint64 `json:"need_sequence,omitempty"`
 
-	CreatedAt   string `json:"created_at"`
-	UpdatedAt   string `json:"updated_at"`
-	ClosedAt    string `json:"closed_at,omitempty"`
-	CloseReason string `json:"close_reason,omitempty"`
-	Result      string `json:"result,omitempty"`
+	CreatedAt    string `json:"created_at"`
+	UpdatedAt    string `json:"updated_at"`
+	ClosedAt     string `json:"closed_at,omitempty"`
+	PendingClose string `json:"pending_close,omitempty"` // reserves CloseReason until delivered and archived
+	CloseReason  string `json:"close_reason,omitempty"`
+	Result       string `json:"result,omitempty"`
 }
 
 // Claim is a durable cross-process lock on one Discord action. Nonce is

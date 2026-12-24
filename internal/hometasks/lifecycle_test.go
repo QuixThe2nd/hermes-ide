@@ -27,9 +27,41 @@ func TestAdoptAfterEdit(t *testing.T) {
 		}
 	}
 }
+
 type intercept func(*http.Request) (*http.Response, error)
 
 func (fn intercept) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
+
+func TestCloseOverlap(t *testing.T) {
+	for _, action := range []string{"tick", "drop"} {
+		t.Run(action, func(t *testing.T) {
+			f := newFakeDiscord(t, "g")
+			f.addChannel("c", ChannelKindForum)
+			e := testEnv(t, f, "c", ChannelKindForum)
+			a := createOK(t, e, baseCreate()).Task
+			other := *e
+			other.client = nil
+			e.discord().HTTP.Transport = intercept(func(r *http.Request) (*http.Response, error) {
+				resp, err := http.DefaultTransport.RoundTrip(r)
+				if r.Method == "PATCH" && f.channel(a.ThreadID).Archived {
+					if action == "tick" {
+						tickOK(t, &other, nil)
+					} else {
+						_, _ = Drop(&other, a.ID, "cancel")
+					}
+				}
+				return resp, err
+			})
+			if _, err := Finish(e, a.ID, "green"); err != nil {
+				t.Fatal(err)
+			}
+			if !f.channel(a.ThreadID).Archived || len(f.messages(a.ThreadID)) != 2 || loadTask(t, e.Home, a.ID).State != StateDone {
+				t.Fatal("archive lost or competing close posted")
+			}
+		})
+	}
+}
+
 func TestTickDuringCreate(t *testing.T) {
 	f := newFakeDiscord(t, "g")
 	f.addChannel("c", ChannelKindForum)
@@ -42,4 +74,22 @@ func TestTickDuringCreate(t *testing.T) {
 		return http.DefaultTransport.RoundTrip(r)
 	})
 	createOK(t, e, baseCreate())
+}
+
+func TestLostFinishBlocksDrop(t *testing.T) {
+	f := newFakeDiscord(t, "g")
+	f.addChannel("c", ChannelKindForum)
+	e := testEnv(t, f, "c", ChannelKindForum)
+	a := createOK(t, e, baseCreate()).Task
+	f.EatPostResponse = true
+	if _, err := Finish(e, a.ID, "green"); err == nil {
+		t.Fatal("expected post error")
+	}
+	f.EatPostResponse = false
+	_, _ = Drop(e, a.ID, "cancel")
+	tickOK(t, e, nil)
+	got := loadTask(t, e.Home, a.ID)
+	if got.State != StateDone || got.Result != "green" || len(f.messages(a.ThreadID)) != 2 || !f.channel(a.ThreadID).Archived {
+		t.Fatal("lost original finish")
+	}
 }

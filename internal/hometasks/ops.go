@@ -222,6 +222,9 @@ func Update(e *Env, ref string, upd UpdateInput) (*Task, error) {
 		if !t.Open() {
 			return false, errf("task %q is closed (%s); create a new one", t.ID, t.State)
 		}
+		if t.PendingClose != "" {
+			return false, errCloseBusy
+		}
 		before = *t
 		if t.OwnerID == "" {
 			t.OwnerID = e.OwnerID
@@ -322,6 +325,8 @@ func Drop(e *Env, ref, reason string) (*CloseResult, error) {
 	return closeTask(e, ref, reason, StateDropped)
 }
 
+var errCloseBusy = errf("task has an action in progress; retry shortly")
+
 func closeTask(e *Env, ref, text string, state string) (*CloseResult, error) {
 	if err := validateEnv(e); err != nil {
 		return nil, err
@@ -329,7 +334,7 @@ func closeTask(e *Env, ref, text string, state string) (*CloseResult, error) {
 	if state == StateDone && text == "" {
 		return nil, errf("finish needs a result to post")
 	}
-	claimKey := "close:" + state
+	const claimKey = "close"
 	// Phase 1: resolve + claim under the store lock.
 	var task Task
 	already := false
@@ -346,12 +351,16 @@ func closeTask(e *Env, ref, text string, state string) (*CloseResult, error) {
 		if t.OwnerID == "" {
 			t.OwnerID = e.OwnerID
 		}
-		if state == StateDone && t.OwnerID == "" {
-			return false, errOwnerPending
+		if t.PendingClose != "" && (t.PendingClose != state || t.CloseReason != text) {
+			return false, errf("task %q already has a pending %s outcome", t.ID, t.PendingClose)
 		}
-		if _, ok := t.AcquireClaim(claimKey, e.now()); !ok {
-			return false, errf("task %q is being closed by another process; retry shortly", t.ID)
+		for key := range t.Claims {
+			if t.ClaimHeld(key, e.now()) {
+				return false, errCloseBusy
+			}
 		}
+		t.PendingClose, t.CloseReason = state, text
+		t.AcquireClaim(claimKey, e.now())
 		task = *t
 		return true, nil
 	})
@@ -365,7 +374,11 @@ func closeTask(e *Env, ref, text string, state string) (*CloseResult, error) {
 	// the thread is already gone. Reuse the nonce for Discord's bounded
 	// deduplication window and check recent history before resending.
 	client := e.discord()
-	nonce := ActionNonce(task.ID, claimKey)
+	nonce := ActionNonce(task.ID, "close:"+state)
+	if state == StateDone && task.OwnerID == "" {
+		e.releaseClaim(task.ID, claimKey)
+		return nil, errOwnerPending
+	}
 	if task.ThreadID != "" {
 		body := DropMessage(&task)
 		if state == StateDone {
@@ -391,14 +404,14 @@ func closeTask(e *Env, ref, text string, state string) (*CloseResult, error) {
 	var final Task
 	err = WithStore(e.Home, func(s *Store) (bool, error) {
 		t := s.FindByID(task.ID)
-		if t == nil {
-			return false, errf("task %q vanished mid-close", task.ID)
+		if t == nil || !t.Open() || t.PendingClose != state || t.ThreadID != task.ThreadID {
+			return false, errf("task %q changed mid-close", task.ID)
 		}
 		now := e.now().UTC().Format(time.RFC3339)
 		t.State = state
 		t.ClosedAt = now
 		t.UpdatedAt = now
-		t.CloseReason = text
+		t.PendingClose = ""
 		if state == StateDone {
 			t.Result = text
 		}

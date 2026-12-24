@@ -45,6 +45,9 @@ func ensureDisplay(e *Env, taskID, claimKey string, preClaimed ...bool) error {
 			if t == nil {
 				return false, errf("task %q not found", taskID)
 			}
+			if !t.Open() || (!held && t.PendingClose != "") {
+				return false, errDisplayBusy
+			}
 			if displayComplete(t) {
 				task = *t
 				return false, nil
@@ -245,6 +248,12 @@ func Tick(e *Env, jobs map[string]JobFacts) (*TickResult, error) {
 		if snapshot.ClaimHeld("create", e.now()) {
 			continue
 		}
+		if snapshot.PendingClose != "" {
+			if _, err := closeTask(e, snapshot.ID, snapshot.CloseReason, snapshot.PendingClose); err != nil && err != errCloseBusy {
+				result.Errors = append(result.Errors, fmt.Sprintf("task %s: close: %v", snapshot.ID, err))
+			}
+			continue
+		}
 		task := snapshot
 		e.checkThread(&task, result)
 		if current := e.reloadTask(task.ID); current == nil || !displayComplete(current) {
@@ -269,7 +278,7 @@ func Tick(e *Env, jobs map[string]JobFacts) (*TickResult, error) {
 func (e *Env) reloadTask(taskID string) *Task {
 	var out *Task
 	_ = WithStore(e.Home, func(s *Store) (bool, error) {
-		if t := s.FindByID(taskID); t != nil && t.Open() {
+		if t := s.FindByID(taskID); t != nil && t.Open() && t.PendingClose == "" {
 			copy := *t
 			out = &copy
 		}
@@ -326,7 +335,20 @@ func (e *Env) checkThread(task *Task, result *TickResult) {
 		return // healthy: nothing to post
 	}
 	if err == nil && thread != nil && thread.Archived {
-		if !current.ClaimHeld("reopen", e.now()) {
+		acquired := false
+		if err := WithStore(e.Home, func(s *Store) (bool, error) {
+			t := s.FindByID(current.ID)
+			if t == nil || !t.Open() || t.PendingClose != "" || t.ThreadID != current.ThreadID {
+				return false, nil
+			}
+			_, acquired = t.AcquireClaim("reopen", e.now())
+			return acquired, nil
+		}); err != nil {
+			result.Errors = append(result.Errors, err.Error())
+			return
+		}
+		if acquired {
+			defer e.releaseClaim(current.ID, "reopen")
 			if err := client.ArchiveThread(current.ThreadID, false); err != nil && !IsNotFound(err) {
 				result.Errors = append(result.Errors,
 					fmt.Sprintf("task %s: reopen: %v", current.ID, err))
@@ -349,7 +371,7 @@ func (e *Env) replaceDisplay(current *Task, result *TickResult) {
 	acquired := false
 	if err := WithStore(e.Home, func(s *Store) (bool, error) {
 		t := s.FindByID(current.ID)
-		if t == nil || !t.Open() || t.ThreadID != current.ThreadID || t.ChannelID != current.ChannelID {
+		if t == nil || !t.Open() || t.PendingClose != "" || t.ThreadID != current.ThreadID || t.ChannelID != current.ChannelID {
 			return false, nil
 		}
 		if _, ok := t.AcquireClaim("create", e.now()); !ok {
