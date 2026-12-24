@@ -10,6 +10,7 @@
     "process": "🖥️ Injecting process info",
     "code_delta": "📝 Injecting code delta",
     "session": "🗺️ Injecting session context",
+    "saved_notes": "📌 Injecting saved notes",
     "goal": "🎯 Injecting standing goal",
     "skill": "📚 Injecting skill",
     "compaction": "🗜️ Injecting conversation summary",
@@ -162,6 +163,30 @@
       "recalled_count": 0,
       "expect_lines": [
         "🧠 Injecting memory"
+      ]
+    },
+    {
+      "name": "saved_notes_never_speak_a_recall_count",
+      "kinds": [
+        "saved_notes"
+      ],
+      "memory_sourced": true,
+      "recalled_count": 3,
+      "expect_lines": [
+        "📌 Injecting saved notes"
+      ]
+    },
+    {
+      "name": "saved_notes_and_recalled_memories_keep_separate_lines",
+      "kinds": [
+        "saved_notes",
+        "memory"
+      ],
+      "memory_sourced": true,
+      "recalled_count": 2,
+      "expect_lines": [
+        "📌 Injecting saved notes",
+        "🧠 Injecting 2 memories"
       ]
     },
     {
