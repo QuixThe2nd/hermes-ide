@@ -86,7 +86,7 @@ func JobFault(j JobFacts, now time.Time) (key, cause string) {
 		return FaultJobDelivery, "its cron job's last delivery failed: " + j.LastDeliveryError
 	}
 	next, nextErr := ParseTime(j.NextRunAt)
-	if running || (j.SchedulerRetry && nextErr == nil && next.After(now)) {
+	if running || (j.SchedulerRetry && nextErr == nil && now.Sub(next) <= OverdueGraceSeconds*time.Second) {
 		return "", ""
 	}
 	if j.State == "error" {
