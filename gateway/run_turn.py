@@ -7022,6 +7022,19 @@ class GatewayTurnMixin:
                 for _attr in ("send_tool_stage_embed", "edit_tool_stage_embed")
             ):
                 _stage_embed_adapter = _stage_candidate
+
+        def _stage_embed_adapter_provider():
+            # Re-resolve after a mid-turn hub reconnect: the gateway swaps in
+            # a new adapter object, and a looked-up adapter must still carry
+            # the stage-embed capability. TurnContext falls back to the
+            # turn-start snapshot when this lookup misses or raises.
+            _live_candidate = self._adapter_for_source(source)
+            if _live_candidate is not None and all(
+                hasattr(_live_candidate, _attr)
+                for _attr in ("send_tool_stage_embed", "edit_tool_stage_embed")
+            ):
+                return _live_candidate
+            return None
         # Browser image events share the same bounded turn-owned queue.
         _browser_progress_enabled = False
         try:
@@ -7092,7 +7105,8 @@ class GatewayTurnMixin:
             progress_queue=progress_queue,
             log_queue=log_queue,
             stage_event_queue=stage_event_queue,
-            _stage_embed_adapter=_stage_embed_adapter,
+            _stage_embed_adapter_snapshot=_stage_embed_adapter,
+            _stage_embed_adapter_provider=_stage_embed_adapter_provider,
             _browser_progress_enabled=_browser_progress_enabled,
             last_progress_msg=last_progress_msg,
             last_tool=last_tool,
