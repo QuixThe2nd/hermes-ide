@@ -73,9 +73,13 @@ func ensureDisplay(e *Env, taskID, claimKey string, preClaimed ...bool) error {
 		name := ThreadName(&task)
 		if task.ThreadID == "" {
 			if task.ChannelKind == ChannelKindForum {
-				threadID, firstID, err := client.FindActiveThread(e.GuildID, task.ChannelID, name, task.ID)
+				threadID, firstID, err := client.FindActiveThread(e.GuildID, task.ChannelID, "", task.ID)
 				if err == nil && threadID == "" {
 					threadID, firstID, err = client.CreateForumThread(task.ChannelID, name, FirstPost(&task), e.tagIDsFor(&task))
+				} else if err == nil {
+					task.ThreadID, task.FirstMessageID = threadID, firstID
+					e.refreshStateDisplay(&task)
+					_, _ = client.RenameThread(threadID, name)
 				}
 				if err != nil {
 					return false, err

@@ -233,7 +233,7 @@ func (c *Client) FindActiveThread(guildID, parentID, name, taskID string) (strin
 		return "", "", err
 	}
 	for _, thread := range threads {
-		if thread.ParentID == parentID && thread.Name == name {
+		if thread.ParentID == parentID && (name == "" || thread.Name == name) {
 			raw, err := c.do("GET", "/channels/"+thread.ID+"/messages?after=0&limit=1", nil)
 			if err != nil {
 				return "", "", err
@@ -243,7 +243,13 @@ func (c *Client) FindActiveThread(guildID, parentID, name, taskID string) (strin
 				return "", "", err
 			}
 			if len(first) > 0 && strings.HasPrefix(first[0].Content, TaskIDMarker(taskID)+"\n") {
-				return thread.ID, first[0].ID, nil
+				ours, err := c.authored(first[0])
+				if err != nil {
+					return "", "", err
+				}
+				if ours {
+					return thread.ID, first[0].ID, nil
+				}
 			}
 		}
 	}
