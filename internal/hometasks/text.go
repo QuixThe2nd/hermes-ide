@@ -74,6 +74,9 @@ func TaskIDMarker(taskID string) string {
 func FirstPost(t *Task) string {
 	var b strings.Builder
 	fmt.Fprintln(&b, TaskIDMarker(t.ID)) // preserve identity when the display clips
+	if t.FaultCause != "" {
+		fmt.Fprintf(&b, "Broken: %s\n", t.FaultCause)
+	}
 	fmt.Fprintf(&b, "**%s** — %s\n", t.Title, StateLabel(t))
 	fmt.Fprintf(&b, "Tracking: %s\n", t.What)
 	fmt.Fprintf(&b, "You'll hear back: %s\n", t.HearBack)
@@ -89,6 +92,9 @@ func FirstPost(t *Task) string {
 // It shows the live state (edited on state changes — thread renames are
 // rate-limited, message edits are not).
 func StarterMessage(t *Task) string {
+	if t.FaultCause != "" {
+		return fmt.Sprintf("Broken: %s\n**%s** — %s", t.FaultCause, t.Title, t.What)
+	}
 	return fmt.Sprintf("**%s** — %s · %s\n%s", t.Title, StateLabel(t), wakeSummary(t), t.What)
 }
 

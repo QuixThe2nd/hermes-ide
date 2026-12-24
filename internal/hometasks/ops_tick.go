@@ -511,71 +511,17 @@ func (e *Env) checkJob(task *Task, jobs map[string]JobFacts, result *TickResult)
 		key, cause = JobFault(facts, e.now())
 	}
 	if key == "" {
-		// A claim or scheduled retry is not a successful execution.
-		if (current.FaultKey == FaultJobFailing || current.FaultKey == FaultJobError) && !facts.succeeded() {
+		if current.FaultKey == "" || facts.SchedulerRetry || facts.RunClaimLive || facts.FireClaimLive ||
+			facts.LatestExecutionStatus == "claimed" || facts.LatestExecutionStatus == "running" {
 			return
 		}
-		if current.FaultKey != "" {
-			// Recovery is quiet even if a question remains unanswered.
-			_ = WithStore(e.Home, func(s *Store) (bool, error) {
-				t := s.FindByID(current.ID)
-				if t == nil || !t.Open() || t.FaultSequence != current.FaultSequence {
-					return false, nil
-				}
-				t.FaultKey = ""
-				t.FaultPinged = false
-				if t.State == StateBroken {
-					t.syncOpenState()
-					e.refreshStateDisplay(t)
-				}
-				t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
-				return true, nil
-			})
-			result.Actions = append(result.Actions, fmt.Sprintf("task %s: recovered", current.ID))
+		if current.needsSuccessfulRun() && !facts.succeeded() {
+			return
 		}
-		return
 	}
-	if current.FaultKey == key && current.FaultPinged {
-		return // same fault already reported; no repeat until it recovered
-	}
-	claimKeyFor := claimKey("fault", key)
-	if current.FaultSequence != 0 {
-		claimKeyFor = claimKey(claimKeyFor, fmt.Sprint(current.FaultSequence))
-	}
-	status, err := e.postOnce(current, claimKeyFor, FaultMessage(current, cause), func(t *Task) bool {
-		return t.FaultSequence == current.FaultSequence && t.Wake.JobID == current.Wake.JobID &&
-			(t.FaultKey != key || !t.FaultPinged)
-	})
-	if err != nil {
+	if err := e.observeFault(current, key, cause, result); err != nil {
 		result.Errors = append(result.Errors, fmt.Sprintf("task %s: fault %v", current.ID, err))
 	}
-	if status == skipped {
-		return
-	}
-	e.finalizeFault(current.ID, claimKeyFor, key, current.FaultSequence)
-	if status == recovered {
-		result.Actions = append(result.Actions,
-			fmt.Sprintf("task %s: fault %s already reported (recovered claim)", current.ID, key))
-		return
-	}
-	result.Actions = append(result.Actions, fmt.Sprintf("task %s: broken (%s)", current.ID, key))
-}
-
-func (e *Env) finalizeFault(taskID, claim, key string, sequence uint64) {
-	_ = WithStore(e.Home, func(s *Store) (bool, error) {
-		t := s.FindByID(taskID)
-		if t == nil || !t.Open() || t.FaultSequence != sequence {
-			return false, nil
-		}
-		t.FaultKey = key
-		t.FaultPinged = true
-		t.FaultSequence++
-		t.syncOpenState()
-		t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
-		t.ReleaseClaim(claim)
-		e.refreshStateDisplay(t)
-		return true, nil
-	})
 }
 
 // checkByDeadline marks a task Needs you once its check-by time passes.
