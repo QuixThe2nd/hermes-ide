@@ -260,9 +260,12 @@ func Update(e *Env, ref string, upd UpdateInput) (*Task, error) {
 			if perr != nil {
 				return false, perr
 			}
-			if t.Wake.Kind == WakeCheckBy {
-				t.Wake.CheckBy = parsed.UTC().Format(time.RFC3339)
-				t.CheckByPinged = false // moved deadline re-arms the ping
+			if t.Wake.Kind == WakeCheckBy && movedTime(t.Wake.CheckBy, parsed) {
+				t.ReleaseClaim(t.wakeClaim("checkby"))
+				t.Wake.CheckBy = parsed.UTC().Format(time.RFC3339Nano)
+				t.WakeSequence++
+				t.CheckByPinged = false
+				t.syncOpenState()
 			}
 		}
 		if upd.NeedsYou != nil {

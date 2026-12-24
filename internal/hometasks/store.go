@@ -42,6 +42,7 @@ type Task struct {
 	// Reminder bookkeeping. LastPostedFor is the due instance (RFC3339) the
 	// last reminder post covered — the exactly-once watermark.
 	LastPostedFor string `json:"last_posted_for,omitempty"`
+	WakeSequence  uint64 `json:"wake_sequence,omitempty"` // incremented on real deadline moves, not retries
 
 	// Claims serialises in-flight Discord actions across processes; a fresh
 	// claim means another process owns the action right now.

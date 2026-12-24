@@ -528,9 +528,9 @@ func (e *Env) checkByDeadline(task *Task, result *TickResult) {
 	if current == nil || current.ThreadID == "" || !CheckByDue(current, e.now()) {
 		return
 	}
-	claim := "checkby"
+	claim := current.wakeClaim("checkby")
 	status, err := e.postOnce(current, claim, NeedsYouMessage(current), func(t *Task) bool {
-		return !t.CheckByPinged
+		return t.WakeSequence == current.WakeSequence && !t.CheckByPinged
 	})
 	if err != nil {
 		result.Errors = append(result.Errors, fmt.Sprintf("task %s: checkpoint %v", current.ID, err))
@@ -538,16 +538,16 @@ func (e *Env) checkByDeadline(task *Task, result *TickResult) {
 	if status == skipped {
 		return
 	}
-	e.finalizeCheckBy(current.ID, claim)
+	e.finalizeCheckBy(current.ID, claim, current.WakeSequence)
 	if status == posted {
 		result.Actions = append(result.Actions, fmt.Sprintf("task %s: needs you (check-by passed)", current.ID))
 	}
 }
 
-func (e *Env) finalizeCheckBy(taskID, claim string) {
+func (e *Env) finalizeCheckBy(taskID, claim string, sequence uint64) {
 	_ = WithStore(e.Home, func(s *Store) (bool, error) {
 		t := s.FindByID(taskID)
-		if t == nil || !t.Open() {
+		if t == nil || !t.Open() || t.WakeSequence != sequence || t.CheckByPinged {
 			return false, nil
 		}
 		t.CheckByPinged = true

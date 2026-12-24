@@ -1,6 +1,23 @@
 package hometasks
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
+
+func movedTime(previous string, next time.Time) bool {
+	old, err := ParseTime(previous)
+	return err != nil || !old.Equal(next)
+}
+
+// Generation zero keeps the original nonce for pre-upgrade crash recovery.
+// A move back to an earlier time is a new occurrence, not a retry.
+func (t *Task) wakeClaim(key string) string {
+	if t.WakeSequence == 0 {
+		return key
+	}
+	return claimKey(key, fmt.Sprint(t.WakeSequence))
+}
 
 type delivery int
 
