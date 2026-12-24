@@ -62,7 +62,7 @@ func (e *Env) postOnce(task *Task, key, body string, pending func(*Task) bool) (
 	if !claimed {
 		return skipped, nil
 	}
-	if _, err := client.PostMessage(task.ThreadID, body, nonce); err != nil {
+	if _, err := client.PostMessage(task.ThreadID, body, nonce, task.OwnerID); err != nil {
 		e.releaseClaim(task.ID, key)
 		return skipped, fmt.Errorf("post: %w", err)
 	}

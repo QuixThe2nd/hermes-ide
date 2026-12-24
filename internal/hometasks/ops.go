@@ -508,11 +508,11 @@ func (e *Env) postAndArchive(t *Task) error {
 		return err
 	}
 	if !found {
-		body := DropMessage(t)
+		body, notify := DropMessage(t), []string(nil)
 		if t.PendingClose == StateDone {
-			body = FinishMessage(t, t.CloseReason)
+			body, notify = FinishMessage(t, t.CloseReason), []string{t.OwnerID}
 		}
-		if _, err := client.PostMessage(t.ThreadID, body, nonce); err != nil {
+		if _, err := client.PostMessage(t.ThreadID, body, nonce, notify...); err != nil {
 			return err
 		}
 	}

@@ -256,11 +256,22 @@ func (c *Client) FindActiveThread(guildID, parentID, name, taskID string) (strin
 	return "", "", nil
 }
 
-// PostMessage posts content to a channel/thread. A non-empty nonce is sent
-// with enforce_nonce so a retried send dedupes server-side. The full text
-// always lives in the task record; the display clips.
-func (c *Client) PostMessage(channelID, content, nonce string) (string, error) {
-	body := map[string]any{"content": ClipMessage(content)}
+// notifyOnly limits who a message may ping. Titles, instructions and cron
+// errors are untrusted text that can contain @everyone, roles or users.
+func notifyOnly(userIDs ...string) map[string]any {
+	allowed := map[string]any{"parse": []string{}}
+	if len(userIDs) > 0 {
+		allowed["users"] = userIDs
+	}
+	return allowed
+}
+
+// PostMessage posts content to a channel/thread, notifying only the given
+// users. A non-empty nonce is sent with enforce_nonce so a retried send
+// dedupes server-side. The full text always lives in the task record; the
+// display clips.
+func (c *Client) PostMessage(channelID, content, nonce string, notify ...string) (string, error) {
+	body := map[string]any{"content": ClipMessage(content), "allowed_mentions": notifyOnly(notify...)}
 	if nonce != "" {
 		body["content"] = markedContent(content, nonce)
 		body["nonce"] = nonce
@@ -280,7 +291,7 @@ func (c *Client) PostMessage(channelID, content, nonce string) (string, error) {
 // EditMessage rewrites a message body (text-mode starter state display).
 func (c *Client) EditMessage(channelID, messageID, content string) error {
 	_, err := c.do("PATCH", "/channels/"+channelID+"/messages/"+messageID,
-		map[string]any{"content": ClipMessage(content)})
+		map[string]any{"content": ClipMessage(content), "allowed_mentions": notifyOnly()})
 	return err
 }
 
@@ -330,7 +341,7 @@ func (c *Client) authored(msg Message) (bool, error) {
 // CreateForumThread creates a forum post (thread + first message in one
 // call) with the state tag applied. Returns thread and first-message ids.
 func (c *Client) CreateForumThread(channelID, name, content string, tagIDs []string) (string, string, error) {
-	message := map[string]any{"content": ClipMessage(content)}
+	message := map[string]any{"content": ClipMessage(content), "allowed_mentions": notifyOnly()}
 	body := map[string]any{
 		"name":                  name,
 		"auto_archive_duration": ThreadAutoArchive,
