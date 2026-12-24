@@ -357,6 +357,13 @@ func TestTickJobFaultPingOnceThenQuietRecovery(t *testing.T) {
 	if n := len(f.messages(threadID)); n != 3 {
 		t.Fatalf("a distinct fault must ping, got %d messages", n)
 	}
+	// After recovery, a repeat of an earlier incident deserves a new ping.
+	tickOK(t, e, map[string]JobFacts{"job-1": healthyJob()})
+	tickOK(t, e, broken)
+	tickOK(t, e, broken)
+	if n := len(f.messages(threadID)); n != 4 {
+		t.Fatalf("new pause incident was suppressed: %d messages", n)
+	}
 }
 
 func TestTickHealthyJobPostsNothing(t *testing.T) {

@@ -52,6 +52,7 @@ type Task struct {
 	// clears both quietly; a different fault pings again.
 	FaultKey      string `json:"fault_key,omitempty"`
 	FaultPinged   bool   `json:"fault_pinged,omitempty"`
+	FaultSequence uint64 `json:"fault_sequence,omitempty"` // advances on each reported incident
 	CheckByPinged bool   `json:"check_by_pinged,omitempty"`
 
 	CreatedAt   string `json:"created_at"`

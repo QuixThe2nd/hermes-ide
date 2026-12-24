@@ -419,7 +419,9 @@ func (e *Env) finalizeReminder(taskID, claim, instanceKey string) {
 		if t == nil {
 			return false, nil
 		}
-		t.LastPostedFor = instanceKey
+		if t.LastPostedFor < instanceKey {
+			t.LastPostedFor = instanceKey
+		}
 		t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
 		t.ReleaseClaim(claim)
 		return true, nil
@@ -427,10 +429,8 @@ func (e *Env) finalizeReminder(taskID, claim, instanceKey string) {
 }
 
 // releaseClaim drops the claim of a FAILED Discord action so the next tick
-// retries immediately instead of waiting out the claim TTL. Safe because the
-// nonce is deterministic per (task, claim key): the retry re-sends the same
-// nonce, Discord dedupes within its window, and the nonce scan self-heals
-// past it.
+// retries immediately with the same nonce. Past Discord's dedup window,
+// recovery depends on that nonce still being visible in recent history.
 func (e *Env) releaseClaim(taskID, key string) {
 	_ = WithStore(e.Home, func(s *Store) (bool, error) {
 		if t := s.FindByID(taskID); t != nil {
@@ -480,7 +480,7 @@ func (e *Env) checkJob(task *Task, jobs map[string]JobFacts, result *TickResult)
 			// Recovery: quiet — clear the fault and return to open.
 			_ = WithStore(e.Home, func(s *Store) (bool, error) {
 				t := s.FindByID(current.ID)
-				if t == nil {
+				if t == nil || !t.Open() || t.FaultSequence != current.FaultSequence {
 					return false, nil
 				}
 				t.FaultKey = ""
@@ -500,21 +500,25 @@ func (e *Env) checkJob(task *Task, jobs map[string]JobFacts, result *TickResult)
 		return // same fault already reported; no repeat until it recovered
 	}
 	claimKeyFor := claimKey("fault", key)
+	if current.FaultSequence != 0 {
+		claimKeyFor = claimKey(claimKeyFor, fmt.Sprint(current.FaultSequence))
+	}
 	client := e.discord()
 	nonce := ActionNonce(current.ID, claimKeyFor)
 	// Scan before claiming so a still-fresh claim can't block the heal.
-	if current.ThreadID != "" {
-		if _, found, err := client.MessageWithNonce(current.ThreadID, nonce); err == nil && found {
-			e.finalizeFault(current.ID, claimKeyFor, key)
-			result.Actions = append(result.Actions,
-				fmt.Sprintf("task %s: fault %s already reported (recovered claim)", current.ID, key))
-			return
-		}
+	if _, found, err := client.MessageWithNonce(current.ThreadID, nonce); err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("task %s: fault history: %v", current.ID, err))
+		return
+	} else if found {
+		e.finalizeFault(current.ID, claimKeyFor, key, current.FaultSequence)
+		result.Actions = append(result.Actions,
+			fmt.Sprintf("task %s: fault %s already reported (recovered claim)", current.ID, key))
+		return
 	}
 	claimed := false
 	_ = WithStore(e.Home, func(s *Store) (bool, error) {
 		t := s.FindByID(current.ID)
-		if t == nil || !t.Open() {
+		if t == nil || !t.Open() || t.FaultSequence != current.FaultSequence || t.Wake.JobID != current.Wake.JobID {
 			return false, nil
 		}
 		if t.FaultKey == key && t.FaultPinged {
@@ -536,18 +540,19 @@ func (e *Env) checkJob(task *Task, jobs map[string]JobFacts, result *TickResult)
 			return
 		}
 	}
-	e.finalizeFault(current.ID, claimKeyFor, key)
+	e.finalizeFault(current.ID, claimKeyFor, key, current.FaultSequence)
 	result.Actions = append(result.Actions, fmt.Sprintf("task %s: broken (%s)", current.ID, key))
 }
 
-func (e *Env) finalizeFault(taskID, claim, key string) {
+func (e *Env) finalizeFault(taskID, claim, key string, sequence uint64) {
 	_ = WithStore(e.Home, func(s *Store) (bool, error) {
 		t := s.FindByID(taskID)
-		if t == nil {
+		if t == nil || !t.Open() || t.FaultSequence != sequence {
 			return false, nil
 		}
 		t.FaultKey = key
 		t.FaultPinged = true
+		t.FaultSequence++
 		t.State = StateBroken
 		t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
 		t.ReleaseClaim(claim)
@@ -566,11 +571,12 @@ func (e *Env) checkByDeadline(task *Task, result *TickResult) {
 	client := e.discord()
 	nonce := ActionNonce(current.ID, claim)
 	// Scan before claiming so a still-fresh claim can't block the heal.
-	if current.ThreadID != "" {
-		if _, found, err := client.MessageWithNonce(current.ThreadID, nonce); err == nil && found {
-			e.finalizeCheckBy(current.ID, claim)
-			return
-		}
+	if _, found, err := client.MessageWithNonce(current.ThreadID, nonce); err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("task %s: checkpoint history: %v", current.ID, err))
+		return
+	} else if found {
+		e.finalizeCheckBy(current.ID, claim)
+		return
 	}
 	claimed := false
 	_ = WithStore(e.Home, func(s *Store) (bool, error) {
@@ -601,7 +607,7 @@ func (e *Env) checkByDeadline(task *Task, result *TickResult) {
 func (e *Env) finalizeCheckBy(taskID, claim string) {
 	_ = WithStore(e.Home, func(s *Store) (bool, error) {
 		t := s.FindByID(taskID)
-		if t == nil {
+		if t == nil || !t.Open() {
 			return false, nil
 		}
 		t.CheckByPinged = true
