@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -17,6 +18,9 @@ type Store struct {
 	Tasks   []Task `json:"tasks"`
 	// NextTask is where the next tick starts, saved when one ran out of time.
 	NextTask string `json:"next_task,omitempty"`
+	// Redacted is missing from files that an older build wrote. It kept error
+	// text as the cron store had it, credentials included.
+	Redacted bool `json:"redacted"`
 }
 
 // Task is one tracked task. See spec.go for the state/wake vocabularies.
@@ -116,13 +120,17 @@ func lockPath(home string) string {
 	return filepath.Join(home, "home_server", ".tasks.json.lock")
 }
 
+// createFailed is how the bridge starts the reason of a drop that undoes a
+// create whose cron job was refused.
+const createFailed = "cron job creation failed"
+
 // LoadStore reads the store; a missing file is an empty store, a malformed
 // one is a CorruptError.
 func LoadStore(home string) (*Store, error) {
 	path := StorePath(home)
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return &Store{Version: 1}, nil
+		return &Store{Version: 1, Redacted: true}, nil
 	}
 	if err != nil {
 		return nil, errf("reading task store: %v", err)
@@ -142,7 +150,22 @@ func LoadStore(home string) (*Store, error) {
 		}
 		seen[id] = true
 	}
+	if !store.Redacted {
+		store.dropRawErrors()
+	}
 	return &store, nil
+}
+
+// dropRawErrors keeps the fixed wording before the colon and drops the error
+// quoted after it. The next check of the job supplies a redacted one.
+func (s *Store) dropRawErrors() {
+	for i := range s.Tasks {
+		t := &s.Tasks[i]
+		t.FaultCause, _, _ = strings.Cut(t.FaultCause, ": ")
+		if strings.HasPrefix(t.CloseReason, createFailed+": ") {
+			t.CloseReason = createFailed
+		}
+	}
 }
 
 // SaveStore writes the store atomically (temp file + rename) with 0600
@@ -152,6 +175,7 @@ func SaveStore(home string, store *Store) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return errf("creating task store dir: %v", err)
 	}
+	store.Redacted = true
 	if store.Tasks == nil {
 		store.Tasks = []Task{}
 	}
@@ -171,7 +195,7 @@ func SaveStore(home string, store *Store) error {
 
 // WithStore runs fn under the store's cross-process lock. fn receives the
 // loaded store and returns whether it changed anything; the store is saved
-// only when it did.
+// only when it did, or when loading it dropped an older build's raw errors.
 func WithStore(home string, fn func(*Store) (changed bool, err error)) error {
 	unlock, err := lockStore(home)
 	if err != nil {
@@ -186,7 +210,7 @@ func WithStore(home string, fn func(*Store) (changed bool, err error)) error {
 	if err != nil {
 		return err
 	}
-	if !changed {
+	if !changed && store.Redacted {
 		return nil
 	}
 	return SaveStore(home, store)

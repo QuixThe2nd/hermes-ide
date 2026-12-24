@@ -41,6 +41,28 @@ from hermes_constants import (
 
 logger = logging.getLogger(__name__)
 
+
+def _redact(text: Any) -> str:
+    """Cron or exception text without its credentials. It ends up in the task
+    file, in Discord and in the model's context."""
+    from cron.scheduler_delivery import _redact_cron_payload
+
+    return _redact_cron_payload(str(text or ""), "task text", redact_url_credentials=True)
+
+
+class _RedactedLog(logging.Filter):
+    """Most of what this module logs is exception text, tracebacks included."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.exc_info:
+            record.exc_text = _redact(logging.Formatter().formatException(record.exc_info))
+            record.exc_info = None
+        record.msg, record.args = _redact(record.getMessage()), ()
+        return True
+
+
+logger.addFilter(_RedactedLog())
+
 _TICK_SECONDS = 60
 _BUILD_TIMEOUT_SECONDS = 180
 _CALL_TIMEOUT_SECONDS = 120
@@ -119,7 +141,7 @@ def _go_binary() -> Optional[str]:
                     return _binary_cache
             logger.warning(
                 "hometasks build failed (go build exit %s): %s",
-                build.returncode, (build.stderr or "")[:200],
+                build.returncode, _redact(build.stderr)[:200],
             )
         except Exception as exc:
             logger.warning("hometasks build failed: %s", exc)
@@ -140,7 +162,7 @@ def _call_bridge(request: Dict[str, Any]) -> Dict[str, Any]:
     if run.returncode != 0 or not run.stdout.strip():
         raise RuntimeError(
             f"hometasks bridge failed (exit {run.returncode}): "
-            f"{(run.stderr or '')[:200]}"
+            f"{_redact(run.stderr)[:200]}"  # a cut credential is not recognised
         )
     response = json.loads(run.stdout)
     if not isinstance(response, dict):
@@ -219,7 +241,7 @@ def _gather_job_facts(job_ids: List[str]) -> Dict[str, Any]:
         status = str(latest.get("status") or "")
         execution = {
             "latest_execution_status": status,
-            "latest_execution_error": str(latest.get("error") or ""),
+            "latest_execution_error": _redact(latest.get("error")),
         }
         if job is None:
             facts[job_id] = {"exists": False, **execution}
@@ -241,8 +263,8 @@ def _gather_job_facts(job_ids: List[str]) -> Dict[str, Any]:
             "state": effective_job_state(job),
             "kind": str(schedule.get("kind") or ""),
             "last_status": str(job.get("last_status") or ""),
-            "last_error": str(job.get("last_error") or ""),
-            "last_delivery_error": str(job.get("last_delivery_error") or ""),
+            "last_error": _redact(job.get("last_error")),
+            "last_delivery_error": _redact(job.get("last_delivery_error")),
             "delivery": str(job.get("deliver") or ""),
             "failure_streak": int(job.get("failure_streak") or 0),
             "next_run_at": str(job.get("next_run_at") or ""),
@@ -343,7 +365,7 @@ def _setup_watchers(home: Path, env: Dict[str, Any], task_id: str = "") -> List[
             except Exception as exc:
                 if task_id:
                     raise  # synchronous create compensates and returns the error
-                failures.append((item["task_id"], str(exc)))
+                failures.append((item["task_id"], _redact(exc)))
 
     # A failed notification must not block another watcher or hold cron's lock.
     errors = []
@@ -413,13 +435,14 @@ def _create(call: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Dict[str, 
 
     if result.get("pending"):
         return {"ok": True, "task_id": task_id, "state": task.get("state"),
-                "note": f"Task saved, thread confirmation pending. Do not recreate. {result['pending']}"}
+                "note": "Task saved, thread confirmation pending. Do not recreate. "
+                        + _redact(result["pending"])}
 
     if wake["kind"] == "job":
         try:
             _setup_watchers(home, env, task_id)
         except Exception as exc:
-            _compensate_drop(env, task.get("id"), f"cron job creation failed: {exc}")
+            _compensate_drop(env, task.get("id"), f"cron job creation failed: {_redact(exc)}")
             raise
 
     _register_threads(home)
@@ -506,7 +529,7 @@ def handle_track_task(args: Dict[str, Any], **_kwargs: Any) -> str:
                 env = _with_owner(env)
             result = _call_bridge({**env, **call})
     except Exception as exc:
-        return json.dumps({"ok": False, "error": str(exc)})
+        return json.dumps({"ok": False, "error": _redact(exc)})
     return json.dumps(result)
 
 
