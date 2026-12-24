@@ -1373,6 +1373,8 @@ def _reconcile(config, http_fn: HttpFn, sleep_fn: SleepFn, now_fn: NowFn) -> Dic
         # (and any future per-channel meta) survive every reconcile.
         "channel_meta": dict(prior.get("channel_meta") or {}),
     }
+    if prior.get("task_incident"):
+        state["task_incident"] = prior["task_incident"]
 
     category_positions = _enabled_module_positions(modules)
     for key in MODULE_KEYS:

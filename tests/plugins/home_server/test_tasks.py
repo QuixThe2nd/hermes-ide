@@ -785,3 +785,51 @@ def test_retry_markers_and_execution_ledger(tasks, hermes):
         finish_execution(run["id"], success=True)
         update_job(jid, {"run_claim": {"claimed_at": _past(1440)}})
         assert not tasks._gather_job_facts([jid])[jid]["interrupted"]
+
+
+def test_idle_home_skips_bridge(hermes, monkeypatch, caplog):
+    from unittest.mock import Mock
+
+    stop = Mock()
+    stop.is_set.side_effect = [False, False, True]
+    monkeypatch.setattr(tasks_mod, "_tick_stop", stop)
+    monkeypatch.setattr(tasks_mod, "_task_homes", lambda: [hermes])
+    monkeypatch.setattr(tasks_mod, "_go_binary", lambda: pytest.fail("idle build"))
+    tasks_mod._tick_loop()
+    assert not [r for r in caplog.records if r.name == tasks_mod.__name__]
+    assert not (hermes / "home_server").exists()
+
+
+@pytest.mark.parametrize("failure", ["missing", "deleted", "corrupt"])
+def test_task_incident_visible_once(tasks, hermes, discord_server, make_discord, monkeypatch, failure):
+    from plugins.home_server import core
+
+    created = json.loads(tasks.handle_track_task(_create_args()))
+    state = core.load_state()
+    state["channels"]["notifications"] = {"other": "987"}
+    discord = make_discord()
+    discord.add_channel(id="987", name="other", type=0)
+    client = core.discord_client(http_fn=discord)
+    monkeypatch.setattr(core, "discord_client", lambda: client)
+    path = hermes / "home_server" / "tasks.json"
+    saved = path.read_bytes()
+    channels = dict(discord_server.state.channels)
+    for incident in (1, 2):
+        core.save_state(dict(state, channel_meta={}) if failure == "missing" else state)
+        if failure == "deleted":
+            del discord_server.state.channels[_TASKS_CHANNEL_ID]
+            del discord_server.state.channels[created["thread_id"]]
+        if failure == "corrupt":
+            path.write_bytes(b"{bad")
+        for _ in range(2):
+            _tick(tasks, hermes)
+        assert len(discord.messages) == incident
+        notice = list(discord.messages.values())[-1]
+        assert notice["channel_id"] == "987"
+        assert ("tasks.json" if failure == "corrupt" else "/sethomeserver") in str(notice)
+        if failure == "corrupt":
+            assert path.read_bytes() == b"{bad"
+            path.write_bytes(saved)
+        discord_server.state.channels.update(channels)
+        core.save_state(dict(core.load_state(), channel_meta=state["channel_meta"]))
+        _tick(tasks, hermes)

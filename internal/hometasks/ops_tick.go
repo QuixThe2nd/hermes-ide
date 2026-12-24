@@ -224,6 +224,13 @@ func Tick(e *Env, jobs map[string]JobFacts) (*TickResult, error) {
 	}); err != nil {
 		return nil, err
 	}
+	// Do not clear display references or consume wakes against a deleted
+	// parent. Only explicit reconciliation chooses a replacement.
+	if len(open) > 0 {
+		if _, err := e.discord().GetChannel(e.Channel.ID); err != nil {
+			return nil, errf("tasks channel unavailable: %v", err)
+		}
+	}
 	for _, snapshot := range open {
 		task := snapshot
 		e.checkThread(&task, result)
@@ -256,6 +263,10 @@ func (e *Env) checkThread(task *Task, result *TickResult) {
 		return
 	}
 	client := e.discord()
+	if current.ChannelID != e.Channel.ID || current.ChannelKind != e.Channel.Kind {
+		e.replaceDisplay(current, result)
+		return
+	}
 	if current.State == StateCreating || !displayComplete(current) {
 		if err := ensureDisplay(e, current.ID, "create"); err != nil {
 			result.Errors = append(result.Errors,
@@ -265,7 +276,7 @@ func (e *Env) checkThread(task *Task, result *TickResult) {
 		if resumed := e.reloadTask(current.ID); resumed != nil {
 			if resumed.State == StateCreating {
 				_ = WithStore(e.Home, func(s *Store) (bool, error) {
-					if t := s.FindByID(current.ID); t != nil {
+					if t := s.FindByID(current.ID); t != nil && t.State == StateCreating {
 						t.State = StateOpen
 						t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
 						return true, nil
@@ -301,8 +312,12 @@ func (e *Env) checkThread(task *Task, result *TickResult) {
 		result.Errors = append(result.Errors, fmt.Sprintf("task %s: thread check: %v", current.ID, err))
 		return
 	}
-	// Deleted thread: recreate from the record. The claim key names the dead
-	// thread so a second deletion gets fresh nonces.
+	e.replaceDisplay(current, result)
+}
+
+// Serialize deletion repair and migration under the same claim. Recheck
+// both IDs so a stale 404 cannot clear a concurrent replacement.
+func (e *Env) replaceDisplay(current *Task, result *TickResult) {
 	acquired := false
 	if err := WithStore(e.Home, func(s *Store) (bool, error) {
 		t := s.FindByID(current.ID)
@@ -314,6 +329,7 @@ func (e *Env) checkThread(task *Task, result *TickResult) {
 		}
 		acquired = true
 		t.DisplayKey = "repair:" + current.ThreadID
+		t.ChannelID, t.ChannelKind = e.Channel.ID, e.Channel.Kind
 		t.ThreadID = ""
 		t.StarterMessageID = ""
 		t.FirstMessageID = ""

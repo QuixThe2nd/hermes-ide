@@ -636,3 +636,21 @@ func TestOverlappingDisplayClaim(t *testing.T) {
 		}
 	}
 }
+func TestReprovisionMovesOpenTasks(t *testing.T) {
+	f := newFakeDiscord(t, "g1")
+	f.addChannel("old", ChannelKindForum)
+	e := testEnv(t, f, "old", ChannelKindForum)
+	in := baseCreate()
+	in.Wake.DueAt = past(1)
+	a := createOK(t, e, in).Task
+	f.deleteChannel("old")
+	f.deleteChannel(a.ThreadID)
+	f.addChannel("new", ChannelKindText)
+	e.Channel = ChannelMeta{ID: "new", Kind: ChannelKindText}
+	r := tickOK(t, e, nil)
+	tickOK(t, e, nil)
+	got := loadTask(t, e.Home, a.ID)
+	if got.ChannelID != "new" || got.ChannelKind != ChannelKindText || len(r.NewThreads) != 1 || len(f.messages("new")) != 1 || len(f.messages(got.ThreadID)) != 2 {
+		t.Fatalf("expected one replacement and one reminder: %+v", got)
+	}
+}

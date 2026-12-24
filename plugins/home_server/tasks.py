@@ -591,13 +591,49 @@ def _task_homes() -> List[Path]:
         return [get_hermes_home()]
 
 
+def _task_incident(problem: str) -> None:
+    """Do not write incident state into a potentially corrupt task store."""
+    from plugins.home_server import core
+
+    if not problem and not core.load_state().get("task_incident"):
+        return
+    with core.state_lock():
+        state = core.load_state()
+        if state.get("task_incident", "") == problem:
+            return
+        if problem:
+            routes = state.get("channels") or {}
+            targets = ((routes.get("notifications") or {}).get("other"),
+                       (routes.get("chat") or {}).get("inbox"))
+            for target in filter(None, targets):
+                try:
+                    core.discord_client().post_embed(str(target), {
+                        "title": "Tracked tasks need attention", "description": problem,
+                    })
+                    break
+                except core.HomeServerError as exc:
+                    logger.warning("Task notice failed: %s", exc)
+            else:
+                logger.warning("No usable channel for task notice: %s", problem)
+                return  # retry rather than acknowledge a failed notification
+            state["task_incident"] = problem
+        else:
+            state.pop("task_incident", None)
+        core.save_state(state)
+
+
 def _tick_home(home: Path) -> None:
     """One tick for one home: gather cron facts, run the Go tick, seed any
     threads the tick (re)created."""
+    if not (home / "home_server" / "tasks.json").is_file():
+        return
     token = set_hermes_home_override(str(home))
     try:
+        listed = _call_bridge({"home": str(home), "op": "list"})
+        if not listed.get("tasks"):
+            _task_incident("")
+            return
         env = _bridge_env(home)
-        listed = _call_bridge(dict(env, op="list"))
         job_ids = [
             str((task.get("wake") or {}).get("job_id"))
             for task in listed.get("tasks") or []
@@ -619,6 +655,16 @@ def _tick_home(home: Path) -> None:
             )
         for error in result.get("errors") or []:
             logger.warning("hometasks tick: %s", error)
+        problem = "Some task updates failed. Check Discord permissions and run /sethomeserver."
+        _task_incident(problem if result.get("errors") else "")
+    except Exception as exc:
+        logger.warning("Task processing failed for %s: %s", home, exc)
+        if "store is corrupt" in str(exc):
+            _task_incident("Task tracking is paused. The corrupt home_server/tasks.json was "
+                           "preserved. Repair it or restore it from backup.")
+        else:
+            _task_incident("Task tracking is interrupted. Check the tasks channel and bot "
+                           "permissions, then run /sethomeserver. Reminders may be late.")
     finally:
         reset_hermes_home_override(token)
 
