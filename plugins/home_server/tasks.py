@@ -346,14 +346,12 @@ def _validate_watcher(home: Path, wake: Dict[str, Any]) -> None:
     if wake["kind"] not in ("existing_job", "job"):
         return
     from cron.jobs import _next_run_or_reject_past_oneshot, get_job, parse_schedule, use_cron_store
-    from cron.lifecycle_guard import check_gateway_lifecycle
 
     with use_cron_store(home):
         if wake["kind"] == "existing_job":
             if get_job(wake["job_id"]) is None:
                 raise RuntimeError(f"track_task: no cron job {wake['job_id']!r} to attach")
             return
-        check_gateway_lifecycle(wake["prompt"], None)
         schedule = wake["schedule"]
         try:
             parsed = parse_schedule(schedule)
@@ -459,7 +457,14 @@ def handle_track_task(args: Dict[str, Any], **_kwargs: Any) -> str:
     home = get_hermes_home()
     try:
         env = _bridge_env(home)
-        call = _call_bridge(dict(env, op="read_args", args=args))["call"]
+        plan = _call_bridge(dict(env, op="read_args", args=args))
+        call = plan["call"]
+        if plan["job_prompt"]:
+            from cron.lifecycle_guard import check_gateway_lifecycle
+
+            # create_job makes this check on the same text, but by then the
+            # task and its thread exist.
+            check_gateway_lifecycle(plan["job_prompt"])
         if call["op"] == "create":
             result = _create(call, home, env)
         elif call["op"] in ("finish", "drop"):

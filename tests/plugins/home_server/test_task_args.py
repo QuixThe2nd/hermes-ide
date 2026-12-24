@@ -111,3 +111,40 @@ def test_schema_offers_what_is_accepted(tasks, hermes):
     kinds = wake["properties"]["kind"]["enum"]
     assert set().union(*(accepted(**_create_args(wake={"kind": k, "bogus": 1})) for k in kinds)) == set(wake["properties"])
     assert accepted(action="update", task_id=task_id, updates={"bogus": 1}) == set(updates["properties"])
+
+
+_JOB = {"wake": {"kind": "job", "prompt": "check the box", "schedule": "every 2h"}}
+_LIFECYCLE = "after hermes gateway restart finishes"
+
+
+@pytest.mark.parametrize("field", ["title", "what", "stop_condition"])
+def test_lifecycle_command_is_refused_before_saving(tasks, hermes, discord_server, field):
+    result = _call(tasks, **_create_args(**_JOB, **{field: _LIFECYCLE}))
+    assert not result["ok"] and "gateway" in result["error"], result
+    assert not (hermes / "home_server" / "tasks.json").exists()
+    assert set(discord_server.state.channels) == {"7001"}
+    assert not (hermes / "cron" / "jobs.json").exists()
+    # Only the text of a job is dangerous: nothing runs a reminder's words.
+    assert _call(tasks, **_create_args(**{field: _LIFECYCLE}))["ok"]
+
+
+@pytest.mark.parametrize("field", ["title", "what", "stop_condition"])
+def test_lifecycle_command_cannot_be_edited_into_a_job(tasks, hermes, discord_server, field):
+    """The job's text is composed when its thread is confirmed, so an edit before then reaches it."""
+    from cron.jobs import load_jobs
+
+    channel = discord_server.state.channels.pop("7001")
+    created = _call(tasks, **_create_args(**_JOB))
+    discord_server.state.channels["7001"] = channel
+    before = _read_store(hermes)
+    assert not load_jobs() and before["tasks"][created["task_id"]]["wake"]["setup_key"], created
+    edit = {"action": "update", "task_id": created["task_id"]}
+    result = _call(tasks, **edit, updates={field: _LIFECYCLE})
+    assert not result["ok"] and "gateway" in result["error"], result
+    assert _read_store(hermes) == before
+    assert _call(tasks, **edit, updates={field: "Harmless"})["ok"]
+    tasks._tick_home(hermes)
+    job, = load_jobs()
+    assert job["enabled"] and "Harmless" in job["prompt"]
+    # The job has its text now, so later edits cannot change it.
+    assert _call(tasks, **edit, updates={field: _LIFECYCLE})["ok"]
