@@ -22,6 +22,11 @@ discord_home_server:
     # move to new threads; closed records retain their previous references.
     # Outages are reported in Notifications/other or Lounges/inbox. Repair
     # corrupt records from backup. Only the latest missed repeat is posted.
+    # A watcher can ask for input via track_task update (needs_you: question).
+    # Clear it with needs_you: "" after answering. A broken job takes display
+    # priority until recovery. Moving a due or check-by time rearms its ping.
+    # Back up tasks.json before rollback: older writers drop request and
+    # deadline sequence fields. Crash recovery relies on recent thread history.
     chat: true          # Lounges: inbox, outbox, tasks (forum or text fallback)
     memory: true        # Category "Memories": text channels explicit-facts, deductions, patterns, contradictions (renames legacy "Honcho Memory"/"Honcho Memories" in place)
     quotas: true        # Category "Models": voice channels Codex, Kimi, z.ai, Grok
