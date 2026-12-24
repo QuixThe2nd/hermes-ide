@@ -189,6 +189,9 @@ func (e *Env) showOutcome(t *Task, reopen bool) error {
 	}); err != nil || len(owed) == 0 {
 		return err
 	}
+	if client := e.discord(); !client.Deadline.IsZero() && !client.clock().Before(client.Deadline) {
+		return errf("out of time; the next check shows the outcome and closes the thread") // no try either
+	}
 	var sent []string
 	var failed error
 	if reopen {

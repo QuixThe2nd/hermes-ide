@@ -1,6 +1,7 @@
 package hometasks
 
 import (
+	"context"
 	"net/http"
 	"os"
 	"strings"
@@ -212,6 +213,48 @@ func TestWaitingForTheDisplayIsNoTry(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A tick that runs out of time just before the display sends nothing either.
+func TestRunningOutOfTimeIsNoTry(t *testing.T) {
+	eachMode(t, func(t *testing.T, kind int) {
+		f, e, task := troubledTask(t, kind, "")
+		f.Before = func(w http.ResponseWriter, method, _ string, _ []byte) bool {
+			if method == "PATCH" {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "down"})
+			}
+			return method == "PATCH"
+		}
+		_ = closeAs(e, task.ID, StateDone)
+		for range closeDisplayTries - 2 {
+			_, _ = Tick(e, nil)
+		}
+		f.Before = nil // one try is left
+
+		client := e.discord()
+		now := time.Now().Add(time.Hour) // no request runs into the real deadline
+		client.clock = func() time.Time { return now }
+		client.HTTP.Timeout = 0
+		client.HTTP.Transport = intercept(func(r *http.Request) (*http.Response, error) {
+			if deadline, _ := r.Context().Deadline(); !now.Before(deadline) {
+				return nil, context.DeadlineExceeded
+			}
+			if r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/messages") {
+				now = now.Add(taskLimit) // the outcome is found, and that was all the time
+			}
+			return http.DefaultTransport.RoundTrip(r)
+		})
+		for range closeDisplayTries {
+			if res, err := Tick(e, nil); err != nil || len(res.Errors) != 1 {
+				t.Errorf("out of time: tick said %v, %v", res, err)
+			}
+		}
+		client.HTTP.Transport = nil
+		tickOK(t, e, nil)
+		if bad := closedWrong(t, f, e, task.ID); bad != nil {
+			t.Errorf("%q", bad)
+		}
+	})
 }
 
 // Finishing a task whose thread is gone builds a new one for the result.
