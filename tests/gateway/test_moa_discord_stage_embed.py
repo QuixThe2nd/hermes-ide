@@ -269,12 +269,13 @@ def _slot_row(event, index, round_name=None):
 
 
 def _make_stage_ctx(adapter, current):
-    return TurnContext(
+    ctx = TurnContext(
         source=SimpleNamespace(chat_id="chat-1"),
         _run_still_current=lambda: current["value"],
         stage_event_queue=queue_mod.Queue(),
-        _stage_embed_adapter=adapter,
     )
+    ctx._stage_embed_adapter = adapter
+    return ctx
 
 
 class _StubGatewayRunner:
@@ -307,6 +308,16 @@ def _stage_ctx(adapter):
     ctx = _make_stage_ctx(adapter, current)
     ctx._current_flag = current
     return ctx
+
+
+async def _wait_for(condition, timeout=4.0):
+    """Poll until ``condition()`` holds; fail the test on timeout."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("timed out waiting for condition")
 
 
 # ---------------------------------------------------------------------------
@@ -1160,10 +1171,112 @@ async def test_drain_noop_without_queue_or_adapter():
     runner = TurnRunner(_StubGatewayRunner(), TurnContext(stage_event_queue=None))
     assert await runner.send_tool_stage_embeds() is None
 
-    ctx = TurnContext(
-        stage_event_queue=queue_mod.Queue(), _stage_embed_adapter=None
-    )
+    ctx = TurnContext(stage_event_queue=queue_mod.Queue())
     assert await TurnRunner(_StubGatewayRunner(), ctx).send_tool_stage_embeds() is None
+
+
+# --- Mid-turn hub reconnect: the stage card must follow the live adapter ----
+
+
+@pytest.mark.asyncio
+async def test_drain_reconnected_adapter_edits_same_message_mid_call():
+    """Adapter replaced between two events of one call: the second event
+    reaches the NEW adapter as an edit of the SAME message id (the Discord
+    message survives the hub reconnect), and the old adapter gets nothing
+    more."""
+    from gateway.run_turn_runner import TurnRunner
+
+    old_adapter = _RecordingStageAdapter()
+    new_adapter = _RecordingStageAdapter()
+    live = {"adapter": old_adapter}
+    ctx = _stage_ctx(old_adapter)
+    ctx._stage_embed_adapter_provider = lambda: live["adapter"]
+    runner = TurnRunner(_StubGatewayRunner(), ctx)
+    task = asyncio.create_task(runner.send_tool_stage_embeds())
+    try:
+        ctx.stage_event_queue.put_nowait(
+            _stage_event("delegate_moe_answerers", "inv-reconnect", "starting")
+        )
+        await _wait_for(lambda: len(old_adapter.sends) >= 1)
+        message_id = old_adapter.ok_sends[-1]["id"]
+        live["adapter"] = new_adapter  # hub reconnect swaps the adapter object
+        ctx.stage_event_queue.put_nowait(
+            _stage_event(
+                "delegate_moe_answerers", "inv-reconnect", "advisors",
+                advisors=2, models=2,
+            )
+        )
+        await _wait_for(lambda: len(new_adapter.edits) >= 1)
+    finally:
+        ctx._current_flag["value"] = False
+        await asyncio.wait_for(task, timeout=2.0)
+    assert new_adapter.edits[0]["message_id"] == message_id
+    assert not new_adapter.sends  # no duplicate fresh card after reconnect
+    assert not old_adapter.edits  # detached adapter gets nothing more
+
+
+@pytest.mark.asyncio
+async def test_drain_second_call_uses_reconnected_adapter():
+    """Adapter replaced between two calls in one turn: the second call's
+    card is sent through the new adapter."""
+    from gateway.run_turn_runner import TurnRunner
+
+    old_adapter = _RecordingStageAdapter()
+    new_adapter = _RecordingStageAdapter()
+    live = {"adapter": old_adapter}
+    ctx = _stage_ctx(old_adapter)
+    ctx._stage_embed_adapter_provider = lambda: live["adapter"]
+    runner = TurnRunner(_StubGatewayRunner(), ctx)
+    task = asyncio.create_task(runner.send_tool_stage_embeds())
+    try:
+        ctx.stage_event_queue.put_nowait(
+            _stage_event("delegate_moe_answerers", "inv-first", "starting")
+        )
+        await _wait_for(lambda: len(old_adapter.sends) >= 1)
+        live["adapter"] = new_adapter  # hub reconnect between the two calls
+        ctx.stage_event_queue.put_nowait(
+            _stage_event("delegate_moe_debaters", "inv-second", "starting")
+        )
+        await _wait_for(lambda: len(new_adapter.sends) >= 1)
+    finally:
+        ctx._current_flag["value"] = False
+        await asyncio.wait_for(task, timeout=2.0)
+    assert len(old_adapter.sends) == 1
+    assert not old_adapter.edits
+    assert new_adapter.sends[0]["ok"]
+
+
+def test_stage_adapter_falls_back_to_turn_start_adapter_when_lookup_fails():
+    """Lookup returning None (outage) or raising (reconnect in flight):
+    the turn-start adapter stays in charge."""
+    snapshot = _RecordingStageAdapter()
+    ctx = TurnContext(_stage_embed_adapter_snapshot=snapshot)
+    ctx._stage_embed_adapter_provider = lambda: None
+    assert ctx._stage_embed_adapter is snapshot
+
+    def _exploding_lookup():
+        raise RuntimeError("hub reconnect in flight")
+
+    ctx._stage_embed_adapter_provider = _exploding_lookup
+    assert ctx._stage_embed_adapter is snapshot
+
+
+@pytest.mark.asyncio
+async def test_drain_turn_without_card_support_never_gains_it_mid_turn():
+    """A turn that started without card support sends no card even if a
+    capable adapter appears later."""
+    from gateway.run_turn_runner import TurnRunner
+
+    capable = _RecordingStageAdapter()
+    ctx = _stage_ctx(None)  # non-Discord or tool progress off at turn start
+    ctx._stage_embed_adapter_provider = lambda: capable
+    ctx.stage_event_queue.put_nowait(
+        _stage_event("delegate_moe_answerers", "inv-no-support", "starting")
+    )
+    runner = TurnRunner(_StubGatewayRunner(), ctx)
+    await asyncio.wait_for(runner.send_tool_stage_embeds(), timeout=2.0)
+    assert not capable.sends
+    assert not capable.edits
 
 
 def test_stage_event_callback_without_queue_is_silent():
@@ -2652,8 +2765,8 @@ async def test_full_path_per_slot_events_render_in_real_embed(
         source=SimpleNamespace(chat_id="555"),
         _run_still_current=lambda: current["value"],
         stage_event_queue=queue_mod.Queue(),
-        _stage_embed_adapter=adapter,
     )
+    ctx._stage_embed_adapter = adapter
     ctx._current_flag = current
     runner = TurnRunner(_StubGatewayRunner(), ctx)
 
