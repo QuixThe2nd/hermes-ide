@@ -169,7 +169,7 @@ func dispatch(req *request) (map[string]any, error) {
 			return nil, err
 		}
 		return saved(map[string]any{"task": res.Task, "thread_url": res.ThreadURL,
-			"remove_job_id": res.RemoveJobID, "already_done": res.AlreadyDone}, err), nil
+			"remove_job_id": res.RemoveJobID, "retarget": res.Retarget, "already_done": res.AlreadyDone}, err), nil
 	case "tick":
 		res, err := hometasks.Tick(env, req.Jobs)
 		if err != nil {

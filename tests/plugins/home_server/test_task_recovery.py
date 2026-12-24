@@ -282,6 +282,50 @@ def test_shared_job_stays_until_its_last_task_closes(tasks, hermes, discord_serv
     assert load_jobs() == []
 
 
+@pytest.mark.parametrize("trouble", ["", "close pending", "cron store busy"])
+def test_shared_job_delivers_to_the_open_task(tasks, hermes, discord_server, monkeypatch, trouble):
+    """A delivery to the closed task's thread would reopen it."""
+    import cron.jobs as jobs
+
+    def refuse(handler):
+        handler._body()
+        handler._send(503, {"message": "down"})
+
+    def busy(*_args):
+        raise OSError("busy")
+
+    jid, (first, second) = _shared_job(tasks, hermes)
+    records = _read_store(hermes)["tasks"]
+    old, new = (f"discord:{t['channel_id']}:{t['thread_id']}" for t in (records[first], records[second]))
+    assert jobs.get_job(jid)["deliver"] == old
+    with monkeypatch.context() as m:
+        if trouble == "close pending":
+            m.setattr(discord_server.RequestHandlerClass, "do_POST", refuse)
+        elif trouble:
+            m.setattr(jobs, "update_job", busy)
+        closed = _call(tasks, action="finish", task_id=first, result="green")
+    assert closed["ok"], closed
+    assert jobs.get_job(jid)["deliver"] == (old if trouble else new)
+    tasks._tick_home(hermes)
+    job = jobs.get_job(jid)
+    assert job["deliver"] == new and job["enabled"]
+    assert records[second]["thread_id"] in job["prompt"] and "is the build green?" in job["prompt"]
+    assert discord_server.state.channels[records[first]["thread_id"]]["thread_metadata"]["archived"]
+
+
+def test_job_of_the_user_keeps_its_delivery(tasks, hermes, discord_server):
+    from cron.jobs import create_job, get_job
+
+    job = create_job(prompt="mine", schedule="every 1h", deliver="discord:9:9")
+    wake = {"kind": "existing_job", "job_id": job["id"]}
+    ids = [_call(tasks, **_create_args(task_type="waiting", wake=wake))["task_id"] for _ in range(2)]
+    for task_id in ids:
+        assert _call(tasks, action="finish", task_id=task_id, result="green")["ok"]
+        tasks._tick_home(hermes)
+        kept = get_job(job["id"])
+        assert (kept["deliver"], kept["prompt"]) == ("discord:9:9", "mine")
+
+
 def test_shared_job_is_removed_once_by_overlapping_closes(tasks, hermes, monkeypatch):
     import threading
 

@@ -59,10 +59,11 @@ type CreateResult struct {
 
 // CloseResult covers finish and drop.
 type CloseResult struct {
-	Task        Task   `json:"task"`
-	ThreadURL   string `json:"thread_url"`
-	RemoveJobID string `json:"remove_job_id,omitempty"` // set only for feature-created jobs
-	AlreadyDone bool   `json:"already_done,omitempty"`
+	Task        Task       `json:"task"`
+	ThreadURL   string     `json:"thread_url"`
+	RemoveJobID string     `json:"remove_job_id,omitempty"` // set only for feature-created jobs
+	Retarget    *JobTarget `json:"retarget,omitempty"`      // set when that job lives on for another task
+	AlreadyDone bool       `json:"already_done,omitempty"`
 }
 
 // TickResult summarises one check pass for the bridge to log.
@@ -72,7 +73,8 @@ type TickResult struct {
 	Retarget []JobTarget `json:"retarget,omitempty"`
 }
 
-// JobTarget repairs only feature-owned watchers, never user-linked jobs.
+// JobTarget moves the deliveries of a cron job this feature made, never those
+// of a job the user made.
 type JobTarget struct {
 	JobID    string `json:"job_id"`
 	Previous string `json:"previous"`
@@ -439,6 +441,10 @@ func (e *Env) closeResult(s *Store, t *Task, already bool) *CloseResult {
 	result := &CloseResult{Task: *t, ThreadURL: ThreadURL(e.GuildID, t.ThreadID), AlreadyDone: already}
 	for _, item := range s.removals(t.ID) {
 		result.RemoveJobID = item.JobID
+	}
+	// A delivery before the next check would reopen the closed thread.
+	if to := s.deliveryTask(t.Wake.JobID); to != nil && !to.Wake.JobOwned {
+		result.Retarget = e.jobTarget(to, t.address())
 	}
 	return result
 }

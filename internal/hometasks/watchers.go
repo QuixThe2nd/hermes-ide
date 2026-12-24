@@ -49,7 +49,7 @@ func Watchers(e *Env, taskID string) ([]WatcherWork, error) {
 			work = append(work, WatcherWork{
 				TaskID: t.ID, JobID: w.JobID, PauseReason: "Awaiting task link: " + w.SetupKey,
 				Prompt: prompt, Schedule: w.Schedule,
-				Delivery: "discord:" + t.ChannelID + ":" + t.ThreadID,
+				Delivery: t.address(),
 			})
 		}
 		return changed, nil
@@ -198,6 +198,42 @@ func (s *Store) removals(taskID string) (pending []Removal) {
 	}
 	return pending
 }
+
+// deliveryTask is the open task whose thread gets what a job made here
+// delivers: the task it was made for or, once that closes, the first other one
+// that links it. It is nil for a job the user made.
+func (s *Store) deliveryTask(jobID string) *Task {
+	made := false
+	var other *Task
+	for i := range s.Tasks {
+		t := &s.Tasks[i]
+		if jobID == "" || t.Wake.JobID != jobID {
+			continue
+		}
+		made = made || t.Wake.JobOwned
+		if !t.Open() || t.PendingClose != "" {
+			continue
+		}
+		if t.Wake.JobOwned {
+			return t
+		}
+		if other == nil && displayComplete(t) {
+			other = t
+		}
+	}
+	if !made {
+		return nil
+	}
+	return other
+}
+
+// jobTarget moves the task's cron job from one place to the task's thread.
+func (e *Env) jobTarget(t *Task, from string) *JobTarget {
+	return &JobTarget{JobID: t.Wake.JobID, Previous: from, Delivery: t.address(), URL: ThreadURL(e.GuildID, t.ThreadID)}
+}
+
+// address is the task's thread as cron names a place to deliver to.
+func (t *Task) address() string { return "discord:" + t.ChannelID + ":" + t.ThreadID }
 
 func Removals(e *Env, taskID string) (pending []Removal, err error) {
 	err = WithStore(e.Home, func(s *Store) (bool, error) {

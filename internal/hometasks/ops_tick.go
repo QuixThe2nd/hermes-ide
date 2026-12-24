@@ -522,6 +522,16 @@ func (e *Env) releaseClaim(taskID string, keys ...string) {
 	})
 }
 
+// getsDeliveries reports whether the task's cron job is to deliver to it.
+func (e *Env) getsDeliveries(task *Task) (gets bool) {
+	_ = WithStore(e.Home, func(s *Store) (bool, error) {
+		to := s.deliveryTask(task.Wake.JobID)
+		gets = to != nil && to.ID == task.ID
+		return false, nil
+	})
+	return gets
+}
+
 // checkJob compares the linked cron job with the task. A fault marks the
 // task Broken and pings once per distinct fault; recovery clears Broken
 // quietly. A healthy or retrying job posts nothing.
@@ -551,11 +561,8 @@ func (e *Env) checkJob(task *Task, jobs map[string]JobFacts, result *TickResult)
 	} else {
 		// Reconcile from facts every pass, including after a crash between
 		// recording a replacement thread and updating the cron store.
-		if current.Wake.JobOwned && facts.Exists && displayComplete(current) {
-			target := "discord:" + current.ChannelID + ":" + current.ThreadID
-			if facts.Delivery != target {
-				result.Retarget = append(result.Retarget, JobTarget{JobID: current.Wake.JobID, Previous: facts.Delivery, Delivery: target, URL: ThreadURL(e.GuildID, current.ThreadID)})
-			}
+		if facts.Exists && facts.Delivery != current.address() && displayComplete(current) && e.getsDeliveries(current) {
+			result.Retarget = append(result.Retarget, *e.jobTarget(current, facts.Delivery))
 		}
 		judged := facts
 		if current.lateChecks(facts, e.now()) >= overdueChecks {

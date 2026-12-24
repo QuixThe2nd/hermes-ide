@@ -136,3 +136,114 @@ func TestSharedJobOverlappingCloses(t *testing.T) {
 		})
 	}
 }
+
+// Closing a task moves the job at once, without waiting for a check.
+func TestCloseMovesTheSharedJob(t *testing.T) {
+	_, e := legacyEnv(t)
+	ids := sharedJob(t, e, 3)
+	own := moveTo(t, e, "", ids[0]).Delivery
+	for _, step := range []struct {
+		closes int
+		want   *JobTarget
+	}{
+		{1, nil}, // the job's own task is open
+		{0, moveTo(t, e, own, ids[2])},
+		{2, moveTo(t, e, moveTo(t, e, "", ids[2]).Delivery, ids[3])},
+		{3, nil}, // the job goes as well
+	} {
+		closed, err := Finish(e, ids[step.closes], "over")
+		if err != nil || !reflect.DeepEqual(closed.Retarget, step.want) {
+			t.Errorf("close of task %d: moves to %+v, %v, want %+v", step.closes, closed.Retarget, err, step.want)
+		}
+	}
+}
+
+// deliveryMoves runs one check and returns where it has the shared job deliver.
+func deliveryMoves(t *testing.T, e *Env, delivery string) []JobTarget {
+	t.Helper()
+	job := with(healthyJob(), func(j *JobFacts) { j.Delivery = delivery })
+	return tickOK(t, e, map[string]JobFacts{"shared": job}).Retarget
+}
+
+// moveTo is the job's way from one place to the thread of an open task.
+func moveTo(t *testing.T, e *Env, from, taskID string) *JobTarget {
+	t.Helper()
+	to := loadTask(t, e.Home, taskID)
+	return &JobTarget{JobID: "shared", Previous: from,
+		Delivery: "discord:" + to.ChannelID + ":" + to.ThreadID, URL: ThreadURL(e.GuildID, to.ThreadID)}
+}
+
+// A job made for a task that has closed delivers to one that is still open: a
+// delivery to the closed task's thread would reopen it.
+func TestSharedJobDeliversToAnOpenTask(t *testing.T) {
+	_, e := legacyEnv(t)
+	ids := sharedJob(t, e, 3)
+	at := moveTo(t, e, "", ids[0]).Delivery
+	finish := func(n int) {
+		t.Helper()
+		if _, err := Finish(e, ids[n], "over"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	step := func(name string, want *JobTarget) {
+		t.Helper()
+		got := deliveryMoves(t, e, at)
+		if want == nil {
+			if got != nil {
+				t.Errorf("%s: moves to %+v, want none", name, got)
+			}
+			return
+		}
+		if !reflect.DeepEqual(got, []JobTarget{*want}) {
+			t.Errorf("%s: moves to %+v, want only %+v", name, got, *want)
+		}
+		at = want.Delivery
+	}
+	step("all open", nil)
+	finish(1)
+	step("another one closed", nil)
+	finish(0)
+	step("its own task closed", moveTo(t, e, at, ids[2]))
+	step("settled", nil)
+	finish(2)
+	step("the one it moved to closed", moveTo(t, e, at, ids[3]))
+	finish(3)
+	step("none left", nil)
+}
+
+// An outcome that is saved but not delivered yet closes the thread soon.
+func TestSharedJobLeavesAClosingTask(t *testing.T) {
+	f, e := legacyEnv(t)
+	ids := sharedJob(t, e, 1)
+	want := moveTo(t, e, moveTo(t, e, "", ids[0]).Delivery, ids[1])
+	f.Before = func(w http.ResponseWriter, method, path string, _ []byte) bool {
+		refuse := method == "POST" && strings.Contains(path, loadTask(t, e.Home, ids[0]).ThreadID)
+		if refuse {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"message": "down"})
+		}
+		return refuse
+	}
+	if closed, err := Finish(e, ids[0], "over"); err == nil || closed == nil {
+		t.Fatalf("expected an undelivered close: %+v, %v", closed, err)
+	}
+	job := with(healthyJob(), func(j *JobFacts) { j.Delivery = want.Previous })
+	result, err := Tick(e, map[string]JobFacts{"shared": job})
+	if err != nil || !reflect.DeepEqual(result.Retarget, []JobTarget{*want}) {
+		t.Errorf("moves to %+v, %v, want only %+v", result, err, *want)
+	}
+}
+
+// Where a job the user made delivers is the user's business.
+func TestJobOfTheUserKeepsItsDelivery(t *testing.T) {
+	_, e := legacyEnv(t)
+	ids := sharedJob(t, e, 2)
+	editTask(t, e, ids[0], func(task *Task) { task.Wake.Kind, task.Wake.JobOwned = WakeExistingJob, false })
+	for _, id := range ids {
+		if got := deliveryMoves(t, e, "origin"); got != nil {
+			t.Errorf("moves to %+v", got)
+		}
+		if _, err := Finish(e, id, "over"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

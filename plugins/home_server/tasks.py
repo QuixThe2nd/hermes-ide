@@ -583,6 +583,14 @@ def _finish_or_drop(call: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Di
         except Exception as exc:
             result["note"] = ("Task closed; its cron job is removed at the next check. Do not repeat this call. "
                               + _redact(exc))
+    if response.get("retarget"):
+        from cron.jobs import use_cron_store
+
+        try:
+            with use_cron_store(home):
+                _retarget_watcher(response["retarget"])
+        except Exception as exc:
+            logger.warning("the next check moves the deliveries of %s: %s", response["retarget"]["job_id"], _redact(exc))
     return result
 
 
