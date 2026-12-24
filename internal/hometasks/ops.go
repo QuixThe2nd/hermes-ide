@@ -137,7 +137,10 @@ func Create(e *Env, in CreateInput) (*CreateResult, error) {
 		if t == nil {
 			return false, errf("task %q vanished mid-create", task.ID)
 		}
-		t.State = StateOpen
+		if t.State == StateCreating {
+			t.State = StateOpen
+			t.syncOpenState()
+		}
 		t.UpdatedAt = now
 		final = *t
 		return true, nil
@@ -200,6 +203,7 @@ type UpdateInput struct {
 	DueAt              *string `json:"due_at,omitempty"`
 	RepeatEverySeconds *int64  `json:"repeat_every_seconds,omitempty"`
 	CheckBy            *string `json:"check_by,omitempty"`
+	NeedsYou           *string `json:"needs_you,omitempty"`
 }
 
 // Update edits a task's record and refreshes the thread's state display. The
@@ -261,6 +265,11 @@ func Update(e *Env, ref string, upd UpdateInput) (*Task, error) {
 				t.CheckByPinged = false // moved deadline re-arms the ping
 			}
 		}
+		if upd.NeedsYou != nil {
+			if err := t.setNeed(*upd.NeedsYou); err != nil {
+				return false, err
+			}
+		}
 		t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
 		after = *t
 		return true, nil
@@ -272,22 +281,21 @@ func Update(e *Env, ref string, upd UpdateInput) (*Task, error) {
 	// hiccup must not roll the edit back.
 	client := e.discord()
 	if before.ThreadID != "" {
-		if before.ChannelKind == ChannelKindForum {
-			if first := firstMessageID(&after); first != "" {
-				_ = client.EditMessage(after.ThreadID, first, FirstPost(&after))
-			}
-		} else if after.StarterMessageID != "" {
-			_ = client.EditMessage(after.ChannelID, after.StarterMessageID, StarterMessage(&after))
+		if before.State != after.State || before.ChannelKind == ChannelKindText {
+			e.refreshStateDisplay(&after)
+		} else if after.FirstMessageID != "" {
+			_ = client.EditMessage(after.ThreadID, after.FirstMessageID, FirstPost(&after))
 		}
 		if before.Title != after.Title {
 			_, _ = client.RenameThread(after.ThreadID, ThreadName(&after))
 		}
 	}
+	if upd.NeedsYou != nil && after.needPending() {
+		if err := e.deliverNeed(&after); err != nil {
+			return nil, err
+		}
+	}
 	return &after, nil
-}
-
-func firstMessageID(t *Task) string {
-	return t.FirstMessageID
 }
 
 // Finish posts the result with an owner ping, closes the thread, and reports

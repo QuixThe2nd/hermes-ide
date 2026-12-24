@@ -466,6 +466,49 @@ def _make_job_task(tasks, hermes) -> Dict[str, Any]:
     return json.loads(tasks.handle_track_task(args))
 
 
+def test_watcher_requests_user_input(tasks, hermes, discord_server):
+    created = _make_job_task(tasks, hermes)
+    tid = created["thread_id"]
+    question = "Which build should I deploy?"
+
+    def update(message):
+        return json.loads(tasks.handle_track_task({
+            "action": "update", "task_id": created["task_id"],
+            "updates": {"needs_you": message},
+        }))
+
+    def pings():
+        return [m["content"] for m in discord_server.state.messages[tid] if "<@4242>" in m["content"]]
+
+    first = update(question)
+    assert first["ok"], first
+    assert len(pings()) == 1 and question in pings()[0]
+    assert first["task"]["state"] == "needs_you"
+    assert _TAGS["Needs you"] in discord_server.state.channels[tid]["applied_tags"]
+    assert update(question)["task"]["wake"] == first["task"]["wake"]
+    _tick(tasks, hermes)
+    assert len(pings()) == 1
+    assert update("Which region?")["task"]["state"] == "needs_you"
+    assert len(pings()) == 2 and "Which region?" in pings()[-1]
+    assert update("")["task"]["state"] == "open"
+    assert _TAGS["Reminder"] in discord_server.state.channels[tid]["applied_tags"]
+    assert update("Which region?")["ok"]
+    assert len(pings()) == 3 and "Which region?" in pings()[-1]
+
+
+def test_watcher_need_contract(tasks, hermes):
+    from cron.jobs import list_jobs, use_cron_store
+
+    created = _make_job_task(tasks, hermes)
+    with use_cron_store(hermes):
+        job = next(j for j in list_jobs() if j["name"] == f"task-{created['task_id']}")
+    schema = tasks._TOOL_SCHEMA["parameters"]["properties"]["updates"]
+    assert schema["properties"]["needs_you"]["type"] == "string"
+    for prompt in (job["prompt"], tasks._tasks_prompt_section({})):
+        assert 'updates={"needs_you":' in prompt
+        assert 'updates={"needs_you": ""}' in prompt
+
+
 def test_finish_removes_feature_created_job(tasks, hermes):
     created = _make_job_task(tasks, hermes)
     result = json.loads(

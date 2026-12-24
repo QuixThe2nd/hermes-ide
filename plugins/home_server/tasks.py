@@ -730,7 +730,9 @@ def start_tick_loop() -> None:
 
 _TASKS_PROMPT = """## Tracked tasks
 
-When the user asks you to remind them of something, keep track of it, or tell them when it's done, use the `track_task` tool — never answer with a bare verbal promise or a cron job alone. `track_task` creates a durable task with its own thread in the home server's tasks channel; a background loop posts due reminders, watches any linked cron job, and repairs the thread if it is archived or deleted. When you create a task, link its thread in your reply. Recurring digests and reports still belong in cron, not `track_task`. Do not import past to-dos or assemble a backlog unless the user asks."""
+When the user asks you to remind them of something, keep track of it, or tell them when it's done, use the `track_task` tool — never answer with a bare verbal promise or a cron job alone. `track_task` creates a durable task with its own thread in the home server's tasks channel; a background loop posts due reminders, watches any linked cron job, and repairs the thread if it is archived or deleted. When you create a task, link its thread in your reply. Recurring digests and reports still belong in cron, not `track_task`. Do not import past to-dos or assemble a backlog unless the user asks.
+
+If a task needs input, call `track_task` with action="update", task_id and updates={"needs_you": "your specific question"}. This pings the owner once in the thread without stopping the wake. Reuse the same wording for the same need. When answered, clear it with updates={"needs_you": ""}."""
 
 _TOOL_SCHEMA = {
     "name": "track_task",
@@ -778,7 +780,21 @@ _TOOL_SCHEMA = {
             "thread_id": {"type": "string", "description": "thread id also identifies the task (update, finish, drop)"},
             "updates": {
                 "type": "object",
-                "description": "fields to change (update): title, what, hear_back, stop_condition, source_link, due_at, repeat_every_seconds, check_by",
+                "description": "fields to change (update)",
+                "properties": {
+                    "title": {"type": "string"},
+                    "what": {"type": "string"},
+                    "hear_back": {"type": "string"},
+                    "stop_condition": {"type": "string"},
+                    "source_link": {"type": "string"},
+                    "due_at": {"type": "string"},
+                    "repeat_every_seconds": {"type": "integer"},
+                    "check_by": {"type": "string"},
+                    "needs_you": {
+                        "type": "string",
+                        "description": "Question to ping the owner once in the task thread. Reuse wording until the need changes; empty string clears it after an answer. Omit to leave unchanged.",
+                    },
+                },
             },
             "result": {"type": "string", "description": "the outcome to post (finish)"},
             "reason": {"type": "string", "description": "why the task is dropped (drop)"},

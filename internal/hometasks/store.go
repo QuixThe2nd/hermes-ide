@@ -55,6 +55,11 @@ type Task struct {
 	FaultSequence uint64 `json:"fault_sequence,omitempty"` // advances on each reported incident
 	CheckByPinged bool   `json:"check_by_pinged,omitempty"`
 
+	// An unanswered agent request is independent of job health and wakes.
+	NeedsYou     string `json:"needs_you,omitempty"`
+	NeedPinged   bool   `json:"need_pinged,omitempty"`
+	NeedSequence uint64 `json:"need_sequence,omitempty"`
+
 	CreatedAt   string `json:"created_at"`
 	UpdatedAt   string `json:"updated_at"`
 	ClosedAt    string `json:"closed_at,omitempty"`

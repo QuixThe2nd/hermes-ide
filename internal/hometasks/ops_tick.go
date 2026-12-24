@@ -236,6 +236,13 @@ func Tick(e *Env, jobs map[string]JobFacts) (*TickResult, error) {
 		e.checkReminder(&task, result)
 		e.checkJob(&task, jobs, result)
 		e.checkByDeadline(&task, result)
+		if task.needPending() {
+			if current := e.reloadTask(task.ID); current != nil && current.needPending() {
+				if err := e.deliverNeed(current); err != nil {
+					result.Errors = append(result.Errors, err.Error())
+				}
+			}
+		}
 	}
 	return result, nil
 }
@@ -277,12 +284,14 @@ func (e *Env) checkThread(task *Task, result *TickResult) {
 				_ = WithStore(e.Home, func(s *Store) (bool, error) {
 					if t := s.FindByID(current.ID); t != nil && t.State == StateCreating {
 						t.State = StateOpen
+						t.syncOpenState()
 						t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
 						return true, nil
 					}
 					return false, nil
 				})
 				resumed.State = StateOpen
+				resumed.syncOpenState()
 			}
 			result.Actions = append(result.Actions, fmt.Sprintf("task %s: thread created", current.ID))
 			result.NewThreads = append(result.NewThreads, NewThread{
@@ -451,7 +460,7 @@ func (e *Env) checkJob(task *Task, jobs map[string]JobFacts, result *TickResult)
 	}
 	if key == "" {
 		if current.FaultKey != "" {
-			// Recovery: quiet — clear the fault and return to open.
+			// Recovery is quiet even if a question remains unanswered.
 			_ = WithStore(e.Home, func(s *Store) (bool, error) {
 				t := s.FindByID(current.ID)
 				if t == nil || !t.Open() || t.FaultSequence != current.FaultSequence {
@@ -460,7 +469,7 @@ func (e *Env) checkJob(task *Task, jobs map[string]JobFacts, result *TickResult)
 				t.FaultKey = ""
 				t.FaultPinged = false
 				if t.State == StateBroken {
-					t.State = StateOpen
+					t.syncOpenState()
 					e.refreshStateDisplay(t)
 				}
 				t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
@@ -505,7 +514,7 @@ func (e *Env) finalizeFault(taskID, claim, key string, sequence uint64) {
 		t.FaultKey = key
 		t.FaultPinged = true
 		t.FaultSequence++
-		t.State = StateBroken
+		t.syncOpenState()
 		t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
 		t.ReleaseClaim(claim)
 		e.refreshStateDisplay(t)
@@ -542,7 +551,7 @@ func (e *Env) finalizeCheckBy(taskID, claim string) {
 			return false, nil
 		}
 		t.CheckByPinged = true
-		t.State = StateNeedsYou
+		t.syncOpenState()
 		t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
 		t.ReleaseClaim(claim)
 		e.refreshStateDisplay(t)
@@ -559,6 +568,9 @@ func (e *Env) refreshStateDisplay(t *Task) {
 	if t.ChannelKind == ChannelKindForum && t.ThreadID != "" {
 		if ids := e.tagIDsFor(t); len(ids) > 0 {
 			_ = client.SetAppliedTags(t.ThreadID, ids)
+		}
+		if t.FirstMessageID != "" {
+			_ = client.EditMessage(t.ThreadID, t.FirstMessageID, FirstPost(t))
 		}
 		return
 	}

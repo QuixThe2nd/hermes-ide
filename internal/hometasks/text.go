@@ -171,7 +171,7 @@ Rules for this run:
 - Check on the task. If nothing changed, reply with exactly [SILENT] and nothing else.
 - If the stop condition is met, call the track_task tool with action="finish", task_id=%q, and a result summarising the outcome. That posts the result, pings the owner, and closes the tracking thread.
 - After a successful finish, reply with exactly [SILENT] so the scheduler does not deliver the result twice.
-- If you need the user, call track_task with action="update" on task %q instead of improvising a new reminder.
+- If you need input, call track_task with action="update", task_id=%q, updates={"needs_you": "your specific question"}. This pings the owner in the thread and keeps the watcher running. Reuse the same wording until the need changes. Once answered, clear it with the same update and updates={"needs_you": ""}. After either successful update reply exactly [SILENT].
 - The task's Discord thread is %s — updates about this task belong there (track_task handles that); do not post about it anywhere else.`,
 		t.ID, t.Title, t.What, t.StopCondition, instructions, t.ID, t.ID, threadURL)
 }
