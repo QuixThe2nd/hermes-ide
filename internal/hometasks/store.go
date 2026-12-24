@@ -15,6 +15,8 @@ import (
 type Store struct {
 	Version int    `json:"version"`
 	Tasks   []Task `json:"tasks"`
+	// NextTask is where the next tick starts, saved when one ran out of time.
+	NextTask string `json:"next_task,omitempty"`
 }
 
 // Task is one tracked task. See spec.go for the state/wake vocabularies.

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -232,8 +233,14 @@ func Tick(e *Env, jobs map[string]JobFacts) (*TickResult, error) {
 	if err := validateEnv(e); err != nil {
 		return nil, err
 	}
+	limits := cmp.Or(e.limits, defaultLimits)
+	end := time.Now().Add(limits.tick)
+	client := e.discord()
+	client.Deadline = end
+	defer func() { client.Deadline = time.Time{} }()
 	result := &TickResult{}
 	var open []Task
+	first := 0
 	if err := WithStore(e.Home, func(s *Store) (bool, error) {
 		changed := false
 		for _, t := range s.OpenTasks() {
@@ -243,6 +250,7 @@ func Tick(e *Env, jobs map[string]JobFacts) (*TickResult, error) {
 			}
 			open = append(open, *t)
 		}
+		first = max(0, slices.IndexFunc(open, func(t Task) bool { return t.ID == s.NextTask }))
 		return changed, nil
 	}); err != nil {
 		return nil, err
@@ -250,40 +258,69 @@ func Tick(e *Env, jobs map[string]JobFacts) (*TickResult, error) {
 	// Do not clear display references or consume wakes against a deleted
 	// parent. Only explicit reconciliation chooses a replacement.
 	if len(open) > 0 {
-		if _, err := e.discord().GetChannel(e.Channel.ID); err != nil {
+		if _, err := client.GetChannel(e.Channel.ID); err != nil {
 			return nil, errf("tasks channel unavailable: %v", err)
 		}
 	}
-	for _, snapshot := range open {
-		if snapshot.ClaimHeld("create", e.now()) {
+	for i := range open {
+		task := open[(first+i)%len(open)]
+		turn := time.Now().Add(limits.task)
+		short := turn.After(end)
+		if short {
+			turn = end
+		}
+		client.Deadline = turn
+		e.tickTask(task, jobs, result)
+		if time.Now().Before(turn) {
 			continue
 		}
-		if snapshot.PendingClose != "" {
-			if _, err := closeTask(e, snapshot.ID, snapshot.CloseReason, snapshot.PendingClose); err != nil && err != errCloseBusy {
-				result.Errors = append(result.Errors, fmt.Sprintf("task %s: close: %v", snapshot.ID, err))
-			}
-			continue
+		// Saved at once, so that even a killed tick moves on. A task that got
+		// less than its full share goes first next time.
+		next := task.ID
+		if !short {
+			next = open[(first+i+1)%len(open)].ID
 		}
-		task := snapshot
-		e.checkThread(&task, result)
-		if current := e.reloadTask(task.ID); current == nil || !displayComplete(current) {
-			continue
+		if err := WithStore(e.Home, func(s *Store) (bool, error) {
+			s.NextTask = next
+			return true, nil
+		}); err != nil {
+			return nil, err
 		}
-		e.checkReminder(&task, result)
-		e.checkJob(&task, jobs, result)
-		e.checkByDeadline(&task, result)
-		if task.needPending() {
-			if current := e.reloadTask(task.ID); current != nil && current.needPending() {
-				if err := e.deliverNeed(current); err != nil {
-					result.Errors = append(result.Errors, err.Error())
-				}
-			}
-		}
-		if err := e.syncDisplay(task.ID); err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("task %s: display: %v", task.ID, err))
+		if waiting := len(open) - i - 1; waiting > 0 && !time.Now().Before(end) {
+			result.Errors = append(result.Errors, fmt.Sprintf("out of time: %d tasks wait for the next check", waiting))
+			break
 		}
 	}
 	return result, nil
+}
+
+func (e *Env) tickTask(task Task, jobs map[string]JobFacts, result *TickResult) {
+	if task.ClaimHeld("create", e.now()) {
+		return
+	}
+	if task.PendingClose != "" {
+		if _, err := closeTask(e, task.ID, task.CloseReason, task.PendingClose); err != nil && err != errCloseBusy {
+			result.Errors = append(result.Errors, fmt.Sprintf("task %s: close: %v", task.ID, err))
+		}
+		return
+	}
+	e.checkThread(&task, result)
+	if current := e.reloadTask(task.ID); current == nil || !displayComplete(current) {
+		return
+	}
+	e.checkReminder(&task, result)
+	e.checkJob(&task, jobs, result)
+	e.checkByDeadline(&task, result)
+	if task.needPending() {
+		if current := e.reloadTask(task.ID); current != nil && current.needPending() {
+			if err := e.deliverNeed(current); err != nil {
+				result.Errors = append(result.Errors, err.Error())
+			}
+		}
+	}
+	if err := e.syncDisplay(task.ID); err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("task %s: display: %v", task.ID, err))
+	}
 }
 
 // reloadTask re-reads the task so each check sees the freshest record (an

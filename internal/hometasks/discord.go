@@ -2,6 +2,7 @@ package hometasks
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,7 +33,7 @@ const DefaultAPIBase = "https://discord.com/api/v10"
 
 const userAgent = "DiscordBot (https://github.com/hermes-agent, 1.0)"
 
-// maxRetryAfter caps the 429 backoff so one tick can never hang.
+// maxRetryAfter is the longest 429 backoff worth waiting out in place.
 const maxRetryAfter = 10 * time.Second
 
 // Client is a minimal Discord REST client for the task feature. The token
@@ -44,7 +45,9 @@ type Client struct {
 	HTTP    *http.Client
 	// Sleep is overridable in tests; production uses time.Sleep.
 	Sleep func(time.Duration)
-	botID string
+	// Deadline, when set, ends every request: a tick shares its time fairly.
+	Deadline time.Time
+	botID    string
 }
 
 // APIError is a Discord non-2xx response.
@@ -109,7 +112,7 @@ func NewClient(token, baseURL string) *Client {
 	return &Client{
 		Token:   token,
 		BaseURL: strings.TrimRight(baseURL, "/"),
-		HTTP:    &http.Client{Timeout: 30 * time.Second},
+		HTTP:    &http.Client{Timeout: 8 * time.Second},
 		Sleep:   time.Sleep,
 	}
 }
@@ -126,7 +129,13 @@ func (c *Client) do(method, path string, body any) (json.RawMessage, error) {
 		}
 	}
 	attempt := func() (int, []byte, error) {
-		req, err := http.NewRequest(method, c.BaseURL+path, bytes.NewReader(payload))
+		ctx := context.Background()
+		if !c.Deadline.IsZero() {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, c.Deadline)
+			defer cancel()
+		}
+		req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, bytes.NewReader(payload))
 		if err != nil {
 			return 0, nil, errf("building request: %v", err)
 		}
@@ -151,9 +160,13 @@ func (c *Client) do(method, path string, body any) (json.RawMessage, error) {
 		return nil, err
 	}
 	if status == 429 {
-		c.Sleep(retryAfter(raw))
-		if status, raw, err = attempt(); err != nil {
-			return nil, err
+		// A long wait is the caller's to schedule: renames can be refused for
+		// ten minutes, and retrying early would only fail again.
+		if wait := retryAfter(raw); wait <= maxRetryAfter && (c.Deadline.IsZero() || time.Until(c.Deadline) > wait) {
+			c.Sleep(wait)
+			if status, raw, err = attempt(); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if status == 401 {
@@ -179,11 +192,7 @@ func retryAfter(raw []byte) time.Duration {
 	if json.Unmarshal(raw, &parsed) != nil || parsed.RetryAfter <= 0 {
 		return 0
 	}
-	d := time.Duration(parsed.RetryAfter * float64(time.Second))
-	if d > maxRetryAfter {
-		return maxRetryAfter
-	}
-	return d
+	return time.Duration(parsed.RetryAfter * float64(time.Second))
 }
 
 func snippet(raw []byte) string {
