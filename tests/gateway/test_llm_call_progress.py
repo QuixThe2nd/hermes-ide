@@ -49,7 +49,7 @@ def test_junk_args_never_render():
 
 @pytest.mark.asyncio
 async def test_rows_join_the_accumulated_fenced_card():
-    """Same card as the injection lines: one message, edited in place."""
+    """Same card as the injection lines: one message, with only the newest call line, last."""
     runner, ctx = _run_ctx(grouping="accumulate")
     adapter = runner._runner._adapter
     runner.progress_callback("llm.calling", "llm", None, FIRST)
@@ -68,11 +68,6 @@ async def test_rows_join_the_accumulated_fenced_card():
             await task
         except asyncio.CancelledError:
             pass
-    # One message total — never a separate send per call; the final render
-    # of that one message is the shared 3-line box.
-    assert len(adapter.sent) == 1
-    assert adapter.sent[0].startswith("```\n📤 Sending to LLM provider")
-    final = adapter.edited[-1][1] if adapter.edited else adapter.sent[0]
-    assert final == ("```\n📤 Sending to LLM provider (gpt-5.2)\n"
-                     "🖥️ Injecting process info\n"
-                     "📤 Sending to LLM provider (gpt-5.2, retry 2)\n```")
+    # One message total — never a separate send per call, never two call lines.
+    assert adapter.sent == ["```\n🖥️ Injecting process info\n"
+                            "📤 Sending to LLM provider (gpt-5.2, retry 2)\n```"]

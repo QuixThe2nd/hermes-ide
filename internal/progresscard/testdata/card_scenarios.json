@@ -1,0 +1,166 @@
+{
+  "comment": [
+    "Shared contract for the live 'Sending to LLM provider' line on an editable tool-progress card.",
+    "Asserted by internal/progresscard (Go) and by the real pump in tests/gateway/test_progress_live_line.py.",
+    "steps: 'row X' = tool row X from the producer; 'llm N' = provider call, attempt N;",
+    "'flush' = deliver now, not a close; 'reset' / 'hold' = close markers; 'fold' = a raw repeat-counter update of row X.",
+    "Expected bubbles are lists of lines; '' is a batch gap; '<llm>' / '<retry>' are the live line.",
+    "open = bubbles before the turn's cancel drain, closed = after it.",
+    "max_calls = sends + edits the pump made for the same steps before the live line existed (ceiling, never a target)."
+  ],
+  "live": {
+    "<llm>": "📤 Sending to LLM provider (gpt-5.2)",
+    "<retry>": "📤 Sending to LLM provider (gpt-5.2, retry 2)"
+  },
+  "scenarios": [
+    {
+      "name": "requested sequence keeps one live line, last",
+      "steps": ["row A", "llm 1", "flush", "row T1", "flush", "llm 1", "flush", "row T2", "row T3", "row T4", "flush", "llm 1", "flush"],
+      "open": [["A", "", "T1", "", "T2", "T3", "T4", "<llm>"]],
+      "closed": [["A", "", "T1", "", "T2", "T3", "T4"]],
+      "max_calls": 11
+    },
+    {
+      "name": "next row turns the live line's place into the blank",
+      "steps": ["row T4", "llm 1", "flush", "row T5", "flush"],
+      "open": [["T4", "", "T5"]],
+      "closed": [["T4", "", "T5"]],
+      "max_calls": 5
+    },
+    {
+      "name": "live line alone is delivered by a flush and left alone on cancel",
+      "steps": ["llm 1", "flush"],
+      "open": [["<llm>"]],
+      "closed": [["<llm>"]],
+      "max_calls": 3
+    },
+    {
+      "name": "live line alone is delivered by the idle path",
+      "steps": ["llm 1", "idle"],
+      "open": [["<llm>"]],
+      "closed": [["<llm>"]],
+      "max_calls": 2
+    },
+    {
+      "name": "live line after a row is delivered by the idle path",
+      "steps": ["row T1", "flush", "llm 1", "idle"],
+      "open": [["T1", "<llm>"]],
+      "closed": [["T1"]],
+      "max_calls": 4
+    },
+    {
+      "name": "first rows replace a leading live line without a blank",
+      "steps": ["llm 1", "flush", "row T1", "row T2", "flush"],
+      "open": [["T1", "T2"]],
+      "closed": [["T1", "T2"]],
+      "max_calls": 5
+    },
+    {
+      "name": "parallel rows of one response stay adjacent",
+      "steps": ["llm 1", "row T1", "row T2", "row T3", "llm 1", "row T4", "row T5", "flush"],
+      "open": [["T1", "T2", "T3", "", "T4", "T5"]],
+      "closed": [["T1", "T2", "T3", "", "T4", "T5"]],
+      "max_calls": 3
+    },
+    {
+      "name": "retry replaces the live line and adds no blank",
+      "steps": ["row T1", "llm 1", "flush", "llm 2", "flush"],
+      "open": [["T1", "<retry>"]],
+      "closed": [["T1"]],
+      "max_calls": 5
+    },
+    {
+      "name": "consecutive calls leave a single blank",
+      "steps": ["row T1", "llm 1", "llm 2", "llm 1", "row T2", "llm 1", "flush"],
+      "open": [["T1", "", "T2", "<llm>"]],
+      "closed": [["T1", "", "T2"]],
+      "max_calls": 3
+    },
+    {
+      "name": "same row in two batches stays two plain rows",
+      "steps": ["llm 1", "row T1", "llm 1", "row T1", "flush"],
+      "open": [["T1", "", "T1"]],
+      "closed": [["T1", "", "T1"]],
+      "max_calls": 3
+    },
+    {
+      "name": "repeat within a batch counts on the row",
+      "steps": ["row A", "llm 1", "row T1", "row T1", "flush", "row T1", "llm 1", "flush"],
+      "open": [["A", "", "T1 (×3)", "<llm>"]],
+      "closed": [["A", "", "T1 (×3)"]],
+      "max_calls": 5
+    },
+    {
+      "name": "a counter update under a live line hits the row",
+      "steps": ["row T1", "llm 1", "flush", "fold T1", "flush"],
+      "open": [["T1 (×2)", "<llm>"]],
+      "closed": [["T1 (×2)"]],
+      "max_calls": 5
+    },
+    {
+      "name": "reset closes the card without its live line",
+      "steps": ["llm 1", "row T1", "llm 1", "flush", "reset", "row T2", "flush"],
+      "open": [["T1"], ["T2"]],
+      "closed": [["T1"], ["T2"]],
+      "max_calls": 6
+    },
+    {
+      "name": "hold closes the card without its live line",
+      "steps": ["llm 1", "row T1", "llm 1", "flush", "hold", "row T2", "flush"],
+      "open": [["T1"], ["T2"]],
+      "closed": [["T1"], ["T2"]],
+      "max_calls": 6
+    },
+    {
+      "name": "a close drops the pending blank with the live line",
+      "steps": ["row T1", "llm 1", "reset", "llm 1", "row T2", "llm 1", "flush"],
+      "open": [["T1"], ["T2", "<llm>"]],
+      "closed": [["T1"], ["T2"]],
+      "max_calls": 5
+    },
+    {
+      "name": "delivered card holding only the live line survives a reset",
+      "steps": ["llm 1", "flush", "reset", "row T1", "flush"],
+      "open": [["<llm>"], ["T1"]],
+      "closed": [["<llm>"], ["T1"]],
+      "max_calls": 6
+    },
+    {
+      "name": "delivered card holding only the live line survives a hold",
+      "steps": ["llm 1", "flush", "hold", "row T1", "flush"],
+      "open": [["<llm>"], ["T1"]],
+      "closed": [["<llm>"], ["T1"]],
+      "max_calls": 6
+    },
+    {
+      "name": "unsent live line is not sent by a reset",
+      "steps": ["llm 1", "reset", "row T1", "flush"],
+      "open": [["T1"]],
+      "closed": [["T1"]],
+      "max_calls": 5
+    },
+    {
+      "name": "unsent live line is not sent by a hold",
+      "steps": ["llm 1", "hold", "row T1", "flush"],
+      "open": [["T1"]],
+      "closed": [["T1"]],
+      "max_calls": 5
+    },
+    {
+      "name": "overflow split never starts or ends a bubble with a blank",
+      "limit": 136,
+      "steps": ["row aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "flush", "llm 1", "row bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "flush", "llm 1", "row cccccccccc", "flush", "llm 1", "flush"],
+      "open": [["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "", "cccccccccc", "<llm>"]],
+      "closed": [["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "", "cccccccccc"]],
+      "max_calls": 11
+    },
+    {
+      "name": "live line that rolls into its own bubble becomes the next batch",
+      "limit": 136,
+      "steps": ["row aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "flush", "llm 1", "flush", "row T1", "flush", "llm 1", "flush"],
+      "open": [["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], ["T1", "<llm>"]],
+      "closed": [["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], ["T1"]],
+      "max_calls": 10
+    }
+  ]
+}
