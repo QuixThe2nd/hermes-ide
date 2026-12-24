@@ -84,10 +84,12 @@ def _go_binary() -> Optional[str]:
     """
     global _binary_cache
     with _binary_lock:
-        if _binary_cache is not None:
-            return _binary_cache
         try:
-            binary = _cached_binary_path()
+            cached = Path(_binary_cache) if _binary_cache else None
+            if cached and cached.parent == get_hermes_home() / "cache" / "hometasks":
+                binary = cached
+            else:
+                binary = _cached_binary_path()
             if binary.is_file() and os.access(binary, os.X_OK):
                 _binary_cache = str(binary)
                 return _binary_cache
