@@ -17,7 +17,12 @@ discord_home_server:
   # so Notifications (when enabled) is the topmost managed category.
   modules:
     notifications: true # Category "Notifications": text channels model-fallback, gateway-restarts, other
-    chat: true          # Category "Lounges": text channels inbox, outbox
+    # Tracked tasks live in home_server/tasks.json, not in Discord. After a
+    # tasks channel deletion, run /sethomeserver to recreate it. Open tasks
+    # move to new threads; closed records retain their previous references.
+    # Outages are reported in Notifications/other or Lounges/inbox. Repair
+    # corrupt records from backup. Only the latest missed repeat is posted.
+    chat: true          # Lounges: inbox, outbox, tasks (forum or text fallback)
     memory: true        # Category "Memories": text channels explicit-facts, deductions, patterns, contradictions (renames legacy "Honcho Memory"/"Honcho Memories" in place)
     quotas: true        # Category "Models": voice channels Codex, Kimi, z.ai, Grok
     speeds: true        # Category "Speeds": voice channels qBittorrent, SABnzbd, slskd
