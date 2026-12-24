@@ -439,7 +439,13 @@ def _sync_job_text(home: Path, env: Dict[str, Any], job_ids: List[str]) -> Tuple
 def _validate_watcher(home: Path, wake: Dict[str, Any]) -> None:
     if wake["kind"] not in ("existing_job", "job"):
         return
-    from cron.jobs import _next_run_or_reject_past_oneshot, get_job, parse_schedule, use_cron_store
+    from cron.jobs import (
+        _next_run_or_reject_past_oneshot,
+        get_job,
+        load_jobs,
+        parse_schedule,
+        use_cron_store,
+    )
 
     with use_cron_store(home):
         if wake["kind"] == "existing_job":
@@ -455,6 +461,7 @@ def _validate_watcher(home: Path, wake: Dict[str, Any]) -> None:
                 raise ValueError("no next run")
         except (ValueError, OverflowError) as exc:
             raise ValueError(f"Invalid watcher schedule: {exc}") from exc
+        load_jobs()  # an unreadable store must refuse before anything is saved
 
 
 def _create(call: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Dict[str, Any]:
@@ -481,8 +488,8 @@ def _create(call: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Dict[str, 
         try:
             _setup_watchers(home, env, task_id)
         except Exception as exc:
-            _compensate_drop(env, task.get("id"), f"cron job creation failed: {_redact(exc)}")
-            raise
+            reason = f"cron job creation failed: {_redact(exc)}"
+            raise RuntimeError(f"{reason}. {_compensate_drop(env, task_id, reason)}") from exc
 
     _register_threads(home)
     return {
@@ -495,13 +502,15 @@ def _create(call: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Dict[str, 
     }
 
 
-def _compensate_drop(env: Dict[str, Any], task_id: Any, reason: str) -> None:
+def _compensate_drop(env: Dict[str, Any], task_id: str, reason: str) -> str:
+    """Undo a create whose watcher failed, and say what became of the task."""
     try:
-        _call_bridge(dict(env, op="drop", ref=str(task_id or ""), reason=reason))
-        _remove_watchers(Path(env["home"]), str(task_id))
+        _call_bridge(dict(env, op="drop", ref=task_id, reason=reason))
+        _remove_watchers(Path(env["home"]), task_id)
     except Exception:
         logger.warning("compensation pending for task %s", task_id, exc_info=True)
-        raise RuntimeError(f"Task {task_id} saved; cleanup pending. Check before retrying.")
+        return f"Task {task_id} saved; cleanup pending. Check before retrying."
+    return f"Task {task_id} was dropped again and its thread closed."
 
 
 def _remove_watchers(home: Path, task_id: str = "") -> None:

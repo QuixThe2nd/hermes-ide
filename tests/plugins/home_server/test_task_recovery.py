@@ -171,6 +171,48 @@ def test_invalid_schedule_with_pending_display(tasks, hermes, discord_server):
     assert not (hermes / "home_server" / "tasks.json").exists()
 
 
+@pytest.mark.parametrize("wake", [
+    {"kind": "job", "prompt": "watch", "schedule": "every 1h"},
+    {"kind": "existing_job", "job_id": "abc"},
+], ids=["new job", "existing job"])
+def test_unreadable_cron_store_refuses_before_saving(tasks, hermes, discord_server, wake):
+    path = hermes / "cron" / "jobs.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("{ broken")
+    before = set(discord_server.state.channels)
+    result = _call(tasks, **_create_args(task_type="waiting", wake=wake))
+    assert not result["ok"] and "Cron database corrupted" in result["error"], result
+    assert not (hermes / "home_server" / "tasks.json").exists()
+    assert set(discord_server.state.channels) == before
+    assert path.read_text() == "{ broken"
+
+
+@pytest.mark.parametrize("cleanup", [True, False], ids=["cleaned up", "cleanup pending"])
+def test_late_watcher_failure_names_its_reason(tasks, hermes, monkeypatch, cleanup):
+    import cron.jobs as jobs
+
+    secret = "ghp_" + "a1B2" * 9
+    bridge = tasks._call_bridge
+
+    def refuse_drop(req):
+        if req["op"] == "drop" and not cleanup:
+            raise RuntimeError("bridge gone")
+        return bridge(req)
+
+    def full(**kwargs):
+        raise OSError(f"No space left on device ({secret})")
+
+    monkeypatch.setattr(tasks, "_call_bridge", refuse_drop)
+    monkeypatch.setattr(jobs, "create_job", full)
+    result = _make_job_task(tasks, hermes)
+    task, = _read_store(hermes)["tasks"].values()
+    assert not result["ok"] and "No space left on device" in result["error"], result
+    assert secret not in result["error"]
+    assert task["id"] in result["error"]
+    assert ("cleanup pending" in result["error"]) == (not cleanup)
+    assert (task["state"] == "dropped") == cleanup
+
+
 def test_setup_failure_is_local_and_retryable(tasks, hermes, discord_server, monkeypatch):
     import cron.jobs as jobs
     from tests.plugins.home_server.test_tasks import _SEEDED
