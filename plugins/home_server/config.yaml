@@ -25,8 +25,16 @@ discord_home_server:
     # A watcher can ask for input via track_task update (needs_you: question).
     # Clear it with needs_you: "" after answering. A broken job takes display
     # priority until recovery. Moving a due or check-by time rearms its ping.
-    # Back up tasks.json before rollback: older writers drop request and
-    # deadline sequence fields. Crash recovery relies on recent thread history.
+    # Saved but pending? Keep the task ID; do not create it again. Ticks
+    # retry thread setup, owner lookup, pending closes and watcher cleanup.
+    # A crashed sender's claim can take 15 minutes to expire. After Discord's
+    # short nonce window, recovery needs the intact bot-authored delivery
+    # marker in the latest 50 messages. Old unmarked, edited or deleted posts
+    # may repeat. Forum adoption needs a visible active thread and its opener.
+    # Back up tasks.json and cron/jobs.json together before rollback. Version
+    # 1 adds optional fields; old writers discard pending close, watcher setup,
+    # cleanup, request and deadline data. Drain pending work first and check
+    # paused watchers against the backup. Do not mix old and new writers.
     chat: true          # Lounges: inbox, outbox, tasks (forum or text fallback)
     memory: true        # Category "Memories": text channels explicit-facts, deductions, patterns, contradictions (renames legacy "Honcho Memory"/"Honcho Memories" in place)
     quotas: true        # Category "Models": voice channels Codex, Kimi, z.ai, Grok
