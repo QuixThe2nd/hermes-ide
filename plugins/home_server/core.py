@@ -1011,6 +1011,7 @@ def _reconcile_module(
     report: Dict[str, Any],
     prior_channels: Optional[Mapping[str, Any]] = None,
     category_position: int = 0,
+    preserve_tasks_id: str = "",
 ) -> Dict[str, Any]:
     """Ensure one category and its channels exist. Mutates ``channels`` so
     later modules see what earlier ones created.
@@ -1098,6 +1099,12 @@ def _reconcile_module(
     for index, channel_spec in enumerate(spec.channels):
         channel_id = None
         stored = str(prior.get(channel_spec.name) or "").strip()
+        if channel_spec.name == "tasks" and preserve_tasks_id:
+            stored = preserve_tasks_id
+            if stored not in known_ids:
+                # Preserve the deletion across syncs, including template changes.
+                resolved[channel_spec.name] = stored
+                continue
         if stored and stored in known_ids:
             channel_id = stored
         if channel_id is None:
@@ -1324,6 +1331,7 @@ def reconcile(
     http_fn: HttpFn = default_http,
     sleep_fn: SleepFn = time.sleep,
     now_fn: NowFn = time.time,
+    restore_tasks: bool = True,
 ) -> Dict[str, Any]:
     """Bring the guild in line with the canonical template. Idempotent.
 
@@ -1334,10 +1342,11 @@ def reconcile(
     if not config["guild_id"]:
         return _reconcile(config, http_fn, sleep_fn, now_fn)
     with state_lock():
-        return _reconcile(config, http_fn, sleep_fn, now_fn)
+        return _reconcile(config, http_fn, sleep_fn, now_fn, restore_tasks)
 
 
-def _reconcile(config, http_fn: HttpFn, sleep_fn: SleepFn, now_fn: NowFn) -> Dict[str, Any]:
+def _reconcile(config, http_fn: HttpFn, sleep_fn: SleepFn, now_fn: NowFn,
+               restore_tasks: bool = True) -> Dict[str, Any]:
     guild_id = config["guild_id"]
     modules = config["modules"]
 
@@ -1375,6 +1384,8 @@ def _reconcile(config, http_fn: HttpFn, sleep_fn: SleepFn, now_fn: NowFn) -> Dic
     }
     if prior.get("task_incident"):
         state["task_incident"] = prior["task_incident"]
+    recorded = (state["channel_meta"].get("tasks") or {}).get("id") or (
+        state["channels"].get("chat") or {}).get("tasks")
 
     category_positions = _enabled_module_positions(modules)
     for key in MODULE_KEYS:
@@ -1389,6 +1400,7 @@ def _reconcile(config, http_fn: HttpFn, sleep_fn: SleepFn, now_fn: NowFn) -> Dic
             report,
             prior_channels=(prior.get("channels") or {}).get(key) or {},
             category_position=category_positions[key],
+            preserve_tasks_id="" if restore_tasks else str(recorded or ""),
         )
         state["categories"][key] = outcome["category_id"]
         state["channels"][key] = outcome["channels"]
@@ -1496,7 +1508,8 @@ def sync_if_due(
         return {"success": True, "enabled": True, "synced": False, "reason": "debounced"}
 
     report = reconcile(
-        config_path=config_path, http_fn=http_fn, sleep_fn=sleep_fn, now_fn=now_fn
+        config_path=config_path, http_fn=http_fn, sleep_fn=sleep_fn, now_fn=now_fn,
+        restore_tasks=False,
     )
     report["synced"] = True
     return report
