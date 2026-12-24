@@ -232,6 +232,7 @@ def _gather_job_facts(job_ids: List[str]) -> Dict[str, Any]:
             "last_status": str(job.get("last_status") or ""),
             "last_error": str(job.get("last_error") or ""),
             "last_delivery_error": str(job.get("last_delivery_error") or ""),
+            "delivery": str(job.get("deliver") or ""),
             "failure_streak": int(job.get("failure_streak") or 0),
             "next_run_at": str(job.get("next_run_at") or ""),
             "last_run_at": str(job.get("last_run_at") or ""),
@@ -622,6 +623,20 @@ def _task_incident(problem: str) -> None:
         core.save_state(state)
 
 
+def _retarget_watcher(target: Dict[str, str]) -> None:
+    from cron.jobs import get_job, update_job
+
+    job = get_job(target["job_id"])
+    if not job or job.get("deliver") != target["previous"]:
+        return  # removed or already changed since the tick's snapshot
+    # Update only the generated link at the end, never watcher instructions.
+    prefix, separator, tail = job["prompt"].rpartition("- The task's Discord thread is ")
+    updates = {"deliver": target["delivery"]}
+    if separator and tail.startswith("https://discord.com/channels/"):
+        updates["prompt"] = prefix + separator + target["url"] + tail[len(tail.split()[0]):]
+    update_job(job["id"], updates)
+
+
 def _tick_home(home: Path) -> None:
     """One tick for one home: gather cron facts, run the Go tick, seed any
     threads the tick (re)created."""
@@ -653,6 +668,12 @@ def _tick_home(home: Path) -> None:
                 str(new_thread.get("thread_name") or ""),
                 str(new_thread.get("opening_text") or ""),
             )
+        if result.get("retarget"):
+            from cron.jobs import use_cron_store
+
+            with use_cron_store(home):
+                for target in result["retarget"]:
+                    _retarget_watcher(target)
         for error in result.get("errors") or []:
             logger.warning("hometasks tick: %s", error)
         problem = "Some task updates failed. Check Discord permissions and run /sethomeserver."

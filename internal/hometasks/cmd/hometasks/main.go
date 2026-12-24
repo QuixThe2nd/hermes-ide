@@ -159,7 +159,8 @@ func dispatch(req *request) (map[string]any, error) {
 			return nil, err
 		}
 		return map[string]any{"ok": true, "actions": res.Actions,
-			"errors": res.Errors, "new_threads": res.NewThreads}, nil
+			"retarget": res.Retarget,
+			"errors":   res.Errors, "new_threads": res.NewThreads}, nil
 	}
 	return nil, fmt.Errorf("hometasks: unhandled op %q", req.Op)
 }

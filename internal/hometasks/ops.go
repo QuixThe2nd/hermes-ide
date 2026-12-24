@@ -59,6 +59,15 @@ type TickResult struct {
 	Actions    []string    `json:"actions"`
 	Errors     []string    `json:"errors,omitempty"`
 	NewThreads []NewThread `json:"new_threads,omitempty"`
+	Retarget   []JobTarget `json:"retarget,omitempty"`
+}
+
+// JobTarget repairs only feature-owned watchers, never user-linked jobs.
+type JobTarget struct {
+	JobID    string `json:"job_id"`
+	Previous string `json:"previous"`
+	Delivery string `json:"delivery"`
+	URL      string `json:"url"`
 }
 
 // NewThread tells the Python side a thread was (re)created so it can mark
@@ -85,8 +94,7 @@ func validateEnv(e *Env) error {
 }
 
 // Create validates, persists (state "creating"), then builds the Discord
-// display. A crash anywhere resumes via Tick's ensureDisplay, keyed on the
-// durable record — never a duplicate thread.
+// display. Tick resumes from the durable record and checks for orphans.
 func Create(e *Env, in CreateInput) (*CreateResult, error) {
 	if err := validateEnv(e); err != nil {
 		return nil, err
@@ -328,8 +336,8 @@ func closeTask(e *Env, ref, text string, state string) (*CloseResult, error) {
 		return &CloseResult{Task: task, ThreadURL: ThreadURL(e.GuildID, task.ThreadID), AlreadyDone: true}, nil
 	}
 	// Phase 2: Discord. A missing thread is fine — the store is the truth and
-	// the thread is already gone. The close post reuses the claim nonce, so a
-	// crash after send re-sends a deduped message, never a duplicate.
+	// the thread is already gone. Reuse the nonce for Discord's bounded
+	// deduplication window and check recent history before resending.
 	client := e.discord()
 	nonce := ActionNonce(task.ID, claimKey)
 	if task.ThreadID != "" {

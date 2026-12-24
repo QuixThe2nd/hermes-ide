@@ -208,8 +208,7 @@ func (e *Env) tagIDsFor(t *Task) []string {
 
 // Tick runs one check pass over every open task: due reminders, thread
 // repair, linked-job health, check-by deadlines. Healthy tasks post nothing.
-// Every user-visible action is claimed + nonced, so concurrent processes and
-// crash retries never duplicate a post or a thread.
+// Claims serialize construction; recovery depends on visible Discord history.
 func Tick(e *Env, jobs map[string]JobFacts) (*TickResult, error) {
 	if err := validateEnv(e); err != nil {
 		return nil, err
@@ -466,6 +465,14 @@ func (e *Env) checkJob(task *Task, jobs map[string]JobFacts, result *TickResult)
 	} else if !checked {
 		return // linked after the bridge listed tasks, not confirmed missing
 	} else {
+		// Reconcile from facts every pass, including after a crash between
+		// recording a replacement thread and updating the cron store.
+		if current.Wake.JobOwned && facts.Exists && displayComplete(current) {
+			target := "discord:" + current.ChannelID + ":" + current.ThreadID
+			if facts.Delivery != target {
+				result.Retarget = append(result.Retarget, JobTarget{JobID: current.Wake.JobID, Previous: facts.Delivery, Delivery: target, URL: ThreadURL(e.GuildID, current.ThreadID)})
+			}
+		}
 		key, cause = JobFault(facts, e.now())
 	}
 	if key == "" {

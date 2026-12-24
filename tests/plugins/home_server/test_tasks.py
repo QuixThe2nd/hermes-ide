@@ -839,6 +839,21 @@ def test_task_incident_visible_once(tasks, hermes, discord_server, make_discord,
         _tick(tasks, hermes)
 
 
+def test_replacement_retargets_owned_watcher(tasks, hermes, discord_server):
+    from cron.jobs import get_job, use_cron_store
+
+    created = _make_job_task(tasks, hermes)
+    del discord_server.state.channels[created["thread_id"]]
+    _tick(tasks, hermes)
+    task = _read_store(hermes)["tasks"][created["task_id"]]
+    with use_cron_store(hermes):
+        job = get_job(task["wake"]["job_id"])
+    assert task["thread_id"] != created["thread_id"]
+    assert job["deliver"] == f"discord:{task['channel_id']}:{task['thread_id']}"
+    assert task["thread_id"] in job["prompt"]
+    assert "is the build green?" in job["prompt"]
+
+
 def test_running_watcher_finishes_itself(tasks, hermes, discord_server, monkeypatch):
     from unittest.mock import Mock
     from cron import scheduler

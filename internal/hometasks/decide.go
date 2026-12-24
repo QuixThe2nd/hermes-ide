@@ -17,6 +17,7 @@ type JobFacts struct {
 	LastStatus        string `json:"last_status"`
 	LastError         string `json:"last_error"`
 	LastDeliveryError string `json:"last_delivery_error"`
+	Delivery          string `json:"delivery"`
 	FailureStreak     int    `json:"failure_streak"`
 	NextRunAt         string `json:"next_run_at"`
 	LastRunAt         string `json:"last_run_at"`
