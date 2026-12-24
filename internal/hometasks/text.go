@@ -74,8 +74,8 @@ func TaskIDMarker(taskID string) string {
 func FirstPost(t *Task) string {
 	var b strings.Builder
 	fmt.Fprintln(&b, TaskIDMarker(t.ID)) // preserve identity when the display clips
-	if t.FaultCause != "" {
-		fmt.Fprintf(&b, "Broken: %s\n", t.FaultCause)
+	if cause := shownFault(t); cause != "" {
+		fmt.Fprintf(&b, "Broken: %s\n", cause)
 	}
 	fmt.Fprintf(&b, "**%s** — %s\n", t.Title, StateLabel(t))
 	fmt.Fprintf(&b, "Tracking: %s\n", t.What)
@@ -88,14 +88,26 @@ func FirstPost(t *Task) string {
 	return b.String()
 }
 
+// shownFault is the fault a display names. A closed or closing task has none.
+func shownFault(t *Task) string {
+	if !t.Open() || t.PendingClose != "" {
+		return ""
+	}
+	return t.FaultCause
+}
+
 // StarterMessage is the text-mode channel message a task thread hangs off.
 // It shows the live state (edited on state changes — thread renames are
 // rate-limited, message edits are not).
 func StarterMessage(t *Task) string {
-	if t.FaultCause != "" {
-		return fmt.Sprintf("Broken: %s\n**%s** — %s", t.FaultCause, t.Title, t.What)
+	if cause := shownFault(t); cause != "" {
+		return fmt.Sprintf("Broken: %s\n**%s** — %s", cause, t.Title, t.What)
 	}
-	return fmt.Sprintf("**%s** — %s · %s\n%s", t.Title, StateLabel(t), wakeSummary(t), t.What)
+	state := StateLabel(t)
+	if t.Open() && t.PendingClose == "" {
+		state += " · " + wakeSummary(t)
+	}
+	return fmt.Sprintf("**%s** — %s\n%s", t.Title, state, t.What)
 }
 
 func wakeSummary(t *Task) string {

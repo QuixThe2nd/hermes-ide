@@ -431,9 +431,9 @@ func (c *Client) ArchiveThread(threadID string, archived bool) error {
 	return err
 }
 
-// SetAppliedTags replaces a forum thread's applied tags.
+// SetAppliedTags replaces a forum thread's applied tags; none clears them.
 func (c *Client) SetAppliedTags(threadID string, tagIDs []string) error {
-	_, err := c.do("PATCH", "/channels/"+threadID, map[string]any{"applied_tags": tagIDs})
+	_, err := c.do("PATCH", "/channels/"+threadID, map[string]any{"applied_tags": append([]string{}, tagIDs...)})
 	return err
 }
 

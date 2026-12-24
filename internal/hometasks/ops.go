@@ -391,7 +391,7 @@ func closeTask(e *Env, ref, text string, state string) (*CloseResult, error) {
 		t.State = state
 		t.ClosedAt = now
 		t.UpdatedAt = now
-		t.PendingClose = ""
+		t.PendingClose, t.CloseTries = "", 0
 		if state == StateDone {
 			t.Result = text
 		}
@@ -532,6 +532,10 @@ func (e *Env) postAndArchive(t *Task) error {
 		if _, err := client.PostMessage(t.ThreadID, body, nonce, notify...); err != nil {
 			return err
 		}
+	}
+	// Posting reopens an archived thread; finding an earlier post does not.
+	if err := e.showOutcome(t, found); err != nil {
+		return err
 	}
 	return client.ArchiveThread(t.ThreadID, true)
 }

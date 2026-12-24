@@ -85,6 +85,7 @@ type Task struct {
 	UpdatedAt    string `json:"updated_at"`
 	ClosedAt     string `json:"closed_at,omitempty"`
 	PendingClose string `json:"pending_close,omitempty"` // reserves CloseReason until delivered and archived
+	CloseTries   int    `json:"close_tries,omitempty"`   // failed attempts to show the outcome
 	CloseReason  string `json:"close_reason,omitempty"`
 	Result       string `json:"result,omitempty"`
 }

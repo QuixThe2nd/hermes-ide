@@ -1,6 +1,7 @@
 package hometasks
 
 import (
+	"cmp"
 	"time"
 )
 
@@ -240,9 +241,9 @@ func CheckByDue(t *Task, now time.Time) bool {
 }
 
 // StateLabel is the short plain-English state phrase used in thread titles
-// and text-mode starter messages.
+// and text-mode starter messages. A closing task already shows its outcome.
 func StateLabel(t *Task) string {
-	switch t.State {
+	switch cmp.Or(t.PendingClose, t.State) {
 	case StateCreating, StateOpen:
 		if t.Type == TypeReminder {
 			return "reminder set"
@@ -262,7 +263,7 @@ func StateLabel(t *Task) string {
 
 // StateTag maps a task to its forum tag ("" = no tag for closed tasks).
 func StateTag(t *Task) string {
-	switch t.State {
+	switch cmp.Or(t.PendingClose, t.State) {
 	case StateCreating, StateOpen:
 		if t.Type == TypeReminder {
 			return TagReminder

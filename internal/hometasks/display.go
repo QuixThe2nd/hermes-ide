@@ -1,8 +1,11 @@
 package hometasks
 
 import (
+	"cmp"
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 )
 
 // Parts of a display, as keyed in Task.Shown.
@@ -13,7 +16,8 @@ const (
 	showTitle   = "title"
 )
 
-// displayClaim never blocks a close: an edit that lands late is harmless.
+// displayClaim does not block a close, but showOutcome waits for its owner:
+// an edit that lands after the close would bring the open state back.
 const displayClaim = "display"
 
 type displayPart struct {
@@ -37,8 +41,9 @@ func (e *Env) displayParts(t *Task) []displayPart {
 	}
 	var parts []displayPart
 	if t.ChannelKind == ChannelKindForum {
-		if ids := e.tagIDsFor(t); len(ids) > 0 {
-			parts = append(parts, displayPart{showTag, ids[0], func() error {
+		// A closed task has no tag, which has to be sent too.
+		if ids := e.tagIDsFor(t); len(ids) > 0 || StateTag(t) == "" {
+			parts = append(parts, displayPart{showTag, cmp.Or(strings.Join(ids, ","), "none"), func() error {
 				return client.SetAppliedTags(t.ThreadID, ids)
 			}})
 		}
@@ -64,7 +69,7 @@ func (e *Env) displayParts(t *Task) []displayPart {
 func namesTask(name string, t *Task) bool {
 	return slices.ContainsFunc([]string{StateOpen, StateNeedsYou, StateBroken}, func(state string) bool {
 		named := *t
-		named.State = state
+		named.State, named.PendingClose = state, ""
 		return ThreadName(&named) == name
 	})
 }
@@ -82,9 +87,29 @@ func (e *Env) markShown(live, drawn *Task, keys ...string) {
 	}
 }
 
-// syncDisplay sends whatever Discord does not show yet. It is the only path
-// that edits an existing display, and never holds the store lock while
-// sending. A refused part stays owed, so the next tick retries it.
+// owedParts lists what Discord does not show yet.
+func (e *Env) owedParts(t *Task) []displayPart {
+	return slices.DeleteFunc(e.displayParts(t), func(part displayPart) bool {
+		return t.Shown[part.key] == part.want
+	})
+}
+
+// sendParts returns the parts Discord confirmed. Expected refusals are left
+// out of the error.
+func sendParts(parts []displayPart, expected func(error) bool) (sent []string, failed error) {
+	for _, part := range parts {
+		if err := part.send(); err == nil {
+			sent = append(sent, part.key)
+		} else if !expected(err) {
+			failed = errors.Join(failed, err)
+		}
+	}
+	return sent, failed
+}
+
+// syncDisplay sends whatever Discord does not show yet for an open task, and
+// never holds the store lock while sending. A refused part stays owed, so the
+// next tick retries it.
 func (e *Env) syncDisplay(taskID string) error {
 	var task Task
 	var owed []displayPart
@@ -94,11 +119,7 @@ func (e *Env) syncDisplay(taskID string) error {
 			return false, nil
 		}
 		task = *t
-		for _, part := range e.displayParts(&task) {
-			if t.Shown[part.key] != part.want {
-				owed = append(owed, part)
-			}
-		}
+		owed = e.owedParts(&task)
 		if len(owed) == 0 {
 			return false, nil
 		}
@@ -109,20 +130,11 @@ func (e *Env) syncDisplay(taskID string) error {
 	}); err != nil || len(owed) == 0 {
 		return err
 	}
-	var failures []error
-	var sent []string
-	for _, part := range owed {
-		err := part.send()
-		switch {
-		case err == nil:
-			sent = append(sent, part.key)
-		case IsNotFound(err), IsArchived(err), IsRateLimited(err):
-			// Expected: the tick recreates or reopens the thread, or waits.
-		default:
-			failures = append(failures, err)
-		}
-	}
-	return errors.Join(append(failures, WithStore(e.Home, func(s *Store) (bool, error) {
+	sent, failed := sendParts(owed, func(err error) bool {
+		// The tick recreates or reopens the thread, or waits.
+		return IsNotFound(err) || IsArchived(err) || IsRateLimited(err)
+	})
+	return errors.Join(failed, WithStore(e.Home, func(s *Store) (bool, error) {
 		t := s.FindByID(taskID)
 		if t == nil {
 			return false, nil
@@ -132,5 +144,62 @@ func (e *Env) syncDisplay(taskID string) error {
 			e.markShown(t, &task, sent...)
 		}
 		return true, nil
-	}))...)
+	}))
+}
+
+// closeDisplayTries bounds how often a failing display may delay a close.
+const closeDisplayTries = 3
+
+// showOutcome updates the display of a closing task before its thread is
+// archived, because Discord refuses edits afterwards. The outcome is posted by
+// then. If the display keeps failing, the close goes on without it. reopen is
+// for a thread that may be archived already.
+func (e *Env) showOutcome(t *Task, reopen bool) error {
+	var task Task
+	if err := WithStore(e.Home, func(s *Store) (bool, error) {
+		live := s.FindByID(t.ID)
+		if live == nil || live.PendingClose != t.PendingClose || live.ThreadID != t.ThreadID {
+			return false, errCloseBusy
+		}
+		task = *live
+		return false, nil
+	}); err != nil {
+		return err
+	}
+	// The name does not show the state, and Discord may refuse it for minutes.
+	owed := slices.DeleteFunc(e.owedParts(&task), func(part displayPart) bool { return part.key == showTitle })
+	if len(owed) == 0 || task.CloseTries >= closeDisplayTries {
+		return nil
+	}
+	last := task.CloseTries == closeDisplayTries-1
+	var sent []string
+	var failed error
+	if !last && task.ClaimHeld(displayClaim, e.now()) {
+		failed = errCloseBusy
+	} else if reopen {
+		failed = e.discord().ArchiveThread(task.ThreadID, false)
+	}
+	if failed == nil {
+		sent, failed = sendParts(owed, IsNotFound) // archiving reports a vanished thread
+	}
+	if err := WithStore(e.Home, func(s *Store) (bool, error) {
+		live := s.FindByID(task.ID)
+		if live == nil || live.ThreadID != task.ThreadID {
+			return false, errCloseBusy
+		}
+		e.markShown(live, &task, sent...)
+		if failed != nil {
+			live.CloseTries++
+		}
+		return true, nil
+	}); err != nil {
+		return err
+	}
+	if last {
+		return nil
+	}
+	if failed == nil || failed == errCloseBusy {
+		return failed
+	}
+	return fmt.Errorf("the outcome is posted, but the task's display is not updated; the next check closes the thread: %w", failed)
 }
