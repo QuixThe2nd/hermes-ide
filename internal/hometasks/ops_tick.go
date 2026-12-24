@@ -1,6 +1,7 @@
 package hometasks
 
 import (
+	"cmp"
 	"fmt"
 	"time"
 )
@@ -49,8 +50,23 @@ func ensureDisplay(e *Env, taskID, claimKey string, preClaimed ...bool) error {
 			return true, nil
 		})
 	}
+	var task Task
+	// A 404 on a saved part means the user deleted it, unless the channel
+	// itself is gone. That needs reconciliation, not a second display.
+	rebuild := func(gone error) error {
+		if task.ThreadID == "" && task.StarterMessageID == "" {
+			return gone
+		}
+		if _, err := client.GetChannel(task.ChannelID); err != nil {
+			return err
+		}
+		return save(func(t *Task) {
+			if t.ThreadID == task.ThreadID && t.StarterMessageID == task.StarterMessageID {
+				t.resetDisplay(ChannelMeta{ID: t.ChannelID, Kind: t.ChannelKind})
+			}
+		})
+	}
 	step := func() (done bool, err error) {
-		var task Task
 		err = WithStore(e.Home, func(s *Store) (bool, error) {
 			t := s.FindByID(taskID)
 			if t == nil {
@@ -162,6 +178,9 @@ func ensureDisplay(e *Env, taskID, claimKey string, preClaimed ...bool) error {
 	}
 	for range 8 {
 		done, err := step()
+		if IsNotFound(err) {
+			err = rebuild(err)
+		}
 		if err != nil {
 			release()
 			return err
@@ -387,8 +406,8 @@ func (e *Env) replaceDisplay(current *Task, result *TickResult) {
 }
 
 func (t *Task) resetDisplay(channel ChannelMeta) {
-	if t.ThreadID != "" {
-		t.DisplayKey = "repair:" + t.ThreadID
+	if replaced := cmp.Or(t.ThreadID, t.StarterMessageID); replaced != "" {
+		t.DisplayKey = "repair:" + replaced
 	}
 	t.ChannelID, t.ChannelKind = channel.ID, channel.Kind
 	t.ThreadID, t.StarterMessageID, t.FirstMessageID, t.Shown = "", "", "", nil
