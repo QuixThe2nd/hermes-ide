@@ -2,8 +2,10 @@ package hometasks
 
 import (
 	"net/http"
+	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // troubledTask is a watcher task that shows Broken, or Needs you when asked.
@@ -136,6 +138,9 @@ func TestCloseDuringDisplayUpdate(t *testing.T) {
 			if method == "PATCH" && !closing && !strings.Contains(string(body), "archived") {
 				closing = true
 				_ = closeAs(&other, task.ID, StateDone)
+				for range closeDisplayTries {
+					_, _ = Tick(&other, nil) // however often it is checked, the sender is still at it
+				}
 			}
 			return false
 		}
@@ -150,6 +155,63 @@ func TestCloseDuringDisplayUpdate(t *testing.T) {
 			t.Errorf("%q", bad)
 		}
 	})
+}
+
+// A tick died while sending the open state, so the close first waits for its
+// claim to expire. That sends nothing and must not use up a try.
+func TestWaitingForTheDisplayIsNoTry(t *testing.T) {
+	reopens := func(body string) bool { return strings.Contains(body, `"archived":false`) }
+	edits := func(body string) bool { return !strings.Contains(body, `"archived"`) }
+	for name, refused := range map[string]func(body string) bool{"reopening": reopens, "edit": edits} {
+		t.Run(name, func(t *testing.T) {
+			eachMode(t, func(t *testing.T, kind int) {
+				f, e, task := troubledTask(t, kind, "")
+				var record []byte
+				onEdit(f, false, func() bool {
+					var err error
+					if record, err = os.ReadFile(StorePath(e.Home)); err != nil {
+						t.Error(err)
+					}
+					return true
+				})
+				_, _ = Tick(e, map[string]JobFacts{"j": healthyJob()})
+				if err := os.WriteFile(StorePath(e.Home), record, 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				f.Before = func(_ http.ResponseWriter, method, _ string, body []byte) bool {
+					if method == "PATCH" {
+						t.Errorf("sent %s while another process may be editing", body)
+					}
+					return false
+				}
+				e.Now = e.Now.Add(3 * time.Minute)
+				if res, err := Finish(e, task.ID, "green"); res == nil || res.Task.PendingClose != StateDone || err != errCloseBusy {
+					t.Fatalf("finish said %v, %v", res, err)
+				}
+				tickOK(t, e, nil)
+
+				e.Now = e.Now.Add(ClaimTTLSeconds * time.Second)
+				f.Before = func(w http.ResponseWriter, method, _ string, body []byte) bool {
+					if method != "PATCH" || !refused(string(body)) {
+						return false
+					}
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"message": "down"})
+					return true
+				}
+				for try := 1; try < closeDisplayTries; try++ {
+					if res, err := Tick(e, nil); err != nil || len(res.Errors) != 1 {
+						t.Errorf("failed try %d: tick said %v, %v", try, res, err)
+					}
+				}
+				f.Before = nil
+				tickOK(t, e, nil)
+				if bad := closedWrong(t, f, e, task.ID); bad != nil {
+					t.Errorf("%q", bad)
+				}
+			})
+		})
+	}
 }
 
 // Finishing a task whose thread is gone builds a new one for the result.

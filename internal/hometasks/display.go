@@ -177,20 +177,21 @@ func (e *Env) showOutcome(t *Task, reopen bool) error {
 		if live == nil || live.PendingClose != t.PendingClose || live.ThreadID != t.ThreadID {
 			return false, errCloseBusy
 		}
-		if live.CloseTries < closeDisplayTries {
-			// The name does not show the state, and Discord may refuse it for minutes.
-			task, owed = e.startSending(live, showTitle)
+		if live.CloseTries >= closeDisplayTries {
+			return false, nil
+		}
+		// The name does not show the state, and Discord may refuse it for minutes.
+		task, owed = e.startSending(live, showTitle)
+		if len(owed) > 0 && live.ClaimHeld(displayClaim, e.now()) {
+			return false, errCloseBusy // nothing is sent, so this is no try
 		}
 		return len(owed) > 0, nil
 	}); err != nil || len(owed) == 0 {
 		return err
 	}
-	last := task.CloseTries == closeDisplayTries-1
 	var sent []string
 	var failed error
-	if !last && task.ClaimHeld(displayClaim, e.now()) {
-		failed = errCloseBusy
-	} else if reopen {
+	if reopen {
 		failed = e.discord().ArchiveThread(task.ThreadID, false)
 	}
 	if failed == nil {
@@ -209,11 +210,8 @@ func (e *Env) showOutcome(t *Task, reopen bool) error {
 	}); err != nil {
 		return err
 	}
-	if last {
+	if failed == nil || task.CloseTries == closeDisplayTries-1 {
 		return nil
-	}
-	if failed == nil || failed == errCloseBusy {
-		return failed
 	}
 	return fmt.Errorf("the outcome is posted, but the task's display is not updated; the next check closes the thread: %w", failed)
 }
