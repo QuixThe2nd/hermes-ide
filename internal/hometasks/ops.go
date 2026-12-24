@@ -239,25 +239,34 @@ func Update(e *Env, ref string, upd UpdateInput) (*Task, error) {
 			t.SourceLink = *upd.SourceLink
 		}
 		if upd.DueAt != nil {
+			if t.Wake.Kind != WakeDue {
+				return false, errf("due_at requires a due wake, not %s", t.Wake.Kind)
+			}
 			parsed, perr := ParseDueTime(*upd.DueAt, e.now())
 			if perr != nil {
 				return false, perr
 			}
-			if t.Wake.Kind == WakeDue && movedTime(t.Wake.DueAt, parsed) {
+			if movedTime(t.Wake.DueAt, parsed) {
 				t.Wake.DueAt = parsed.UTC().Format(time.RFC3339Nano)
 				t.WakeSequence++
 				t.LastPostedFor = ""
 			}
 		}
-		if upd.RepeatEverySeconds != nil && t.Wake.Kind == WakeDue {
+		if upd.RepeatEverySeconds != nil {
+			if t.Wake.Kind != WakeDue || *upd.RepeatEverySeconds < 0 {
+				return false, errf("repeat_every_seconds requires a due wake and a non-negative interval")
+			}
 			t.Wake.RepeatEverySeconds = *upd.RepeatEverySeconds
 		}
 		if upd.CheckBy != nil {
+			if t.Wake.Kind != WakeCheckBy {
+				return false, errf("check_by requires a check_by wake, not %s", t.Wake.Kind)
+			}
 			parsed, perr := ParseDueTime(*upd.CheckBy, e.now())
 			if perr != nil {
 				return false, perr
 			}
-			if t.Wake.Kind == WakeCheckBy && movedTime(t.Wake.CheckBy, parsed) {
+			if movedTime(t.Wake.CheckBy, parsed) {
 				t.ReleaseClaim(t.wakeClaim("checkby"))
 				t.Wake.CheckBy = parsed.UTC().Format(time.RFC3339Nano)
 				t.WakeSequence++
