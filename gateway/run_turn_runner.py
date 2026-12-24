@@ -1005,6 +1005,21 @@ class TurnRunner(_TurnRunnerCore):
         # Buffer slicing only serves the editable lane; non-editable rows are chunked at send time.
         return st.can_edit
 
+    def _append_progress_row(self, st, row) -> Any:
+        """Buffer one new row, sliced to the platform cap; returns the line to render this tick."""
+        from gateway.display_config import chunk_oversized_progress_row
+
+        open_row(st)
+        if self._chunking_active(st):
+            slices = chunk_oversized_progress_row(row, st._PROGRESS_TEXT_LIMIT, st._progress_len_fn)
+            if len(slices) > 1:
+                st.progress_lines.extend(slices)
+                st._row_tail, st._row_head_len, st._row_slices = True, 0, len(slices)
+                return slices[-1]
+        st.progress_lines.append(row)
+        st._row_tail, st._row_slices = False, 0
+        return row
+
     def _progress_absorb(self, st, raw) -> Any:
         """Fold a queue item into the bubble buffer; returns the line to render this tick.
 
@@ -1024,23 +1039,15 @@ class TurnRunner(_TurnRunnerCore):
                 # Rows queued under a narration hold were never shown. Collapse
                 # repeats to the plain row — a (×N) seed here is the row the
                 # hold reset dropped, not a retry the user already saw.
-                if base_msg not in st.progress_lines:
-                    open_row(st)
-                    st.progress_lines.append(base_msg)
-                    st._row_tail, st._row_slices = False, 0
+                # (_row_tail: the repeated row is buffered as slices.)
+                if not st._row_tail and base_msg not in st.progress_lines:
+                    self._append_progress_row(st, base_msg)
                 return base_msg
             if not st.progress_lines:
                 # Bubble was just reset (interim content landed) but the producer's
                 # dedup memory says this row repeats: seed the fresh bubble with the
                 # counted row instead of a plain copy (or a row the buffer dropped).
-                open_row(st)
-                line = f"{base_msg} (×{count + 1})"
-                if self._chunking_active(st):
-                    slices = chunk_oversized_progress_row(line, st._PROGRESS_TEXT_LIMIT, st._progress_len_fn)
-                    st.progress_lines.extend(slices)
-                    return slices[-1]
-                st.progress_lines.append(line)
-                return line
+                return self._append_progress_row(st, f"{base_msg} (×{count + 1})")
             if st._row_tail:
                 # The repeated row is already split across chunk messages. Slicing is
                 # prefix-stable, so earlier chunks hold an unchanged prefix — re-render
@@ -1066,16 +1073,7 @@ class TurnRunner(_TurnRunnerCore):
                     return slices[-1]
             st.progress_lines[-1] = line
             return st.progress_lines[-1]
-        open_row(st)
-        if self._chunking_active(st):
-            slices = chunk_oversized_progress_row(raw, st._PROGRESS_TEXT_LIMIT, st._progress_len_fn)
-            if len(slices) > 1:
-                st.progress_lines.extend(slices)
-                st._row_tail, st._row_head_len, st._row_slices = True, 0, len(slices)
-                return slices[-1]
-        st.progress_lines.append(raw)
-        st._row_tail, st._row_slices = False, 0
-        return raw
+        return self._append_progress_row(st, raw)
 
     async def _flush_progress_edit(self, st) -> None:
         if st.can_edit and st.progress_lines and st.progress_msg_id:

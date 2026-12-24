@@ -25,6 +25,7 @@ from gateway.platforms.base import SendResult
 from gateway.run_turn_runner import TurnRunner
 from gateway.session import SessionSource
 from gateway.turn_context import TurnContext
+from tests.gateway.test_progress_live_line import BIG, play
 
 WRITE_ARGS = {
     "path": "/root/.hermes/data/backlog/BACKLOG.md",
@@ -247,3 +248,15 @@ async def test_distinct_row_after_reset_starts_fresh_bubble():
     assert second_rows == [plain_write], adapter.bubbles
     assert all("(×" not in ln for ln in second_rows), second_rows
     _assert_no_empty_bubble(adapter)
+
+
+@pytest.mark.parametrize("steps, shown", [
+    (["row", "flush", "reset", "row", "row", "flush"], BIG + BIG + " (×3)"),
+    (["row", "hold", "row", "row", "flush"], BIG + BIG),
+], ids=["reset", "hold"])
+@pytest.mark.asyncio
+async def test_repeat_of_an_oversized_row_never_duplicates_a_slice(steps, shown):
+    """A row over the platform cap repeats on a fresh card: every slice once, all within the cap."""
+    adapter, bubbles = await play([f"row {BIG}" if step == "row" else step for step in steps], limit=136)
+    assert "".join(row for text in bubbles for row in _bubble_rows(text)) == shown
+    assert max(map(len, adapter.frames)) <= adapter.MAX_MESSAGE_LENGTH
