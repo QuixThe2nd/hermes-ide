@@ -34,6 +34,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -332,6 +333,25 @@ def discord_token() -> str:
 
 def _env_path() -> Path:
     return _hermes_home() / ".env"
+
+
+@contextmanager
+def state_lock():
+    """Serialize Discord discovery through state commit, including across gateways."""
+    path = state_path().with_suffix(".lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Lock a stable sibling: save_state replaces the JSON inode.
+    with path.open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        yield  # closing the handle releases the lock, including on exceptions
 
 
 def load_state() -> Dict[str, Any]:
@@ -1311,6 +1331,13 @@ def reconcile(
     no embeds.
     """
     config = load_home_server_config(config_path)
+    if not config["guild_id"]:
+        return _reconcile(config, http_fn, sleep_fn, now_fn)
+    with state_lock():
+        return _reconcile(config, http_fn, sleep_fn, now_fn)
+
+
+def _reconcile(config, http_fn: HttpFn, sleep_fn: SleepFn, now_fn: NowFn) -> Dict[str, Any]:
     guild_id = config["guild_id"]
     modules = config["modules"]
 

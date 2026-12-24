@@ -155,3 +155,67 @@ def test_channel_meta_survives_chat_module_disabled(
     # reconcile never deletes: the channel AND the meta survive a disabled
     # module — re-enabling picks up the same channel.
     assert state()["channel_meta"]["tasks"]["id"] == _tasks_channel(discord)["id"]
+
+
+@pytest.fixture
+def startup(hermes, guild, monkeypatch):
+    from plugins.home_server import core, tasks
+
+    core.save_state({"guild_id": guild, "categories": {"chat": "6000"}})
+    factory = core.discord_client
+
+    def install(transport):
+        monkeypatch.setattr(core, "discord_client", lambda **kw: factory(http_fn=transport))
+        return tasks
+
+    return install
+
+
+@pytest.mark.parametrize("kind", [CHANNEL_TYPE_FORUM, CHANNEL_TYPE_TEXT])
+def test_startup_adopts_after_lost_save(hermes, startup, make_discord, state, kind):
+    discord = make_discord()
+    discord.add_channel(id="a", name="tasks", type=kind, parent_id="6000")
+    tasks = startup(discord)
+    tasks.ensure_tasks_channel_at_startup(hermes)
+    meta = state()["channel_meta"]["tasks"]
+    assert (meta["id"], meta["kind"]) == ("a", kind)
+    assert not discord.count("POST")
+
+
+@pytest.mark.parametrize("status,attempts", [(401, 1), (403, 1), (503, 3)])
+def test_startup_stops_retrying(hermes, startup, monkeypatch, status, attempts):
+    from unittest.mock import Mock
+
+    transport = Mock(return_value=(status, b'{}'))
+    tasks = startup(transport)
+    stop = Mock()
+    stop.is_set.side_effect = [False] * 6 + [True]
+    monkeypatch.setattr(tasks, "_tick_stop", stop)
+    monkeypatch.setattr(tasks, "_task_homes", lambda: [hermes])
+    tasks._tick_loop()
+    assert transport.call_count == attempts
+
+
+def test_startup_overlap(hermes, startup, make_discord, state):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    discord = make_discord()
+    entered, resume = threading.Event(), threading.Event()
+
+    def blocked(req, timeout):
+        if req.method == "POST":
+            entered.set()
+            assert resume.wait(5)
+        return discord(req, timeout)
+
+    tasks = startup(blocked)
+    with ThreadPoolExecutor(2) as pool:
+        a = pool.submit(tasks.ensure_tasks_channel_at_startup, hermes)
+        assert entered.wait(5)
+        b = pool.submit(tasks.ensure_tasks_channel_at_startup, hermes)
+        resume.set()
+        a.result()
+        b.result()
+    assert discord.count("POST") == 1
+    assert state()["channels"]["chat"]["tasks"] == _tasks_channel(discord)["id"]

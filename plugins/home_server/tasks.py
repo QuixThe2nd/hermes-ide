@@ -484,21 +484,31 @@ def ensure_tasks_channel_at_startup(home: Path) -> bool:
     enabled, and no tasks channel meta is recorded. The meta's presence is
     the gate: a user-deleted tasks channel is never recreated here.
     """
+    from plugins.home_server.core import state_path
+
+    token = set_hermes_home_override(str(home))
+    try:
+        return state_path().is_file() and _provision_tasks_channel(home)
+    finally:
+        reset_hermes_home_override(token)
+
+
+def _provision_tasks_channel(home: Path) -> bool:
     from plugins.home_server.core import (
         CHANNEL_TYPE_FORUM,
         CHANNEL_TYPE_TEXT,
         TASKS_FORUM_TAGS,
         HomeServerError,
         discord_client,
-        is_configured,
+        state_lock,
         load_home_server_config,
         load_state,
         save_state,
     )
 
-    token = set_hermes_home_override(str(home))
-    try:
-        if not is_configured():
+    with state_lock():
+        config = load_home_server_config()
+        if not config["guild_id"] or not config["modules"].get("chat"):
             return False
         state = load_state()
         if not state:
@@ -506,27 +516,31 @@ def ensure_tasks_channel_at_startup(home: Path) -> bool:
         meta = state.setdefault("channel_meta", {})
         if meta.get("tasks"):
             return False
-        if not load_home_server_config()["modules"].get("chat"):
-            return False
         category_id = str((state.get("categories") or {}).get("chat") or "")
         guild_id = str(state.get("guild_id") or "")
-        if not category_id or not guild_id:
+        if not category_id or guild_id != config["guild_id"]:
             return False
         client = discord_client()
-        try:
-            created = client.create_channel(
-                guild_id, name="tasks", kind=CHANNEL_TYPE_FORUM,
-                parent_id=category_id, available_tags=TASKS_FORUM_TAGS,
-            )
-            kind = CHANNEL_TYPE_FORUM
-        except HomeServerError as exc:
-            if exc.status != 400:
-                raise
-            created = client.create_channel(
-                guild_id, name="tasks", kind=CHANNEL_TYPE_TEXT,
-                parent_id=category_id,
-            )
-            kind = CHANNEL_TYPE_TEXT
+        # A create may have landed before a lost response or state save.
+        existing = next((c for c in client.list_guild_channels(guild_id)
+                         if c.get("name") == "tasks" and str(c.get("parent_id")) == category_id
+                         and c.get("type") in (CHANNEL_TYPE_FORUM, CHANNEL_TYPE_TEXT)), None)
+        if existing:
+            created, kind = existing, existing["type"]
+        else:
+            try:
+                kind = CHANNEL_TYPE_FORUM
+                created = client.create_channel(
+                    guild_id, name="tasks", kind=kind, parent_id=category_id,
+                    available_tags=TASKS_FORUM_TAGS,
+                )
+            except HomeServerError as exc:
+                if exc.status != 400:
+                    raise
+                kind = CHANNEL_TYPE_TEXT
+                created = client.create_channel(
+                    guild_id, name="tasks", kind=kind, parent_id=category_id,
+                )
         tags = (
             client.ensure_forum_tags(str(created["id"]), TASKS_FORUM_TAGS)
             if kind == CHANNEL_TYPE_FORUM
@@ -541,8 +555,6 @@ def ensure_tasks_channel_at_startup(home: Path) -> bool:
         save_state(state)
         logger.info("Provisioned tasks channel %s in %s", channel_id, home)
         return True
-    finally:
-        reset_hermes_home_override(token)
 
 
 # ---------------------------------------------------------------------------
@@ -614,15 +626,17 @@ def _tick_home(home: Path) -> None:
 def _tick_loop() -> None:
     # First pass immediately (startup provisioning + catch-up after
     # downtime), then once a minute.
+    attempts: Dict[Path, int] = {}
     while not _tick_stop.is_set():
         for home in _task_homes():
-            try:
-                ensure_tasks_channel_at_startup(home)
-            except Exception:
-                logger.warning(
-                    "tasks channel startup provisioning failed for %s", home,
-                    exc_info=True,
-                )
+            if attempts.get(home, 0) < 3:
+                try:
+                    ensure_tasks_channel_at_startup(home)
+                    attempts[home] = 3
+                except Exception as exc:
+                    terminal = getattr(exc, "status", None) in (401, 403)
+                    attempts[home] = 3 if terminal else attempts.get(home, 0) + 1
+                    logger.warning("Tasks channel provisioning failed for %s: %s", home, exc)
             try:
                 _tick_home(home)
             except Exception:
