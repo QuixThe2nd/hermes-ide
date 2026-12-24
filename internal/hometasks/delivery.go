@@ -29,31 +29,38 @@ const (
 
 var errOwnerPending = errf("owner lookup unavailable; retrying requires the bot owner's Discord ID")
 
-// postOnce scans before claiming: a live claim left by a crashed sender
-// must not block recovery. Recheck eligibility under lock after the scan.
+// Only an owner may act on a history miss, and only after claiming. A
+// contender can still confirm a crashed sender's post before its TTL.
 // The caller commits the watermark and releases the claim together.
 func (e *Env) postOnce(task *Task, key, body string, pending func(*Task) bool) (delivery, error) {
 	if task.OwnerID == "" {
 		return skipped, errOwnerPending
 	}
-	client := e.discord()
-	nonce := ActionNonce(task.ID, key)
-	if _, found, err := client.MessageWithNonce(task.ThreadID, nonce); err != nil {
-		return skipped, fmt.Errorf("history: %w", err)
-	} else if found {
-		return recovered, nil
-	}
-	claimed := false
+	var eligible, claimed bool
 	err := WithStore(e.Home, func(s *Store) (bool, error) {
 		t := s.FindByID(task.ID)
 		if t == nil || !t.Open() || t.PendingClose != "" || t.ThreadID != task.ThreadID || !pending(t) {
 			return false, nil
 		}
+		eligible = true
 		_, claimed = t.AcquireClaim(key, e.now())
 		return claimed, nil
 	})
-	if err != nil || !claimed {
+	if err != nil || !eligible {
 		return skipped, err
+	}
+	client := e.discord()
+	nonce := ActionNonce(task.ID, key)
+	if _, found, err := client.MessageWithNonce(task.ThreadID, nonce); err != nil {
+		if claimed {
+			e.releaseClaim(task.ID, key)
+		}
+		return skipped, fmt.Errorf("history: %w", err)
+	} else if found {
+		return recovered, nil
+	}
+	if !claimed {
+		return skipped, nil
 	}
 	if _, err := client.PostMessage(task.ThreadID, body, nonce); err != nil {
 		e.releaseClaim(task.ID, key)
