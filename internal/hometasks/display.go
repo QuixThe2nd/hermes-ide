@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 )
@@ -94,6 +95,22 @@ func (e *Env) owedParts(t *Task) []displayPart {
 	})
 }
 
+// startSending returns t as it is drawn now, and what to send for it. An edit
+// can reach Discord even if its answer is lost or this process dies, so until
+// it is confirmed nothing is known of those parts. The caller saves that
+// before it sends them.
+func (e *Env) startSending(t *Task, except ...string) (*Task, []displayPart) {
+	drawn := *t // keeps what was confirmed before
+	owed := slices.DeleteFunc(e.owedParts(&drawn), func(part displayPart) bool {
+		return slices.Contains(except, part.key)
+	})
+	t.Shown = maps.Clone(t.Shown)
+	for _, part := range owed {
+		delete(t.Shown, part.key)
+	}
+	return &drawn, owed
+}
+
 // sendParts returns the parts Discord confirmed. Expected refusals are left
 // out of the error.
 func sendParts(parts []displayPart, expected func(error) bool) (sent []string, failed error) {
@@ -111,16 +128,14 @@ func sendParts(parts []displayPart, expected func(error) bool) (sent []string, f
 // never holds the store lock while sending. A refused part stays owed, so the
 // next tick retries it.
 func (e *Env) syncDisplay(taskID string) error {
-	var task Task
+	var task *Task
 	var owed []displayPart
 	if err := WithStore(e.Home, func(s *Store) (bool, error) {
 		t := s.FindByID(taskID)
 		if t == nil || !t.Open() || t.PendingClose != "" || !displayComplete(t) {
 			return false, nil
 		}
-		task = *t
-		owed = e.owedParts(&task)
-		if len(owed) == 0 {
+		if task, owed = e.startSending(t); len(owed) == 0 {
 			return false, nil
 		}
 		if _, ok := t.AcquireClaim(displayClaim, e.now()); !ok {
@@ -141,7 +156,7 @@ func (e *Env) syncDisplay(taskID string) error {
 		}
 		t.ReleaseClaim(displayClaim)
 		if t.ThreadID == task.ThreadID {
-			e.markShown(t, &task, sent...)
+			e.markShown(t, task, sent...)
 		}
 		return true, nil
 	}))
@@ -155,21 +170,20 @@ const closeDisplayTries = 3
 // then. If the display keeps failing, the close goes on without it. reopen is
 // for a thread that may be archived already.
 func (e *Env) showOutcome(t *Task, reopen bool) error {
-	var task Task
+	var task *Task
+	var owed []displayPart
 	if err := WithStore(e.Home, func(s *Store) (bool, error) {
 		live := s.FindByID(t.ID)
 		if live == nil || live.PendingClose != t.PendingClose || live.ThreadID != t.ThreadID {
 			return false, errCloseBusy
 		}
-		task = *live
-		return false, nil
-	}); err != nil {
+		if live.CloseTries < closeDisplayTries {
+			// The name does not show the state, and Discord may refuse it for minutes.
+			task, owed = e.startSending(live, showTitle)
+		}
+		return len(owed) > 0, nil
+	}); err != nil || len(owed) == 0 {
 		return err
-	}
-	// The name does not show the state, and Discord may refuse it for minutes.
-	owed := slices.DeleteFunc(e.owedParts(&task), func(part displayPart) bool { return part.key == showTitle })
-	if len(owed) == 0 || task.CloseTries >= closeDisplayTries {
-		return nil
 	}
 	last := task.CloseTries == closeDisplayTries-1
 	var sent []string
@@ -187,7 +201,7 @@ func (e *Env) showOutcome(t *Task, reopen bool) error {
 		if live == nil || live.ThreadID != task.ThreadID {
 			return false, errCloseBusy
 		}
-		e.markShown(live, &task, sent...)
+		e.markShown(live, task, sent...)
 		if failed != nil {
 			live.CloseTries++
 		}

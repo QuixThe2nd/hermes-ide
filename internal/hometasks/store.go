@@ -49,7 +49,8 @@ type Task struct {
 	// (an answer was lost, or an older record) a thread may exist unrecorded.
 	NoOrphan bool `json:"no_orphan,omitempty"`
 	// Shown is what Discord last confirmed, by display part. Anything that
-	// differs from the record is still owed; nil means unknown (older records).
+	// differs from the record is still owed. A part that is not listed is
+	// unknown: its edit is unconfirmed, or the record is older.
 	Shown map[string]string `json:"shown,omitempty"`
 
 	// Reminder bookkeeping. LastPostedFor is the due instance (RFC3339) that
