@@ -11577,16 +11577,16 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         cron_stop, cron_provider, cron_thread, housekeeping_thread = (
             _start_gateway_start_cron_and_housekeeping(
                 runner, in_process_only=True, with_housekeeping=False))
-        from gateway.overlap_restart import claim_authority_when_lock_frees, start_deferred_adapters
+        from gateway.overlap_restart import (
+            claim_authority_when_lock_frees, publish_claimed_status, start_deferred_adapters,
+        )
 
         async def _on_overlap_authoritative() -> None:
             nonlocal _control_server, cron_stop, cron_provider, cron_thread, housekeeping_thread
-            # Authority is ours: re-arm status writes and stamp the shared
-            # record fresh so every consumer (get_running_pid, CLI status,
-            # updater) sees this generation immediately.
-            from gateway.status import clear_runtime_status_released
-
-            clear_runtime_status_released()
+            # Authority is ours: stamp the shared record so every consumer
+            # (get_running_pid, CLI status, updater) sees this generation
+            # immediately.
+            publish_claimed_status(runner)
             _control_server = await _start_gateway_start_control_socket(runner)
             runner._control_server = _control_server
             _best_effort(_lifecycle_record_startup, "Lifecycle ledger startup record failed: %s")

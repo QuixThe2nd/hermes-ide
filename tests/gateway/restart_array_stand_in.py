@@ -74,10 +74,7 @@ async def main() -> None:
     )
     from gateway.restart import queue_user_restart
     from gateway.run import GatewayRunner
-    from gateway.status import (
-        acquire_gateway_runtime_lock, clear_runtime_status_released,
-        write_pid_file,
-    )
+    from gateway.status import acquire_gateway_runtime_lock, write_pid_file
     from gateway.session import SessionSource
     from plugins.platforms.discord.hub_client import DiscordHubClientAdapter
     from tests.gateway.restart_test_helpers import make_restart_source, make_restart_runner
@@ -165,7 +162,6 @@ async def main() -> None:
         remember_pending_predecessor(predecessor_pid)
 
         async def _on_authoritative() -> None:
-            clear_runtime_status_released()
             emit({"event": "claimed", "pid": os.getpid(),
                   "predecessor": predecessor_pid})
             try:
