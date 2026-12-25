@@ -127,3 +127,29 @@ func TestNeedDuringThreadRepair(t *testing.T) {
 		t.Fatalf("pending need missing from replacement thread: %+v", msgs)
 	}
 }
+
+// A rebuilt thread is saved before its opening post is in it.
+func TestNeedWaitsForOpeningPost(t *testing.T) {
+	f := newFakeDiscord(t, "g1")
+	f.addChannel("c", ChannelKindText)
+	e := testEnv(t, f, "c", ChannelKindText)
+	task := halfRebuilt(t, f, e, baseCreate())
+	const question = "Which branch?"
+	asked, err := reportNeed(t, e, task.ID, question)
+	if err == nil || !strings.Contains(err.Error(), "request saved, waiting for thread") || asked == nil {
+		t.Errorf("want a saved request that waits for the thread, got %+v, %v", asked, err)
+	}
+	if msgs := f.messages(task.ThreadID); len(msgs) != 0 {
+		t.Errorf("asked before the opening post: %+v", msgs)
+	}
+	if saved := loadTask(t, e.Home, task.ID); saved.NeedsYou != question || saved.NeedPinged {
+		t.Errorf("the request must stay pending: %+v", saved)
+	}
+	for range 2 {
+		tickOK(t, e, nil)
+		openingThenPing(t, f, e, task.ID, question)
+	}
+	if saved := loadTask(t, e.Home, task.ID); saved.ThreadID != task.ThreadID || !saved.NeedPinged {
+		t.Errorf("the ping is not recorded in the same thread: %+v", saved)
+	}
+}

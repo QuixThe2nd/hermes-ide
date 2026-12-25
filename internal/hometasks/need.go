@@ -48,7 +48,7 @@ func (t *Task) needPending() bool {
 // Update persists the request before sending. Tick retries the same
 // generation if Discord or the caller dies before delivery is recorded.
 func (e *Env) deliverNeed(task *Task) error {
-	if task.ThreadID == "" || task.State == StateCreating {
+	if !displayComplete(task) || task.State == StateCreating {
 		return errf("task %s: request saved, waiting for thread", task.ID)
 	}
 	key := task.needClaim()

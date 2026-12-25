@@ -59,7 +59,7 @@ func (e *Env) postTogether(task *Task, keys []string, body func(keys []string) s
 	var eligible, claimed []string
 	err = WithStore(e.Home, func(s *Store) (bool, error) {
 		t := s.FindByID(task.ID)
-		if t == nil || !t.Open() || t.PendingClose != "" || t.ThreadID != task.ThreadID {
+		if t == nil || !t.Open() || t.PendingClose != "" || t.ThreadID != task.ThreadID || !displayComplete(t) {
 			return false, nil
 		}
 		for _, key := range keys {
