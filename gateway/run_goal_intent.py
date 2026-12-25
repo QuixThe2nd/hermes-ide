@@ -33,7 +33,7 @@ class GatewayGoalIntentMixin:
 
     def _spawn_goal_intent_task(
         self: "GatewayRunner", source, coro, session_key: str, *, park: bool
-    ) -> None:
+    ) -> asyncio.Task:
         """Create the off-path task inside this source's profile scope.
 
         ``create_task`` snapshots the contextvars here, so the worker (and its
@@ -50,6 +50,7 @@ class GatewayGoalIntentMixin:
             task.add_done_callback(consume_detached_task_result)
             if park:
                 self._auto_goal_pending_slot()[session_key] = task
+            return task
         except Exception:
             coro.close()
             raise
@@ -112,8 +113,15 @@ class GatewayGoalIntentMixin:
                 return
             if suppression is not None:
                 return  # "just answer": no Jev call, no pending decision
+            classified = getattr(event, "_goal_intent_task", None)
+            if classified is not None and classified[0] == text:
+                # The message was queued and came back. An earlier turn may have taken its
+                # decision, so park the same one again instead of classifying twice.
+                self._auto_goal_pending_slot()[session_key] = classified[1]
+                return
             coro = self._run_auto_goal_evaluation(text, source, platform)
-            self._spawn_goal_intent_task(source, coro, session_key, park=True)
+            event._goal_intent_task = (
+                text, self._spawn_goal_intent_task(source, coro, session_key, park=True))
         except Exception as exc:
             if coro is not None:
                 coro.close()

@@ -375,3 +375,23 @@ async def test_message_queued_behind_an_auto_resume_is_not_reported_as_answered(
     assert (set(queued), final) == ({ProcessingOutcome.DEFERRED}, ProcessingOutcome.SUCCESS)
     assert world.hub.reactions == ["✅"]
     assert world.hub.recovery_row() == ("responded", 1)
+
+
+@pytest.mark.asyncio
+async def test_message_queued_behind_an_auto_resume_is_classified_once(world):
+    """Each pass re-enters the pipeline with the same event, and its own turn still gets the decision."""
+    new = world.generation("new").attach().resume_interrupted_session_during_next_admission()
+    decisions = []
+
+    async def turn_boundary(*, source, **_kwargs):
+        decision = await new.runner._take_pending_auto_goal_decision(source)
+        decisions.append(decision and decision["message"])
+
+    new.runner._run_post_turn_hooks.side_effect = turn_boundary
+    await world.hub.receive("ship the release")
+    await new.settle()
+
+    assert new.resumes_scheduled == 1
+    assert [turn.text for turn in world.turns] == ["", "ship the release"]
+    assert world.hub.classified == ["ship the release"]
+    assert decisions[-1] == "ship the release"
