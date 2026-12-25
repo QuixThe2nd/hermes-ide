@@ -11,7 +11,6 @@ import logging
 from typing import TYPE_CHECKING
 import asyncio
 import concurrent.futures
-import dataclasses
 import json
 import os
 import re
@@ -110,7 +109,8 @@ class GatewayInboundMixin:
             if _action == "rewrite":
                 _new_text = _result.get("text")
                 if isinstance(_new_text, str):
-                    event = dataclasses.replace(event, text=_new_text)
+                    # In place: the adapter reads this event's outcome flags after the handler returns.
+                    event.text = _new_text
                 break
             if _action == "allow":
                 break
@@ -1274,7 +1274,9 @@ class GatewayInboundMixin:
         from gateway.overlap_restart import admits_local_drain_turn
 
         if not admits_local_drain_turn(self, event.source):
-            return await self._handle_message_pipeline(event)
+            response = await self._handle_message_pipeline(event)
+            self._release_held_goal_intent(event)
+            return response
         self._drain_local_turns_inflight = getattr(self, "_drain_local_turns_inflight", 0) + 1
         try:
             return await self._handle_message_pipeline(event)
@@ -2569,6 +2571,7 @@ class GatewayInboundMixin:
             )
             return _limit_message
 
+        self._release_held_goal_intent(event)
         # ── FIFO orphan rescue (#99882) ────────────────────────────────
         # If this session went idle with a populated overflow (queued
         # during a busy window whose post-turn drain never promoted —

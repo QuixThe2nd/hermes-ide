@@ -602,6 +602,13 @@ def _overlap_adapter(runner: Any, source: Any) -> Optional[Any]:
     return adapter if getattr(adapter, "supports_overlap_restart", False) is True else None
 
 
+def may_hand_off(runner: Any, source: Any) -> bool:
+    """True while another process may still take *source*'s events (either direction of an overlap)."""
+    return bool(
+        getattr(runner, "_draining", False) or getattr(runner, "_overlap_successor_pending", False)
+    ) and _overlap_adapter(runner, source) is not None
+
+
 def admits_owned_work(runner: Any, source: Any) -> bool:
     adapter = _overlap_adapter(runner, source)
     if adapter is None:
@@ -662,6 +669,10 @@ async def handoff_overlap_event(
     successor-attach deadline; after that deadline the event may fall through
     to the caller's durable drain queue — the crash-only fallback for a hub
     that will never route it.
+
+    An accepted handoff leaves the event unfinished here: the receiver owns its
+    tick, its recovery record and its Goal Intent. The marks are set after the
+    record was serialized and are process-local, so the receiver starts clean.
     """
     adapter = _overlap_adapter(runner, event.source)
     if adapter is None:
@@ -685,6 +696,8 @@ async def handoff_overlap_event(
     retry_delay = 0.05
     while True:
         if await handoff(event, session_key, target_pid=target_pid) is True:
+            event._gateway_processing_deferred = True
+            event._goal_intent_held = None
             return True
         event._gateway_accepted = False
         if not require_successor_ready:
