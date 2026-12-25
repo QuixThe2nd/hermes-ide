@@ -1059,7 +1059,10 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
                 error=f"File is too large ({file_size:,} bytes, limit is {max_bytes:,})")
         encoded = self._exec(f"base64 < {self._escape_shell_arg(path)}")
         if encoded.exit_code != 0:
-            return ReadResult(error=f"Failed to read binary file: {encoded.stdout}")
+            # Whatever arrived is raw file content past every redaction step; base64 holds no spaces.
+            reason = next((line for line in reversed(encoded.stdout.splitlines()) if " " in line),
+                          f"exit code {encoded.exit_code}")
+            return ReadResult(error=f"Failed to read binary file: {reason}")
         compact = "".join(_strip_terminal_fence_leaks(encoded.stdout).split())
         try:
             base64.b64decode(compact, validate=True)
