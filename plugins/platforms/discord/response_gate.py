@@ -184,10 +184,6 @@ class ChannelContextBuffer:
         ][-_MAX_SNAPSHOT_MESSAGES:]
         return [{"author": author, "content": text} for author, text, _ in chosen]
 
-    def forget(self, conversation_id: str) -> None:
-        """Drop one conversation's buffer (used when a channel leaves the gate scope)."""
-        self._channels.pop(conversation_id, None)
-
     def _clean_author(self, author_name: Any) -> str:
         text = str(author_name or "").strip()
         return text[:120]

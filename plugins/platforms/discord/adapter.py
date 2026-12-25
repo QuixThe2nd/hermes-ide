@@ -1083,7 +1083,6 @@ from plugins.platforms.discord.response_gate import (
     CONTINUES_THREAD_KEY,
     JOINS_BOT_THREAD_KEY,
     NOISE_KEY,
-    ChannelContextBuffer,
     GateDecision,
     GateRuntime,
     JevDecisionClient,
@@ -1174,12 +1173,10 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         # hold another profile's first-writer-wins values, so the payload is
         # authoritative and os.environ is never consulted (#86905 class).
         self._hub_gate_env: Optional[Dict[str, str]] = None
-        self._response_gate_buffer: Optional[ChannelContextBuffer] = None
         # Message ids this adapter's gate enforce-approved, waiting for _handle_message's own
         # mention check. One-shot entries, bounded: approval never outlives the dispatch.
         self._response_gate_admitted_ids: "OrderedDict[str, None]" = OrderedDict()
         self._response_gate_echoed_ids: "OrderedDict[str, None]" = OrderedDict()
-        self._response_gate_warned: set = set()
         # Opt-in emoji reaction gate (discord.reaction_gate). Independent of the speaking
         # gate above: its own scope, judge, evidence and once-only registry. The runtime
         # reuses the SAME credential captured at connect() (this profile's own key), so
