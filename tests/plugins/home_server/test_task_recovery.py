@@ -553,6 +553,54 @@ def test_delivery_counts_however_long_ago(tasks, hermes, discord_server, monkeyp
         assert state() == "open"
 
 
+@pytest.mark.parametrize("outcomes", [True, False], ids=["ledger", "older ledger"])
+def test_delivery_failure_outlasts_its_runs(tasks, hermes, discord_server, monkeypatch, outcomes):
+    """Runs of other jobs push every run of the linked job out of the ledger."""
+    import cron.executions as executions
+    from cron import scheduler
+    from cron.jobs import create_job, get_job, use_cron_store
+
+    said, finish = {}, executions.finish_execution
+    monkeypatch.setattr(executions, "MAX_TERMINAL_EXECUTIONS", 5)
+    monkeypatch.setattr(scheduler, "_launch_external_cron_worker", lambda job: False)
+    monkeypatch.setattr(scheduler, "run_job", lambda job, **kw: (True, "doc", said["answer"], None))
+    monkeypatch.setattr(scheduler, "_deliver_result", lambda *args, **kw: said["refusal"])
+    if not outcomes:  # as before the ledger kept them
+        monkeypatch.setattr(scheduler, "finish_execution",
+                            lambda *args, delivery_outcome=None, **kw: finish(*args, **kw))
+    with use_cron_store(hermes):
+        jid, other = (create_job(prompt="watch", schedule="every 1h", deliver="discord:1:2")["id"] for _ in range(2))
+    created = _call(tasks, **_create_args(
+        task_type="waiting", wake={"kind": "existing_job", "job_id": jid}))
+
+    def run(job_id=jid, answer="The build is green", refusal=None):
+        said.update(answer=answer, refusal=refusal)
+        assert scheduler.run_one_job(get_job(job_id))
+
+    def others():
+        for _ in range(executions.MAX_TERMINAL_EXECUTIONS):
+            run(other, "[SILENT]")
+        assert not executions.list_executions(job_id=jid)
+
+    def fails():
+        run(refusal="404")
+
+    def quiet():
+        run(answer="[SILENT]")
+
+    seen = []
+    for step in (fails, quiet, others, quiet, others, run, others, fails, others, run):
+        with use_cron_store(hermes):
+            step()
+        tasks._tick_home(hermes)
+        task = _read_store(hermes)["tasks"][created["task_id"]]
+        seen.append((task.get("fault_key"), len(_pings(discord_server, created))))
+    failed = "job_delivery_failed"
+    after_quiet_runs = [(failed if outcomes else None, 1)] * 4
+    assert seen == [
+        (failed, 1), *after_quiet_runs, (None, 1), (None, 1), (failed, 2), (failed, 2), (None, 2)]
+
+
 @pytest.mark.parametrize("earlier", [None, 41], ids=["never ran", "ran before the slot"])
 @pytest.mark.parametrize("scheduler, want", [
     ("catches up", [0, 0, 0, 0, 0, 0]),

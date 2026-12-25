@@ -277,7 +277,8 @@ def _job_facts(job_id: str, now: datetime) -> Dict[str, Any]:
     return {
         "exists": True,
         # A quiet run delivers nothing, so this is the last delivery, not the last
-        # run. An older ledger does not say what became of a run's output.
+        # run. An older ledger does not say what became of a run's output, and one
+        # that dropped every run of this job says nothing about it.
         "delivered_at": None if status in ("", "completed") and latest.get("delivery_outcome") is None
         else (delivered[0]["finished_at"] if delivered else ""),
         "enabled": bool(job.get("enabled", True)),

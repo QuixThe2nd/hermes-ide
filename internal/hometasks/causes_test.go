@@ -129,6 +129,8 @@ func (c *causeCheck) recover(pings int, a, b causeCase) {
 	}
 	c.check("causes gone", healthyBefore(), pings, open(byAbsence)...)
 	c.check("good run, nothing delivered", c.ranAt(past(30)), pings, open(byRun)...)
+	c.check("no runs left", with(c.ranAt(""), func(j *JobFacts) { j.LatestExecutionStatus, j.DeliveredAt = "", nil }),
+		pings, open(byRun)...)
 	c.check("good run, delivered", c.ranAt(c.e.Now.Add(time.Second).Format(time.RFC3339Nano)), pings)
 	// A new incident pings again.
 	c.check("back again", factsWith(a), pings+1, a)

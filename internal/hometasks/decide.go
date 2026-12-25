@@ -33,7 +33,8 @@ type JobFacts struct {
 	LatestExecutionStatus string `json:"latest_execution_status"`
 	LatestExecutionError  string `json:"latest_execution_error"`
 	// CheckedAt is when these facts were read. DeliveredAt is when a run last
-	// delivered something; nil means no delivery outcome was recorded.
+	// delivered something; "" means no run did, nil that the ledger does not
+	// say: it is an older one, or it has no run of the job left.
 	CheckedAt   string  `json:"checked_at"`
 	DeliveredAt *string `json:"delivered_at"`
 	// SchedulerRanAt is when the scheduler last got through this home's jobs,
@@ -219,9 +220,11 @@ func (j JobFacts) succeededSince(start time.Time) bool {
 }
 
 // A run may succeed and deliver nothing, which proves nothing about delivery.
+// Only a run from before the ledger kept delivery outcomes gets the benefit of
+// the doubt: with no run left, the last one may just as well have been quiet.
 func (j JobFacts) deliveredSince(start time.Time) bool {
 	if j.DeliveredAt == nil {
-		return j.succeededSince(start)
+		return j.LatestExecutionStatus != "" && j.succeededSince(start)
 	}
 	return j.Exists && isAfter(*j.DeliveredAt, start)
 }

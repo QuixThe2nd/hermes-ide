@@ -36,6 +36,8 @@ func TestIncidentRecovery(t *testing.T) {
 	undelivered := with(old, func(j *JobFacts) { j.LastDeliveryError = "404" })
 	running := with(old, func(j *JobFacts) { j.LatestExecutionStatus = "running" })
 	silent := func(j JobFacts, delivered string) JobFacts { j.DeliveredAt = &delivered; return j }
+	pruned := func(j JobFacts) JobFacts { j.LatestExecutionStatus = ""; return j }
+	delivered := func(step int) JobFacts { return silent(fresh(step), at(step).Format(time.RFC3339Nano)) }
 	type step struct {
 		job    JobFacts
 		broken bool
@@ -62,6 +64,14 @@ func TestIncidentRecovery(t *testing.T) {
 		"delivery failure, then silent runs": {
 			{undelivered, true, 1}, {silent(fresh(2), ""), true, 1}, {silent(fresh(3), past(2)), true, 1},
 			{silent(fresh(5), at(4).Format(time.RFC3339Nano)), false, 1}},
+		// The ledger drops the runs of a job once enough other runs are newer.
+		"delivery failure, then no runs left": {
+			{undelivered, true, 1}, {silent(fresh(2), ""), true, 1}, {pruned(fresh(2)), true, 1},
+			{silent(fresh(4), ""), true, 1}, {pruned(fresh(5)), true, 1}, {delivered(6), false, 1},
+			{pruned(fresh(6)), false, 1}, {undelivered, true, 2}},
+		"delivery failure, no runs left, older ledger": {
+			{undelivered, true, 1}, {pruned(fresh(2)), true, 1}, {fresh(3), false, 1}},
+		"failing, then no runs left": {{failing, true, 1}, {pruned(old), true, 1}, {pruned(fresh(3)), false, 1}},
 
 		"paused after failing": {
 			{failing, true, 1}, {paused, true, 2}, {old, true, 2}, {paused, true, 2}, {failing, true, 2}, {fresh(6), false, 2}},
