@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from tools.tool_result_storage import PERSISTED_OUTPUT_TAG
+from tools.tool_result_storage import extract_persisted_path
 from tests.agent.test_tool_call_incremental_persistence import _make_agent, _mock_tool_call
 
 
@@ -41,7 +41,7 @@ def test_oversized_multimodal_text_part_is_spilled_and_recoverable(tmp_path, mon
     content = tool_msg["content"]
     assert isinstance(content, list)
     texts = [p["text"] for p in content if isinstance(p, dict) and p.get("type") == "text"]
-    assert len(texts) == 1 and PERSISTED_OUTPUT_TAG in texts[0] and len(texts[0]) < 10_000
+    assert len(texts) == 1 and extract_persisted_path(texts[0]) and len(texts[0]) < 10_000
     assert any(p.get("type") == "image_url" for p in content)  # image part untouched
     # One spill file holding the full content text (not overwritten by a second text_summary write),
     # and the duplicate-result stub guard knows where it lives.

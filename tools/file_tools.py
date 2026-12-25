@@ -27,6 +27,7 @@ from tools.file_operations import (
     ShellFileOperations, normalize_read_pagination, normalize_search_pagination)
 from tools.file_operations_common import DEFAULT_READ_LIMIT, count_conflict_blocks
 from tools import file_state
+from tools.file_tools_char_pages import parse_char_offset, read_char_page
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
 from tools.file_tools_paths import (
     _expand_tilde, _path_resolution_warning, _resolve_base_dir, _resolve_path_for_task)
@@ -548,7 +549,7 @@ def _dedup_stub_or_block(task_data: dict, dedup_key: tuple, path: str) -> str:
 
 
 def _record_successful_read(task_data: dict, task_id: str, path: str, resolved_str: str,
-                            offset: int, limit: int, dedup_key: tuple, *, partial: bool,
+                            region: tuple, dedup_key: tuple, *, partial: bool,
                             redacted: bool = False, end_line: int | None = None,
                             total_lines=None) -> int:
     """Bookkeeping after a real (non-stub) read; returns the consecutive-read count.
@@ -567,15 +568,15 @@ def _record_successful_read(task_data: dict, task_id: str, path: str, resolved_s
     with _read_tracker_lock:
         task_data["dedup_hits"].pop(dedup_key, None)
         task_data["dedup_generation_reads"].add(dedup_key)
-        task_data["read_history"].add((path, offset, limit))
-        count = _bump_consecutive(task_data, ("read", path, offset, limit))
+        task_data["read_history"].add((path, *region))
+        count = _bump_consecutive(task_data, ("read", path, *region))
         try:
             _mtime_now = os.path.getmtime(resolved_str)
             task_data["dedup"][dedup_key] = _mtime_now
             task_data.setdefault("read_timestamps", {})[resolved_str] = _mtime_now
             if partial and end_line is not None:
                 complete, redacted = _note_read_coverage(
-                    task_data, resolved_str, _mtime_now, offset, end_line, total_lines, redacted)
+                    task_data, resolved_str, _mtime_now, region[0], end_line, total_lines, redacted)
         except OSError:
             pass
         if complete and not redacted:
@@ -602,16 +603,37 @@ def _record_successful_read(task_data: dict, task_id: str, path: str, resolved_s
     return count
 
 
-def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, task_id: str = "default") -> str:
-    """Read a file with pagination and line numbers.
+def _finish_read(result_dict: dict, path: str, count: int) -> str:
+    """Serialize a real read, applying the loop guard to its consecutive-read *count*."""
+    if count >= 4:
+        return tool_error(
+            f"BLOCKED: You have read this exact file region {count} times in a row. "
+            "The content has NOT changed. You already have this information. "
+            "STOP re-reading and proceed with your task.",
+            path=path,
+            already_read=count,
+            **{GUARDRAIL_REFUSAL_KEY: True})
+    if count >= 3:
+        result_dict["_warning"] = (
+            f"You have read this exact file region {count} times consecutively. "
+            "The content has not changed since your last read. Use the information you already have. "
+            "If you are stuck in a loop, stop reading and proceed with writing or responding.")
+    return json.dumps(result_dict, ensure_ascii=False)
+
+
+def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, task_id: str = "default",
+                   char_offset: int | None = None) -> str:
+    """Read a file with pagination and line numbers, or one raw page from *char_offset*.
 
     Guard order: NT/device-namespace prefix (raw string, no resolution) →
     device-path blocklist (no I/O) → stat-based special-file guard (host only)
-    → Hermes internal denylist → document extraction → binary-extension guard
-    → negative-result cache → dedup stub → real read.
+    → Hermes internal denylist → document extraction (line reads only)
+    → binary-extension guard → negative-result cache → dedup stub → real read.
     """
     try:
         offset, limit = normalize_read_pagination(offset, limit)
+        if char_offset is not None:
+            char_offset = parse_char_offset(char_offset)
 
         # On the RAW model-supplied string, before any expanduser()/resolve():
         # on Windows resolving \??\UNC\host\share already sends SMB auth (NTLM
@@ -649,7 +671,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         if block_error:
             return tool_error(block_error)
 
-        extracted = _read_extracted_document(path, _resolved, offset, limit, task_id)
+        extracted = None if char_offset else _read_extracted_document(path, _resolved, offset, limit, task_id)
         if extracted is not None:
             return extracted
 
@@ -665,16 +687,13 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         if cached_not_found is not None:
             return cached_not_found
 
-        # Dedup: identical (path, offset, limit) on an unchanged file returns a
+        # Dedup: an identical (path, region) on an unchanged file returns a
         # lightweight stub instead of re-sending the content. A read performed
         # inside execute_code (read_dedup_scope) dedupes within that child's
         # context only, not the parent conversation.
         dedup_scope = _read_dedup_scope.get()
-        dedup_key = (
-            (dedup_scope, resolved_str, offset, limit)
-            if dedup_scope
-            else (resolved_str, offset, limit)
-        )
+        region = (offset, limit) if char_offset is None else ("char_offset", char_offset)
+        dedup_key = (dedup_scope, resolved_str, *region) if dedup_scope else (resolved_str, *region)
         with _read_tracker_lock:
             task_data = _task_data(task_id)
             cached_mtime = task_data["dedup"].get(dedup_key)
@@ -689,6 +708,16 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
                     return _dedup_stub_or_block(task_data, dedup_key, path)
             except OSError:
                 pass  # stat failed — fall through to full read
+
+        if char_offset is not None:
+            result_dict = read_char_page(_get_file_ops(task_id), resolved_str, path, char_offset, _get_max_read_chars())
+            if "error" in result_dict:
+                error_json = json.dumps(result_dict, ensure_ascii=False)
+                if result_dict["error"].startswith("File not found:"):
+                    _record_not_found("read", resolved_str, task_id, error_json)
+                return error_json
+            return _finish_read(result_dict, path, _record_successful_read(
+                task_data, task_id, path, resolved_str, region, dedup_key, partial=True))
 
         result = _get_file_ops(task_id).read_file(path, offset, limit)
         result_dict = result.to_dict()
@@ -738,23 +767,10 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
             end_line = offset + limit - 1
             if isinstance(total_lines, int) and total_lines > 0:
                 end_line = min(end_line, total_lines)
-        count = _record_successful_read(task_data, task_id, path, resolved_str, offset, limit,
+        count = _record_successful_read(task_data, task_id, path, resolved_str, region,
                                         dedup_key, partial=(offset > 1) or bool(result_dict.get("truncated")),
                                         redacted=redacted, end_line=end_line, total_lines=total_lines)
-        if count >= 4:
-            return tool_error(
-                f"BLOCKED: You have read this exact file region {count} times in a row. "
-                "The content has NOT changed. You already have this information. "
-                "STOP re-reading and proceed with your task.",
-                path=path,
-                already_read=count,
-                **{GUARDRAIL_REFUSAL_KEY: True})
-        if count >= 3:
-            result_dict["_warning"] = (
-                f"You have read this exact file region {count} times consecutively. "
-                "The content has not changed since your last read. Use the information you already have. "
-                "If you are stuck in a loop, stop reading and proceed with writing or responding.")
-        return json.dumps(result_dict, ensure_ascii=False)
+        return _finish_read(result_dict, path, count)
     except Exception as e:
         return tool_error(str(e))
 
@@ -1153,10 +1169,11 @@ READ_FILE_SCHEMA = {
             "path": {"type": "string", "description": "Path to the file to read (absolute, relative, or ~/path)"},
             "offset": {"type": "integer", "description": "Line number to start reading from (1-indexed, default: 1)", "default": 1, "minimum": 1},
             "limit": {"type": "integer", "description": "Maximum number of lines to read (default: 2000, max: 2000). Reads are additionally capped at a ~100K-character budget with a next_offset continuation.", "default": DEFAULT_READ_LIMIT, "maximum": 2000},
+            "char_offset": {"type": "integer", "description": "Character to start from (1-indexed). Returns raw text without line numbers and names the next page; offset and limit are ignored.", "minimum": 1},
             "description": {"type": "string", "description": "One short phrase (max ~80 chars) saying WHY you are reading this file, e.g. 'check the serving note path'. Shown to the user as progress instead of the file path. Never put the path or file contents here."},
             # "description" is display metadata: advertised as required so models
-            # supply it, but the handler never reads it — dedup keys on
-            # (path, offset, limit) only, so reads behave identically without it.
+            # supply it, but the handler never reads it — dedup keys on the
+            # path and region only, so reads behave identically without it.
         },
         "required": ["path", "description"]
     }
@@ -1313,7 +1330,8 @@ SEARCH_FILES_SCHEMA = {
 
 def _handle_read_file(args, **kw):
     tid = kw.get("task_id") or "default"
-    return read_file_tool(path=args.get("path", ""), offset=args.get("offset", 1), limit=args.get("limit", DEFAULT_READ_LIMIT), task_id=tid)
+    return read_file_tool(path=args.get("path", ""), offset=args.get("offset", 1), limit=args.get("limit", DEFAULT_READ_LIMIT), task_id=tid,
+                          char_offset=args.get("char_offset"))
 
 
 def _handle_write_file(args, **kw):
