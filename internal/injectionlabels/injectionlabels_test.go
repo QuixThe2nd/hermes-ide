@@ -16,16 +16,17 @@ import (
 
 // sharedTable mirrors testdata/labels.json.
 type sharedTable struct {
-	GenericLabel               string             `json:"generic_label"`
-	KindLabels                 map[string]string  `json:"kind_labels"`
-	KindDetailTemplates        map[string]string  `json:"kind_detail_templates"`
-	SpilloverContinuationLabel string             `json:"spillover_continuation_label"`
-	RecallStartLabel           string             `json:"recall_start_label"`
-	RecallStartCases           []recallStartCase  `json:"recall_start_cases"`
-	LLMCallLabel               string             `json:"llm_call_label"`
-	LLMCallCases               []llmCallCase      `json:"llm_call_cases"`
-	LLMCallGateCases           []llmCallGateCase  `json:"llm_call_gate_cases"`
-	LLMCallRetryCases          []llmCallRetryCase `json:"llm_call_retry_cases"`
+	GenericLabel               string              `json:"generic_label"`
+	KindLabels                 map[string]string   `json:"kind_labels"`
+	KindDetailTemplates        map[string]string   `json:"kind_detail_templates"`
+	SpilloverContinuationLabel string              `json:"spillover_continuation_label"`
+	RecallStartLabel           string              `json:"recall_start_label"`
+	RecallStartCases           []recallStartCase   `json:"recall_start_cases"`
+	TextQueueGateCases         []textQueueGateCase `json:"text_queue_gate_cases"`
+	LLMCallLabel               string              `json:"llm_call_label"`
+	LLMCallCases               []llmCallCase       `json:"llm_call_cases"`
+	LLMCallGateCases           []llmCallGateCase   `json:"llm_call_gate_cases"`
+	LLMCallRetryCases          []llmCallRetryCase  `json:"llm_call_retry_cases"`
 	Memory                     struct {
 		Plain string `json:"plain"`
 		One   string `json:"one"`
@@ -245,6 +246,51 @@ func TestRecallStartGateTruthTable(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+// textQueueGateCase is one turn-shape → route expectation for a status
+// line: may it take a place among the progress rows, or must it be sent on
+// its own? The Python contract test drives the same cases through
+// text_queue_gate and the running cmd/injectionlabels binary, so the twins
+// cannot drift.
+type textQueueGateCase struct {
+	Name         string `json:"name"`
+	ToolProgress bool   `json:"tool_progress"`
+	HasQueue     bool   `json:"has_queue"`
+	NativeCards  bool   `json:"native_cards"`
+	CanEdit      bool   `json:"can_edit"`
+	ExpectQueue  bool   `json:"expect_queue"`
+}
+
+// TestTextQueueGateMatchSharedTable drives every shared-table case through
+// the gate.
+func TestTextQueueGateMatchSharedTable(t *testing.T) {
+	cases := loadTable(t).TextQueueGateCases
+	if len(cases) == 0 {
+		t.Fatal("shared table has no text_queue_gate_cases")
+	}
+	for _, tc := range cases {
+		got := TextQueueGate(tc.ToolProgress, tc.HasQueue, tc.NativeCards, tc.CanEdit)
+		if got != tc.ExpectQueue {
+			t.Errorf("%s: TextQueueGate(%v, %v, %v, %v) = %v, want %v",
+				tc.Name, tc.ToolProgress, tc.HasQueue, tc.NativeCards, tc.CanEdit, got, tc.ExpectQueue)
+		}
+	}
+}
+
+// TestTextQueueGateOpensForExactlyOneShape walks all sixteen turn shapes. A
+// line queued where nothing renders text is lost without a trace, so only
+// the editable text turn may open the gate.
+func TestTextQueueGateOpensForExactlyOneShape(t *testing.T) {
+	type shape struct{ toolProgress, hasQueue, nativeCards, canEdit bool }
+	editableTextTurn := shape{toolProgress: true, hasQueue: true, canEdit: true}
+	for bits := range 16 {
+		s := shape{bits&1 != 0, bits&2 != 0, bits&4 != 0, bits&8 != 0}
+		got := TextQueueGate(s.toolProgress, s.hasQueue, s.nativeCards, s.canEdit)
+		if want := s == editableTextTurn; got != want {
+			t.Errorf("TextQueueGate(%+v) = %v, want %v", s, got, want)
 		}
 	}
 }

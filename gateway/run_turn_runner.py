@@ -302,7 +302,12 @@ class TurnRunner(_TurnRunnerCore):
         ):
             return
         line = LiveLine(llm_call_heading(args.get("model"), args.get("attempt")))
-        queue.put(line)
+        self._queue_non_tool_row(line)
+
+    def _queue_non_tool_row(self, line: str) -> None:
+        """Queue *line*; a repeated tool row after it starts a new count."""
+        ctx = self._ctx
+        ctx.progress_queue.put(line)
         ctx.last_was_terminal_block[0] = False
         ctx.last_progress_msg[0] = line
         ctx.repeat_count[0] = 0
@@ -1484,16 +1489,19 @@ class TurnRunner(_TurnRunnerCore):
                 _redact_gateway_user_facing_secrets(str(message or ""))[:160],
             )
             return
-        # Viewer notices follow the delegation's tool row through the same FIFO.
+        # The recall-start line and viewer notices keep their place in the row FIFO.
         # Non-editable and native-card consumers have no durable text queue, so
         # those surfaces retain the direct status rail.
+        from gateway.context_injection_labels import CONTEXT_INJECTION_RECALL_START_LABEL, text_queue_gate
         from gateway.run import _adapter_can_edit_progress, _agent_status_queue_marker
-        if (
-            ctx.tool_progress_enabled
-            and ctx.progress_queue is not None
-            and not ctx._native_slack_task_cards
-            and _adapter_can_edit_progress(ctx._status_adapter)
+        if text_queue_gate(
+            ctx.tool_progress_enabled, ctx.progress_queue is not None,
+            ctx._native_slack_task_cards, _adapter_can_edit_progress(ctx._status_adapter),
         ):
+            if prepared == CONTEXT_INJECTION_RECALL_START_LABEL:
+                if not self._agent_interrupted():
+                    self._queue_non_tool_row(prepared)
+                return
             from tools.tool_status import get_tool_status_call_id, is_agent_viewer_status_line
 
             if is_agent_viewer_status_line(prepared):

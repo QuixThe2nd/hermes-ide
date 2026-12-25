@@ -104,6 +104,23 @@ func TestRunDecodesEveryOpShape(t *testing.T) {
 			`{"attempt":0,"emit":false}`,
 		},
 		{
+			"text_queue_gate_open",
+			`{"op":"text_queue_gate","tool_progress":true,"has_queue":true,` +
+				`"native_cards":false,"can_edit":true}`,
+			`true`,
+		},
+		{
+			"text_queue_gate_native_cards",
+			`{"op":"text_queue_gate","tool_progress":true,"has_queue":true,` +
+				`"native_cards":true,"can_edit":true}`,
+			`false`,
+		},
+		{
+			"text_queue_gate_missing_keys_default_closed",
+			`{"op":"text_queue_gate"}`,
+			`false`,
+		},
+		{
 			"classify",
 			`{"op":"classify","text":"[Continuing toward your standing goal]\nGoal: x"}`,
 			`{"kind":"goal","detail":""}`,
