@@ -191,6 +191,8 @@ func TestContextPct(t *testing.T) {
 		{"clamps below 0", -5, 100, ""},
 		{"no window", 10, 0, ""},
 		{"zero tokens", 0, 100, "0%"},
+		{"half rounds to even like Python's round", 50_000, 400_000, "12%"},
+		{"half above an odd percent rounds up", 54_000, 400_000, "14%"},
 	}
 	for _, tc := range cases {
 		if got := ContextPct(tc.tokens, tc.wind); got != tc.want {
@@ -261,7 +263,7 @@ func TestFooterLine(t *testing.T) {
 				TurnTime: fp(70.0), APITime: fp(42.0), ToolTime: fp(15.0), ToolCalls: ip(6),
 				APICalls: 3,
 			},
-			"gpt-5.4 · 13% · 1m10s · api 42s · tools 15s · other 13s · 3 calls · 6 tools",
+			"gpt-5.4 · 12% · 1m10s · api 42s · tools 15s · other 13s · 3 calls · 6 tools",
 		},
 	}
 	for _, tc := range cases {

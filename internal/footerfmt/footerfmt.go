@@ -193,7 +193,8 @@ func ContextPct(tokens, window int) string {
 	if window <= 0 || tokens < 0 {
 		return ""
 	}
-	pct := int(math.Round(float64(tokens) / float64(window) * 100))
+	// Half-to-even matches the Python twin's round(): 12.5 renders 12%.
+	pct := int(math.RoundToEven(float64(tokens) / float64(window) * 100))
 	if pct < 0 {
 		pct = 0
 	}
