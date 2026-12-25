@@ -693,6 +693,66 @@
       "lag_seconds": 0.05,
       "booting": false,
       "expect_tick": {"cadence_seconds": 0.01, "ping": true}
+    },
+    {
+      "name": "planned_exit_pass_hands_over_once",
+      "op": "planned_exit_pass",
+      "successor_identity": "live",
+      "successor_pid": 5150,
+      "systemd_managed": true,
+      "mainpid_transfer_succeeds": true,
+      "watchdog_enabled": true,
+      "expect_datagrams": ["MAINPID=5150\nWATCHDOG=1"]
+    },
+    {
+      "name": "planned_exit_pass_failed_transfer_pings_while_it_waits",
+      "op": "planned_exit_pass",
+      "successor_identity": "live",
+      "successor_pid": 5150,
+      "systemd_managed": true,
+      "mainpid_transfer_succeeds": false,
+      "watchdog_enabled": true,
+      "expect_datagrams": ["MAINPID=5150\nWATCHDOG=1", "WATCHDOG=1"]
+    },
+    {
+      "name": "planned_exit_pass_unknown_successor_pings_while_it_waits",
+      "op": "planned_exit_pass",
+      "successor_identity": "unknown",
+      "successor_pid": 5150,
+      "systemd_managed": true,
+      "mainpid_transfer_succeeds": true,
+      "watchdog_enabled": true,
+      "expect_datagrams": ["WATCHDOG=1"]
+    },
+    {
+      "name": "planned_exit_pass_waits_silently_without_a_watchdog",
+      "op": "planned_exit_pass",
+      "successor_identity": "unknown",
+      "successor_pid": 5150,
+      "systemd_managed": true,
+      "mainpid_transfer_succeeds": true,
+      "watchdog_enabled": false,
+      "expect_datagrams": []
+    },
+    {
+      "name": "planned_exit_pass_unmanaged_successor_needs_no_transfer",
+      "op": "planned_exit_pass",
+      "successor_identity": "live",
+      "successor_pid": 5150,
+      "systemd_managed": false,
+      "mainpid_transfer_succeeds": true,
+      "watchdog_enabled": true,
+      "expect_datagrams": []
+    },
+    {
+      "name": "planned_exit_pass_dead_successor_leaves_the_unit_to_systemd",
+      "op": "planned_exit_pass",
+      "successor_identity": "dead",
+      "successor_pid": 5150,
+      "systemd_managed": true,
+      "mainpid_transfer_succeeds": true,
+      "watchdog_enabled": true,
+      "expect_datagrams": []
     }
   ]
 }

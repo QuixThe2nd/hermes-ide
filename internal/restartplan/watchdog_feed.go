@@ -30,6 +30,10 @@ import (
 //     and the pings go on once the loop turns again. In a running gateway it
 //     ends the pings for good, so systemd replaces the process. A loop that is
 //     stuck for good sends nothing in either phase.
+//   - A planned exit that cannot hand over yet waits on the event loop, which
+//     stops the ping task of a process that is still the main PID. The wait
+//     pings in its place. A hard-exit backstop that parks does not: it runs
+//     because the stop never finished, and only the loop can show it is alive.
 
 // HandoverDatagram is the notification that makes successorPID the main PID.
 // systemd checks the sender once per datagram, so the ping in it is accepted
@@ -92,4 +96,37 @@ func LagTolerance(interval time.Duration) time.Duration {
 // the new phase would silence a gateway that has just become healthy.
 func PingOnTick(interval, lag time.Duration, booting bool) bool {
 	return booting || lag <= LagTolerance(interval)
+}
+
+// PlannedExitPass is one attempt of a draining predecessor to exit, after its
+// stop has finished. It either exits or is repeated a moment later.
+type PlannedExitPass struct {
+	Identity           SuccessorIdentity
+	SuccessorPID       int
+	SystemdManaged     bool
+	TransferSucceeds   bool // systemd's socket took the MAINPID datagram
+	WatchdogConfigured bool
+}
+
+// Datagrams lists what the attempt sends to systemd. An attempt that exits
+// sends no ping of its own: the handover datagram already carries one, and a
+// dead or unmanaged successor leaves nothing to keep alive.
+func (p PlannedExitPass) Datagrams() []string {
+	sent := []string{}
+	switch p.Identity {
+	case IdentityDead:
+		return sent
+	case IdentityLive:
+		if !p.SystemdManaged {
+			return sent
+		}
+		sent = append(sent, HandoverDatagram(p.SuccessorPID, p.WatchdogConfigured))
+		if p.TransferSucceeds {
+			return sent
+		}
+	}
+	if p.WatchdogConfigured {
+		sent = append(sent, "WATCHDOG=1")
+	}
+	return sent
 }

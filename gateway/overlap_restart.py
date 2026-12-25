@@ -806,6 +806,7 @@ def handover_systemd_overlap_successor(runner: Any, planned_exit_code: Optional[
     supervisor replacement by returning False.
     """
     from gateway.restart import GATEWAY_OVERLAP_RESTART_EXIT_CODE
+    from gateway.systemd_notify import handover_main_pid, notify, watchdog_interval_seconds
 
     if planned_exit_code != GATEWAY_OVERLAP_RESTART_EXIT_CODE:
         return False
@@ -836,8 +837,6 @@ def handover_systemd_overlap_successor(runner: Any, planned_exit_code: Optional[
         if identity == "live":
             if not managed:
                 return True
-            from gateway.systemd_notify import handover_main_pid
-
             if handover_main_pid(successor_pid):
                 # Close the check/notify race: a successor that died during the
                 # transfer must not authorize the predecessor's exit 76.
@@ -865,6 +864,10 @@ def handover_systemd_overlap_successor(runner: Any, planned_exit_code: Optional[
         watchdog_done = getattr(runner, "_shutdown_watchdog_done", None)
         if watchdog_done is not None:
             watchdog_done.set()
+        # This wait holds the event loop, so the watchdog's ping task cannot run while
+        # this process is still the unit's main PID (Go twin: PlannedExitPass).
+        if watchdog_interval_seconds() is not None:
+            notify("WATCHDOG=1")
         time.sleep(0.2)
 
 

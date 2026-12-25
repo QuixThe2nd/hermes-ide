@@ -164,6 +164,8 @@ func TestSharedTable(t *testing.T) {
 				checkStoppingPingCase(t, tc)
 			case "mainpid_datagram", "feed_start", "watchdog_tick":
 				checkWatchdogCase(t, tc)
+			case "planned_exit_pass":
+				checkPlannedExitCase(t, tc)
 			default:
 				t.Fatalf("unknown op %q", tc.Op)
 			}
@@ -557,6 +559,7 @@ func TestSharedTableNamesEveryOp(t *testing.T) {
 		"stopping_notify": false, "stopping_ping": false,
 		"held_adapter":     false,
 		"mainpid_datagram": false, "feed_start": false, "watchdog_tick": false,
+		"planned_exit_pass": false,
 	}
 	for _, tc := range loadSharedCases(t) {
 		if _, known := ops[tc.Op]; !known {

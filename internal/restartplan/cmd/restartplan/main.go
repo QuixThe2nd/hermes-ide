@@ -84,6 +84,13 @@
 //	  pings (PingCadence), and whether one that is lag_seconds late is still
 //	  sent (PingOnTick).
 //
+//	{"op": "planned_exit_pass", "successor_identity": "live" | "dead" |
+//	 "unknown" (else treated as unknown), "successor_pid": int,
+//	 "systemd_managed": bool, "mainpid_transfer_succeeds": bool,
+//	 "watchdog_enabled": bool}
+//	  → prints {"datagrams": [string]}: what one attempt of the predecessor's
+//	  planned exit sends to systemd (PlannedExitPass).
+//
 // An unknown op or trigger exits 2 with a message on stderr.
 package main
 
@@ -222,6 +229,16 @@ func main() {
 			restartplan.PingCadence(interval).Seconds(),
 			restartplan.PingOnTick(interval, seconds(request.LagSeconds), request.Booting),
 		})
+	case "planned_exit_pass":
+		emit(struct {
+			Datagrams []string `json:"datagrams"`
+		}{restartplan.PlannedExitPass{
+			Identity:           restartplan.SuccessorIdentity(request.SuccessorIdentity),
+			SuccessorPID:       request.SuccessorPID,
+			SystemdManaged:     request.SystemdManaged,
+			TransferSucceeds:   request.MainpidTransferSucceeds,
+			WatchdogConfigured: request.WatchdogEnabled,
+		}.Datagrams()})
 	default:
 		fmt.Fprintf(os.Stderr, "restartplan: unknown op %q\n", op)
 		os.Exit(2)

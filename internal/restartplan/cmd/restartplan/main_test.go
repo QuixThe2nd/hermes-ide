@@ -514,7 +514,7 @@ func TestBinaryHeldAdapterWireContract(t *testing.T) {
 }
 
 // TestBinaryWatchdogWireContract pins the request fields and answers of the
-// three watchdog ops, including what a request without its fields gets.
+// watchdog ops, including what a request without its fields gets.
 func TestBinaryWatchdogWireContract(t *testing.T) {
 	bin := buildBinary(t)
 	requests := []struct {
@@ -551,6 +551,17 @@ func TestBinaryWatchdogWireContract(t *testing.T) {
 			name:    "late_booting_tick",
 			stdin:   `{"op":"watchdog_tick","interval_seconds":3,"lag_seconds":0.8,"booting":true}`,
 			wantOut: `{"cadence_seconds":1.5,"ping":true}`,
+		},
+		{
+			name: "parked_exit_pings",
+			stdin: `{"op":"planned_exit_pass","successor_identity":"unknown",` +
+				`"successor_pid":77,"systemd_managed":true,"watchdog_enabled":true}`,
+			wantOut: `{"datagrams":["WATCHDOG=1"]}`,
+		},
+		{
+			name:    "silent_exit_answers_a_list",
+			stdin:   `{"op":"planned_exit_pass","successor_identity":"dead"}`,
+			wantOut: `{"datagrams":[]}`,
 		},
 	}
 	for _, tc := range requests {

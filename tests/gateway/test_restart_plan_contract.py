@@ -22,7 +22,7 @@ import json
 import os
 import shutil
 import subprocess
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from operator import itemgetter
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,6 +33,7 @@ import pytest
 
 from gateway.overlap_restart import (
     feed_watchdog_during_successor_boot,
+    handover_systemd_overlap_successor,
     hard_exit_action,
     resolve_held_adapter_action,
     settle_held_adapter,
@@ -143,12 +144,13 @@ def _held_adapter(case):
     return {"action": action, **settle_held_adapter(action, case["connect_state"])._asdict()}
 
 @contextmanager
-def _unit_notifications(watchdog_seconds):
+def _unit_notifications(watchdog_seconds, *, delivered=False):
     """What the runtime notifies in a unit with this WatchdogSec (0: no watchdog)."""
     sent = []
     env = {"NOTIFY_SOCKET": "/nonexistent",
            "WATCHDOG_USEC": str(watchdog_seconds * 1e6) if watchdog_seconds else ""}
-    with patch.dict(os.environ, env), patch("gateway.systemd_notify.notify", sent.append):
+    with patch.dict(os.environ, env), \
+            patch("gateway.systemd_notify.notify", lambda text: sent.append(text) or delivered):
         yield sent
 
 def _mainpid_datagram(case):
@@ -194,6 +196,20 @@ def _watchdog_tick(case):
         asyncio.run(ping_loop())
     return {"cadence_seconds": waits[0], "ping": sent.count("WATCHDOG=1") == 2}
 
+def _planned_exit_pass(case):
+    """Drive the runtime's planned exit until it returns or waits for another attempt."""
+    runner = SimpleNamespace(_overlap_restart_successor_pid=case["successor_pid"],
+                             _overlap_successor_systemd_managed=case["systemd_managed"])
+    with _unit_notifications(90 if case["watchdog_enabled"] else 0,
+                             delivered=case["mainpid_transfer_succeeds"]) as sent, \
+            patch("gateway.overlap_restart._overlap_successor_identity_state",
+                  return_value=case["successor_identity"]), \
+            patch("gateway.overlap_restart.newest_live_other_pid", return_value=None), \
+            patch("gateway.overlap_restart.time.sleep", side_effect=InterruptedError), \
+            suppress(InterruptedError):
+        handover_systemd_overlap_successor(runner, 76)
+    return sent
+
 
 class _Op(NamedTuple):
     python: Callable[[dict], Any]    # the runtime's answer to a row
@@ -216,6 +232,7 @@ _OPS = {
     "mainpid_datagram": _Op(_mainpid_datagram, itemgetter("datagram"), itemgetter("expect_datagram")),
     "feed_start": _Op(_feed_start, itemgetter("start"), itemgetter("expect_start")),
     "watchdog_tick": _Op(_watchdog_tick, dict, itemgetter("expect_tick")),
+    "planned_exit_pass": _Op(_planned_exit_pass, itemgetter("datagrams"), itemgetter("expect_datagrams")),
 }
 
 

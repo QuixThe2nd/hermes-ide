@@ -2,6 +2,7 @@ package restartplan
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -177,6 +178,35 @@ func TestLateGatewayJudgesItselfFirst(t *testing.T) {
 	}
 }
 
+// TestParkedPredecessorKeepsTheUnit: the successor cannot be identified for ten
+// minutes after the predecessor's stop. The wait must carry the unit, and its
+// end must leave the successor a fresh countdown.
+func TestParkedPredecessorKeepsTheUnit(t *testing.T) {
+	const parked, identified, end = 40 * time.Second, 10 * time.Minute, 20 * time.Minute
+	const retry = 200 * time.Millisecond
+	for _, waitPings := range []bool{false, true} {
+		successor := gatewayProcess{pid: successorPID, launchedAsSuccessor: true, runsAt: time.Minute}
+		sent := append(successor.pings(end), datagram{0, predecessorPID, "WATCHDOG=1"})
+		pass := PlannedExitPass{
+			Identity: IdentityUnknown, SuccessorPID: successorPID,
+			SystemdManaged: true, TransferSucceeds: true, WatchdogConfigured: true,
+		}
+		for at := parked; at <= identified; at += retry {
+			if at == identified {
+				pass.Identity = IdentityLive
+			}
+			for _, text := range pass.Datagrams() {
+				if waitPings || pass.Identity == IdentityLive {
+					sent = append(sent, datagram{at, predecessorPID, text})
+				}
+			}
+		}
+		if at, killed := killedAt(sent, end); killed == waitPings {
+			t.Errorf("wait pings=%t: killed=%t (at %s)", waitPings, killed, at)
+		}
+	}
+}
+
 // watchdogCase carries the shared-table fields of the watchdog ops.
 type watchdogCase struct {
 	SuccessorPID        int              `json:"successor_pid"`
@@ -188,6 +218,8 @@ type watchdogCase struct {
 	ExpectDatagram      string           `json:"expect_datagram"`
 	ExpectStart         FeedStart        `json:"expect_start"`
 	ExpectTick          *tickExpectation `json:"expect_tick"`
+	// planned_exit_pass inputs reuse the hard_exit_runner fields.
+	ExpectDatagrams []string `json:"expect_datagrams"`
 }
 
 // tickExpectation is the watchdog_tick wire answer.
@@ -220,6 +252,21 @@ func checkWatchdogCase(t *testing.T, tc sharedCase) {
 			t.Fatalf("a tick %s late on WatchdogSec=%s (booting=%t) = %+v, want %+v",
 				lag, interval, tc.Booting, got, *tc.ExpectTick)
 		}
+	}
+}
+
+func checkPlannedExitCase(t *testing.T, tc sharedCase) {
+	t.Helper()
+	pass := PlannedExitPass{
+		Identity: SuccessorIdentity(tc.SuccessorIdentity), SuccessorPID: tc.SuccessorPID,
+		SystemdManaged: tc.SystemdManaged, TransferSucceeds: tc.MainpidTransferSucceeds,
+		WatchdogConfigured: tc.WatchdogEnabled,
+	}
+	if tc.ExpectDatagrams == nil {
+		t.Fatalf("planned_exit_pass case %q has no expectation", tc.Name)
+	}
+	if got := pass.Datagrams(); !slices.Equal(got, tc.ExpectDatagrams) {
+		t.Fatalf("%+v sends %q, want %q", pass, got, tc.ExpectDatagrams)
 	}
 }
 

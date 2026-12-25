@@ -28,10 +28,11 @@ import gateway.run as gateway_run
 from gateway.config import GatewayConfig
 from gateway.overlap_restart import (
     GATEWAY_CLAIM_SUCCESSOR_PENDING, OVERLAP_PREDECESSOR_PID_ENV, OVERLAP_SUCCESSOR_ENV,
-    forget_pending_predecessor,
+    forget_pending_predecessor, handover_systemd_overlap_successor,
 )
 from gateway.run_shutdown import GatewayShutdownMixin
-from gateway.systemd_notify import notify
+from gateway.status import get_process_start_time
+from gateway.systemd_notify import SystemdWatchdog, notify
 
 pytestmark = pytest.mark.platforms("linux")  # SO_PASSCRED, abstract sockets
 
@@ -242,6 +243,31 @@ async def test_successor_survives_the_handover(
     finally:
         predecessor.kill()
         predecessor.wait(timeout=20)
+
+
+@pytest.mark.asyncio
+async def test_parked_predecessor_keeps_the_unit_alive(systemd, monkeypatch):
+    """While the successor cannot be fingerprinted, the planned exit parks on the
+    event loop, so this main PID's ping task cannot run."""
+    successor = subprocess.Popen(["sleep", "60"])
+    runner = SimpleNamespace(
+        _overlap_successor_systemd_managed=True, _overlap_restart_successor_pid=successor.pid,
+        _overlap_restart_successor_start_time=get_process_start_time(successor.pid))
+    readable_at = time.monotonic() + 1.3 * INTERVAL
+    monkeypatch.setattr(
+        "gateway.status.get_process_start_time",
+        lambda pid: get_process_start_time(pid) if time.monotonic() > readable_at else None)
+    watchdog = SystemdWatchdog()
+    try:
+        assert watchdog.start()
+        await _until(lambda: systemd.last_ping is not None)
+        assert handover_systemd_overlap_successor(runner, 76)
+        await _until(lambda: systemd.main_pid == successor.pid)
+        assert systemd.killed_at is None, "systemd killed a parked predecessor"
+    finally:
+        await watchdog.stop(notify_stopping=False)
+        successor.kill()
+        successor.wait(timeout=20)
 
 
 @pytest.mark.parametrize("already_claimed", [False, True], ids=["pending", "claimed_at_boot"])
