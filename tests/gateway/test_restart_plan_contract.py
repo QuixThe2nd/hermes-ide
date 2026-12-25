@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import subprocess
+from contextlib import contextmanager
 from operator import itemgetter
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,6 +32,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from gateway.overlap_restart import (
+    feed_watchdog_during_successor_boot,
     hard_exit_action,
     resolve_held_adapter_action,
     settle_held_adapter,
@@ -41,6 +44,7 @@ from gateway.restart import (
     restart_transport_plan,
 )
 from gateway.run_shutdown import GatewayShutdownMixin
+from gateway.systemd_notify import SystemdWatchdog, handover_main_pid
 
 _REPO = Path(__file__).resolve().parents[2]
 _TABLE = _REPO / "internal" / "restartplan" / "testdata" / "restart_cases.json"
@@ -138,6 +142,58 @@ def _held_adapter(case):
     )
     return {"action": action, **settle_held_adapter(action, case["connect_state"])._asdict()}
 
+@contextmanager
+def _unit_notifications(watchdog_seconds):
+    """What the runtime notifies in a unit with this WatchdogSec (0: no watchdog)."""
+    sent = []
+    env = {"NOTIFY_SOCKET": "/nonexistent",
+           "WATCHDOG_USEC": str(watchdog_seconds * 1e6) if watchdog_seconds else ""}
+    with patch.dict(os.environ, env), patch("gateway.systemd_notify.notify", sent.append):
+        yield sent
+
+def _mainpid_datagram(case):
+    with _unit_notifications(90 if case["watchdog_enabled"] else 0) as sent:
+        handover_main_pid(case["successor_pid"])
+    return "".join(sent)
+
+def _feed_start(case):
+    """Drive the runtime boot hook, then the start of a running gateway."""
+    runner = GatewayShutdownMixin()
+    vars(runner).update(
+        _launched_as_overlap_successor=case["launched_as_successor"], _running=True,
+        _systemd_watchdog=None,
+        config=SimpleNamespace(systemd_watchdog_seconds=90 if case["watchdog_enabled"] else 0))
+
+    async def boot():
+        await feed_watchdog_during_successor_boot(runner)
+        if runner._systemd_watchdog is not None:
+            return "boot"
+        return "running" if runner._start_systemd_watchdog() else "never"
+
+    with _unit_notifications(90):
+        return asyncio.run(boot())
+
+def _watchdog_tick(case):
+    """Drive the runtime ping loop on a fake clock: one ping, then a wait that ends late."""
+    clock, waits = [0.0], []
+
+    async def late_sleep(delay):
+        waits.append(delay)
+        if len(waits) > 1:
+            raise asyncio.CancelledError
+        clock[0] += delay + case["lag_seconds"]
+
+    async def ping_loop():
+        asyncio.get_running_loop().time = lambda: clock[0]
+        watchdog = SystemdWatchdog()
+        watchdog.booting = case["booting"]
+        with patch("gateway.systemd_notify.asyncio.sleep", late_sleep):
+            await watchdog._run()
+
+    with _unit_notifications(case["interval_seconds"]) as sent:
+        asyncio.run(ping_loop())
+    return {"cadence_seconds": waits[0], "ping": sent.count("WATCHDOG=1") == 2}
+
 
 class _Op(NamedTuple):
     python: Callable[[dict], Any]    # the runtime's answer to a row
@@ -157,6 +213,9 @@ _OPS = {
     "stopping_notify": _Op(_stopping_notify, itemgetter("notify"), itemgetter("expect_notify")),
     "stopping_ping": _Op(_keep_pinging, itemgetter("keep_pinging"), itemgetter("expect_keep_pinging")),
     "held_adapter": _Op(_held_adapter, dict, itemgetter("expect_held")),
+    "mainpid_datagram": _Op(_mainpid_datagram, itemgetter("datagram"), itemgetter("expect_datagram")),
+    "feed_start": _Op(_feed_start, itemgetter("start"), itemgetter("expect_start")),
+    "watchdog_tick": _Op(_watchdog_tick, dict, itemgetter("expect_tick")),
 }
 
 

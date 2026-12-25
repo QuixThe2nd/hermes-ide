@@ -611,6 +611,88 @@
       "shutting_down": true,
       "connect_state": "not_started",
       "expect_held": {"action": "drop", "publish": false, "tear_down": false, "hold_again": false}
+    },
+    {
+      "name": "mainpid_datagram_is_also_a_ping",
+      "op": "mainpid_datagram",
+      "successor_pid": 5150,
+      "watchdog_enabled": true,
+      "expect_datagram": "MAINPID=5150\nWATCHDOG=1"
+    },
+    {
+      "name": "mainpid_datagram_without_a_watchdog_only_moves_the_pid",
+      "op": "mainpid_datagram",
+      "successor_pid": 5150,
+      "watchdog_enabled": false,
+      "expect_datagram": "MAINPID=5150"
+    },
+    {
+      "name": "feed_start_successor_pings_from_boot",
+      "op": "feed_start",
+      "watchdog_enabled": true,
+      "launched_as_successor": true,
+      "expect_start": "boot"
+    },
+    {
+      "name": "feed_start_normal_boot_waits_until_it_runs",
+      "op": "feed_start",
+      "watchdog_enabled": true,
+      "launched_as_successor": false,
+      "expect_start": "running"
+    },
+    {
+      "name": "feed_start_successor_without_a_watchdog_stays_silent",
+      "op": "feed_start",
+      "watchdog_enabled": false,
+      "launched_as_successor": true,
+      "expect_start": "never"
+    },
+    {
+      "name": "feed_start_normal_boot_without_a_watchdog_stays_silent",
+      "op": "feed_start",
+      "watchdog_enabled": false,
+      "launched_as_successor": false,
+      "expect_start": "never"
+    },
+    {
+      "name": "watchdog_tick_on_time",
+      "op": "watchdog_tick",
+      "interval_seconds": 90,
+      "lag_seconds": 0,
+      "booting": false,
+      "expect_tick": {"cadence_seconds": 45, "ping": true}
+    },
+    {
+      "name": "watchdog_tick_within_the_lag_tolerance",
+      "op": "watchdog_tick",
+      "interval_seconds": 90,
+      "lag_seconds": 22,
+      "booting": false,
+      "expect_tick": {"cadence_seconds": 45, "ping": true}
+    },
+    {
+      "name": "watchdog_tick_late_in_a_running_gateway_ends_the_pings",
+      "op": "watchdog_tick",
+      "interval_seconds": 90,
+      "lag_seconds": 23,
+      "booting": false,
+      "expect_tick": {"cadence_seconds": 45, "ping": false}
+    },
+    {
+      "name": "watchdog_tick_late_during_boot_is_forgiven",
+      "op": "watchdog_tick",
+      "interval_seconds": 90,
+      "lag_seconds": 40,
+      "booting": true,
+      "expect_tick": {"cadence_seconds": 45, "ping": true}
+    },
+    {
+      "name": "watchdog_tick_tiny_interval_keeps_a_usable_cadence_and_tolerance",
+      "op": "watchdog_tick",
+      "interval_seconds": 0.01,
+      "lag_seconds": 0.05,
+      "booting": false,
+      "expect_tick": {"cadence_seconds": 0.01, "ping": true}
     }
   ]
 }

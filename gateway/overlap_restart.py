@@ -296,6 +296,22 @@ async def _connect_held_adapters(runner: Any) -> None:
             runner._overlap_deferred_secondary_adapters = True
 
 
+async def feed_watchdog_during_successor_boot(runner: Any) -> None:
+    """Start an overlap successor's watchdog pings before its long boot work.
+
+    The predecessor can hand MAINPID over at any moment of that work, and
+    from then on systemd hears only this process. ``_launched_as_overlap_successor``
+    decides, not ``_overlap_successor_pending``: a predecessor frees the lock
+    when its drain starts, so its successor may own the lock before booting
+    and still be handed MAINPID in the middle of it. READY=1 stays with
+    ``_start_systemd_watchdog`` (Go twin: ResolveFeedStart).
+    """
+    if not runner._launched_as_overlap_successor or runner.config.systemd_watchdog_seconds <= 0:
+        return
+    if runner._start_watchdog_feed(booting=True):
+        await asyncio.sleep(0)  # let the first ping out before boot work can hold the loop
+
+
 async def start_deferred_adapters(runner: Any) -> None:
     """Start adapters held back during the non-authoritative overlap window.
 

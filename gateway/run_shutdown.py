@@ -2344,18 +2344,29 @@ class GatewayShutdownMixin:
             raise
         return True
 
-    def _start_systemd_watchdog(self) -> bool:
-        """Start sd_notify only after a configured gateway is truly running."""
-        if not self._running or self.config.systemd_watchdog_seconds <= 0:
+    def _start_watchdog_feed(self, *, booting: bool = False) -> bool:
+        """Start the process's one ``WATCHDOG=1`` task; pings alone never report readiness."""
+        if self.config.systemd_watchdog_seconds <= 0:
             return False
         if self._systemd_watchdog is not None:
             return True
         from gateway.systemd_notify import SystemdWatchdog
         watchdog = SystemdWatchdog(config_enabled=True)
+        watchdog.booting = booting
         if not watchdog.start():
             return False
         self._systemd_watchdog = watchdog
-        watchdog.ready("Hermes Gateway running")
+        return True
+
+    def _start_systemd_watchdog(self) -> bool:
+        """Report readiness only after a configured gateway is truly running.
+
+        An overlap successor's pings have been on since its boot
+        (``overlap_restart.feed_watchdog_during_successor_boot``).
+        """
+        if not self._running or not self._start_watchdog_feed():
+            return False
+        self._systemd_watchdog.ready("Hermes Gateway running")
         return True
 
     async def _stop_systemd_watchdog(self) -> None:

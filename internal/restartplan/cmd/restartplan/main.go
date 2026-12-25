@@ -70,6 +70,20 @@
 //	  now (ResolveHeldAdapterAction), and what becomes of one whose connect
 //	  got as far as connect_state (SettleHeldAdapter)?
 //
+//	{"op": "mainpid_datagram", "successor_pid": int, "watchdog_enabled": bool}
+//	  → prints {"datagram": string}: the notification that hands MAINPID to
+//	  the successor (HandoverDatagram).
+//
+//	{"op": "feed_start", "watchdog_enabled": bool, "launched_as_successor": bool}
+//	  → prints {"start": "never" | "boot" | "running"}: the boot milestone at
+//	  which this gateway starts its WATCHDOG=1 pings (ResolveFeedStart).
+//
+//	{"op": "watchdog_tick", "interval_seconds": float, "lag_seconds": float,
+//	 "booting": bool}
+//	  → prints {"cadence_seconds": float, "ping": bool}: the time between two
+//	  pings (PingCadence), and whether one that is lag_seconds late is still
+//	  sent (PingOnTick).
+//
 // An unknown op or trigger exits 2 with a message on stderr.
 package main
 
@@ -77,6 +91,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/QuixThe2nd/hermes-ide/internal/restartplan"
 )
@@ -101,6 +116,13 @@ func main() {
 		Draining                bool   `json:"draining"`
 		ShuttingDown            bool   `json:"shutting_down"`
 		ConnectState            string `json:"connect_state"`
+
+		SuccessorPID        int     `json:"successor_pid"`
+		WatchdogEnabled     bool    `json:"watchdog_enabled"`
+		LaunchedAsSuccessor bool    `json:"launched_as_successor"`
+		IntervalSeconds     float64 `json:"interval_seconds"`
+		LagSeconds          float64 `json:"lag_seconds"`
+		Booting             bool    `json:"booting"`
 	}
 	if err := json.NewDecoder(os.Stdin).Decode(&request); err != nil {
 		fmt.Fprintf(os.Stderr, "restartplan: unreadable request: %v\n", err)
@@ -183,10 +205,31 @@ func main() {
 			restartplan.HeldAdapterSettlement
 		}{action, restartplan.SettleHeldAdapter(
 			action, restartplan.HeldConnectState(request.ConnectState))})
+	case "mainpid_datagram":
+		emit(struct {
+			Datagram string `json:"datagram"`
+		}{restartplan.HandoverDatagram(request.SuccessorPID, request.WatchdogEnabled)})
+	case "feed_start":
+		emit(struct {
+			Start restartplan.FeedStart `json:"start"`
+		}{restartplan.ResolveFeedStart(request.WatchdogEnabled, request.LaunchedAsSuccessor)})
+	case "watchdog_tick":
+		interval := seconds(request.IntervalSeconds)
+		emit(struct {
+			CadenceSeconds float64 `json:"cadence_seconds"`
+			Ping           bool    `json:"ping"`
+		}{
+			restartplan.PingCadence(interval).Seconds(),
+			restartplan.PingOnTick(interval, seconds(request.LagSeconds), request.Booting),
+		})
 	default:
 		fmt.Fprintf(os.Stderr, "restartplan: unknown op %q\n", op)
 		os.Exit(2)
 	}
+}
+
+func seconds(value float64) time.Duration {
+	return time.Duration(value * float64(time.Second))
 }
 
 func emit(value any) {

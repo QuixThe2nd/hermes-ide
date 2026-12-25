@@ -512,3 +512,50 @@ func TestBinaryHeldAdapterWireContract(t *testing.T) {
 		})
 	}
 }
+
+// TestBinaryWatchdogWireContract pins the request fields and answers of the
+// three watchdog ops, including what a request without its fields gets.
+func TestBinaryWatchdogWireContract(t *testing.T) {
+	bin := buildBinary(t)
+	requests := []struct {
+		name    string
+		stdin   string
+		wantOut string
+	}{
+		{
+			name:    "handover_pings",
+			stdin:   `{"op":"mainpid_datagram","successor_pid":77,"watchdog_enabled":true}`,
+			wantOut: `{"datagram":"MAINPID=77\nWATCHDOG=1"}`,
+		},
+		{
+			name:    "handover_without_watchdog",
+			stdin:   `{"op":"mainpid_datagram","successor_pid":77}`,
+			wantOut: `{"datagram":"MAINPID=77"}`,
+		},
+		{
+			name:    "successor_feeds_at_boot",
+			stdin:   `{"op":"feed_start","watchdog_enabled":true,"launched_as_successor":true}`,
+			wantOut: `{"start":"boot"}`,
+		},
+		{
+			name:    "unconfigured_watchdog_never_feeds",
+			stdin:   `{"op":"feed_start"}`,
+			wantOut: `{"start":"never"}`,
+		},
+		{
+			name:    "late_running_tick",
+			stdin:   `{"op":"watchdog_tick","interval_seconds":3,"lag_seconds":0.8}`,
+			wantOut: `{"cadence_seconds":1.5,"ping":false}`,
+		},
+		{
+			name:    "late_booting_tick",
+			stdin:   `{"op":"watchdog_tick","interval_seconds":3,"lag_seconds":0.8,"booting":true}`,
+			wantOut: `{"cadence_seconds":1.5,"ping":true}`,
+		},
+	}
+	for _, tc := range requests {
+		t.Run(tc.name, func(t *testing.T) {
+			assertJSONOutput(t, bin, tc.stdin, tc.wantOut)
+		})
+	}
+}
