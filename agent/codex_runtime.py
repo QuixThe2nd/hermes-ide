@@ -805,9 +805,10 @@ class _CodexResponseAssembler:
             rstatus = _event_field(resp_obj, "status")
             if isinstance(rstatus, str):
                 self.terminal_status = rstatus
-            if event_type == "response.incomplete":
+            # The nested status is authoritative: some bridges wrap an incomplete response in response.completed.
+            if event_type == "response.incomplete" or rstatus == "incomplete":
                 self.terminal_incomplete_details = _event_field(resp_obj, "incomplete_details")
-            elif event_type == "response.failed":
+            if event_type == "response.failed":
                 self.terminal_error = _event_field(resp_obj, "error")
         self.saw_response_completed = self.saw_response_completed or event_type == "response.completed"
         self.terminal_status = self.terminal_status or event_type.removeprefix("response.")
