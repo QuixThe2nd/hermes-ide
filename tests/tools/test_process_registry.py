@@ -1321,6 +1321,29 @@ class TestCheckpoint:
         stop_unit.assert_called_once_with(entry["systemd_unit"])
         assert json.loads(checkpoint.read_text()) == []
 
+    def test_unresolved_scope_entry_survives_later_checkpoint_writes(self, registry, tmp_path):
+        """Every spawn and exit rewrites the file; the next startup must still see the entry."""
+        checkpoint = tmp_path / "procs.json"
+        entry = {
+            "session_id": "proc_dead_scope", "command": "daemonize", "pid": 999999999,
+            "pid_scope": "host", "host_start_time": 123.0,
+            "systemd_unit": "hermes-worker-proc_dead_scope.scope",
+        }
+        checkpoint.write_text(json.dumps([entry]))
+
+        with patch("tools.process_registry.CHECKPOINT_PATH", checkpoint), patch(
+            "tools.harness_persist.active_service_main_pid", return_value=None
+        ), patch("tools.process_registry._stop_systemd_unit", side_effect=[False, True]):
+            registry.recover_from_checkpoint()
+            session = _make_session(sid="proc_other")
+            registry._running[session.id] = session
+            registry._move_to_finished(session)
+            assert json.loads(checkpoint.read_text()) == [entry]
+
+            registry.recover_from_checkpoint()
+            registry._write_checkpoint()
+            assert json.loads(checkpoint.read_text()) == []
+
 
     def test_recovery_skips_explicit_sandbox_backed_entries(self, registry, tmp_path):
         checkpoint = tmp_path / "procs.json"

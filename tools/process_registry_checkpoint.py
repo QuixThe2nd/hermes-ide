@@ -13,7 +13,7 @@ logger = logging.getLogger("tools.process_registry")
 class ProcessCheckpointMixin:
     # ----- Checkpoint (crash recovery) -----
 
-    def _write_checkpoint(self, extra_entries: Optional[List[Dict[str, Any]]] = None):
+    def _write_checkpoint(self):
         """Write running process metadata to the checkpoint file atomically."""
         from tools.process_registry import _checkpoint_path, _CHECKPOINT_FIELDS
 
@@ -35,9 +35,9 @@ class ProcessCheckpointMixin:
                     entry["command"] = redact_sensitive_text(s.command, code_file=True)
                     entry["owner_task_id"] = s.owner_task_id or s.task_id
                     entries.append(entry)
-                if extra_entries:
-                    tracked_ids = {item.get("session_id") for item in entries}
-                    entries.extend(item for item in extra_entries if item.get("session_id") not in tracked_ids)
+                # Entries recovery could not settle stay on disk until a later startup does.
+                entries.extend(
+                    item for sid, item in self._unresolved_entries.items() if sid not in self._running)
             from utils import atomic_json_write
             atomic_json_write(_checkpoint_path(), entries)
         except Exception as e:
@@ -59,10 +59,10 @@ class ProcessCheckpointMixin:
         except Exception:
             return 0
         recovered = 0
-        unresolved_scope_entries: List[Dict[str, Any]] = []
         for entry in entries:
             pid, pid_scope = entry.get("pid"), entry.get("pid_scope", "host")
-            if not pid:
+            systemd_unit = entry.get("systemd_unit", "") or ""
+            if not pid and not systemd_unit:
                 continue
             # The registry is process-global, so every profile's checkpoint carries every live
             # process; a multiplexer recovering several homes must adopt each session once.
@@ -70,6 +70,8 @@ class ProcessCheckpointMixin:
                 already_tracked = entry.get("session_id") in self._running
             if already_tracked:
                 continue
+            with self._lock:
+                self._unresolved_entries.pop(entry.get("session_id"), None)
             if pid_scope != "host":  # in-sandbox PIDs mean nothing once the env handle is gone
                 logger.info(
                     "Skipping recovery for non-host process: %s (pid=%s, scope=%s)",
@@ -79,11 +81,18 @@ class ProcessCheckpointMixin:
             # recycled the PID onto a stranger, and adopting it would let a later
             # kill tree-kill e.g. a browser.
             if not self._host_pid_is_ours(pid, entry.get("host_start_time")):
-                systemd_unit = entry.get("systemd_unit", "") or ""
                 live_pid = None
                 if systemd_unit:
-                    from tools.harness_persist import active_service_main_pid
-                    live_pid = active_service_main_pid(systemd_unit)
+                    from tools.harness_persist import UnitStateUnknown, active_service_main_pid
+                    try:
+                        live_pid = active_service_main_pid(systemd_unit)
+                    except UnitStateUnknown as exc:
+                        logger.warning(
+                            "Not recovering session %s yet: %s; leaving the unit alone and "
+                            "retaining its checkpoint entry for the next startup",
+                            entry.get("session_id", "?"), exc)
+                        self._keep_unresolved(entry)
+                        continue
                 if live_pid and self._host_pid_is_ours(live_pid, self._safe_host_start_time(live_pid)):
                     entry = dict(entry)
                     entry["pid"] = live_pid
@@ -101,7 +110,7 @@ class ProcessCheckpointMixin:
                             "Could not reap persisted scope %s for dead wrapper pid %s; "
                             "retaining checkpoint entry for the next startup",
                             systemd_unit, pid)
-                        unresolved_scope_entries.append(entry)
+                        self._keep_unresolved(entry)
                     continue
             fields = {f: entry.get(f, _CHECKPOINT_DEFAULTS[f]) for f in _CHECKPOINT_FIELDS}
             fields.update(
@@ -124,5 +133,9 @@ class ProcessCheckpointMixin:
                     "notify_on_complete": session.notify_on_complete,
                     "parent_session_id": session.parent_session_id,
                 })
-        self._write_checkpoint(extra_entries=unresolved_scope_entries)
+        self._write_checkpoint()
         return recovered
+
+    def _keep_unresolved(self, entry: Dict[str, Any]) -> None:
+        with self._lock:
+            self._unresolved_entries[entry.get("session_id")] = entry
