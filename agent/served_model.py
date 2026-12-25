@@ -154,8 +154,23 @@ def _event_field(obj: Any, name: str) -> Any:
 
 
 def capture_served_reasoning_effort_from_event(agent: Any, event: Any) -> None:
-    """Capture ``response.reasoning.effort`` from a terminal Responses stream event."""
+    """Capture the applied reasoning effort from a Responses stream event.
+
+    Router-owned routes (``router_reasoning``) trust only the router's
+    top-level ``six_effort`` stamp — the effort actually sent upstream after
+    the router's own mapping. The router stamps it on every frame it reframes
+    (terminal or not) and omits it when nothing was enforced; absent means
+    unknown. Hermes sent no reasoning directive on these routes, so a
+    provider-echoed ``response.reasoning.effort`` is a provider default and
+    must never be shown as the applied effort.
+
+    Other routes keep reading ``response.reasoning.effort`` off the terminal
+    ``response.completed`` event only.
+    """
     try:
+        if getattr(agent, "_router_reasoning", False):
+            store_served_reasoning_effort(agent, _event_field(event, "six_effort"))
+            return
         if _event_field(event, "type") != "response.completed":
             return
         response = _event_field(event, "response")
