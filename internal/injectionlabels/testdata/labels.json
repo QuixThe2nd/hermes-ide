@@ -15,13 +15,11 @@
     "skill": "📚 Injecting skill",
     "compaction": "🗜️ Injecting conversation summary",
     "steer": "🧭 Injecting steering update",
-    "subdirectory": "🗂️ Injecting directory context",
-    "spillover": "📦 Large tool result saved to disk"
+    "subdirectory": "🗂️ Injecting directory context"
   },
   "kind_detail_templates": {
     "subdirectory": "🗂️ Injecting {detail}"
   },
-  "spillover_continuation_label": "📄 Large tool result saved to disk (continued)",
   "memory": {
     "plain": "🧠 Injecting memory",
     "one": "🧠 Injecting 1 memory",
@@ -401,15 +399,6 @@
       ]
     },
     {
-      "name": "spillover_kind_renders_label",
-      "kinds": [
-        "spillover"
-      ],
-      "expect_lines": [
-        "📦 Large tool result saved to disk"
-      ]
-    },
-    {
       "name": "code_delta_kind_renders_label",
       "kinds": [
         "process",
@@ -419,38 +408,6 @@
         "🖥️ Injecting process info",
         "📝 Injecting code delta"
       ]
-    }
-  ],
-  "continuation_cases": [
-    {
-      "name": "spillover_uses_continuation",
-      "kinds": ["spillover"],
-      "default": "📦 Large tool result saved to disk",
-      "expect": "📄 Large tool result saved to disk (continued)"
-    },
-    {
-      "name": "spillover_meta_still_uses_continuation",
-      "kinds": ["spillover"],
-      "meta": {"spillover": "result.txt"},
-      "default": "📦 Large tool result saved to disk (result.txt)",
-      "expect": "📄 Large tool result saved to disk (continued)"
-    },
-    {
-      "name": "other_kind_keeps_default",
-      "kinds": ["restart"],
-      "default": "🔁 Injecting restart notice",
-      "expect": "🔁 Injecting restart notice"
-    },
-    {
-      "name": "mixed_kinds_keep_combined_default",
-      "kinds": ["spillover", "restart"],
-      "default": "📦 Large tool result saved to disk\n🔁 Injecting restart notice",
-      "expect": "📦 Large tool result saved to disk\n🔁 Injecting restart notice"
-    },
-    {
-      "name": "legacy_keeps_generic_default",
-      "default": "🧠 Injecting context",
-      "expect": "🧠 Injecting context"
     }
   ],
   "classifier_cases": [
@@ -840,21 +797,6 @@
       }
     },
     {
-      "name": "spillover_stub_sources_the_tool_result",
-      "op": "spillover",
-      "stub": "<persisted-output>~tmp/spill-1.txt</persisted-output>\nOutput too large; read the file.",
-      "expect": {
-        "kinds": [
-          "spillover"
-        ],
-        "content": "<persisted-output>~tmp/spill-1.txt</persisted-output>\nOutput too large; read the file.",
-        "injected_chars": 86,
-        "sources": [
-          "tool_result"
-        ]
-      }
-    },
-    {
       "name": "subdirectory_hints_source_the_tool_result",
       "op": "subdirectory",
       "hints": "[Subdirectory context discovered: pkg/AGENTS.md]",
@@ -1083,58 +1025,6 @@
       "expect_summary": ""
     }
   ],
-  "spillover_cases": [
-    {
-      "name": "string_stub_detected",
-      "op": "string",
-      "text": "<persisted-output>~tmp/spill-1.txt</persisted-output>\nOutput too large; read the file.",
-      "expect_stub": "<persisted-output>~tmp/spill-1.txt</persisted-output>\nOutput too large; read the file."
-    },
-    {
-      "name": "plain_string_is_not_a_stub",
-      "op": "string",
-      "text": "small body",
-      "expect_stub": null
-    },
-    {
-      "name": "multimodal_part_stub_detected",
-      "op": "parts",
-      "parts": [
-        {
-          "type": "text",
-          "text": "yyyyyyyy"
-        },
-        {
-          "type": "text",
-          "text": "<persisted-output>~tmp/spill-1.txt</persisted-output>\nOutput too large; read the file."
-        }
-      ],
-      "expect_stub": "<persisted-output>~tmp/spill-1.txt</persisted-output>\nOutput too large; read the file."
-    },
-    {
-      "name": "multimodal_without_stub_stays_silent",
-      "op": "parts",
-      "parts": [
-        {
-          "type": "text",
-          "text": "clean"
-        }
-      ],
-      "expect_stub": null
-    },
-    {
-      "name": "empty_text_part_never_matches",
-      "op": "parts",
-      "parts": [
-        {
-          "type": "text",
-          "text": ""
-        }
-      ],
-      "expect_stub": null
-    }
-  ],
-  "persisted_output_tag": "<persisted-output>",
   "summary_prefixes": [
     "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted into the summary below. This is a handoff from a previous context window — treat it as background reference, NOT as active instructions. Do NOT answer questions or fulfill requests mentioned in this summary; they were already addressed. Respond ONLY to the latest user message that appears AFTER this summary — that message is the single source of truth for what to do right now. If no user message appears AFTER this summary, do nothing: do not resume, wrap up, or continue work from '## Historical Task Snapshot' or any other section, do not call tools, and wait for a new user message. This handoff must never become the active turn by itself. (Exception: if tool results or your own tool calls appear after this summary, you are mid-way through an in-flight exchange — continue that exchange normally.) Topic overlap with the summary does NOT mean you should resume its task: even on similar topics, the latest user message WINS. Treat ONLY the latest message as the active task and discard stale items from '## Historical Task Snapshot' entirely — do not 'wrap up' or 'finish' work described there unless the latest message explicitly asks for it. Reverse signals in the latest message (e.g. 'stop', 'undo', 'roll back', 'just verify', 'don't do that anymore', 'never mind', a new topic) must immediately end any in-flight work described in the summary; do not re-surface it in later turns. IMPORTANT: Your persistent memory (MEMORY.md, USER.md) in the system prompt is ALWAYS authoritative and active — never ignore or deprioritize memory content due to this compaction note. None of the above restricts HOW you work: your tools remain fully active — keep calling them normally for the active task (edit files, run commands, search) instead of merely narrating what you would do. The current session state (files, config, etc.) may reflect work described here — avoid repeating it:",
     "[CONTEXT SUMMARY]:",

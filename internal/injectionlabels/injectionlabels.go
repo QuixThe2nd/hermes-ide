@@ -50,10 +50,6 @@ const GenericLabel = "🧠 Injecting context"
 // heading rather than a table label. Mirrors KIND_MEMORY.
 const KindMemory = "memory"
 
-// SpilloverContinuationLabel distinguishes later chunks of one persisted-output
-// card from a separate card. Mirrors CONTEXT_INJECTION_SPILLOVER_CONTINUATION_LABEL.
-const SpilloverContinuationLabel = "📄 Large tool result saved to disk (continued)"
-
 // KindLabels maps a known injection kind to its heading line. Mirrors
 // CONTEXT_INJECTION_KIND_LABELS; a kind absent from the table renders
 // GenericLabel. The kinds split by surface:
@@ -70,8 +66,8 @@ const SpilloverContinuationLabel = "📄 Large tool result saved to disk (contin
 //     standing-goal loop or a skill slash command, not typed by the user;
 //   - compaction — a conversation summary replaced pruned history;
 //   - steer — a mid-turn user steering row landed after a tool result;
-//   - subdirectory / spillover — context appended inside a tool result
-//     (directory AGENTS.md hints, persisted-output stubs).
+//   - subdirectory — a directory AGENTS.md hint appended inside a tool
+//     result.
 var KindLabels = map[string]string{
 	"message_id":     "📎 Injecting message id",
 	"restart":        "🔁 Injecting restart notice",
@@ -88,7 +84,6 @@ var KindLabels = map[string]string{
 	"compaction":     "🗜️ Injecting conversation summary",
 	"steer":          "🧭 Injecting steering update",
 	"subdirectory":   "🗂️ Injecting directory context",
-	"spillover":      "📦 Large tool result saved to disk",
 }
 
 // KindDetailTemplates maps a kind to the heading template used when its meta
@@ -227,16 +222,6 @@ func FormatKindHeading(kind, label, detail string) string {
 		return strings.Replace(template, "{detail}", detail, 1)
 	}
 	return FormatHeading(label, detail)
-}
-
-// ContinuationHeading labels later chunks of a lone spillover card without
-// making them look like separate injections. Metadata details belong to the
-// primary heading; every other kind shape retains its existing heading.
-func ContinuationHeading(kinds []string, meta map[string]string, defaultHeading string) string {
-	if len(kinds) == 1 && kinds[0] == "spillover" {
-		return SpilloverContinuationLabel
-	}
-	return defaultHeading
 }
 
 // HeadingLines renders the ordered heading lines for an injection payload's

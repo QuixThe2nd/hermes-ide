@@ -171,30 +171,14 @@ def test_multiline_headings_respect_tiny_caps():
     assert all(len(message) <= 50 for message in messages)
 
 
-_SPILLOVER_LABEL = "📦 Large tool result saved to disk"
-_SPILLOVER_CONTINUATION = "📄 Large tool result saved to disk (continued)"
-
-
-def test_long_spillover_card_preserves_content_and_labels_continuations():
-    content = "<persisted-output>spill-1.txt</persisted-output>\n" + "output line\n" * 30
+def test_long_card_preserves_content_under_a_repeated_heading():
+    content = "output line\n" * 30
     messages = _fmt(
-        content=content, injected_chars=len(content), sources=["tool"],
-        kinds=["spillover"], message_limit=180,
+        content=content, injected_chars=len(content), kinds=["restart"], message_limit=180,
     )
     assert len(messages) > 2
-    assert messages[0].startswith(f"{_SPILLOVER_LABEL}\n```\n")
-    assert all(m.startswith(f"{_SPILLOVER_CONTINUATION}\n```\n") for m in messages[1:])
-    displayed = "".join(
-        m.split("\n```\n", 1)[1].removesuffix("\n```") for m in messages
-    )
-    assert displayed == content
-
-
-def test_no_content_and_non_spillover_cards_keep_expected_headings():
-    assert _fmt(sources=["tool"], kinds=["spillover"], include_content=False) == [_SPILLOVER_LABEL]
-    messages = _fmt(content="x" * 400, kinds=["restart"], message_limit=160)
-    assert len(messages) > 1
-    assert all(m.startswith("🔁 Injecting restart notice\n") for m in messages)
+    assert all(m.startswith("🔁 Injecting restart notice\n```\n") for m in messages)
+    assert "".join(m.split("\n```\n", 1)[1].removesuffix("\n```") for m in messages) == content
 
 
 # ---------------------------------------------------------------------------
@@ -270,28 +254,6 @@ def test_runner_keeps_generic_heading_for_legacy_payload():
         {"content": "some note", "injected_chars": 9, "sources": ["gateway"]},
     )
     assert _drain(progress_queue) == ["🧠 Injecting context"]
-
-
-def test_runner_labels_each_spillover_event_as_a_new_card():
-    from gateway.run_turn_runner import TurnRunner
-
-    class _SmallAdapter(_Adapter):
-        MAX_MESSAGE_LENGTH = 180
-
-    class _Stub:
-        def _delivery_adapter_for(self, source):
-            return _SmallAdapter()
-
-    ctx, progress_queue = _queue_ctx()
-    runner = TurnRunner(_Stub(), ctx)
-    for content in ("first spillover\n" + "output line\n" * 30, "second spillover"):
-        payload = {"content": content, "injected_chars": len(content),
-                   "sources": ["tool"], "kinds": ["spillover"]}
-        runner.progress_callback("context.injected", "context", None, payload)
-    messages = _drain(progress_queue)
-    assert sum(m.startswith(f"{_SPILLOVER_LABEL}\n") for m in messages) == 2
-    assert any(m.startswith(f"{_SPILLOVER_CONTINUATION}\n") for m in messages)
-    assert messages[-1].startswith(f"{_SPILLOVER_LABEL}\n")
 
 
 # ---------------------------------------------------------------------------
@@ -474,9 +436,8 @@ def test_section_row_labels_match_the_shared_contract_table():
 
 
 def _optional(key, value):
-    """Detector output in the binary's ``{key, found/changed}`` shape."""
-    flag = "found" if key == "stub" else "changed"
-    return {key: value or "", flag: value is not None}
+    """Detector output in the binary's ``{key, changed}`` shape."""
+    return {key: value or "", "changed": value is not None}
 
 
 def _python_twin(section, case):
@@ -485,7 +446,6 @@ def _python_twin(section, case):
         event_card,
         new_compaction_summary,
         session_inventory_card,
-        spilled_stub_from_result,
     )
     from gateway.context_injection_labels import (
         classify_user_message_injection,
@@ -507,11 +467,6 @@ def _python_twin(section, case):
             case["base_attempt"], case["extra"])
         return {"attempt": attempt or 0, "emit": attempt is not None}
 
-    if section == "continuation_cases":
-        messages = _fmt(content="x" * 400, kinds=case.get("kinds"),
-                        meta=case.get("meta"), message_limit=160)
-        assert _header(messages) == case["default"]
-        return _header(messages[1:])
     if section == "cases":
         return context_injection_heading_lines(
             case.get("kinds"), memory_sourced=case.get("memory_sourced", False),
@@ -530,15 +485,10 @@ def _python_twin(section, case):
         if case["op"] == "assembled":
             return event_card(case["kind"], case["content"], case["detail"])
         return event_card(case["op"], case[_EVENT_FIELDS[case["op"]]], case.get("detail", ""))
-    if section == "compaction_cases":
-        return _optional("summary", new_compaction_summary(case["before"], case["after"]))
-    result = {"content": case["parts"]} if case["op"] == "parts" else case["text"]
-    return _optional("stub", spilled_stub_from_result(result))
+    return _optional("summary", new_compaction_summary(case["before"], case["after"]))
 
 
-_EVENT_FIELDS = {
-    "steer": "text", "spillover": "stub", "subdirectory": "hints", "compaction": "summary",
-}
+_EVENT_FIELDS = {"steer": "text", "subdirectory": "hints", "compaction": "summary"}
 
 # Per table section: (case → cmd/injectionlabels request, case → expected output).
 _CONTRACT_SECTIONS = {
@@ -547,11 +497,6 @@ _CONTRACT_SECTIONS = {
                    "memory_sourced": c.get("memory_sourced", False),
                    "recalled_count": c.get("recalled_count"), "meta": c.get("meta")},
         lambda c: c["expect_lines"],
-    ),
-    "continuation_cases": (
-        lambda c: {"op": "continuation", "kinds": c.get("kinds"),
-                   "meta": c.get("meta"), "default": c["default"]},
-        lambda c: c["expect"],
     ),
     "classifier_cases": (
         lambda c: {"op": "classify", "text": c["text"]},
@@ -584,11 +529,6 @@ _CONTRACT_SECTIONS = {
                    "current_request_id": c["current_request_id"],
                    "base_attempt": c["base_attempt"], "extra": c["extra"]},
         lambda c: {"attempt": c["expect_attempt"], "emit": c["expect_emit"]},
-    ),
-    "spillover_cases": (
-        lambda c: {"op": "spilled_stub", c["op"] if c["op"] == "parts" else "text":
-                   c["parts" if c["op"] == "parts" else "text"]},
-        lambda c: _optional("stub", c["expect_stub"]),
     ),
 }
 
@@ -627,7 +567,7 @@ def test_python_twin_and_go_binary_match_the_shared_contract_table(
     """Every shared-table case renders identically through the Python twins
     (the runtime renderers) and the RUNNING Go binary (the canonical twin):
     headings, classifier, session inventory + sha, event payloads, and the
-    compaction / spillover detectors."""
+    compaction detector."""
     import subprocess
 
     to_request, expected = _CONTRACT_SECTIONS[section]
@@ -643,17 +583,14 @@ def test_python_twin_and_go_binary_match_the_shared_contract_table(
 
 
 def test_summary_anchors_are_the_producers_own_constants():
-    """The table's compaction prefixes and persisted-output tag (which the
-    Go twin's anchors must equal) are the Python producers' own constants."""
+    """The table's compaction prefixes (which the Go twin's anchors must
+    equal) are the Python producer's own constants."""
     from agent.context_compressor import (
         _HISTORICAL_SUMMARY_PREFIXES,
         LEGACY_SUMMARY_PREFIX,
         SUMMARY_PREFIX,
     )
-    from tools.tool_result_storage import PERSISTED_OUTPUT_TAG
 
-    table = _labels_table()
-    assert table["summary_prefixes"] == [
+    assert _labels_table()["summary_prefixes"] == [
         SUMMARY_PREFIX, LEGACY_SUMMARY_PREFIX, *_HISTORICAL_SUMMARY_PREFIXES,
     ]
-    assert table["persisted_output_tag"] == PERSISTED_OUTPUT_TAG

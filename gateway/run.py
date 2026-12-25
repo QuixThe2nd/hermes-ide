@@ -5738,10 +5738,7 @@ def _format_context_injection_progress(
         if time_line is None:
             time_line = f"{chr(0x1F550)} Injecting time"
 
-    from gateway.context_injection_labels import (
-        context_injection_heading_lines,
-        triggering_message_id_kind, CONTEXT_INJECTION_SPILLOVER_CONTINUATION_LABEL,
-    )
+    from gateway.context_injection_labels import context_injection_heading_lines, triggering_message_id_kind
 
     # Kind-tagged heading lines: one per classified segment, in payload
     # order. The Discord triggering-id note leads the card bytes, so its
@@ -5785,8 +5782,6 @@ def _format_context_injection_progress(
     # differ, and recalled text must never wake another user by accident.
     visible = visible.replace("@", "@\u200b")
 
-    header = heading
-    continuation = CONTEXT_INJECTION_SPILLOVER_CONTINUATION_LABEL if _heading_kinds == ["spillover"] else heading
     measure = message_len_fn if callable(message_len_fn) else len
 
     try:
@@ -5801,9 +5796,9 @@ def _format_context_injection_progress(
     # plain chunks while preserving every display byte. Real chat adapters have
     # much larger limits, but the helper's cap contract should still be true.
     rich_overhead = measure("\n```\n\n```") if supports_code_blocks else measure("\n")
-    if max(measure(header), measure(continuation)) + rich_overhead >= limit:
+    if measure(heading) + rich_overhead >= limit:
         card_messages = (
-            _split_context_progress_text(header, limit, measure)
+            _split_context_progress_text(heading, limit, measure)
             + _split_context_progress_text(visible, limit, measure)
         )
         return ([time_line] + card_messages) if time_line is not None else card_messages
@@ -5812,22 +5807,14 @@ def _format_context_injection_progress(
         from gateway.stream_consumer import escape_code_fences_for_display
 
         visible = escape_code_fences_for_display(visible)
-        overhead = max(measure(header), measure(continuation)) + measure("\n```\n\n```")
+        overhead = measure(heading) + measure("\n```\n\n```")
         budget = max(1, limit - overhead)
         chunks = _split_context_progress_text(visible, budget, measure)
-        card_messages = [
-            f"{header if index == 0 else continuation}\n```\n{chunk}\n```"
-            for index, chunk in enumerate(chunks)
-        ]
+        card_messages = [f"{heading}\n```\n{chunk}\n```" for chunk in chunks]
         return ([time_line] + card_messages) if time_line is not None else card_messages
 
-    overhead = max(measure(header), measure(continuation)) + measure("\n")
-    budget = max(1, limit - overhead)
-    chunks = _split_context_progress_text(visible, budget, measure)
-    card_messages = [
-        f"{header if index == 0 else continuation}\n{chunk}"
-        for index, chunk in enumerate(chunks)
-    ]
+    chunks = _split_context_progress_text(visible, max(1, limit - measure(heading) - measure("\n")), measure)
+    card_messages = [f"{heading}\n{chunk}" for chunk in chunks]
     return ([time_line] + card_messages) if time_line is not None else card_messages
 
 
