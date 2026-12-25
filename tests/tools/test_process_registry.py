@@ -2802,6 +2802,34 @@ class TestSystemdCgroupIsolation:
 
         assert pr._stop_systemd_unit("hermes-worker-gone.scope") is True
 
+    def test_stop_systemd_unit_does_not_call_an_unanswered_stop_clean(self, monkeypatch):
+        """The user manager's miss says nothing about a unit the system manager may still run."""
+        import tools.process_registry as pr
+
+        def run(cmd, **kwargs):
+            if "--user" in cmd:
+                return subprocess.CompletedProcess(cmd, 5, stderr=b"Unit h.service not loaded.\n")
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+        monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemctl")
+        monkeypatch.setattr(pr, "systemd_user_bus_env", lambda: {"XDG_RUNTIME_DIR": "/run/user/1"})
+        monkeypatch.setattr("subprocess.run", run)
+
+        assert pr._stop_systemd_unit("h.service") is False
+
+    def test_stop_systemd_unit_treats_absent_unit_as_clean_without_a_user_manager(self, monkeypatch):
+        import tools.process_registry as pr
+
+        def run(cmd, **kwargs):
+            error = b"Failed to connect to user scope bus" if "--user" in cmd else b"Unit h.service not loaded."
+            return subprocess.CompletedProcess(cmd, 1 if "--user" in cmd else 5, stderr=error)
+
+        monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemctl")
+        monkeypatch.setattr(pr, "systemd_user_bus_env", lambda: {})
+        monkeypatch.setattr("subprocess.run", run)
+
+        assert pr._stop_systemd_unit("h.service") is True
+
     def test_darwin_never_takes_scope_path_even_with_systemd_run_on_path(
         self, registry, monkeypatch, _gateway_identity
     ):
