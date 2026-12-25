@@ -6,6 +6,7 @@ seeing the new channel proves the edit was processed before the assertions run.
 """
 
 import asyncio
+import json
 import logging
 import os
 from functools import partial
@@ -301,6 +302,22 @@ async def test_live_edit_resolves_like_a_restart(start, managed, spelling):
     restarted = load_gateway_config().platforms[Platform.DISCORD].response_gate
     assert live.adapter._response_gate.config == restarted
     assert restarted.noise_max == 0.1
+
+
+@pytest.mark.asyncio
+async def test_gate_from_legacy_gateway_json_stays_the_base_under_config_yaml(start, tmp_path):
+    """Startup overlays config.yaml onto gateway.json, so a reload has to as well."""
+    nested = {"spelling": ("platforms", "discord")}
+    (tmp_path / "home").mkdir()
+    legacy = {"platforms": {"discord": {"response_gate": gate()}}}
+    (tmp_path / "home" / "gateway.json").write_text(json.dumps(legacy), encoding="utf-8")
+
+    live = await start(None, **nested)
+    assert live.adapter._response_gate.selects({"555"})
+    await edit(live, gate(channels=["777"]), "r1", **nested)
+    assert live.adapter._response_gate.selects({"777"})
+    await edit(live, None, "r2", **nested)
+    assert live.adapter._response_gate.selects({"555"})
 
 
 async def _edit_in_turn(first, second):

@@ -17,6 +17,8 @@ Design constraints (see the gate sections of the Discord config reference):
   effective config a restart would, for every supported spelling (top-level
   ``discord:``, ``gateway.platforms.discord``, ``platforms.discord``,
   ``gateway.discord``) and with administrator-pinned values unbypassable.
+  A legacy ``gateway.json`` stays the base layer under the YAML, as captured when the
+  watch starts; an edit to that file alone still needs a restart.
 * **Captured scope.** The user config file, the managed-scope directory AND the
   values of every ``${VAR}`` ref in the managed config are resolved ONCE by the
   caller, inside ``connect()``'s profile scope (the same capture discipline as the
@@ -59,6 +61,7 @@ Design constraints (see the gate sections of the Discord config reference):
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
@@ -71,8 +74,8 @@ REACTION_GATE_RELOAD_POLL_SECONDS = 5.0
 REACTION_GATE_RELOAD_SLEEP_SLICE = 0.1
 
 
-def extract_discord_section(yaml_cfg: Dict[str, Any]) -> Dict[str, Any]:
-    """The effective raw Discord platform section of a parsed ``config.yaml``.
+def extract_discord_section(yaml_cfg: Dict[str, Any], legacy: Dict[str, Any]) -> Dict[str, Any]:
+    """The effective raw Discord platform section of ``config.yaml`` over ``gateway.json``.
 
     Resolved through the real startup-loader machinery — ``merge_platform_sections``
     + ``bridge_platform_shared_keys`` — so every spelling the gateway honors
@@ -87,7 +90,8 @@ def extract_discord_section(yaml_cfg: Dict[str, Any]) -> Dict[str, Any]:
     gateway_platforms = (
         gateway_section.get("platforms") if isinstance(gateway_section, dict) else None
     )
-    platforms_data = merge_platform_sections(yaml_cfg, gateway_section, {})
+    # Merged in place, so each read needs its own copy of the captured base layer.
+    platforms_data = merge_platform_sections(yaml_cfg, gateway_section, copy.deepcopy(legacy))
     bridge_platform_shared_keys(yaml_cfg, gateway_platforms, {}, platforms_data, [Platform.DISCORD])
     section = platforms_data.get(Platform.DISCORD.value)
     return section if isinstance(section, dict) else {}
@@ -129,7 +133,10 @@ class GateReloadWatcher:
         poll_seconds: Optional[float] = None,
         sleep_slice: Optional[float] = None,
     ) -> None:
+        from gateway.config_loader import load_legacy_gateway_json
+
         self.config_path = Path(config_path)
+        self._legacy = load_legacy_gateway_json(self.config_path.parent)
         # The managed scope captured at connect (None = no scope present THEN;
         # a scope appearing later belongs to the next connect, not to a poll-time
         # env re-resolve). Its config.yaml is watched alongside the user file:
@@ -255,7 +262,7 @@ class GateReloadWatcher:
             except managed_scope.ManagedConfigError:
                 return {}, "managed config unreadable or not a valid mapping"
         try:
-            return extract_discord_section(yaml_cfg), None
+            return extract_discord_section(yaml_cfg, self._legacy), None
         except Exception:  # noqa: BLE001 — a broken shape fails the attempt, never the watch
             return {}, "config structure could not be merged"
 
