@@ -2359,29 +2359,42 @@ class GatewayShutdownMixin:
         return True
 
     async def _stop_systemd_watchdog(self) -> None:
-        """Stop heartbeats before any potentially long shutdown drain.
+        """Tell systemd about the stop before any potentially long shutdown drain.
 
         The stop notification is suppressed when the overlap evidence that
         picks exit 76 says a successor carries the unit: ``STOPPING=1``
         from the still-MAINPID predecessor deactivates the unit under the
-        live successor's cgroup (2026-11-21 incident). The ping task stops
-        either way. Every path that can emit ``STOPPING=1`` for a
-        predecessor — the facade's ``_stop_impl_body`` and the phased
-        ``_stop_begin_teardown`` twin — funnels through here.
+        live successor's cgroup (2026-11-21 incident). systemd then still
+        expects ``WATCHDOG=1`` from this process, so the pings go on until
+        ``_finish_systemd_watchdog``; ending them here killed a predecessor
+        that was waiting for a scheduled job (2026-12-24 incident). Every
+        path that can emit ``STOPPING=1`` for a predecessor — the facade's
+        ``_stop_impl_body`` and the phased ``_stop_begin_teardown`` twin —
+        funnels through here. Go twin of the ping rule:
+        ``internal/restartplan`` ``KeepPingingOnAction``.
         """
         watchdog = self._systemd_watchdog
         if watchdog is None:
             return
-        self._systemd_watchdog = None
         from gateway.overlap_restart import stopping_notify_permitted
 
-        permitted = stopping_notify_permitted(self)
-        if not permitted:
+        if not stopping_notify_permitted(self):
             logger.info(
-                "Overlap successor carries the unit; suppressing STOPPING=1 "
-                "while this predecessor is still systemd MAINPID"
+                "Overlap successor carries the unit; suppressing STOPPING=1 and "
+                "pinging on while this predecessor is still systemd MAINPID"
             )
-        await watchdog.stop(notify_stopping=permitted)
+            return
+        self._systemd_watchdog = None
+        await watchdog.stop(notify_stopping=True)
+
+    async def _finish_systemd_watchdog(self) -> None:
+        """End the pings a suppressed ``STOPPING=1`` left running; the last step of ``stop()``."""
+        # Shutdown-path doubles may lack the attribute.
+        watchdog = getattr(self, "_systemd_watchdog", None)
+        if watchdog is None:
+            return
+        self._systemd_watchdog = None
+        await watchdog.stop(notify_stopping=False)
 
     # stop() phases. Invoked as ``GatewayRunner._stop_<phase>(self, ctx)`` so shutdown-path tests
     # can drive them from bare doubles that are not GatewayRunner instances.
@@ -2831,6 +2844,7 @@ class GatewayShutdownMixin:
             GatewayRunner._stop_persist_exit_state(self, ctx)
         finally:
             _watchdog_done.set()
+            await GatewayRunner._finish_systemd_watchdog(self)
 
 
     async def wait_for_shutdown(self) -> None:

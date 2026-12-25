@@ -421,3 +421,94 @@ func TestBinaryStoppingNotifyWireContract(t *testing.T) {
 		})
 	}
 }
+
+// TestBinaryStoppingPingWireContract pins the watchdog-ping answer: pings go
+// on exactly when stopping_notify keeps systemd in the dark about the stop.
+func TestBinaryStoppingPingWireContract(t *testing.T) {
+	bin := buildBinary(t)
+	requests := []struct {
+		name    string
+		stdin   string
+		wantOut string
+	}{
+		{
+			name: "live_successor_keeps_pinging",
+			stdin: `{"op":"stopping_ping","successor_identity":"live",` +
+				`"newer_live_generation":false,"systemd_managed":true,` +
+				`"mainpid_handover_done":false}`,
+			wantOut: `{"keep_pinging":true}`,
+		},
+		{
+			name: "unrecognized_identity_keeps_pinging",
+			stdin: `{"op":"stopping_ping","successor_identity":"",` +
+				`"newer_live_generation":false,"systemd_managed":false,` +
+				`"mainpid_handover_done":false}`,
+			wantOut: `{"keep_pinging":true}`,
+		},
+		{
+			name: "dead_successor_ends_the_pings",
+			stdin: `{"op":"stopping_ping","successor_identity":"dead",` +
+				`"newer_live_generation":false,"systemd_managed":false,` +
+				`"mainpid_handover_done":false}`,
+			wantOut: `{"keep_pinging":false}`,
+		},
+		{
+			name: "ordinary_stop_ends_the_pings",
+			stdin: `{"op":"stopping_ping","successor_identity":"none",` +
+				`"newer_live_generation":false,"systemd_managed":false,` +
+				`"mainpid_handover_done":false}`,
+			wantOut: `{"keep_pinging":false}`,
+		},
+	}
+	for _, tc := range requests {
+		t.Run(tc.name, func(t *testing.T) {
+			assertJSONOutput(t, bin, tc.stdin, tc.wantOut)
+		})
+	}
+}
+
+// TestBinaryHeldAdapterWireContract pins the held-adapter request fields and
+// the flat answer object, including the fail-safe for a missing connect state.
+func TestBinaryHeldAdapterWireContract(t *testing.T) {
+	bin := buildBinary(t)
+	requests := []struct {
+		name    string
+		stdin   string
+		wantOut string
+	}{
+		{
+			name: "serving_gateway_publishes",
+			stdin: `{"op":"held_adapter","restart_requested":false,"draining":false,` +
+				`"shutting_down":false,"connect_state":"finished"}`,
+			wantOut: `{"action":"connect","publish":true,"tear_down":false,"hold_again":false}`,
+		},
+		{
+			name: "drain_holds_an_unstarted_adapter",
+			stdin: `{"op":"held_adapter","restart_requested":true,"draining":true,` +
+				`"shutting_down":false,"connect_state":"not_started"}`,
+			wantOut: `{"action":"hold","publish":false,"tear_down":false,"hold_again":true}`,
+		},
+		{
+			name: "drain_tears_down_an_interrupted_connect",
+			stdin: `{"op":"held_adapter","restart_requested":true,"draining":true,` +
+				`"shutting_down":false,"connect_state":"interrupted"}`,
+			wantOut: `{"action":"hold","publish":false,"tear_down":true,"hold_again":true}`,
+		},
+		{
+			name: "shutdown_drops_a_finished_connect",
+			stdin: `{"op":"held_adapter","restart_requested":false,"draining":false,` +
+				`"shutting_down":true,"connect_state":"finished"}`,
+			wantOut: `{"action":"drop","publish":false,"tear_down":true,"hold_again":false}`,
+		},
+		{
+			name:    "missing_connect_state_never_publishes",
+			stdin:   `{"op":"held_adapter"}`,
+			wantOut: `{"action":"connect","publish":false,"tear_down":true,"hold_again":true}`,
+		},
+	}
+	for _, tc := range requests {
+		t.Run(tc.name, func(t *testing.T) {
+			assertJSONOutput(t, bin, tc.stdin, tc.wantOut)
+		})
+	}
+}

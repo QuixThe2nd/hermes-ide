@@ -17,21 +17,30 @@ Production Python never shells out to the binary.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 import subprocess
+from operator import itemgetter
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from typing import Any, Callable, NamedTuple
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from gateway.overlap_restart import hard_exit_action, stopping_notify_on_action
+from gateway.overlap_restart import (
+    hard_exit_action,
+    resolve_held_adapter_action,
+    settle_held_adapter,
+    stopping_notify_on_action,
+)
 from gateway.restart import (
     planned_restart_exit_code,
     resolve_planned_restart_exit_code,
     restart_transport_plan,
 )
+from gateway.run_shutdown import GatewayShutdownMixin
 
 _REPO = Path(__file__).resolve().parents[2]
 _TABLE = _REPO / "internal" / "restartplan" / "testdata" / "restart_cases.json"
@@ -114,34 +123,52 @@ def _stopping_notify(case):
     """The stop-notification gate reads the same hard-exit action."""
     return stopping_notify_on_action(_hard_exit_action(case))
 
-def _python_answer(case):
-    if case["op"] == "decide":
-        return _decide(case)
-    if case["op"] == "hard_exit":
-        return _hard_exit_action(case)
-    if case["op"] == "hard_exit_code":
-        return _hard_exit_code(case)
-    if case["op"] == "stopping_notify":
-        return _stopping_notify(case)
-    return _exit_code(case)
+def _keep_pinging(case):
+    """Drive the runtime stop head itself: does it leave the watchdog running?"""
+    runner = SimpleNamespace(_systemd_watchdog=AsyncMock())
+    with patch("gateway.overlap_restart.stopping_notify_permitted",
+               return_value=_stopping_notify(case)):
+        asyncio.run(GatewayShutdownMixin._stop_systemd_watchdog(runner))
+    return runner._systemd_watchdog is not None
+
+def _held_adapter(case):
+    action = resolve_held_adapter_action(
+        restart_requested=case["restart_requested"],
+        draining=case["draining"], shutting_down=case["shutting_down"],
+    )
+    return {"action": action, **settle_held_adapter(action, case["connect_state"])._asdict()}
+
+
+class _Op(NamedTuple):
+    python: Callable[[dict], Any]    # the runtime's answer to a row
+    from_go: Callable[[dict], Any]   # the binary's JSON in the runtime's shape
+    expected: Callable[[dict], Any]  # the row's expectation in the runtime's shape
+
+
+_ACTION = _Op(_hard_exit_action, itemgetter("action"), itemgetter("expect_action"))
+_OPS = {
+    "decide": _Op(_decide, dict, itemgetter("expect")),
+    "exit_code": _Op(_exit_code, lambda go: go["code"] if go["special"] else None,
+                     itemgetter("expect_exit_code")),
+    "hard_exit": _ACTION,
+    "hard_exit_runner": _ACTION,
+    "hard_exit_code": _Op(_hard_exit_code, lambda go: go["code"] if go["exited"] else None,
+                          lambda case: case["expect_code"] if case["expect_exited"] else None),
+    "stopping_notify": _Op(_stopping_notify, itemgetter("notify"), itemgetter("expect_notify")),
+    "stopping_ping": _Op(_keep_pinging, itemgetter("keep_pinging"), itemgetter("expect_keep_pinging")),
+    "held_adapter": _Op(_held_adapter, dict, itemgetter("expect_held")),
+}
+
 
 def _expected(case):
     if case.get("expect_probe_error"):
         return "probe_error"
-    if case["op"] == "decide":
-        return case["expect"]
-    if case["op"] in ("hard_exit", "hard_exit_runner"):
-        return case["expect_action"]
-    if case["op"] == "hard_exit_code":
-        return case["expect_code"] if case["expect_exited"] else None
-    if case["op"] == "stopping_notify":
-        return case["expect_notify"]
-    return case["expect_exit_code"]
+    return _OPS[case["op"]].expected(case)
 
 
 @pytest.mark.parametrize("case", _PURE_DECISION_ROWS, ids=lambda c: c["name"])
 def test_python_decides_the_shared_table(case):
-    assert _python_answer(case) == _expected(case)
+    assert _OPS[case["op"]].python(case) == _expected(case)
 
 
 @pytest.mark.parametrize("case", _shared_cases(), ids=lambda c: c["name"])
@@ -158,24 +185,7 @@ def test_go_binary_decides_the_shared_table(case, go_restartplan):
         return
     assert run.returncode == 0, run.stderr
     answer = json.loads(run.stdout)
-    if case["op"] in ("hard_exit", "hard_exit_runner"):
-        # {"action": "..."} ↔ the Python action string.
-        assert answer == {"action": _expected(case)}
-    elif case["op"] == "hard_exit_code":
-        # {"code": N, "exited": bool} ↔ the Python None-or-int answer.
-        want = _expected(case)
-        assert answer["exited"] == (want is not None)
-        assert (answer["code"] if answer["exited"] else None) == want
-    elif case["op"] == "stopping_notify":
-        # {"notify": bool} ↔ the Python stop-notification gate.
-        assert answer == {"notify": _expected(case)}
-    elif case["op"] == "exit_code":
-        # {"code": N, "special": bool} ↔ the Python None-or-int answer.
-        want = _expected(case)
-        assert answer["special"] == (want is not None)
-        assert (answer["code"] if answer["special"] else None) == want
-    else:
-        assert answer == _expected(case)
+    assert _OPS[case["op"]].from_go(answer) == _expected(case)
 
 
 def test_trigger_never_changes_the_transport():

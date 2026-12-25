@@ -8586,6 +8586,7 @@ class GatewayRunner(
                 )
             finally:
                 _watchdog_done.set()
+                await GatewayRunner._finish_systemd_watchdog(self)
 
         async def _stop_impl_body(_kill_tool_subprocesses, _stop_started_at_box) -> None:
             # Shutdown-path tests and third-party runner doubles may only
