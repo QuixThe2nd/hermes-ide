@@ -1,6 +1,8 @@
 package modelaccounts
 
 import (
+	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -43,6 +45,77 @@ func accountsForProvider(out Outputs, provider string) []Account {
 		}
 	}
 	return found
+}
+
+func TestVerifiedClaudeEmailOnlyChangesNativeDisplayLabel(t *testing.T) {
+	in := Inputs{
+		AuthStore: authStore(map[string]any{
+			"anthropic": []any{
+				poolEntry(map[string]any{"id": "work", "label": "operator", "access_token": "sk-ant-oat-work", "last_status": "dead"}),
+				poolEntry(map[string]any{"id": "other", "access_token": "sk-ant-oat-other"}),
+			},
+		}, nil),
+		Env: map[string]string{"KIMI_API_KEY": "unrelated"},
+		LiteLLM: LiteLLMInputs{Configured: true, Status: "ok", ModelInfo: []any{
+			litellmRow("work", map[string]any{"model": "anthropic/claude-opus-4-5", "api_key": "sk-ant-oat-work"}),
+			litellmRow("proxy", map[string]any{"model": "anthropic/claude-opus-4-5", "api_key": "sk-ant-oat-proxy"}),
+		}},
+	}
+	key := "anthropic:" + keyHash("pool:anthropic:work")
+	in.PriorChannels = map[string]string{key: "bound"}
+	in.PriorOrdinals = map[string]int{key: 7}
+	want := Discover(in)
+	work := accountByKey(want, key)
+	if work == nil || work.Source != SourceBoth || work.Credential.Kind != CredKindLiteLLM {
+		t.Fatal("fixture must retain the native key but read quota via LiteLLM")
+	}
+	emails := map[string]any{key: "team+work@example.org", "other": "wrong@example.org"}
+	for _, a := range want.Accounts {
+		if a.Source == SourceLiteLLM || a.Provider != "anthropic" {
+			emails[a.Key] = "wrong@example.org"
+		}
+	}
+	raw, err := json.Marshal(map[string]any{"verified_claude_emails": emails})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		t.Fatal(err)
+	}
+	work.Label = "Claude team+work@example.org"
+	got := Discover(in)
+	if a := accountByKey(got, key); a == nil || a.Label != work.Label {
+		t.Fatalf("want %q on the native row, got %+v", work.Label, a)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatal("email configuration changed more than the matched display label")
+	}
+}
+
+func TestClaudeEmailRejectsUnsafeOrUnverifiedLabels(t *testing.T) {
+	in := Inputs{AuthStore: authStore(map[string]any{
+		"anthropic": []any{poolEntry(map[string]any{
+			"id": "personal", "access_token": "fixture", "label": "pool@example.org",
+		})},
+	}, nil)}
+	baseline := Discover(in)
+	row := baseline.Accounts[0]
+	if row.Label != "Claude" {
+		t.Fatal("pool label must not opt in to email display")
+	}
+	for _, value := range []any{nil, 42, "", "sk-ant-oat-secret", "name <user@example.org>",
+		"user@example.org\n@everyone", strings.Repeat("a", 90) + "@example.org"} {
+		raw, err := json.Marshal(map[string]any{"verified_claude_emails": map[string]any{row.Key: value}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(raw, &in); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(Discover(in), baseline) {
+			t.Errorf("invalid email %v changed discovery", value)
+		}
+	}
 }
 
 // --- store slots ------------------------------------------------------------

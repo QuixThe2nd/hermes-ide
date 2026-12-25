@@ -60,6 +60,7 @@ func Discover(in Inputs) Outputs {
 	}
 	applyHideList(accounts, in)
 	assignLabels(accounts, ordinals)
+	applyClaudeEmails(accounts, in.VerifiedClaudeEmails)
 
 	litellmEcho := in.LiteLLM
 	litellmEcho.ModelInfo = nil

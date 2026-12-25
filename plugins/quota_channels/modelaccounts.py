@@ -831,6 +831,7 @@ def _bridge_inputs(
     legacy_zai_env_fingerprint: str = "",
     enabled_providers: Any = None,
     account_status: Any = None,
+    verified_claude_emails: Any = None,
 ) -> Dict[str, Any]:
     identity_list = [
         {
@@ -853,6 +854,7 @@ def _bridge_inputs(
         "env_files": {k: v for k, v in env_files.items() if k in _REGISTRY_ENV_VARS},
         "litellm": dict(litellm),
         "identities": identity_list,
+        "verified_claude_emails": verified_claude_emails,
         "prior_ordinals": dict(state.get("modelaccount_ordinals") or {}),
         # legacy z.ai wallet ordinals were keyed by pool entry id
         "prior_ordinals_by_entry": dict(state.get("zai_wallet_ordinals") or {}),
@@ -911,6 +913,9 @@ def run_accounts_quota(
     enabled_providers = (
         raw_section.get("enabled_providers") if isinstance(raw_section, Mapping) else None
     )
+    verified_claude_emails = (
+        raw_section.get("verified_claude_emails") if isinstance(raw_section, Mapping) else None
+    )
     # Per-account-key quota liveness persisted from prior ticks ("ok" /
     # "auth_dead"); refreshed within this tick by the liveness loop below.
     statuses: Dict[str, str] = {
@@ -922,6 +927,7 @@ def run_accounts_quota(
         auth_store, env, env_files, litellm, identities, state,
         channel_ids=channel_ids, legacy_zai_env_fingerprint=legacy_env_fp,
         enabled_providers=enabled_providers, account_status=statuses,
+        verified_claude_emails=verified_claude_emails,
     )
     verdict = _run_bridge(binary, inputs)
     if verdict is None:
@@ -943,6 +949,7 @@ def run_accounts_quota(
             auth_store, env, env_files, litellm, identities, state,
             channel_ids=channel_ids, legacy_zai_env_fingerprint=legacy_env_fp,
             enabled_providers=enabled_providers, account_status=statuses,
+            verified_claude_emails=verified_claude_emails,
         )
         verdict = _run_bridge(binary, inputs)
         if verdict is None:
@@ -999,6 +1006,7 @@ def run_accounts_quota(
             auth_store, env, env_files, litellm, identities, state,
             channel_ids=channel_ids, legacy_zai_env_fingerprint=legacy_env_fp,
             enabled_providers=enabled_providers, account_status=statuses,
+            verified_claude_emails=verified_claude_emails,
         )
         verdict = _run_bridge(binary, inputs)
         if verdict is None:
