@@ -22,6 +22,7 @@ from threading import Barrier
 import pytest
 
 import model_tools
+from tools import registry as registry_mod
 
 
 @pytest.fixture(autouse=True)
@@ -41,7 +42,7 @@ class TestQuietModeCacheIsolation:
         assert isinstance(first, list)
         # Find the cached value to compare identity.
         assert len(model_tools._tool_defs_cache) == 1
-        cached = next(iter(model_tools._tool_defs_cache.values()))
+        _, cached = next(iter(model_tools._tool_defs_cache.values()))
         assert first is not cached, (
             "issue #17335: first quiet_mode call returned the cached list "
             "by reference \u2014 mutations will leak into subsequent calls."
@@ -52,7 +53,7 @@ class TestQuietModeCacheIsolation:
         first = model_tools.get_tool_definitions(quiet_mode=True)
         second = model_tools.get_tool_definitions(quiet_mode=True)
         assert first is not second
-        cached = next(iter(model_tools._tool_defs_cache.values()))
+        _, cached = next(iter(model_tools._tool_defs_cache.values()))
         assert second is not cached
 
 
@@ -108,3 +109,112 @@ class TestQuietModeCacheIsolation:
             assert [future.result(timeout=2) for future in futures] == [[], []]
 
         assert len(model_tools._tool_defs_cache) == model_tools._TOOL_DEFS_CACHE_MAX
+
+
+_TOOLSET = "memo-ttl-test"
+_GATED = "memo_ttl_gated_tool"
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """Controlled monotonic clock shared by the memo and the check_fn cache."""
+    now = {"t": 10_000.0}
+    monkeypatch.setattr(registry_mod.time, "monotonic", lambda: now["t"])
+    registry_mod.invalidate_check_fn_cache()
+    yield now
+    registry_mod.invalidate_check_fn_cache()
+
+
+@pytest.fixture
+def verdict(clock):
+    """Register one tool whose check_fn returns ``verdict["ok"]`` (initially failing)."""
+    state = {"ok": False}
+    registry_mod.registry.register(
+        name=_GATED, toolset=_TOOLSET, handler=lambda _args: "ok", check_fn=lambda: state["ok"],
+        schema={"name": _GATED, "description": "", "parameters": {"type": "object", "properties": {}}},
+    )
+    yield state
+    registry_mod.registry.deregister(_GATED)
+
+
+@pytest.fixture
+def computes(monkeypatch):
+    """Record every real recompute behind the memo."""
+    calls = []
+    real = model_tools._compute_tool_definitions
+
+    def counting(*args, **kwargs):
+        calls.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(model_tools, "_compute_tool_definitions", counting)
+    return calls
+
+
+def _names(*toolsets):
+    defs = model_tools.get_tool_definitions(enabled_toolsets=list(toolsets), quiet_mode=True)
+    return [d["function"]["name"] for d in defs]
+
+
+class TestMemoExpiresWithCheckVerdicts:
+    """A memoized list must not outlive the check_fn verdicts it was filtered by."""
+
+    def test_recovered_tool_appears_once_the_check_ttl_passes(self, clock, verdict):
+        assert _names(_TOOLSET) == []
+        verdict["ok"] = True
+        clock["t"] += registry_mod._CHECK_FN_TTL_SECONDS
+        assert _names(_TOOLSET) == [_GATED]
+
+    def test_list_built_from_an_aged_verdict_expires_with_that_verdict(self, clock, verdict):
+        """Filtering by a cached verdict must not restart its TTL: staleness would nearly double."""
+        assert _names(_TOOLSET) == []
+        verdict["ok"] = True
+        clock["t"] += registry_mod._CHECK_FN_TTL_SECONDS - 10
+        assert _names(_TOOLSET, "other") == []  # different memo entry, same still-cached verdict
+        clock["t"] += 10
+        assert _names(_TOOLSET, "other") == [_GATED]
+
+    def test_repeat_calls_within_the_ttl_hit_the_memo(self, clock, verdict, computes):
+        verdict["ok"] = True
+        first = model_tools.get_tool_definitions(enabled_toolsets=[_TOOLSET], quiet_mode=True)
+        first.append("caller mutation")
+        model_tools._last_resolved_tool_names = []
+        clock["t"] += registry_mod._CHECK_FN_TTL_SECONDS - 1
+
+        assert _names(_TOOLSET) == [_GATED]
+        assert len(computes) == 1
+        assert model_tools._last_resolved_tool_names == [_GATED]
+
+        # A refreshed entry is memoized for a full TTL again.
+        clock["t"] += 1
+        _names(_TOOLSET)
+        clock["t"] += registry_mod._CHECK_FN_TTL_SECONDS - 1
+        assert _names(_TOOLSET) == [_GATED]
+        assert len(computes) == 2
+
+    def test_refreshing_an_expired_entry_at_capacity_evicts_no_other(self, clock, computes):
+        cap = model_tools._TOOL_DEFS_CACHE_MAX
+        for index in range(cap):
+            _names(f"fake_toolset_{index}")
+        clock["t"] += registry_mod._CHECK_FN_TTL_SECONDS
+        _names(f"fake_toolset_{cap - 1}")
+        assert len(computes) == cap + 1
+        assert len(model_tools._tool_defs_cache) == cap
+
+    def test_slow_older_pass_does_not_replace_a_newer_list(self, clock, monkeypatch):
+        """A pass that started earlier but finishes last holds the older verdicts."""
+        older, newer = ([{"type": "function", "function": {"name": n}}] for n in ("older", "newer"))
+        passes = []
+
+        def compute(*_args, **_kwargs):
+            passes.append(1)
+            if len(passes) > 1:
+                return newer
+            clock["t"] += 1
+            assert _names(_TOOLSET) == ["newer"]  # overlapping pass starts later, finishes first
+            return older
+
+        monkeypatch.setattr(model_tools, "_compute_tool_definitions", compute)
+        _names(_TOOLSET)
+        assert _names(_TOOLSET) == ["newer"]
+        assert len(passes) == 2
