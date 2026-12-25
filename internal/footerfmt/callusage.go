@@ -87,3 +87,31 @@ func ReadCallUsage(raw map[string]any, provider, apiMode string, seconds float64
 	}
 	return call, true
 }
+
+// ChatUsage rewrites one provider's decoded usage object in the chat shape,
+// the twin of chat_usage in agent/usage_pricing.py: the prompt total includes
+// both cache buckets, and prompt_tokens_details carries only the counters the
+// provider reported, so an unreported one never reads as a zero.
+func ChatUsage(raw map[string]any, provider, apiMode string) map[string]any {
+	call, ok := ReadCallUsage(raw, provider, apiMode, 0)
+	if !ok {
+		return nil
+	}
+	shape := shapeFor(provider, apiMode)
+	details := map[string]any{}
+	if read, reported := counter(raw, shape.cacheRead); reported {
+		details["cached_tokens"] = float64(read)
+	}
+	if write, reported := counter(raw, shape.cacheWrite); reported {
+		details["cache_write_tokens"] = float64(write)
+	}
+	usage := map[string]any{
+		"prompt_tokens":     float64(call.PromptTokens),
+		"completion_tokens": float64(call.OutputTokens),
+		"total_tokens":      float64(call.PromptTokens + call.OutputTokens),
+	}
+	if len(details) > 0 {
+		usage["prompt_tokens_details"] = details
+	}
+	return usage
+}

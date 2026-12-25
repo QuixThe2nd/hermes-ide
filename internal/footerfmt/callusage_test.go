@@ -2,6 +2,7 @@ package footerfmt
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 )
 
@@ -35,6 +36,10 @@ func TestReadCallUsage(t *testing.T) {
 			`{"prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": 8, "cache_write_tokens": 5}}`, 13, 0, ip(8)},
 		{"negative and non-numeric counters read as zero", "openrouter", "chat_completions",
 			`{"prompt_tokens": -5, "completion_tokens": "many", "cached_tokens": -1}`, 0, 0, ip(0)},
+		{"moa preset over an Anthropic aggregator", "moa", "chat_completions",
+			`{"prompt_tokens": 66600, "completion_tokens": 90, "prompt_tokens_details": {"cached_tokens": 65000, "cache_write_tokens": 1000}}`, 66600, 90, ip(65000)},
+		{"moa preset whose aggregator reported no cache counter", "moa", "chat_completions",
+			`{"prompt_tokens": 600, "completion_tokens": 90, "prompt_tokens_details": null}`, 600, 90, nil},
 	}
 	for _, tc := range cases {
 		var raw map[string]any
@@ -50,6 +55,13 @@ func TestReadCallUsage(t *testing.T) {
 		} else if tc.cached != nil && *got.CacheReadTokens != *tc.cached {
 			t.Errorf("%s: cached = %d, want %d", tc.name, *got.CacheReadTokens, *tc.cached)
 		}
+		back, ok := ReadCallUsage(ChatUsage(raw, tc.provider, tc.apiMode), "moa", "chat_completions", 2)
+		if !ok || !reflect.DeepEqual(back, got) {
+			t.Errorf("%s: read back through ChatUsage = %+v, %v; want %+v", tc.name, back, ok, got)
+		}
+	}
+	if ChatUsage(nil, "anthropic", "") != nil {
+		t.Error("a response without usage must stay without usage in the chat shape")
 	}
 	if _, ok := ReadCallUsage(nil, "openrouter", "chat_completions", 2); ok {
 		t.Error("a response without usage must not count as a call")

@@ -170,16 +170,52 @@ def test_moa_speed_counts_only_the_attempt_that_answered(clock, monkeypatch, tmp
     assert footer == "review · 45t/s · 1.0k ctx (0%) · 50% cache"
 
 
+def _aux_client(wire, clock, *steps):
+    """The real auxiliary adapter for one wire over a fake SDK client. A dict outcome is the usage of a
+    good reply; an exception is a rejected stream, so the reply comes from the non-streaming resend."""
+    from agent.auxiliary_client import AnthropicAuxiliaryClient, CodexAuxiliaryClient
+
+    send = _provider(clock, *steps)
+    if wire == "codex_responses":
+        output = [{"type": "message", "content": [{"type": "output_text", "text": "Done."}]}]
+        responses = SimpleNamespace(create=lambda **kw: SimpleNamespace(output=output, usage=send()))
+        return CodexAuxiliaryClient(SimpleNamespace(responses=responses, api_key="k", base_url="https://codex.test"), "m")
+    text = [SimpleNamespace(type="text", text="Done.")]
+    messages = SimpleNamespace(create=lambda **kw: SimpleNamespace(
+        content=text, stop_reason="end_turn", usage=SimpleNamespace(**send())))
+    if isinstance(steps[0][1], Exception):
+        messages.stream = send
+    return AnthropicAuxiliaryClient(SimpleNamespace(messages=messages), "m", "k", "https://api.anthropic.com")
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_moa_speed_leaves_out_a_rejected_anthropic_stream(clock, monkeypatch, tmp_path, stream):
-    from agent.auxiliary_client import AnthropicAuxiliaryClient
-
-    message = SimpleNamespace(content=[SimpleNamespace(type="text", text="Done.")], stop_reason="end_turn",
-                              usage=SimpleNamespace(input_tokens=1_000, output_tokens=90))
-    wire = SimpleNamespace(stream=_provider(clock, (30.0, Exception("streaming is not supported"))),
-                           create=_provider(clock, (2.0, message)))
-    client = AnthropicAuxiliaryClient(SimpleNamespace(messages=wire), "m", "k", "https://api.anthropic.com")
+    client = _aux_client("anthropic_messages", clock, (30.0, Exception("streaming is not supported")),
+                         (2.0, {"input_tokens": 1_000, "output_tokens": 90}))
     assert " · 45t/s · " in _moa_footer(clock, monkeypatch, tmp_path, client, stream)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("wire,prompt,shown", [
+    ("anthropic_messages", {"input_tokens": 600, "cache_read_input_tokens": 65_000, "cache_creation_input_tokens": 1_000},
+     "66.6k ctx (33%) · 98% cache"),
+    ("anthropic_messages", {"input_tokens": 600, "cache_read_input_tokens": 0}, "600 ctx (0%) · 0% cache"),
+    ("anthropic_messages", {"input_tokens": 600, "cache_read_input_tokens": None}, "600 ctx (0%)"),
+    ("codex_responses", {"input_tokens": 66_600, "input_tokens_details": {"cached_tokens": 65_000}},
+     "66.6k ctx (33%) · 98% cache"),
+    ("codex_responses", {"input_tokens": 600, "input_tokens_details": {"cached_tokens": 0}}, "600 ctx (0%) · 0% cache"),
+    ("codex_responses", {"input_tokens": 600, "input_tokens_details": None}, "600 ctx (0%)"),
+])
+def test_moa_adapters_keep_the_cache_counters(clock, monkeypatch, tmp_path, stream, wire, prompt, shown):
+    from agent.usage_pricing import normalize_usage
+
+    raw = {**prompt, "output_tokens": 90}
+    footer = _moa_footer(clock, monkeypatch, tmp_path, _aux_client(wire, clock, (2.0, raw)), stream, window=200_000)
+    assert footer == f"review · 45t/s · {shown}"
+    # Every other reader sees each token in the same single bucket the provider billed it in.
+    usage = _aux_client(wire, clock, (2.0, raw)).chat.completions.create(messages=[{"role": "user", "content": "hi"}]).usage
+    assert normalize_usage(usage) == normalize_usage(raw, api_mode=wire)
+    assert usage.total_tokens == usage.prompt_tokens + 90
 
 
 def test_concurrent_auxiliary_calls_leave_the_moa_speed_alone(clock, monkeypatch, tmp_path):

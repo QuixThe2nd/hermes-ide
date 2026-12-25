@@ -1071,15 +1071,9 @@ def _parse_codex_final_response(final: Any) -> Tuple[List[str], List[Any], Any]:
                 id=_field(item, "call_id", ""), type="function",
                 function=SimpleNamespace(
                     name=_field(item, "name", ""), arguments=_field(item, "arguments", "{}"))))
-    usage = None
+    from agent.usage_pricing import chat_usage
     resp_usage = getattr(final, "usage", None)
-    if resp_usage:
-        def _u(key: str) -> int:
-            return getattr(resp_usage, key, 0) or (resp_usage.get(key, 0) if isinstance(resp_usage, dict) else 0)
-        usage = SimpleNamespace(
-            prompt_tokens=_u("input_tokens"), completion_tokens=_u("output_tokens"),
-            total_tokens=_u("total_tokens"))
-    return text_parts, tool_calls_raw, usage
+    return text_parts, tool_calls_raw, chat_usage(resp_usage, api_mode="codex_responses") if resp_usage else None
 
 
 def _close_quietly(target: Any, failure_note: Optional[str]) -> None:
@@ -1647,6 +1641,7 @@ class _AnthropicCompletionsAdapter:
     def create(self, **kwargs) -> Any:
         from agent.anthropic_adapter import build_anthropic_kwargs, create_anthropic_message
         from agent.transports import get_transport
+        from agent.usage_pricing import chat_usage
         model = kwargs.get("model", self._model)
         # ZAI's Anthropic endpoint rejects max_tokens on vision models (code 1210);
         # callers signal this via _skip_zai_max_tokens.
@@ -1725,14 +1720,7 @@ class _AnthropicCompletionsAdapter:
             on_request=_notify_aux_dispatch,
         )
         _nr = get_transport("anthropic_messages").normalize_response(response, strip_tool_prefix=self._is_oauth)
-        usage = None
-        if hasattr(response, "usage") and response.usage:
-            prompt_tokens = getattr(response.usage, "input_tokens", 0) or 0
-            completion_tokens = getattr(response.usage, "output_tokens", 0) or 0
-            usage = SimpleNamespace(
-                prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
-                total_tokens=getattr(response.usage, "total_tokens", 0) or (prompt_tokens + completion_tokens),
-            )
+        usage = chat_usage(response.usage, api_mode="anthropic_messages") if getattr(response, "usage", None) else None
         # ToolCall already duck-types as OpenAI shape via properties.
         choice = SimpleNamespace(
             index=0,
