@@ -97,5 +97,4 @@ def test_a_file_replaced_during_a_read_is_never_mixed_with_the_new_one(tmp_path)
         return result
     result = ShellFileOperations(_BashEnv(tmp_path, replace_after)).read_file_bytes(str(target))
     assert not saved.exists()
-    got = base64.b64decode(result.base64_content or "")
-    assert result.error or got == old, f"{got.count(b'old')} old rows, {got.count(b'new')} new rows, no error"
+    assert result.error or base64.b64decode(result.base64_content) == old

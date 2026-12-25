@@ -274,17 +274,15 @@ def test_page_size_follows_the_calling_sessions_context(tmp_path):
 
 
 def test_parallel_pages_share_a_small_models_turn_budget(tmp_path):
-    """Every turn stays inside the budget, and the markers still reach every character once, whether
-    they start at a file or at page one of a saved result."""
+    """Every turn fits the budget; markers from a file or a saved result's page one reach every character once."""
     (tmp_path / "home" / "config.yaml").unlink()
     sources = {"prose": "plain words " * 6000, "escapes": '"\\\n\t€😀' * 6000, "short": "tail " * 3000, "tiny": "end"}
     for name, text in sources.items():
         (tmp_path / name).write_text(text)
     budget, agent = budget_for_context_window(32_000), _agent(32_000)
     pending, walked = {name: (str(tmp_path / name), 1) for name in sources}, dict.fromkeys(sources, "")
-    sources["saved"] = "a line of output\n" * 4000
-    first = maybe_persist_tool_result(sources["saved"], "terminal", "call", None, budget)
-    walked["saved"], _, line = first.rpartition("\n")
+    saved = sources["saved"] = "a line of output\n" * 4000
+    walked["saved"], _, line = maybe_persist_tool_result(saved, "terminal", "call", None, budget).rpartition("\n")
     _, end, _, saved_path = parse_page_marker(line)
     pending["saved"] = (saved_path, end + 1)
     while pending:
