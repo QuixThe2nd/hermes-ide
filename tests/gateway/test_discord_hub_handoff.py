@@ -1524,6 +1524,12 @@ async def test_start_gateway_attaches_before_deferred_authority_claim(monkeypatc
         async def _send_restart_notification(self):
             events.append("restart-notification")
 
+        def _serving_state(self):
+            return "running"
+
+        def _update_runtime_status(self, _gateway_state):
+            return None
+
     control = SimpleNamespace()
     cron_provider = SimpleNamespace()
 

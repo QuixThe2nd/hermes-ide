@@ -60,7 +60,7 @@ def isolated_restart_home(tmp_path, monkeypatch):
     home.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_OVERLAP_SUCCESSOR", "1")
-    gateway_status.clear_runtime_status_released()
+    monkeypatch.setattr(gateway_status, "_runtime_status_authority_released", False)
     monkeypatch.delenv("HERMES_OVERLAP_PREDECESSOR_PID", raising=False)
     try:
         gateway_status.release_gateway_runtime_lock()

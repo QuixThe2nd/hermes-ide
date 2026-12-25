@@ -31,6 +31,7 @@ from gateway.overlap_restart import (
     forget_pending_predecessor, handover_systemd_overlap_successor,
 )
 from gateway.run_shutdown import GatewayShutdownMixin
+from gateway.run_startup import GatewayStartupMixin
 from gateway.status import get_process_start_time
 from gateway.systemd_notify import SystemdWatchdog, notify
 
@@ -137,7 +138,7 @@ def _ping_tasks() -> list[asyncio.Task]:
     return [t for t in asyncio.all_tasks() if t.get_name() == "hermes-systemd-watchdog"]
 
 
-class _Runner(GatewayShutdownMixin):
+class _Runner(GatewayStartupMixin, GatewayShutdownMixin):
     """The state ``start_gateway`` touches; the watchdog methods are the real ones."""
 
     def __init__(self, config, boot_work):
@@ -160,6 +161,9 @@ class _Runner(GatewayShutdownMixin):
         await self._stop_systemd_watchdog()
 
     async def _send_restart_notification(self):
+        return None
+
+    def _update_runtime_status(self, _gateway_state):
         return None
 
 
@@ -193,14 +197,14 @@ def gateway(monkeypatch, tmp_path):
         gateway_run, "_start_gateway_claim_pid_file",
         lambda *_a, **_kw: True if claim.is_set() else GATEWAY_CLAIM_SUCCESSOR_PENDING)
 
-    def boot(boot_work=_nothing, *, successor=True, watchdog_seconds=90):
+    def boot(boot_work=_nothing, *, successor=True, watchdog_seconds=90, runner=None):
         monkeypatch.setattr(type(asyncio.get_running_loop()), "add_signal_handler",
                             lambda *_a: None)
         if successor:
             monkeypatch.setenv(OVERLAP_SUCCESSOR_ENV, "1")
             monkeypatch.setenv(OVERLAP_PREDECESSOR_PID_ENV, "4242424")
         config = GatewayConfig(systemd_watchdog_seconds=watchdog_seconds)
-        runner = _Runner(config, boot_work)
+        runner = runner or _Runner(config, boot_work)
         monkeypatch.setattr(gateway_run, "GatewayRunner", lambda _config: runner)
         task = asyncio.create_task(gateway_run.start_gateway(config=config, verbosity=None))
 

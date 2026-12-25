@@ -33,6 +33,13 @@
     {"name": "transparent continuation has no new query", "has_manager": true, "incognito": false, "continuation": true, "trivial": false, "expect_emit": false},
     {"name": "trivial prompt skips the recall", "has_manager": true, "incognito": false, "continuation": false, "trivial": true, "expect_emit": false}
   ],
+  "text_queue_gate_cases": [
+    {"name": "editable text turn queues the line", "tool_progress": true, "has_queue": true, "native_cards": false, "can_edit": true, "expect_queue": true},
+    {"name": "tool progress off with a thinking-only queue sends directly", "tool_progress": false, "has_queue": true, "native_cards": false, "can_edit": true, "expect_queue": false},
+    {"name": "no queue sends directly", "tool_progress": true, "has_queue": false, "native_cards": false, "can_edit": true, "expect_queue": false},
+    {"name": "native task cards send directly", "tool_progress": true, "has_queue": true, "native_cards": true, "can_edit": true, "expect_queue": false},
+    {"name": "an adapter that cannot edit sends directly", "tool_progress": true, "has_queue": true, "native_cards": false, "can_edit": false, "expect_queue": false}
+  ],
   "llm_call_label": "📤 Sending to LLM provider",
   "llm_call_cases": [
     {"name": "first attempt names the model", "model": "claude-sonnet-4.5", "attempt": 1, "expect": "📤 Sending to LLM provider (claude-sonnet-4.5)"},

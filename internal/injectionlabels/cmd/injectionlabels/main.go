@@ -30,6 +30,11 @@
 //	 → prints {"attempt": 2, "emit": true} — the continued row number
 //	   for a transport retry inside the announced call.
 //
+//	{"op": "text_queue_gate", "tool_progress": true, "has_queue": true,
+//	 "native_cards": false, "can_edit": true}
+//	 → prints as a JSON bool whether a status line may ride the text
+//	   progress queue (false: send it directly).
+//
 //	{"op": "classify", "text": "[Continuing toward your standing goal]…"}
 //	 → prints {"kind": "goal", "detail": ""}.
 //
@@ -95,6 +100,10 @@ func run(request map[string]any, stdout io.Writer) error {
 			stringValue(request["base_request_id"]), stringValue(request["current_request_id"]),
 			intValue(request["base_attempt"]), intValue(request["extra"]))
 		return encode(map[string]any{"attempt": attempt, "emit": emit})
+	case "text_queue_gate":
+		return encode(injectionlabels.TextQueueGate(
+			boolValue(request["tool_progress"]), boolValue(request["has_queue"]),
+			boolValue(request["native_cards"]), boolValue(request["can_edit"])))
 	case "classify":
 		kind, detail := injectionlabels.ClassifyUserMessage(stringValue(request["text"]))
 		return encode(map[string]string{"kind": kind, "detail": detail})

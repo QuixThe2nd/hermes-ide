@@ -217,6 +217,23 @@ def held_adapter_action(runner: Any) -> str:
     )
 
 
+def publish_claimed_status(runner: Any) -> None:
+    """Replace the predecessor's ``handoff`` stamp with this generation's own state.
+
+    A predecessor stamps ``handoff`` before it frees the lock and PID file, so the
+    claim always comes after the stamp, even when this process had already written
+    ``running``. The state is read from the runner because both processes were
+    writing the record until now. Startup and stop publish their own states, so
+    nothing is written before the one ends or after the other begins. A generation
+    that has itself released the record stays muted by ``gateway.status``.
+    """
+    action = held_adapter_action(runner)
+    if not runner._running or action == HELD_ADAPTER_DROP:
+        return
+    draining = action == HELD_ADAPTER_HOLD or getattr(runner, "_external_drain_active", False)
+    runner._update_runtime_status("draining" if draining else runner._serving_state())
+
+
 async def connect_unless_draining(runner: Any, adapter: Any, platform: Any) -> Optional[bool]:
     """Connect one adapter; None when a drain or shutdown interrupted it.
 

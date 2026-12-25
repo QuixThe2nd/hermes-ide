@@ -292,6 +292,77 @@ def test_preserve_prefix_appends_late_arrivals_at_the_tail(monkeypatch):
     ]
 
 
+@pytest.fixture
+def gated_toolset(monkeypatch):
+    """Three real registry tools; the one sorting first is gated by ``state["ok"]``.
+
+    ``state["now"]`` drives the clock shared by the check_fn cache and the definitions memo.
+    """
+    import model_tools
+    from tools import registry as registry_mod
+
+    state = {"ok": False, "now": 10_000.0}
+    names = ("aaa_gated_probe", "bbb_plain_probe", "ccc_plain_probe")
+    monkeypatch.setattr(registry_mod.time, "monotonic", lambda: state["now"])
+    registry_mod.invalidate_check_fn_cache()
+    model_tools._clear_tool_defs_cache()
+    for name in names:
+        registry_mod.registry.register(
+            name=name, toolset="refresh-ttl-test", schema=_tool(name)["function"], handler=lambda _args: "ok",
+            check_fn=(lambda: state["ok"]) if name == names[0] else None,
+        )
+    yield state
+    for name in names:
+        registry_mod.registry.deregister(name)
+    registry_mod.invalidate_check_fn_cache()
+    model_tools._clear_tool_defs_cache()
+
+
+def _live_agent():
+    """Agent whose snapshot is what the real definitions path serves right now."""
+    from model_tools import get_tool_definitions
+
+    agent = _agent([], enabled=["refresh-ttl-test"])
+    agent.tools = get_tool_definitions(enabled_toolsets=agent.enabled_toolsets, quiet_mode=True)
+    agent.valid_tool_names = set(_mcp_agent.agent_tool_names(agent))
+    return agent
+
+
+def test_preserve_prefix_appends_a_tool_whose_check_recovered(gated_toolset):
+    """Built while the check failed: once it passes, the tool joins at the tail without a cache clear."""
+    from tools.registry import _CHECK_FN_TTL_SECONDS
+
+    agent = _live_agent()
+    assert _mcp_agent.agent_tool_names(agent) == ["bbb_plain_probe", "ccc_plain_probe"]
+
+    gated_toolset["ok"] = True
+    gated_toolset["now"] += _CHECK_FN_TTL_SECONDS
+    added = _mcp_agent.refresh_agent_mcp_tools(agent, quiet_mode=True, preserve_prefix=True)
+
+    assert added == {"aaa_gated_probe"}
+    assert _mcp_agent.agent_tool_names(agent) == ["bbb_plain_probe", "ccc_plain_probe", "aaa_gated_probe"]
+    assert "aaa_gated_probe" in agent.valid_tool_names
+
+
+def test_preserve_prefix_keeps_a_tool_after_the_memo_drops_it(gated_toolset):
+    """The memo now follows a check that starts failing; a live session's prefix still must not shrink."""
+    from model_tools import get_tool_definitions
+    from tools.registry import _CHECK_FN_FAILURE_GRACE_SECONDS
+
+    gated_toolset["ok"] = True
+    agent = _live_agent()
+    before = list(agent.tools)
+
+    gated_toolset["ok"] = False
+    gated_toolset["now"] += _CHECK_FN_FAILURE_GRACE_SECONDS
+    served = get_tool_definitions(enabled_toolsets=agent.enabled_toolsets, quiet_mode=True)
+    assert "aaa_gated_probe" not in {t["function"]["name"] for t in served}
+
+    assert _mcp_agent.refresh_agent_mcp_tools(agent, quiet_mode=True, preserve_prefix=True) == set()
+    assert agent.tools == before
+    assert "aaa_gated_probe" in agent.valid_tool_names
+
+
 # ---------------------------------------------------------------------------
 # tools[] freeze: eviction rebuild + the /reload-mcp re-probe hatch
 # ---------------------------------------------------------------------------
