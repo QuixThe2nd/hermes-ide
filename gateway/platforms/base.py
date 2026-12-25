@@ -1265,9 +1265,11 @@ SEND_ERROR_KINDS = frozenset(
 # ``not_found`` substrings by blast radius: chat-level = target dead; thread/topic/message-level
 # leaves the parent chat reachable.
 _CHAT_LEVEL_NOT_FOUND_SUBSTRINGS = ("chat not found",)
+# ``unknown message`` is Discord's 404 wording for a deleted edit/delete target (error
+# code 10008); it is message-level, never chat-level, so reposting stays an option.
 _SUBCHAT_NOT_FOUND_SUBSTRINGS = (
     "message to edit not found", "message to reply not found", "thread not found", "topic_deleted",
-    "message_id_invalid")
+    "message_id_invalid", "unknown message")
 
 
 def _error_blob(exc: Optional[BaseException] = None, error_text: str = "") -> str:
