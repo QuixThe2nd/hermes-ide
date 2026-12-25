@@ -42,7 +42,7 @@
 //	  evidence-selection layer (ResolveRunnerHardExit): which successor
 //	  evidence a draining runner's resolver may let decide — the mirror
 //	  only for a dead or absent successor, the runner's own successor
-//	  state (plus the MAINPID transfer outcome) otherwise.
+//	  state otherwise. The MAINPID transfer outcome counts for either.
 //
 //	{"op": "hard_exit_code", "action": "requested" | "overlap" | "park",
 //	 "armed_exit_code": int}
@@ -85,11 +85,13 @@
 //	  sent (PingOnTick).
 //
 //	{"op": "planned_exit_pass", "successor_identity": "live" | "dead" |
-//	 "unknown" (else treated as unknown), "successor_pid": int,
+//	 "none" | "unknown" (else treated as unknown), "successor_pid": int,
+//	 "newer_generation_pid": int (0 or absent: none lives),
 //	 "systemd_managed": bool, "mainpid_transfer_succeeds": bool,
 //	 "watchdog_enabled": bool}
 //	  → prints {"datagrams": [string]}: what one attempt of the predecessor's
-//	  planned exit sends to systemd (PlannedExitPass).
+//	  planned exit sends to systemd (PlannedExitPass). The transfer goes to the
+//	  live successor, else to the newer generation.
 //
 // An unknown op or trigger exits 2 with a message on stderr.
 package main
@@ -125,6 +127,7 @@ func main() {
 		ConnectState            string `json:"connect_state"`
 
 		SuccessorPID        int     `json:"successor_pid"`
+		NewerGenerationPID  int     `json:"newer_generation_pid"`
 		WatchdogEnabled     bool    `json:"watchdog_enabled"`
 		LaunchedAsSuccessor bool    `json:"launched_as_successor"`
 		IntervalSeconds     float64 `json:"interval_seconds"`
@@ -235,6 +238,7 @@ func main() {
 		}{restartplan.PlannedExitPass{
 			Identity:           restartplan.SuccessorIdentity(request.SuccessorIdentity),
 			SuccessorPID:       request.SuccessorPID,
+			NewerGenerationPID: request.NewerGenerationPID,
 			SystemdManaged:     request.SystemdManaged,
 			TransferSucceeds:   request.MainpidTransferSucceeds,
 			WatchdogConfigured: request.WatchdogEnabled,

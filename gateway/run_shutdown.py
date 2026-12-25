@@ -2779,8 +2779,8 @@ class GatewayShutdownMixin:
 
         planned_exit_code = resolve_planned_restart_exit_code(self)
         if planned_exit_code == GATEWAY_OVERLAP_RESTART_EXIT_CODE:
-            # Never exit 76 until the original successor is verified live and
-            # any service-cgroup MainPID transfer has completed successfully.
+            # Never exit 76 until a live gateway is verified to carry the line on and
+            # any service-cgroup MainPID transfer to it has completed successfully.
             from gateway.overlap_restart import handover_systemd_overlap_successor
 
             if not handover_systemd_overlap_successor(self, planned_exit_code):

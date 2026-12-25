@@ -304,7 +304,7 @@ def _write_watchdog_dump(dump_path: Path, *, delay_s: float,
             sys.stderr.flush()
 
 
-# Re-plan cadence while parked beside a live successor (matches the retry sleep in
+# Re-plan cadence while parked beside a live gateway (matches the retry sleep in
 # handover_systemd_overlap_successor).
 _PARK_REPLAN_INTERVAL_S = 0.2
 
@@ -316,12 +316,12 @@ def _planned_hard_exit_code(
     """Apply the overlap exit plan at a hard-exit point.
 
     Returns the code to hard-exit with, or None while the plan parks: beside a
-    verified-live successor the supervisor cannot be safely told about, NOT
-    exiting is strictly better than either armed code (75/1 both order a unit
-    restart, and KillMode=mixed then kills the successor with us), so the
-    backstop waits — wait_for_relief(timeout) reports teardown completion or
-    disarm and aborts to the caller — and re-plans until the successor dies,
-    the MAINPID handover lands, or nothing needs protecting anymore.
+    live gateway that does not hold MAINPID yet, NOT exiting is strictly better
+    than either armed code (75/1 both order a unit restart, and KillMode=mixed
+    then kills that gateway with us), so the backstop waits —
+    wait_for_relief(timeout) reports teardown completion or disarm and aborts to
+    the caller — and re-plans until that gateway dies, the MAINPID handover
+    lands, or nothing needs protecting anymore.
     """
     if overlap_exit_plan is None:
         return armed_exit_code

@@ -210,11 +210,11 @@ const (
 	// owns the line — exit through the overlap code (76) so the supervisor
 	// stands down for it instead of restarting the unit.
 	HardExitOverlap HardExitAction = "overlap"
-	// HardExitPark: do not exit. Both armed codes order a unit restart that
-	// kills the successor's cgroup, so beside a successor we cannot safely
-	// hand over to, staying alive is strictly better: the backstop waits and
-	// re-plans until the successor dies, the MAINPID transfer lands, or
-	// teardown completes.
+	// HardExitPark: do not exit. systemd answers any exit of the unit's main
+	// PID by killing the rest of the unit, so beside a live gateway we cannot
+	// safely hand over to, staying alive is strictly better: the backstop
+	// waits and re-plans until that gateway dies, the MAINPID transfer lands,
+	// or teardown completes.
 	HardExitPark HardExitAction = "park"
 )
 
@@ -225,10 +225,11 @@ const (
 // transfer — is what the Python runtime executes.
 //
 // successorIdentity comes from the identity state above. systemdManaged is
-// whether the successor lives in this unit's cgroup and therefore needs the
-// MAINPID handover before exit 76 is safe (an unmanaged successor — hub
-// spawn on a manual host — needs nothing). mainpidHandoverDone is whether
-// that transfer already succeeded.
+// whether the gateway that carries the line lives in this unit's cgroup and
+// therefore needs the MAINPID handover before exit 76 is safe (an unmanaged
+// one — hub spawn on a manual host — needs nothing). mainpidHandoverDone is
+// whether that transfer, to the successor or to the newer generation, already
+// succeeded.
 //
 // The rules, each earned by a failure mode:
 //
@@ -238,9 +239,11 @@ const (
 //     transfer leaves an untracked successor the supervisor may duplicate;
 //     exiting the armed code kills it. Neither is acceptable; park and retry.
 //   - unknown → park: an unfingerprintable successor is never guessed about.
-//   - dead/none + newer live generation → overlap: our successor is gone but
-//     a NEWER generation (a forwarded restart, a forked line) still lives —
-//     serial supervisor replacement would start a duplicate beside it.
+//   - dead/none + newer live generation → the same two rules as for a live
+//     successor: our successor is gone but a NEWER generation (a forwarded
+//     restart, a forked line) still lives. Serial supervisor replacement would
+//     start a duplicate beside it, and exit 76 from the unit's main PID kills
+//     it just as 75 does.
 //   - dead/none + no newer generation → requested: the ordinary case; the
 //     supervisor's restart is exactly what we want.
 //
@@ -250,16 +253,15 @@ const (
 func ResolveHardExitAction(
 	successorIdentity string, newerLiveGeneration, systemdManaged, mainpidHandoverDone bool,
 ) HardExitAction {
-	switch SuccessorIdentity(successorIdentity) {
-	case IdentityLive:
+	identity := SuccessorIdentity(successorIdentity)
+	gone := identity == IdentityDead || identity == IdentityNone
+	switch {
+	case identity == IdentityLive, gone && newerLiveGeneration:
 		if !systemdManaged || mainpidHandoverDone {
 			return HardExitOverlap
 		}
 		return HardExitPark
-	case IdentityDead, IdentityNone: // the registry mirror decides
-		if newerLiveGeneration {
-			return HardExitOverlap
-		}
+	case gone:
 		return HardExitRequested
 	default: // unknown or unrecognized: never guessed about
 		return HardExitPark
@@ -283,23 +285,25 @@ func ResolveHardExitAction(
 //     the action (live either hands over or parks on the transfer, unknown
 //     parks), so a stale mirror must not be able to flip either.
 //
-// transferSucceeded is the managed-live path's combined outcome: the MAINPID
-// transfer landed AND a second identity read still said live (the re-check
-// that keeps a successor which died during the transfer from authorizing
-// exit 76). It is honored only for a live identity — the resolver attempts
-// the transfer for nothing else, so no other identity can arrive with a
-// handover receipt.
+// transferSucceeded is the managed path's combined outcome: the MAINPID
+// transfer to the gateway that carries the line landed AND a second look still
+// found it alive (the re-check that keeps one which died during the transfer
+// from authorizing exit 76). Our own live successor is that gateway; once it
+// is gone, the newest generation in the mirror is. An unknown successor is
+// never sent a transfer, so no receipt can release it.
 func ResolveRunnerHardExit(
 	successorStarted bool, identity string, mirrorNewerLive, systemdManaged, transferSucceeded bool,
 ) HardExitAction {
+	successor := SuccessorIdentity(identity)
 	if !successorStarted {
-		return ResolveHardExitAction(string(IdentityNone), mirrorNewerLive, false, false)
+		successor = IdentityNone
 	}
-	if SuccessorIdentity(identity) == IdentityDead {
-		return ResolveHardExitAction(string(IdentityDead), mirrorNewerLive, false, false)
+	switch successor {
+	case IdentityDead, IdentityNone:
+		return ResolveHardExitAction(string(successor), mirrorNewerLive, systemdManaged, transferSucceeded)
+	default:
+		return ResolveHardExitAction(string(successor), false, systemdManaged, transferSucceeded)
 	}
-	handover := transferSucceeded && SuccessorIdentity(identity) == IdentityLive
-	return ResolveHardExitAction(identity, false, systemdManaged, handover)
 }
 
 // HardExitCode maps a resolved hard-exit action to the code the backstop

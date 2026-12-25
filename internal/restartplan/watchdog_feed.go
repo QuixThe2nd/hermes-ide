@@ -101,31 +101,49 @@ func PingOnTick(interval, lag time.Duration, booting bool) bool {
 // PlannedExitPass is one attempt of a draining predecessor to exit, after its
 // stop has finished. It either exits or is repeated a moment later.
 type PlannedExitPass struct {
-	Identity           SuccessorIdentity
-	SuccessorPID       int
+	Identity     SuccessorIdentity
+	SuccessorPID int
+	// NewerGenerationPID is the newest live generation the registry mirror
+	// names beside this process, 0 when there is none.
+	NewerGenerationPID int
 	SystemdManaged     bool
 	TransferSucceeds   bool // systemd's socket took the MAINPID datagram
 	WatchdogConfigured bool
 }
 
+// receiver is the live gateway that must become the unit's main PID before
+// this process may exit, 0 when no transfer is due. Our own live successor
+// comes first; once it is gone, the newest live generation takes its place.
+func (p PlannedExitPass) receiver() int {
+	switch {
+	case !p.SystemdManaged:
+		return 0
+	case p.Identity == IdentityLive:
+		return p.SuccessorPID
+	case p.Identity == IdentityDead, p.Identity == IdentityNone:
+		return p.NewerGenerationPID
+	default:
+		return 0
+	}
+}
+
+// Action is what the attempt leads to, for a receiver that outlives its
+// transfer: exit 76, exit 75, or another attempt (HardExitPark).
+func (p PlannedExitPass) Action() HardExitAction {
+	return ResolveHardExitAction(
+		string(p.Identity), p.NewerGenerationPID != 0, p.SystemdManaged,
+		p.receiver() != 0 && p.TransferSucceeds)
+}
+
 // Datagrams lists what the attempt sends to systemd. An attempt that exits
-// sends no ping of its own: the handover datagram already carries one, and a
-// dead or unmanaged successor leaves nothing to keep alive.
+// sends no ping of its own: the handover datagram already carries one, and
+// without a gateway to hand over to nothing is left to keep alive.
 func (p PlannedExitPass) Datagrams() []string {
 	sent := []string{}
-	switch p.Identity {
-	case IdentityDead:
-		return sent
-	case IdentityLive:
-		if !p.SystemdManaged {
-			return sent
-		}
-		sent = append(sent, HandoverDatagram(p.SuccessorPID, p.WatchdogConfigured))
-		if p.TransferSucceeds {
-			return sent
-		}
+	if pid := p.receiver(); pid != 0 {
+		sent = append(sent, HandoverDatagram(pid, p.WatchdogConfigured))
 	}
-	if p.WatchdogConfigured {
+	if p.Action() == HardExitPark && p.WatchdogConfigured {
 		sent = append(sent, "WATCHDOG=1")
 	}
 	return sent
