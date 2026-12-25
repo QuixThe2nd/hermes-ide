@@ -1,6 +1,7 @@
 """A predecessor that is still draining replaces a successor that died."""
 
 import asyncio
+import json
 import os
 from unittest.mock import AsyncMock, MagicMock
 
@@ -120,3 +121,18 @@ async def test_unit_goes_to_the_generation_that_replaced_a_lost_successor(monkey
     else:
         assert overlap_restart.resolve_hard_exit_action(runner) == overlap_restart.HARD_EXIT_OVERLAP
     assert transfers == [300]
+
+
+@pytest.mark.parametrize("newer_here, expected", [(None, None), (300, 300)], ids=["alone", "beside_ours"])
+def test_another_profile_never_counts_as_the_newer_generation(tmp_path, monkeypatch, newer_here, expected):
+    """One hub serves every profile, but another profile's gateway runs in another unit."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "ours"))
+    monkeypatch.setattr(
+        "plugins.platforms.discord.hub.default_socket_path", lambda: tmp_path / "discord-hub.sock")
+    monkeypatch.setattr("gateway.overlap_registry.get_process_start_time", lambda _pid: 4242)
+    generations = [(newer_here, os.getpid(), "ours"), (400, newer_here or os.getpid(), "theirs")]
+    (tmp_path / "hub-overlap-successors.json").write_text(json.dumps([
+        {"pid": pid, "start_time": 4242, "predecessor_pid": by, "attached": True,
+         "gateway_home": str(tmp_path / home)}
+        for pid, by, home in generations if pid]))
+    assert overlap_restart.newest_live_other_pid() == expected

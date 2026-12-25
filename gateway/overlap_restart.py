@@ -462,13 +462,16 @@ def newest_live_other_pid(me: Optional[int] = None) -> Optional[int]:
     event loop's RPC surface is gone; the mirror file keeps the same
     fingerprint-verified liveness as the hub's live answer. None means "no
     newer generation provably lives" — callers fall back to their own
-    successor evidence.
+    successor evidence. The mirror serves every profile on the host; a
+    generation recorded for another home runs in another unit and never counts.
     """
     from gateway.generations import array_from_registry
     from gateway.overlap_registry import read_live_rows
+    from gateway.status import recorded_gateway_home_conflicts
 
     me_pid = os.getpid() if me is None else int(me)
-    rows = read_live_rows()
+    rows = [row for row in read_live_rows()
+            if not recorded_gateway_home_conflicts({"hermes_home": row.get("gateway_home")})]
     if not rows:
         return None
     array = array_from_registry(rows, me_pid=me_pid)
