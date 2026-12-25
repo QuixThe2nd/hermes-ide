@@ -138,6 +138,12 @@ class Generation:
         state = self.runner._session_state(KEY)
         state.turn.agent, state.turn.started_ts = MagicMock(), time.time()
 
+    def hold_startup_restore(self):
+        """The boot window in which inbound messages are parked, not dispatched."""
+        self.runner._startup_restore_in_progress = True
+        self.runner._startup_restore_queue, self.runner._startup_restore_tasks = [], []
+        return self
+
     def finished(self):
         """Everything this process and the hub recorded about the message so far."""
         return {"outcomes": self.outcomes, "reactions": self.hub.reactions,
@@ -310,3 +316,18 @@ async def test_reply_consumed_by_the_draining_process_keeps_goal_intent(world):
 
     assert world.hub.server.router.undelivered == []
     assert old.finished() == answered("keep my changes")
+
+
+@pytest.mark.asyncio
+async def test_message_parked_during_startup_restore_is_classified_once(world):
+    """The replay pre-claims its own session slot; that claim must not make it look busy."""
+    new = world.generation("new").attach().hold_startup_restore()
+    await world.hub.receive("ship the release")
+    await new.settle()
+    assert new.finished() == NOT_FINISHED
+
+    await new.runner._finish_startup_restore()
+    await new.settle()
+
+    assert [(turn.text, turn.leased) for turn in world.turns] == [("ship the release", True)]
+    assert new.finished() == answered("ship the release", ProcessingOutcome.DEFERRED)
