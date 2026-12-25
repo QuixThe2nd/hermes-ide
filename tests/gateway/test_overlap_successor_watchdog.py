@@ -12,6 +12,7 @@ receiver reads the kernel's sender credentials and applies systemd's
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import socket
 import struct
@@ -272,6 +273,31 @@ async def test_parked_predecessor_keeps_the_unit_alive(systemd, monkeypatch):
         await watchdog.stop(notify_stopping=False)
         successor.kill()
         successor.wait(timeout=20)
+
+
+@pytest.mark.asyncio
+async def test_forgotten_successor_leaves_the_unit_to_the_newer_generation(
+    systemd, tmp_path, monkeypatch
+):
+    """Only the hub's mirror file still names a live gateway, and systemd's
+    socket refuses the first transfers."""
+    newer = subprocess.Popen(["sleep", "60"])
+    monkeypatch.setattr(
+        "plugins.platforms.discord.hub.default_socket_path", lambda: tmp_path / "discord-hub.sock")
+    (tmp_path / "hub-overlap-successors.json").write_text(json.dumps([
+        {"pid": newer.pid, "start_time": get_process_start_time(newer.pid), "attached": True}]))
+    runner = SimpleNamespace(
+        _overlap_successor_systemd_managed=True, _overlap_restart_successor_pid=None)
+    monkeypatch.setenv("NOTIFY_SOCKET", f"{systemd.address}-refuses")
+    accepts = threading.Timer(0.5, os.environ.__setitem__, ("NOTIFY_SOCKET", systemd.address))
+    accepts.start()
+    try:
+        assert handover_systemd_overlap_successor(runner, 76)
+        await _until(lambda: systemd.main_pid == newer.pid)
+    finally:
+        accepts.join()
+        newer.kill()
+        newer.wait(timeout=20)
 
 
 @pytest.mark.parametrize("already_claimed", [False, True], ids=["pending", "claimed_at_boot"])

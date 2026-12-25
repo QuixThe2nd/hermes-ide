@@ -172,6 +172,20 @@ func TestBinaryHardExitWireContract(t *testing.T) {
 			wantOut: `{"action":"requested"}`,
 		},
 		{
+			name: "dead_successor_newer_live_managed_without_handover_parks",
+			stdin: `{"op":"hard_exit","successor_identity":"dead",` +
+				`"newer_live_generation":true,"systemd_managed":true,` +
+				`"mainpid_handover_done":false}`,
+			wantOut: `{"action":"park"}`,
+		},
+		{
+			name: "no_successor_newer_live_managed_after_handover_hands_over",
+			stdin: `{"op":"hard_exit","successor_identity":"none",` +
+				`"newer_live_generation":true,"systemd_managed":true,` +
+				`"mainpid_handover_done":true}`,
+			wantOut: `{"action":"overlap"}`,
+		},
+		{
 			name: "dead_successor_but_newer_live_generation_hands_over",
 			stdin: `{"op":"hard_exit","successor_identity":"dead",` +
 				`"newer_live_generation":true,"systemd_managed":false,` +
@@ -275,6 +289,27 @@ func TestBinaryRunnerHardExitWireContract(t *testing.T) {
 			name: "live_managed_transfer_fails_parks",
 			stdin: `{"op":"hard_exit_runner","successor_started":true,` +
 				`"successor_identity":"live","systemd_managed":true}`,
+			wantOut: `{"action":"park"}`,
+		},
+		{
+			name: "no_successor_managed_newer_transfer_lands_overlaps",
+			stdin: `{"op":"hard_exit_runner","successor_started":false,` +
+				`"successor_identity":"none","newer_live_generation":true,` +
+				`"systemd_managed":true,"mainpid_transfer_succeeds":true}`,
+			wantOut: `{"action":"overlap"}`,
+		},
+		{
+			name: "no_successor_managed_newer_transfer_fails_parks",
+			stdin: `{"op":"hard_exit_runner","successor_started":false,` +
+				`"successor_identity":"none","newer_live_generation":true,` +
+				`"systemd_managed":true}`,
+			wantOut: `{"action":"park"}`,
+		},
+		{
+			name: "dead_successor_managed_newer_transfer_fails_parks",
+			stdin: `{"op":"hard_exit_runner","successor_started":true,` +
+				`"successor_identity":"dead","newer_live_generation":true,` +
+				`"systemd_managed":true}`,
 			wantOut: `{"action":"park"}`,
 		},
 		{
@@ -561,6 +596,19 @@ func TestBinaryWatchdogWireContract(t *testing.T) {
 		{
 			name:    "silent_exit_answers_a_list",
 			stdin:   `{"op":"planned_exit_pass","successor_identity":"dead"}`,
+			wantOut: `{"datagrams":[]}`,
+		},
+		{
+			name: "exit_hands_over_to_the_newer_generation",
+			stdin: `{"op":"planned_exit_pass","successor_identity":"none",` +
+				`"newer_generation_pid":88,"systemd_managed":true,` +
+				`"mainpid_transfer_succeeds":true,"watchdog_enabled":true}`,
+			wantOut: `{"datagrams":["MAINPID=88\nWATCHDOG=1"]}`,
+		},
+		{
+			name: "unmanaged_exit_leaves_the_newer_generation_alone",
+			stdin: `{"op":"planned_exit_pass","successor_identity":"dead",` +
+				`"newer_generation_pid":88,"mainpid_transfer_succeeds":true}`,
 			wantOut: `{"datagrams":[]}`,
 		},
 	}

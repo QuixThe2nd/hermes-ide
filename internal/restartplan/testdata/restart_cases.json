@@ -292,6 +292,42 @@
       "expect_action": "overlap"
     },
     {
+      "name": "hard_exit_dead_newer_live_managed_without_handover_parks",
+      "op": "hard_exit",
+      "successor_identity": "dead",
+      "newer_live_generation": true,
+      "systemd_managed": true,
+      "mainpid_handover_done": false,
+      "expect_action": "park"
+    },
+    {
+      "name": "hard_exit_dead_newer_live_managed_after_handover_overlaps",
+      "op": "hard_exit",
+      "successor_identity": "dead",
+      "newer_live_generation": true,
+      "systemd_managed": true,
+      "mainpid_handover_done": true,
+      "expect_action": "overlap"
+    },
+    {
+      "name": "hard_exit_none_newer_live_managed_without_handover_parks",
+      "op": "hard_exit",
+      "successor_identity": "none",
+      "newer_live_generation": true,
+      "systemd_managed": true,
+      "mainpid_handover_done": false,
+      "expect_action": "park"
+    },
+    {
+      "name": "hard_exit_none_newer_live_managed_after_handover_overlaps",
+      "op": "hard_exit",
+      "successor_identity": "none",
+      "newer_live_generation": true,
+      "systemd_managed": true,
+      "mainpid_handover_done": true,
+      "expect_action": "overlap"
+    },
+    {
       "name": "hard_exit_unrecognized_identity_parks",
       "op": "hard_exit",
       "successor_identity": "",
@@ -338,6 +374,56 @@
       "newer_live_generation": false,
       "systemd_managed": false,
       "mainpid_transfer_succeeds": false,
+      "expect_action": "requested"
+    },
+    {
+      "name": "runner_none_newer_managed_transfer_lands_overlaps",
+      "op": "hard_exit_runner",
+      "successor_started": false,
+      "successor_identity": "none",
+      "newer_live_generation": true,
+      "systemd_managed": true,
+      "mainpid_transfer_succeeds": true,
+      "expect_action": "overlap"
+    },
+    {
+      "name": "runner_none_newer_managed_transfer_fails_parks",
+      "op": "hard_exit_runner",
+      "successor_started": false,
+      "successor_identity": "none",
+      "newer_live_generation": true,
+      "systemd_managed": true,
+      "mainpid_transfer_succeeds": false,
+      "expect_action": "park"
+    },
+    {
+      "name": "runner_dead_newer_managed_transfer_lands_overlaps",
+      "op": "hard_exit_runner",
+      "successor_started": true,
+      "successor_identity": "dead",
+      "newer_live_generation": true,
+      "systemd_managed": true,
+      "mainpid_transfer_succeeds": true,
+      "expect_action": "overlap"
+    },
+    {
+      "name": "runner_dead_newer_managed_transfer_fails_parks",
+      "op": "hard_exit_runner",
+      "successor_started": true,
+      "successor_identity": "dead",
+      "newer_live_generation": true,
+      "systemd_managed": true,
+      "mainpid_transfer_succeeds": false,
+      "expect_action": "park"
+    },
+    {
+      "name": "runner_dead_managed_without_newer_generation_requested",
+      "op": "hard_exit_runner",
+      "successor_started": true,
+      "successor_identity": "dead",
+      "newer_live_generation": false,
+      "systemd_managed": true,
+      "mainpid_transfer_succeeds": true,
       "expect_action": "requested"
     },
     {
@@ -753,6 +839,72 @@
       "mainpid_transfer_succeeds": true,
       "watchdog_enabled": true,
       "expect_datagrams": []
+    },
+    {
+      "name": "planned_exit_pass_dead_successor_hands_over_to_the_newer_generation",
+      "op": "planned_exit_pass",
+      "successor_identity": "dead",
+      "successor_pid": 5150,
+      "newer_generation_pid": 7770,
+      "systemd_managed": true,
+      "mainpid_transfer_succeeds": true,
+      "watchdog_enabled": true,
+      "expect_datagrams": ["MAINPID=7770\nWATCHDOG=1"]
+    },
+    {
+      "name": "planned_exit_pass_forgotten_successor_hands_over_to_the_newer_generation",
+      "op": "planned_exit_pass",
+      "successor_identity": "none",
+      "successor_pid": 0,
+      "newer_generation_pid": 7770,
+      "systemd_managed": true,
+      "mainpid_transfer_succeeds": true,
+      "watchdog_enabled": true,
+      "expect_datagrams": ["MAINPID=7770\nWATCHDOG=1"]
+    },
+    {
+      "name": "planned_exit_pass_failed_transfer_to_the_newer_generation_pings_while_it_waits",
+      "op": "planned_exit_pass",
+      "successor_identity": "none",
+      "successor_pid": 0,
+      "newer_generation_pid": 7770,
+      "systemd_managed": true,
+      "mainpid_transfer_succeeds": false,
+      "watchdog_enabled": true,
+      "expect_datagrams": ["MAINPID=7770\nWATCHDOG=1", "WATCHDOG=1"]
+    },
+    {
+      "name": "planned_exit_pass_unmanaged_newer_generation_needs_no_transfer",
+      "op": "planned_exit_pass",
+      "successor_identity": "dead",
+      "successor_pid": 5150,
+      "newer_generation_pid": 7770,
+      "systemd_managed": false,
+      "mainpid_transfer_succeeds": true,
+      "watchdog_enabled": true,
+      "expect_datagrams": []
+    },
+    {
+      "name": "planned_exit_pass_forgotten_successor_without_a_newer_generation_exits",
+      "op": "planned_exit_pass",
+      "successor_identity": "none",
+      "successor_pid": 0,
+      "newer_generation_pid": 0,
+      "systemd_managed": true,
+      "mainpid_transfer_succeeds": true,
+      "watchdog_enabled": true,
+      "expect_datagrams": []
+    },
+    {
+      "name": "planned_exit_pass_own_live_successor_outranks_the_newer_generation",
+      "op": "planned_exit_pass",
+      "successor_identity": "live",
+      "successor_pid": 5150,
+      "newer_generation_pid": 7770,
+      "systemd_managed": true,
+      "mainpid_transfer_succeeds": true,
+      "watchdog_enabled": true,
+      "expect_datagrams": ["MAINPID=5150\nWATCHDOG=1"]
     }
   ]
 }
