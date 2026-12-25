@@ -1753,6 +1753,9 @@ class TurnRunner(_TurnRunnerCore):
         hits) or build a fresh one. Returns (agent, reused_cached_agent)."""
         ctx = self._ctx
         runner = self._runner
+        # Before the signature: it carries the tool-registry generation the agent is built from.
+        from gateway.startup_mcp import wait_for_startup_mcp
+        wait_for_startup_mcp(runner)
         skip_context_files = self._skip_context_files(platform_key)
         sig = runner._agent_config_signature(
             turn_route["model"], turn_route["runtime"], ctx.enabled_toolsets, combined_ephemeral,
