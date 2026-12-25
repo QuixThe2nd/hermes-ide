@@ -277,6 +277,57 @@ def test_observer_excludes_platforms_preserved_from_the_predecessor(tmp_path, mo
         "✓ Old gateway PID 100 exited — restart complete",
     ]
 
+@pytest.mark.parametrize("platforms,summary", [
+    ({"discord": "connected", "slack": "fatal"}, "discord connected"),
+    ({"discord": "retrying", "slack": "fatal"}, "no platforms connected"),
+])
+def test_observer_completes_for_a_degraded_successor(tmp_path, monkeypatch, platforms, summary):
+    """Degraded means startup finished with a platform parked; waiting cannot improve it."""
+    from hermes_cli import gateway_restart_progress as progress
+
+    monkeypatch.setattr(progress, "_read_status", lambda home: {
+        "pid": 200, "gateway_state": "degraded",
+        "platforms": {n: {"state": s, "writer_pid": 200} for n, s in platforms.items()},
+    })
+    monkeypatch.setattr(progress, "_pid_exists", lambda pid: False)
+    kill = MagicMock()
+    monkeypatch.setattr(progress.os, "kill", kill)
+    emitted = []
+
+    outcome = progress.observe_gateway_restart(
+        100, home=tmp_path, emit=emitted.append,
+        sleep=lambda _: pytest.fail("still waiting for a serving successor"),
+    )
+
+    assert outcome.completed is True and outcome.successor_pid == 200
+    assert emitted == [
+        f"✓ New gateway PID 200 is up ({summary})",
+        "⚠ New gateway PID 200 is DEGRADED — see `hermes gateway status`",
+        "✓ Old gateway PID 100 exited — restart complete",
+    ]
+    kill.assert_not_called()
+
+
+def test_observer_does_not_accept_a_successor_its_watchdog_killed(tmp_path, monkeypatch):
+    """The watchdog stamps ``degraded`` just before it exits; the next gateway is the successor."""
+    from hermes_cli import gateway_restart_progress as progress
+
+    platforms = {"discord": {"state": "connected", "writer_pid": 200}}
+    records = iter([
+        {"pid": 200, "gateway_state": "degraded", "exit_reason": "loop_liveness_watchdog",
+         "platforms": platforms},
+        {"pid": 300, "gateway_state": "running", "platforms": {}},
+    ])
+    monkeypatch.setattr(progress, "_read_status", lambda home: next(records))
+    monkeypatch.setattr(progress, "_pid_exists", lambda pid: False)
+
+    outcome = progress.observe_gateway_restart(
+        100, home=tmp_path, emit=lambda _: None, sleep=lambda _: None,
+    )
+
+    assert outcome.completed is True and outcome.successor_pid == 300
+
+
 
 def test_restart_request_uses_control_socket_before_signal(tmp_path, monkeypatch):
     from hermes_cli import gateway_restart_progress as progress
