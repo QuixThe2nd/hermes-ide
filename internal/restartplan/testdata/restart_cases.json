@@ -494,6 +494,123 @@
       "systemd_managed": false,
       "mainpid_handover_done": false,
       "expect_notify": false
+    },
+    {
+      "name": "stopping_ping_live_managed_successor_keeps_pinging",
+      "op": "stopping_ping",
+      "successor_identity": "live",
+      "newer_live_generation": false,
+      "systemd_managed": true,
+      "mainpid_handover_done": false,
+      "expect_keep_pinging": true
+    },
+    {
+      "name": "stopping_ping_unknown_successor_keeps_pinging",
+      "op": "stopping_ping",
+      "successor_identity": "unknown",
+      "newer_live_generation": false,
+      "systemd_managed": false,
+      "mainpid_handover_done": false,
+      "expect_keep_pinging": true
+    },
+    {
+      "name": "stopping_ping_newer_generation_keeps_pinging",
+      "op": "stopping_ping",
+      "successor_identity": "dead",
+      "newer_live_generation": true,
+      "systemd_managed": false,
+      "mainpid_handover_done": false,
+      "expect_keep_pinging": true
+    },
+    {
+      "name": "stopping_ping_ordinary_stop_ends_the_pings",
+      "op": "stopping_ping",
+      "successor_identity": "none",
+      "newer_live_generation": false,
+      "systemd_managed": false,
+      "mainpid_handover_done": false,
+      "expect_keep_pinging": false
+    },
+    {
+      "name": "held_adapter_serving_gateway_publishes_its_connect",
+      "op": "held_adapter",
+      "restart_requested": false,
+      "draining": false,
+      "shutting_down": false,
+      "connect_state": "finished",
+      "expect_held": {"action": "connect", "publish": true, "tear_down": false, "hold_again": false}
+    },
+    {
+      "name": "held_adapter_drain_before_the_connect_only_postpones_it",
+      "op": "held_adapter",
+      "restart_requested": true,
+      "draining": true,
+      "shutting_down": false,
+      "connect_state": "not_started",
+      "expect_held": {"action": "hold", "publish": false, "tear_down": false, "hold_again": true}
+    },
+    {
+      "name": "held_adapter_drain_interrupting_a_connect_tears_it_down",
+      "op": "held_adapter",
+      "restart_requested": true,
+      "draining": true,
+      "shutting_down": false,
+      "connect_state": "interrupted",
+      "expect_held": {"action": "hold", "publish": false, "tear_down": true, "hold_again": true}
+    },
+    {
+      "name": "held_adapter_connect_landing_in_a_drain_is_not_published",
+      "op": "held_adapter",
+      "restart_requested": true,
+      "draining": true,
+      "shutting_down": false,
+      "connect_state": "finished",
+      "expect_held": {"action": "hold", "publish": false, "tear_down": true, "hold_again": true}
+    },
+    {
+      "name": "held_adapter_restart_flag_alone_holds",
+      "op": "held_adapter",
+      "restart_requested": true,
+      "draining": false,
+      "shutting_down": false,
+      "connect_state": "not_started",
+      "expect_held": {"action": "hold", "publish": false, "tear_down": false, "hold_again": true}
+    },
+    {
+      "name": "held_adapter_drain_flag_alone_holds",
+      "op": "held_adapter",
+      "restart_requested": false,
+      "draining": true,
+      "shutting_down": false,
+      "connect_state": "not_started",
+      "expect_held": {"action": "hold", "publish": false, "tear_down": false, "hold_again": true}
+    },
+    {
+      "name": "held_adapter_rollback_before_settling_holds_the_interrupted_one",
+      "op": "held_adapter",
+      "restart_requested": false,
+      "draining": false,
+      "shutting_down": false,
+      "connect_state": "interrupted",
+      "expect_held": {"action": "connect", "publish": false, "tear_down": true, "hold_again": true}
+    },
+    {
+      "name": "held_adapter_stop_tears_down_what_it_cannot_see",
+      "op": "held_adapter",
+      "restart_requested": true,
+      "draining": true,
+      "shutting_down": true,
+      "connect_state": "finished",
+      "expect_held": {"action": "drop", "publish": false, "tear_down": true, "hold_again": false}
+    },
+    {
+      "name": "held_adapter_stop_forgets_what_never_connected",
+      "op": "held_adapter",
+      "restart_requested": false,
+      "draining": false,
+      "shutting_down": true,
+      "connect_state": "not_started",
+      "expect_held": {"action": "drop", "publish": false, "tear_down": false, "hold_again": false}
     }
   ]
 }

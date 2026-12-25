@@ -58,6 +58,18 @@
 //	  managed/handover bits mirror the hard_exit request shape; they never
 //	  change the answer — both of their outcomes stay silent.
 //
+//	{"op": "stopping_ping", ...the stopping_notify inputs...}
+//	  → prints {"keep_pinging": bool}: must the stopping gateway keep sending
+//	  systemd WATCHDOG=1 until the stop has finished (KeepPingingOnAction)?
+//
+//	{"op": "held_adapter", "restart_requested": bool, "draining": bool,
+//	 "shutting_down": bool,
+//	 "connect_state": "not_started" | "finished" | "interrupted"}
+//	  → prints {"action": "connect" | "hold" | "drop", "publish": bool,
+//	  "tear_down": bool, "hold_again": bool}: may held-back adapters connect
+//	  now (ResolveHeldAdapterAction), and what becomes of one whose connect
+//	  got as far as connect_state (SettleHeldAdapter)?
+//
 // An unknown op or trigger exits 2 with a message on stderr.
 package main
 
@@ -86,6 +98,9 @@ func main() {
 		MainpidTransferSucceeds bool   `json:"mainpid_transfer_succeeds"`
 		Action                  string `json:"action"`
 		ArmedExitCode           int    `json:"armed_exit_code"`
+		Draining                bool   `json:"draining"`
+		ShuttingDown            bool   `json:"shutting_down"`
+		ConnectState            string `json:"connect_state"`
 	}
 	if err := json.NewDecoder(os.Stdin).Decode(&request); err != nil {
 		fmt.Fprintf(os.Stderr, "restartplan: unreadable request: %v\n", err)
@@ -152,6 +167,22 @@ func main() {
 				request.SuccessorIdentity, request.NewerLiveGeneration,
 				request.SystemdManaged, request.MainpidHandoverDone,
 			))})
+	case "stopping_ping":
+		emit(struct {
+			KeepPinging bool `json:"keep_pinging"`
+		}{restartplan.KeepPingingOnAction(
+			restartplan.ResolveHardExitAction(
+				request.SuccessorIdentity, request.NewerLiveGeneration,
+				request.SystemdManaged, request.MainpidHandoverDone,
+			))})
+	case "held_adapter":
+		action := restartplan.ResolveHeldAdapterAction(
+			request.RestartRequested, request.Draining, request.ShuttingDown)
+		emit(struct {
+			Action restartplan.HeldAdapterAction `json:"action"`
+			restartplan.HeldAdapterSettlement
+		}{action, restartplan.SettleHeldAdapter(
+			action, restartplan.HeldConnectState(request.ConnectState))})
 	default:
 		fmt.Fprintf(os.Stderr, "restartplan: unknown op %q\n", op)
 		os.Exit(2)

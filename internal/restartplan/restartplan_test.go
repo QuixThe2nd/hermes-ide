@@ -53,6 +53,19 @@ type sharedCase struct {
 	// whether the draining predecessor may emit sd_notify STOPPING=1 for
 	// that action (nil = the row forgot its expectation).
 	ExpectNotify *bool `json:"expect_notify"`
+	// held_adapter inputs (RestartRequested is shared) and the full answer.
+	Draining     bool             `json:"draining"`
+	ShuttingDown bool             `json:"shutting_down"`
+	ConnectState string           `json:"connect_state"`
+	ExpectHeld   *heldExpectation `json:"expect_held"`
+	// stopping_ping inputs reuse the hard_exit fields.
+	ExpectKeepPinging *bool `json:"expect_keep_pinging"`
+}
+
+// heldExpectation is the held_adapter wire answer.
+type heldExpectation struct {
+	Action HeldAdapterAction `json:"action"`
+	HeldAdapterSettlement
 }
 
 func loadSharedCases(t *testing.T) []sharedCase {
@@ -144,6 +157,10 @@ func TestSharedTable(t *testing.T) {
 						tc.SuccessorIdentity, tc.NewerLiveGeneration, tc.SystemdManaged,
 						tc.MainpidHandoverDone, got, *tc.ExpectNotify)
 				}
+			case "held_adapter":
+				checkHeldAdapterCase(t, tc)
+			case "stopping_ping":
+				checkStoppingPingCase(t, tc)
 			default:
 				t.Fatalf("unknown op %q", tc.Op)
 			}
@@ -534,7 +551,8 @@ func TestSharedTableNamesEveryOp(t *testing.T) {
 	ops := map[string]bool{
 		"decide": false, "exit_code": false,
 		"hard_exit": false, "hard_exit_runner": false, "hard_exit_code": false,
-		"stopping_notify": false,
+		"stopping_notify": false, "stopping_ping": false,
+		"held_adapter": false,
 	}
 	for _, tc := range loadSharedCases(t) {
 		if _, known := ops[tc.Op]; !known {
