@@ -74,7 +74,7 @@ def _truncate_stdout_text(stdout_text: str) -> Tuple[str, Dict[str, Any]]:
         metadata["stdout_spill_path"] = spill_path
         metadata["warning"] = ("execute_code stdout was truncated (head/tail shown); the "
                                f"script did run. FULL output saved to {spill_path} — page it "
-                               f'with read_file(path="{spill_path}", offset=...) instead of re-running.')
+                               f'with read_file(path="{spill_path}", char_offset=1) instead of re-running.')
     return text, metadata
 
 
