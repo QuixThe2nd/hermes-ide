@@ -30,8 +30,16 @@ from agent.error_classifier import (
     UNSUPPORTED_PARAM_MARKERS,
     is_reasoning_field_rejection,
     is_reasoning_required_rejection,
+    is_reasoning_wire_unrepresentable,
 )
-from agent.auxiliary_reasoning_floor import remember_reasoning_floor, with_reasoning_floor
+from agent.auxiliary_reasoning_floor import (
+    known_top_level_reasoning,
+    remember_reasoning_floor,
+    remember_top_level_reasoning,
+    top_level_reasoning_effort,
+    with_reasoning_floor,
+    with_top_level_reasoning_floor,
+)
 from agent.auxiliary_structured_output import remember_structured_output_rejection
 from agent.codex_headers import (
     CODEX_AUX_BASE_URL as _CODEX_AUX_BASE_URL,
@@ -3029,6 +3037,16 @@ def _is_reasoning_required_rejection(exc: Exception) -> bool:
     if status is not None and status not in {400, 422}:
         return False
     return is_reasoning_required_rejection(str(exc))
+
+
+def _is_reasoning_wire_unrepresentable(exc: Exception) -> bool:
+    """Provider 400 saying the nested ``reasoning`` object has no encoding on its Responses wire
+    ("cannot be represented by openai-responses"): top-level ``reasoning_effort`` does, so the rung
+    re-encodes the request top-level at the floor instead of stepping up or dropping the field."""
+    status = getattr(exc, "status_code", None)
+    if status is not None and status not in {400, 422}:
+        return False
+    return is_reasoning_wire_unrepresentable(str(exc))
 
 
 def _without_reasoning_fields(kwargs: dict) -> Optional[dict]:
@@ -6052,6 +6070,14 @@ def _project_provider_profile(
             )
     except Exception as exc:
         logger.debug("_build_call_kwargs: provider profile projection failed for %s: %s", provider, exc)
+    if (
+        not handles_reasoning and isinstance(reasoning_config, dict)
+        and known_top_level_reasoning(provider_norm, effective_base, model)
+    ):
+        # This route already rejected the nested object on its Responses wire; go top-level up front
+        # instead of burning the same 400 again (the generic nested fallback below would re-send it).
+        top_level["reasoning_effort"] = top_level_reasoning_effort(reasoning_config)
+        handles_reasoning = True
     return _ProfileProjection(body, reasoning_extra, top_level, handles_reasoning, messages_wire)
 
 
@@ -6874,6 +6900,7 @@ def _param_rung_accepts(exc: Exception) -> bool:
             # reaches the provider-fallback rung.
             or _is_unsupported_parameter_error(exc, "temperature")
             or _is_reasoning_field_rejection(exc) or _is_reasoning_required_rejection(exc)
+            or _is_reasoning_wire_unrepresentable(exc)
             or _is_structured_output_rejection(exc)
             or _is_model_incompatible_error(exc))
 
@@ -6928,6 +6955,12 @@ def _parameter_rungs(client: Any, max_tokens: Optional[int]) -> tuple:
         # (top-level ``reasoning_effort: none``), and strict-schema gateways reject the generic
         # ``extra_body.reasoning`` fallback outright (#109774); the caller only wanted "no thinking",
         # so retry with every reasoning field omitted and let the route default apply (#112781).
+        # A Responses destination cannot encode the nested ``reasoning`` object but does take
+        # top-level ``reasoning_effort``: re-encode at the floor and remember the route so later calls
+        # go out top-level up front instead of burning the same 400.
+        (_is_reasoning_wire_unrepresentable, with_top_level_reasoning_floor,
+         "provider wire cannot encode the reasoning object; retrying with top-level reasoning_effort "
+         "at the floor", remember_top_level_reasoning),
         # The endpoint refuses the *disable* rather than the field (some gateways: "Reasoning is
         # mandatory ... cannot be disabled"): step the effort up to the floor and remember the route so
         # the next thinking-off aux call starts there. Ordered before the strip so a floor that still
