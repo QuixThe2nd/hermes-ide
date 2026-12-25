@@ -3410,27 +3410,41 @@ async def _discover_gateway_mcp_tools(config: object) -> None:
     """Run startup MCP discovery for every profile this gateway serves.
 
     Under multiplex, run it once per served profile inside that profile's ``_profile_runtime_scope`` and
-    carry the scope into the executor thread with ``copy_context()`` (the same shape as
-    ``_run_in_executor_with_context``). See #95518.
+    carry the scope into the worker thread (``DaemonThreadPoolExecutor.submit`` copies the context). See #95518.
 
     No gateway run can complete a browser OAuth flow (nobody watches its stdout),
     so discovery runs with interactive OAuth suppressed — the
     same gate the CLI's background discovery uses. An expired token then parks the server with an
     actionable ``hermes mcp login`` warning instead of opening an authorize tab.
     """
+    from tools.daemon_pool import DaemonThreadPoolExecutor
     from tools.mcp_oauth import suppress_interactive_oauth
     from tools.mcp_tool_discovery import discover_mcp_tools
+
+    def _discover() -> None:
+        try:
+            discover_mcp_tools()
+        except concurrent.futures.CancelledError as exc:
+            # /reload-mcp stopped the MCP loop under this pass. asyncio would re-raise this as a
+            # cancellation of the awaiting task and drop the profiles still to come.
+            raise RuntimeError("MCP loop was shut down during discovery") from exc
+
     loop = asyncio.get_running_loop()
-    with suppress_interactive_oauth():
-        if not getattr(config, "multiplex_profiles", False):
-            await loop.run_in_executor(None, copy_context().run, discover_mcp_tools)
-            return
-        for profile_name, profile_home in _multiplex_profile_homes(config):
-            try:
-                with _profile_runtime_scope(Path(profile_home)):
-                    await loop.run_in_executor(None, copy_context().run, discover_mcp_tools)
-            except Exception:
-                logger.warning("MCP tool discovery failed for profile '%s'", profile_name, exc_info=True)
+    # Not the default executor: ``asyncio.run`` joins it, so a stuck connect would hold process exit.
+    pool = DaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="startup-mcp-discovery")
+    try:
+        with suppress_interactive_oauth():
+            if not getattr(config, "multiplex_profiles", False):
+                await loop.run_in_executor(pool, _discover)
+                return
+            for profile_name, profile_home in _multiplex_profile_homes(config):
+                try:
+                    async with _async_profile_runtime_scope(Path(profile_home)):
+                        await loop.run_in_executor(pool, _discover)
+                except Exception:
+                    logger.warning("MCP tool discovery failed for profile '%s'", profile_name, exc_info=True)
+    finally:
+        pool.shutdown(wait=False)
 
 
 def _platform_has_bot_credential(platform: "Platform", platform_config: "PlatformConfig") -> bool:
@@ -5947,6 +5961,7 @@ class GatewayRunner(
     _systemd_watchdog: Optional[Any] = None
     _startup_restore_in_progress: bool = False
     _startup_warmup_task: Optional[asyncio.Task] = None
+    _startup_mcp_discovery: Optional[Any] = None
 
     # ------------------------------------------------------------------
     # Legacy per-session dict adapters.  All per-session state lives in
@@ -10679,6 +10694,15 @@ async def _shutdown_mcp_servers_nonblocking(timeout: float = 5.0) -> bool:
     return done
 
 
+async def _stop_gateway_mcp(runner: Any) -> None:
+    """End startup discovery, then close the MCP servers. Every ``start_gateway`` exit goes through here."""
+    discovery = getattr(runner, "_startup_mcp_discovery", None)
+    if discovery is not None:
+        discovery.stop()
+    with suppress(Exception):
+        await _shutdown_mcp_servers_nonblocking()
+
+
 def _shutdown_gateway_health_export(runner: Any) -> None:
     """Idempotently drain and detach Gateway Health OTLP export."""
     runtime = getattr(runner, "_gateway_health_export_runtime", None)
@@ -11375,8 +11399,7 @@ async def _start_gateway_shutdown_tail(
     _planned_stop_watcher_stop.set()
     _planned_stop_watcher_thread.join(timeout=2)
 
-    with suppress(Exception):
-        await _shutdown_mcp_servers_nonblocking()
+    await _stop_gateway_mcp(runner)
 
     # The failure verdict comes AFTER the cooperative teardown: returning early here leaked the
     # cron ticker + housekeeping threads (and open MCP connections) for embedded callers (#12175).
@@ -11511,23 +11534,21 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     if not runner._overlap_successor_pending:
         _best_effort(_lifecycle_record_startup, "Lifecycle ledger startup record failed: %s")
 
-    # discover_mcp_tools() blocks up to 120s; on the loop thread it would freeze platform heartbeats.
-    try:
-        # MCP tool discovery — run in an executor so the asyncio event loop stays responsive even when a
-        # configured MCP server is slow or unreachable.  discover_mcp_tools() uses a blocking 120s wait
-        # internally; calling it from the loop thread would freeze platform heartbeats (Discord shard,
-        # platform polling) until it returned. See #16856.
-        await _discover_gateway_mcp_tools(runner.config)
-    except Exception as e:
-        logger.debug("MCP tool discovery failed: %s", e)
+    # Beside runner.start(), never before it: an unreachable MCP server holds discovery for up to 120s
+    # per profile, and until the adapters connect nobody picks up messages (an overlap successor is not
+    # attached to its hub, so the hub holds them).
+    from gateway.startup_mcp import StartupMcpDiscovery
+    runner._startup_mcp_discovery = StartupMcpDiscovery(runner.config)
 
     try:
         success = await runner.start()
     except BaseException:
         _shutdown_gateway_health_export(runner)
+        await _stop_gateway_mcp(runner)
         raise
     if not success:
         _shutdown_gateway_health_export(runner)
+        await _stop_gateway_mcp(runner)
         return False
 
     def _recover_pending() -> None:
@@ -11541,6 +11562,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     _best_effort(_recover_pending)
     if runner.should_exit_cleanly:
         _shutdown_gateway_health_export(runner)
+        await _stop_gateway_mcp(runner)
         if runner.exit_reason:
             logger.error("Gateway exiting cleanly: %s", runner.exit_reason)
         # Explicit exit codes (GATEWAY_FATAL_CONFIG_EXIT_CODE) must propagate so s6 finish maps 78 → 125.
@@ -11551,8 +11573,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         # Startup aborted by restart/shutdown before running mode; preserve that path without starting cron.
         try:
             await runner.wait_for_shutdown()
-            with suppress(Exception):
-                await _shutdown_mcp_servers_nonblocking()
+            await _stop_gateway_mcp(runner)
             return _resolve_gateway_exit_verdict(runner, _signal_initiated_shutdown[0])
         finally:
             _shutdown_gateway_health_export(runner)

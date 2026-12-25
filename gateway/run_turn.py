@@ -5038,6 +5038,8 @@ class GatewayTurnMixin:
             agent_holder: dict = {}
 
             def run_sync():
+                from gateway.startup_mcp import wait_for_startup_mcp
+                wait_for_startup_mcp(self)
                 agent = AIAgent(
                     model=turn_route["model"],
                     **turn_route["runtime"],
