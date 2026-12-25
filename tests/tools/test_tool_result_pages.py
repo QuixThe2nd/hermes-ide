@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent.redact import redact_sensitive_text
 from tools.budget_config import BudgetConfig, budget_for_context_window
 from tools.file_tools import _get_file_ops, _handle_read_file
 from tools.file_tools_read_tracking import _has_full_write_baseline
@@ -20,6 +21,15 @@ from tools.tool_result_storage import (
 TABLE = json.loads((Path(__file__).parents[2] / "internal/spillbudget/testdata/pages.json").read_text("utf-8"))
 PAGE, PREVIEW = 3000, 500
 SECRET = "ghp_" + "A1b2C3d4E5" * 4
+KEY_BLOCK = "\n".join(["-----BEGIN PRIVATE KEY-----", *(f"FAKEkey{i:05d}" + "Zz09" * 13 for i in range(1200)),
+                       "-----END PRIVATE KEY-----"])
+SENSITIVE = {
+    "key_block": "log start\n" + KEY_BLOCK + "\nlog goes on " * 600,
+    "dense_phones": "".join(f"+1555{i:07d}\n" for i in range(900)),
+    "length_changes_before_page_one_ends": f"key {SECRET} then " + "0123456789" * 900,
+    **{f"secret_at_{lead}": "w" * (lead - 1) + f" {SECRET}" + " tail text that follows the secret" * 200
+       for lead in (PREVIEW - 8, PAGE - 1, PAGE - 8, PAGE - 20, PAGE - len(SECRET), PAGE - len(SECRET) - 1)},
+}
 
 
 @pytest.fixture(autouse=True)
@@ -35,8 +45,17 @@ def _read(path, task_id, **args):
     return json.loads(_handle_read_file({"path": str(path), **args}, task_id=task_id))
 
 
-def _save(content, call_id, tool_name="terminal"):
-    return maybe_persist_tool_result(content, tool_name, call_id, config=budget_for_context_window(None))
+def _save(content, call_id, tool_name="terminal", env=None):
+    return maybe_persist_tool_result(content, tool_name, call_id, env, budget_for_context_window(None))
+
+
+def _sandbox(tmp_path):
+    """A heredoc backend that cannot see the host's saved results."""
+    def execute(cmd, stdin_data=None, **_):
+        cmd = cmd if stdin_data is None else BaseEnvironment._embed_stdin_heredoc(cmd, stdin_data)
+        done = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
+        return {"output": done.stdout, "returncode": 1 if cmd.startswith("test -r") else done.returncode}
+    return SimpleNamespace(execute=execute, get_temp_dir=lambda: str(tmp_path))
 
 
 def _walk(text, task_id):
@@ -110,14 +129,35 @@ def test_repeat_reads_dedupe_per_page(tmp_path):
     assert _read(target, "dedup", char_offset=1)["content"].startswith("z")
 
 
-@pytest.mark.parametrize("lead", [PAGE - 1, PAGE - 20, PAGE - len(SECRET), PAGE - len(SECRET) - 1])
-def test_secret_across_a_page_boundary_never_leaks(tmp_path, lead):
-    target = tmp_path / "log.txt"
-    target.write_text("w" * (lead - 1) + " " + SECRET + " tail text that follows the secret" * 9)
-    pages = _walk(_read(target, "secret", char_offset=1)["content"], "secret")
-    assert not re.search(r"A1b2|C3d4E5", "".join(pages))
-    assert "«redacted:ghp_…»" in pages[0] + pages[1]
-    assert pages[1].endswith("tail text that follows the secret")
+@pytest.mark.parametrize("enabled", [True, False], ids=["redacted", "redaction_off"])
+@pytest.mark.parametrize("route", ["file", "saved", "sandbox"])
+@pytest.mark.parametrize("name", SENSITIVE)
+def test_pages_join_to_the_whole_redacted_text(name, route, enabled, tmp_path, monkeypatch, request):
+    """Offsets count the redacted text, so no secret shows and no character is skipped or repeated."""
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", enabled)
+    content, target, task_id = SENSITIVE[name], tmp_path / "f.txt", request.node.name
+    if route == "file":
+        target.write_text(content)
+        first = _read(target, task_id, char_offset=1)["content"]
+    else:
+        first = _save(content, "call", env=_sandbox(tmp_path) if route == "sandbox" else None)
+        target = Path(extract_persisted_path(first))
+        assert target.parent.name == ("hermes-results" if route == "sandbox" else "spillover")
+    pages, view = _walk(first, task_id), redact_sensitive_text(content, file_read=True)
+    if enabled:
+        assert not re.search("FAKEkey|A1b2|C3d4E5", "".join(pages))
+    assert "".join(pages) == view and (view != content) is enabled
+    assert f" of {len(view):,}. " in first.rpartition("\n")[2]
+    assert len(pages[0]) <= (PAGE if route == "file" else PREVIEW) and max(map(len, pages)) <= PAGE
+    assert target.read_text() == content  # the file itself stays complete
+
+
+def test_page_one_without_a_next_page_is_redacted_too(monkeypatch):
+    """Redaction can shrink an oversized result below the preview, and a failed save still previews."""
+    assert _save(KEY_BLOCK, "shrunk") == "[REDACTED PRIVATE KEY]"
+    monkeypatch.setattr("tools.tool_result_storage._write_to_spillover", lambda *_: None)
+    unsaved = _save(SENSITIVE["key_block"], "unsaved")
+    assert "could not be saved" in unsaved and "FAKEkey" not in unsaved
 
 
 def test_read_without_char_offset_is_line_numbered(tmp_path):
@@ -149,18 +189,23 @@ def test_extract_persisted_path_shared_table(case):
 
 def test_sandbox_copy_is_byte_exact_when_stdin_is_a_heredoc(tmp_path):
     """Heredoc backends append a newline, which would make the marker's total wrong."""
-    def execute(cmd, stdin_data=None, **_):
-        cmd = cmd if stdin_data is None else BaseEnvironment._embed_stdin_heredoc(cmd, stdin_data)
-        done = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
-        return {"output": done.stdout, "returncode": done.returncode}
-
     target = tmp_path / "hermes-results" / "x.txt"
-    assert _write_to_sandbox("é one\n\ntwo", str(target), SimpleNamespace(execute=execute))
+    assert _write_to_sandbox("é one\n\ntwo", str(target), _sandbox(tmp_path))
     assert target.read_bytes() == "é one\n\ntwo".encode()
 
 
+@pytest.mark.parametrize("case", TABLE["file_pages"], ids=lambda c: c["name"])
+def test_file_pages_shared_table(case, tmp_path, monkeypatch, request):
+    monkeypatch.setattr("tools.file_tools_char_pages._configured_result_size", lambda: case["max_chars"])
+    target = tmp_path / "x.txt"
+    target.write_bytes(case["raw"].encode())
+    texts = [_read(target, request.node.name, char_offset=1 + i * case["max_chars"])["content"]
+             for i in range(len(case["pages"]))]
+    assert [text.replace(str(target), "/h/x.txt") for text in texts] == case["pages"]
+
+
 def test_contract_matches_the_go_twin():
-    from tools.tool_result_pages import is_page_read, page_marker, parse_page_marker, redacted_page
+    from tools.tool_result_pages import is_page_read, page_marker, parse_page_marker
     from tools.tool_result_storage import generate_preview
 
     for c in TABLE["markers"]:
@@ -172,5 +217,3 @@ def test_contract_matches_the_go_twin():
         assert generate_preview(c["content"], c["max_chars"]) == (c["page"], c["has_more"]), c["name"]
     for c in TABLE["page_reads"]:
         assert is_page_read(c["content"]) is c["paged"], c["name"]
-    for c in TABLE["redacted_pages"]:
-        assert redacted_page(c["raw"], c["redacted"], c["start"], c["end"]) == c["page"], c["name"]

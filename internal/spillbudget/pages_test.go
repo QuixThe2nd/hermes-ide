@@ -2,9 +2,7 @@ package spillbudget
 
 import (
 	"encoding/json"
-	"math/rand/v2"
 	"os"
-	"regexp"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -28,10 +26,11 @@ type pagesTable struct {
 		Name, Content string
 		Paged         bool
 	} `json:"page_reads"`
-	RedactedPages []struct {
-		Name, Raw, Redacted, Page string
-		Start, End                int
-	} `json:"redacted_pages"`
+	FilePages []struct {
+		Name, Raw, Redacted string
+		MaxChars            int `json:"max_chars"`
+		Pages               []string
+	} `json:"file_pages"`
 }
 
 func loadPagesTable(t *testing.T) pagesTable {
@@ -102,11 +101,19 @@ func TestIsPageRead(t *testing.T) {
 	}
 }
 
-func TestRedactedPage(t *testing.T) {
-	for _, c := range loadPagesTable(t).RedactedPages {
+func TestPageAt(t *testing.T) {
+	for _, c := range loadPagesTable(t).FilePages {
 		t.Run(c.Name, func(t *testing.T) {
-			if got := RedactedPage(c.Raw, c.Redacted, c.Start, c.End); got != c.Page {
-				t.Fatalf("RedactedPage = %q, want %q", got, c.Page)
+			start := 1
+			for i, want := range c.Pages {
+				got, ok := PageAt(c.Redacted, start, c.MaxChars, "/h/x.txt")
+				if !ok || got != want {
+					t.Fatalf("page %d = %q (ok=%v), want %q", i+1, got, ok, want)
+				}
+				start += c.MaxChars
+			}
+			if got, ok := PageAt(c.Redacted, start, c.MaxChars, "/h/x.txt"); ok {
+				t.Fatalf("read past the end returned %q", got)
 			}
 		})
 	}
@@ -116,14 +123,14 @@ func TestRedactedPage(t *testing.T) {
 // result, then whatever call each marker names, until one says "End.".
 func walk(t *testing.T, content string, firstMax, pageSize int) string {
 	t.Helper()
-	runes := []rune(content)
+	total := utf8.RuneCountInString(content)
 	page, hasMore := FirstPage(content, firstMax)
 	if !hasMore {
 		return page
 	}
 	var got strings.Builder
-	shown := utf8.RuneCountInString(page)
-	text := WithMarker(page, PageMarker{1, shown, len(runes), "/h/cache/spillover/x.txt"})
+	limit := firstMax
+	text := WithMarker(page, PageMarker{1, utf8.RuneCountInString(page), total, "/h/cache/spillover/x.txt"})
 	for {
 		// The marker line never holds a raw newline, so it is the last line.
 		i := strings.LastIndex(text, "\n")
@@ -131,8 +138,8 @@ func walk(t *testing.T, content string, firstMax, pageSize int) string {
 		if !ok {
 			t.Fatalf("no marker on the last line of %q", text)
 		}
-		if utf8.RuneCountInString(text[:i]) != m.End-m.Start+1 {
-			t.Fatalf("marker %v does not describe a page of %d characters", m, utf8.RuneCountInString(text[:i]))
+		if n := utf8.RuneCountInString(text[:i]); n != m.End-m.Start+1 || n > limit {
+			t.Fatalf("marker %v follows a page of %d characters, limit %d", m, n, limit)
 		}
 		if m.Start != utf8.RuneCountInString(got.String())+1 {
 			t.Fatalf("page starts at %d after %d characters", m.Start, utf8.RuneCountInString(got.String()))
@@ -141,8 +148,10 @@ func walk(t *testing.T, content string, firstMax, pageSize int) string {
 		if !m.HasMore() {
 			return got.String()
 		}
-		end := min(m.End+pageSize, len(runes))
-		text = WithMarker(string(runes[m.End:end]), PageMarker{m.End + 1, end, len(runes), m.Path})
+		limit = pageSize
+		if text, ok = PageAt(content, m.End+1, pageSize, m.Path); !ok {
+			t.Fatalf("marker %v names a page that does not exist", m)
+		}
 	}
 }
 
@@ -170,57 +179,5 @@ func TestFollowingMarkersReachesEveryCharacterOnce(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// Whatever the page size, no page may carry secret bytes and the text
-// around the secrets must survive in order.
-func TestPagesOfRedactedTextNeverShowASecret(t *testing.T) {
-	secretRE := regexp.MustCompile(`S3CR[A-Z0-9]{12,60}`)
-	rng := rand.New(rand.NewPCG(1, 1))
-	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-	for range 40 {
-		var raw strings.Builder
-		for range 12 {
-			for range rng.IntN(60) {
-				raw.WriteByte("abcdefgh \n\"{},"[rng.IntN(14)])
-			}
-			raw.WriteString(" S3CR")
-			for range 12 + rng.IntN(48) {
-				raw.WriteByte(alphabet[rng.IntN(len(alphabet))])
-			}
-			raw.WriteByte(' ')
-		}
-		text := raw.String()
-		redacted := secretRE.ReplaceAllString(text, "«redacted-secret»")
-		for _, size := range []int{7, 50, 333} {
-			covered := 0
-			for start := 0; start < len(text); start += size {
-				page := RedactedPage(text, redacted, start, min(start+size, len(text)))
-				if strings.Contains(page, "S3CR") {
-					t.Fatalf("page at %d shows secret bytes: %q", start, page)
-				}
-				// A page starts where the last one stopped, or earlier when it
-				// repeats a mask the boundary cut. Later means skipped text.
-				from := covered
-				for from >= 0 && !strings.HasPrefix(redacted[from:], page) {
-					from--
-				}
-				if from < 0 {
-					t.Fatalf("page at %d does not continue the redacted text: %q", start, page)
-				}
-				covered = max(covered, from+len(page))
-			}
-			if covered != len(redacted) {
-				t.Fatalf("page size %d reached %d of %d redacted bytes", size, covered, len(redacted))
-			}
-		}
-	}
-}
-
-func TestMaskedSpansOfEqualTextIsEmpty(t *testing.T) {
-	same := []rune("identical text")
-	if spans := MaskedSpans(same, same); len(spans) != 0 {
-		t.Fatalf("MaskedSpans = %v, want none", spans)
 	}
 }

@@ -60,6 +60,15 @@ def test_each_oversized_part_keeps_its_own_saved_text(tmp_path, monkeypatch):
     assert [Path(p).read_text() for p in saved] == parts
 
 
+def test_saved_part_shows_the_redacted_page_one(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    key = "-----BEGIN PRIVATE KEY-----\n" + "FAKEkeyline\n" * 4000 + "-----END PRIVATE KEY-----"
+    (tool_msg,) = _run_sequential(_make_agent(), _envelope(key + " after" * 20_000))
+    text = tool_msg["content"][0]["text"]
+    assert "[REDACTED PRIVATE KEY] after" in text and "FAKEkey" not in text
+    assert key in Path(extract_persisted_path(text)).read_text()
+
+
 def test_normal_multimodal_result_is_unchanged(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     small = "snapshot ok"

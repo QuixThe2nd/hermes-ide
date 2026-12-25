@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"path"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -14,16 +13,19 @@ import (
 // Page contract for an oversized tool result (twin of
 // tools/tool_result_pages.py; testdata/pages.json is run by both sides):
 //
-//   - The model sees the raw page, one "\n", then one marker line. The
-//     marker names the 1-indexed inclusive character range shown, the
-//     total, and either the exact call for the next page or "End.".
-//   - Offsets count Unicode code points of the saved text, like Python
-//     len(). Newlines are never translated or used as page units.
+//   - The model sees the page, one "\n", then one marker line. The marker
+//     names the 1-indexed inclusive character range shown, the total, and
+//     either the exact call for the next page or "End.".
+//   - Pages are cut from the redacted text of the whole file. The saved
+//     file stays unredacted, and page one of a saved result is cut from
+//     the same redacted text that later reads of the file use.
+//   - Offsets and totals count Unicode code points of that redacted text,
+//     like Python len(). Newlines are never translated or used as page
+//     units.
 //   - The next offset is always End+1, so following the markers reaches
 //     every character exactly once, in order.
-//   - Redaction never moves an offset. Pages are cut in raw coordinates
-//     and mapped onto the redacted text; a secret cut by a page boundary
-//     shows its mask on both pages and its bytes on neither.
+//   - A mask cut by a page boundary continues on the next page, like any
+//     other text, so no page exceeds its configured size.
 
 // PageMarker is the one line that follows a page.
 type PageMarker struct {
@@ -136,6 +138,29 @@ func WithMarker(page string, m PageMarker) string {
 	return page + "\n" + m.String()
 }
 
+// PageAt cuts the page of redacted text that starts at the 1-indexed
+// character start and holds at most maxChars characters, and joins its
+// marker. ok is false when no character is there to show.
+func PageAt(redacted string, start, maxChars int, path string) (text string, ok bool) {
+	total := utf8.RuneCountInString(redacted)
+	if start < 1 || start > total || maxChars < 1 {
+		return "", false
+	}
+	end := min(start-1+maxChars, total)
+	from, to, seen := 0, len(redacted), 0
+	for i := range redacted {
+		if seen == start-1 {
+			from = i
+		}
+		if seen == end {
+			to = i
+			break
+		}
+		seen++
+	}
+	return WithMarker(redacted[from:to], PageMarker{start, end, total, path}), true
+}
+
 // untrustedOpen starts the block agent/tool_dispatch_helpers.py puts
 // around externally sourced results; its preamble ends at the first blank
 // line and the wrapped result starts right after it.
@@ -208,79 +233,4 @@ func IsPageRead(content string) bool {
 	}
 	_, ok := ParsePageMarker(result.Content[i+1:])
 	return ok
-}
-
-// Span is a stretch of raw text that redaction replaced: raw[RawStart:RawEnd]
-// became redacted[RedStart:RedEnd]. Text outside spans is identical.
-type Span struct {
-	RawStart, RawEnd, RedStart, RedEnd int
-}
-
-// syncChars is how much text must agree before two texts count as back in
-// step after a mask. Masks closer together than this merge into one span,
-// which only repeats the text between them when a page is cut there.
-const syncChars = 16
-
-// MaskedSpans aligns raw text with its redacted form. After a mismatch it
-// takes the nearest point (fewest characters skipped on both sides) where
-// syncChars characters agree again. It is linear apart from that search,
-// unlike a general diff, which is quadratic on one giant JSON line.
-func MaskedSpans(raw, redacted []rune) []Span {
-	var spans []Span
-	i, j := 0, 0
-	for {
-		for i < len(raw) && j < len(redacted) && raw[i] == redacted[j] {
-			i, j = i+1, j+1
-		}
-		if i == len(raw) && j == len(redacted) {
-			return spans
-		}
-		// Skipping both tails always aligns, so there is always an answer.
-		rawSkip, redSkip := len(raw)-i, len(redacted)-j
-		for skip := 0; skip < min(len(redacted)-j, rawSkip+redSkip); skip++ {
-			anchor := redacted[j+skip : min(j+skip+syncChars, len(redacted))]
-			at := -1
-			if len(anchor) == syncChars {
-				at = indexRunes(raw[i:min(len(raw), i+rawSkip+redSkip-skip+syncChars)], anchor)
-			} else if tail := len(raw) - len(anchor); tail >= i && slices.Equal(raw[tail:], anchor) {
-				at = tail - i
-			}
-			if at >= 0 && at+skip < rawSkip+redSkip {
-				rawSkip, redSkip = at, skip
-			}
-		}
-		spans = append(spans, Span{i, i + rawSkip, j, j + redSkip})
-		i, j = i+rawSkip, j+redSkip
-	}
-}
-
-func indexRunes(text, want []rune) int {
-	for i := range max(0, len(text)-len(want)+1) {
-		if slices.Equal(text[i:i+len(want)], want) {
-			return i
-		}
-	}
-	return -1
-}
-
-// RedactedPage returns the redacted text for raw[start:end] (0-indexed,
-// end exclusive). The result is always a slice of the redacted text, so
-// no alignment can expose raw bytes. A boundary inside a span widens to
-// the whole mask.
-func RedactedPage(raw, redacted string, start, end int) string {
-	rawRunes, redRunes := []rune(raw), []rune(redacted)
-	from, shift := start, 0
-	for _, s := range MaskedSpans(rawRunes, redRunes) {
-		if s.RawEnd <= start {
-			from = start + s.RedEnd - s.RawEnd
-		} else if s.RawStart < start {
-			from = s.RedStart
-		}
-		if s.RawEnd < end {
-			shift = s.RedEnd - s.RawEnd
-		} else if s.RawStart < end {
-			return string(redRunes[from:s.RedEnd])
-		}
-	}
-	return string(redRunes[from : end+shift])
 }

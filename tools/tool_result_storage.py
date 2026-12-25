@@ -16,7 +16,7 @@ import threading
 import time
 
 from tools.budget_config import DEFAULT_PREVIEW_SIZE_CHARS, BudgetConfig, DEFAULT_BUDGET
-from tools.tool_result_pages import is_page_read, page_marker, saved_result_path
+from tools.tool_result_pages import is_page_read, page_marker, redacted_view, saved_result_path
 
 logger = logging.getLogger(__name__)
 STORAGE_DIR = os.path.join(tempfile.gettempdir(), "hermes-results")
@@ -183,8 +183,8 @@ def _write_to_sandbox(content: str, remote_path: str, env) -> bool:
     truncation on payload backends). A measured mismatch removes the archive and fails closed;
     an unprobeable backend (no ``wc``, exec error, unparseable output) stays best-effort success.
     ``head -c`` drops the newline heredoc-mode backends append
-    (``BaseEnvironment._embed_stdin_heredoc``): the page marker counts the saved text, so the
-    file must be byte-exact."""
+    (``BaseEnvironment._embed_stdin_heredoc``): page one is cut from ``content`` and later pages
+    from the file, so the file must be byte-exact."""
     storage_dir = os.path.dirname(remote_path)
     expected = len(content.encode("utf-8", errors="replace"))
     cmd = f"mkdir -p {shlex.quote(storage_dir)} && head -c {expected} > {shlex.quote(remote_path)}"
@@ -238,17 +238,20 @@ def maybe_persist_tool_result(content: str, tool_name: str, tool_use_id: str, en
     write location succeeds."""
     if threshold is None:
         threshold = config.resolve_threshold(tool_name)
-    if threshold == float("inf") or len(content) <= threshold:
-        return content
-    preview, has_more = generate_preview(content, max_chars=config.preview_size)
-    if not has_more:
-        return content  # page one is the whole result: there is no next page to name
+    if threshold == float("inf") or len(content) <= max(threshold, config.preview_size):
+        return content  # page one would be the whole result: there is no next page to name
     filename = _safe_result_filename(tool_use_id)
+
+    def _page_one(path: str, rest: str = "") -> str:
+        """What ``read_file`` shows first for this text at *path*; the saved bytes stay unredacted."""
+        view = redacted_view(content.encode("utf-8", errors="replace"), path)
+        preview, has_more = generate_preview(view, max_chars=config.preview_size)
+        return f"{preview}\n{rest or page_marker(1, len(preview), len(view), path)}" if has_more else preview
 
     def _persisted(path: str, host_suffix: str = "") -> str:
         logger.info("Persisted large tool result: %s (%s, %d chars -> %s%s)",
                     tool_name, tool_use_id, len(content), path, host_suffix)
-        return f"{preview}\n{page_marker(1, len(preview), len(content), path)}"
+        return _page_one(path)
 
     # Always persist host-side first: cache/spillover is the single canonical home.
     host_path = _write_to_spillover(content, filename)
@@ -269,8 +272,8 @@ def maybe_persist_tool_result(content: str, tool_name: str, tool_use_id: str, en
             logger.warning("Sandbox write failed for %s: %s", tool_use_id, exc)
     logger.info("Inline-truncating large tool result: %s (%d chars, no sandbox write)",
                 tool_name, len(content))
-    return (f"{preview}\n\n[Truncated: tool response was {len(content):,} chars. "
-            "Full output could not be saved to sandbox.]")
+    return _page_one(filename, f"\n[Truncated: tool response was {len(content):,} chars. "
+                               "Full output could not be saved to sandbox.]")
 
 
 def is_paged(content) -> bool:

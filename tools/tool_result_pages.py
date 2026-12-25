@@ -5,9 +5,10 @@ run ``internal/spillbudget/testdata/pages.json``.
 """
 
 import json
-import os
 import re
 from pathlib import PurePosixPath
+
+from agent.redact import _is_secret_file_arg, redact_sensitive_text
 
 _MARKER = (r'\[chars ([0-9,]+)-([0-9,]+) of ([0-9,]+)\. '
            r'(?:End\.|Next page: read_file\(path=("(?:[^"\\\n]|\\.)*"), char_offset=([0-9]+)\))\]')
@@ -16,7 +17,12 @@ _MARKER_AFTER_PAGE_RE = re.compile(r"\n" + _MARKER)
 _UNTRUSTED_OPEN = '<untrusted_tool_result source="'
 # The only directories a saved result is written to (host spillover, sandbox temp copy).
 SAVED_RESULT_DIRS = frozenset({"spillover", "hermes-results"})
-_SYNC_CHARS = 16
+
+
+def redacted_view(data: bytes, path: str) -> str:
+    """The text every page of the file at *path* is cut from, and the only text offsets count.
+    Redaction sees the whole file: a private key block is recognised only by both of its ends."""
+    return redact_sensitive_text(data.decode("utf-8", "replace"), file_read=True, secret_file=_is_secret_file_arg(path))
 
 
 def page_marker(start: int, end: int, total: int, path: str) -> str:
@@ -65,44 +71,3 @@ def is_page_read(content: str) -> bool:
         return False
     page = result.get("content") if isinstance(result, dict) else None
     return isinstance(page, str) and "\n" in page and parse_page_marker(page.rpartition("\n")[2]) is not None
-
-
-def _masked_spans(raw: str, redacted: str):
-    """Yield ``(raw_start, raw_end, red_start, red_end)`` for each stretch redaction replaced."""
-    i = j = 0
-    while True:
-        same = len(os.path.commonprefix((raw[i:], redacted[j:])))
-        i, j = i + same, j + same
-        raw_skip, red_skip = len(raw) - i, len(redacted) - j
-        if not raw_skip and not red_skip:
-            return
-        # Nearest point where both texts agree again; skipping both tails always works.
-        for skip in range(red_skip):
-            limit = raw_skip + red_skip - skip
-            if limit <= 0:
-                break
-            anchor = redacted[j + skip:j + skip + _SYNC_CHARS]
-            if len(anchor) == _SYNC_CHARS:
-                at = raw.find(anchor, i, i + limit + _SYNC_CHARS) - i
-            else:
-                at = len(raw) - len(anchor) - i if raw.endswith(anchor) else -1
-            if 0 <= at < limit:
-                raw_skip, red_skip = at, skip
-        yield i, i + raw_skip, j, j + red_skip
-        i, j = i + raw_skip, j + red_skip
-
-
-def redacted_page(raw: str, redacted: str, start: int, end: int) -> str:
-    """Redacted text for ``raw[start:end]``. Always a slice of *redacted*, so a misalignment can
-    never expose raw text; a mask cut by a page boundary is shown whole on both pages."""
-    first, shift = start, 0
-    for raw_start, raw_end, red_start, red_end in _masked_spans(raw, redacted):
-        if raw_end <= start:
-            first = start + red_end - raw_end
-        elif raw_start < start:
-            first = red_start
-        if raw_end < end:
-            shift = red_end - raw_end
-        elif raw_start < end:
-            return redacted[first:red_end]
-    return redacted[first:end + shift]
