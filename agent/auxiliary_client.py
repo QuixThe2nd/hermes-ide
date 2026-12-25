@@ -1071,15 +1071,9 @@ def _parse_codex_final_response(final: Any) -> Tuple[List[str], List[Any], Any]:
                 id=_field(item, "call_id", ""), type="function",
                 function=SimpleNamespace(
                     name=_field(item, "name", ""), arguments=_field(item, "arguments", "{}"))))
-    usage = None
+    from agent.usage_pricing import chat_usage
     resp_usage = getattr(final, "usage", None)
-    if resp_usage:
-        def _u(key: str) -> int:
-            return getattr(resp_usage, key, 0) or (resp_usage.get(key, 0) if isinstance(resp_usage, dict) else 0)
-        usage = SimpleNamespace(
-            prompt_tokens=_u("input_tokens"), completion_tokens=_u("output_tokens"),
-            total_tokens=_u("total_tokens"))
-    return text_parts, tool_calls_raw, usage
+    return text_parts, tool_calls_raw, chat_usage(resp_usage, api_mode="codex_responses") if resp_usage else None
 
 
 def _close_quietly(target: Any, failure_note: Optional[str]) -> None:
@@ -1647,6 +1641,7 @@ class _AnthropicCompletionsAdapter:
     def create(self, **kwargs) -> Any:
         from agent.anthropic_adapter import build_anthropic_kwargs, create_anthropic_message
         from agent.transports import get_transport
+        from agent.usage_pricing import chat_usage
         model = kwargs.get("model", self._model)
         # ZAI's Anthropic endpoint rejects max_tokens on vision models (code 1210);
         # callers signal this via _skip_zai_max_tokens.
@@ -1722,16 +1717,10 @@ class _AnthropicCompletionsAdapter:
             # substantive payloads so keepalives can't hold a stalled summary open. None keeps
             # the fast get_final_message path.
             on_stream_event=(_anthropic_aux_stream_event_hook() if _aux_progress_active() else None),
+            on_request=_notify_aux_dispatch,
         )
         _nr = get_transport("anthropic_messages").normalize_response(response, strip_tool_prefix=self._is_oauth)
-        usage = None
-        if hasattr(response, "usage") and response.usage:
-            prompt_tokens = getattr(response.usage, "input_tokens", 0) or 0
-            completion_tokens = getattr(response.usage, "output_tokens", 0) or 0
-            usage = SimpleNamespace(
-                prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
-                total_tokens=getattr(response.usage, "total_tokens", 0) or (prompt_tokens + completion_tokens),
-            )
+        usage = chat_usage(response.usage, api_mode="anthropic_messages") if getattr(response, "usage", None) else None
         # ToolCall already duck-types as OpenAI shape via properties.
         choice = SimpleNamespace(
             index=0,
@@ -2311,6 +2300,12 @@ async def _relay_async_completion(
     )
 
 
+def _send_chat_request(client: Any, kwargs: Dict[str, Any]) -> Any:
+    """One physical sync send; every attempt passes here, so each ticks the dispatch hook."""
+    _notify_aux_dispatch()
+    return client.chat.completions.create(**kwargs)
+
+
 def _relay_sync_stream(
     client: Any, kwargs: dict[str, Any], *, provider: str | None = None, api_mode: str | None = None
 ) -> Any:
@@ -2319,11 +2314,11 @@ def _relay_sync_stream(
     kwargs = prepare_chat_messages(client, kwargs)
     route = _relay_auxiliary_metadata(provider=provider, api_mode=api_mode)
     if route is None:
-        return client.chat.completions.create(**kwargs)
+        return _send_chat_request(client, kwargs)
     provider_name, fallback_model, metadata = route
     from agent import relay_llm
     return relay_llm.stream_current(
-        kwargs, lambda request: client.chat.completions.create(**request), name=provider_name,
+        kwargs, lambda request: _send_chat_request(client, request), name=provider_name,
         model_name=str(kwargs.get("model") or fallback_model), finalizer=dict, metadata=metadata,
         completed_response_predicate=lambda value: hasattr(value, "choices"),
     )
@@ -6429,16 +6424,15 @@ def _create_with_progress_once(
     ``force_stream``, where a stream-only provider rejects the plain call by definition, so the original
     error is surfaced to the normal recovery chains instead.
     """
-    _notify_aux_dispatch()
     _notify_aux_progress()  # Preserve the watchdog's historical dispatch tick.
     if (not _aux_progress_active() and not force_stream) or _client_streams_internally(client):
-        response = client.chat.completions.create(**kwargs)
+        response = _send_chat_request(client, kwargs)
         if not _client_streams_internally(client):
             _notify_aux_provider_response()
         return response
     stream_kwargs, model, total_ceiling = _stream_request_plan(kwargs)
     try:
-        chunks = client.chat.completions.create(**stream_kwargs)
+        chunks = _send_chat_request(client, stream_kwargs)
     except Exception as exc:
         # Genuine provider failures aren't streaming's fault — surface unchanged so the
         # recovery chains see the same error as a plain call.
@@ -6449,8 +6443,7 @@ def _create_with_progress_once(
         # request reproduces the real error for the except-chains.
         logger.debug("Auxiliary %s: streamed request failed (%s); retrying non-streaming",
                      task or "call", exc)
-        _notify_aux_dispatch()
-        response = client.chat.completions.create(**kwargs)
+        response = _send_chat_request(client, kwargs)
         _notify_aux_provider_response()
         return response
     # Some shims (MoA quiet mode, defensive adapters) return a complete response despite
@@ -7254,8 +7247,10 @@ def call_llm(
     extra_headers: Optional[Dict[str, str]] = None, api_mode: str = None, stream: bool = False,
     stream_options: dict = None, route_info: Optional[Dict[str, str]] = None,
     latency_info: Optional[Dict[str, int]] = None,
+    on_request_start: Optional[Callable[[], None]] = None,
 ) -> Any:
-    """Run an auxiliary LLM request, applying the configured task limit."""
+    """Run an auxiliary LLM request, applying the configured task limit. ``on_request_start``
+    fires before every physical send, retries and fallbacks included."""
     queue_started_at = time.monotonic()
     semaphore = _acquire_sync_aux_semaphore(task)
     if semaphore is not None:
@@ -7264,6 +7259,12 @@ def call_llm(
     if latency_info is not None:
         latency_info["queue_wait_ms"] = _elapsed_ms(queue_started_at, request_started_at)
     prior_progress_hook = getattr(_aux_progress, "hook", None)
+
+    def on_dispatch() -> None:
+        _stamp_latency_once(latency_info, "provider_dispatch_ms", request_started_at)
+        if on_request_start is not None:
+            on_request_start()
+
     try:
         with (
             scoped_runtime_main(main_runtime),
@@ -7272,8 +7273,7 @@ def call_llm(
                 if callable(prior_progress_hook)
                 else ((lambda: None) if latency_info is not None else None)
             ),
-            _aux_thread_local_hook(_aux_dispatch, functools.partial(
-                _stamp_latency_once, latency_info, "provider_dispatch_ms", request_started_at)),
+            _aux_thread_local_hook(_aux_dispatch, on_dispatch),
             _aux_thread_local_hook(_aux_provider_response, functools.partial(
                 _stamp_latency_once, latency_info, "time_to_first_progress_ms", request_started_at)),
         ):
@@ -7411,7 +7411,7 @@ def _call_llm_impl(
         if task == "moa_aggregator" and isinstance(client, CodexAuxiliaryClient):
             # Responses-shim clients consume the stream internally and return a completed
             # object Relay's managed stream would iterate; the MoA facade wraps it as one chunk.
-            return client.chat.completions.create(**kwargs)
+            return _send_chat_request(client, kwargs)
         return _relay_sync_stream(client, kwargs, provider=request_provider, api_mode=req.resolved_api_mode)
 
     def _primary(**validate_kw: Any) -> Any:

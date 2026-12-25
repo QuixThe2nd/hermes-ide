@@ -169,7 +169,8 @@ class TestSchemaMigrationV22:
 
 
 class TestAmbientAccountingContext:
-    def test_record_aux_usage_writes_through_context(self, db):
+    @pytest.mark.parametrize("provider", ["gemini", "anthropic"])
+    def test_record_aux_usage_writes_through_context(self, db, provider):
         from agent.aux_accounting import (
             record_aux_usage,
             reset_accounting_context,
@@ -179,7 +180,7 @@ class TestAmbientAccountingContext:
         db.create_session("s1", source="cli")
         token = set_accounting_context(db, "s1")
         try:
-            record_aux_usage(_mk_response(model="aux-m"), "vision", provider="gemini")
+            record_aux_usage(_mk_response(model="aux-m"), "vision", provider=provider)
         finally:
             reset_accounting_context(token)
         rows = _usage_rows(db, "s1")
