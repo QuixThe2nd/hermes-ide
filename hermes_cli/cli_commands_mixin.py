@@ -1501,7 +1501,7 @@ class CLICommandsMixin:
         """Persist <subsystem>.write_approval to config (for /memory|/skills approval)."""
         _save(f"{subsystem}.write_approval", bool(enabled))
 
-    # ---- prompt-queueing handlers: /learn, /plan, /init -----------------------------------
+    # ---- prompt-queueing handlers: /learn, /plan, /reframe, /sharpen, /s, /init ----------
     def _queue_prompt_turn(self, msg: str, command: str) -> None:
         """Inject ``msg`` onto the agent's input queue as the next normal user turn (the
         /learn, /plan, /init pattern: no engine, no model-tool footprint, prompt-cache safe)."""
@@ -1528,6 +1528,31 @@ class CLICommandsMixin:
         print(f"\n📋 Planning: {_ellipsize(task, 80)}" if task
               else "\n📋 Planning from this conversation's context...")
         self._queue_prompt_turn(build_plan_prompt(task), "/plan")
+
+    def _handle_reframe_command(self, cmd: str):
+        """Handle /reframe — teach the expert words for what the user is building, then
+        rewrite their description with them. Transform only: nothing is executed."""
+        from agent.reframe_sharpen_prompt import build_reframe_prompt
+        description = _command_arg(cmd)
+        print(f"\n🔤 Reframing: {_ellipsize(description, 80)}" if description
+              else "\n🔤 Reframing from this conversation's context...")
+        self._queue_prompt_turn(build_reframe_prompt(description), "/reframe")
+
+    def _handle_sharpen_command(self, cmd: str):
+        """Handle /sharpen — make a task deeper, not bigger, then rewrite the prompt."""
+        from agent.reframe_sharpen_prompt import build_sharpen_prompt
+        prompt = _command_arg(cmd)
+        print(f"\n🔪 Sharpening: {_ellipsize(prompt, 80)}" if prompt
+              else "\n🔪 Sharpening this conversation's task...")
+        self._queue_prompt_turn(build_sharpen_prompt(prompt), "/sharpen")
+
+    def _handle_s_command(self, cmd: str):
+        """Handle /s — reframe first, then sharpen the reframed description, in one pass."""
+        from agent.reframe_sharpen_prompt import build_s_prompt
+        prompt = _command_arg(cmd)
+        print(f"\n✨ Reframing + sharpening: {_ellipsize(prompt, 80)}" if prompt
+              else "\n✨ Reframing + sharpening this conversation's prompt...")
+        self._queue_prompt_turn(build_s_prompt(prompt), "/s")
 
     def _handle_init_command(self, cmd: str):
         """Handle /init — generate or update AGENTS.md from a project scan performed by the
