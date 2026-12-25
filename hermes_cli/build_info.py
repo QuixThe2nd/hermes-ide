@@ -20,7 +20,8 @@ def _read_stripped(path: Path) -> str:
 
 
 def _sha_or_none(value: str) -> Optional[str]:
-    return value if len(value) == 40 else None
+    # Hex, not just length: a ref aliasing another holds "ref: refs/heads/…", which can be 40 long.
+    return value if len(value) == 40 and set(value) <= set("0123456789abcdef") else None
 
 
 def _resolve_git_head_sha(project_root: Path) -> Optional[str]:
