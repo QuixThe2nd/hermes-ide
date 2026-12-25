@@ -155,6 +155,29 @@ def test_bad_offsets_are_named(tmp_path, args, fragment):
     assert fragment in result["error"] and "content" not in result
 
 
+@pytest.mark.parametrize("name, data", [
+    ("a.docx", b"PK\x03\x04\x00"), ("a.XLSX", b"PK\x03\x04\x00"),
+    ("binary.pdf", b"%PDF-1.4\n\x00\xff\xfe" * 50), ("ascii.pdf", b"%PDF-1.4\n1 0 obj\n" * 50),
+])
+def test_documents_say_to_read_without_char_offset(tmp_path, monkeypatch, name, data):
+    monkeypatch.setattr("tools.read_extract._anydoc_module", SimpleNamespace())  # PDF converter installed
+    (tmp_path / name).write_bytes(data)
+    result = _read(tmp_path / name, "document", char_offset=1)
+    assert "without char_offset" in result.get("error", ""), result
+
+
+def test_notebooks_still_page_as_json(tmp_path):
+    (tmp_path / "n.ipynb").write_text('{"cells": []}')
+    assert _read(tmp_path / "n.ipynb", "notebook", char_offset=1)["content"].startswith('{"cells": []}\n[chars ')
+
+
+def test_an_empty_file_reads_as_it_does_without_char_offset(tmp_path):
+    (tmp_path / "empty.txt").touch()
+    paged = _read(tmp_path / "empty.txt", "empty", char_offset=1)
+    assert _has_full_write_baseline(str(tmp_path / "empty.txt"), "empty")
+    assert "empty" in paged["hint"] and paged == _read(tmp_path / "empty.txt", "plain")
+
+
 def test_guards_still_apply(tmp_path):
     (tmp_path / "blob").write_bytes(b"\x7fELF\x00\x01\x02" * 50)
     (tmp_path / "pic.png").write_bytes(b"\x89PNG\r\n\x1a\n")

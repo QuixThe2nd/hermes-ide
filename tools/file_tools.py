@@ -27,7 +27,7 @@ from tools.file_operations import (
     ShellFileOperations, normalize_read_pagination, normalize_search_pagination)
 from tools.file_operations_common import DEFAULT_READ_LIMIT, count_conflict_blocks
 from tools import file_state
-from tools.file_tools_char_pages import parse_char_offset, read_char_page
+from tools.file_tools_char_pages import parse_char_offset, read_char_page, refuse_document
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
 from tools.file_tools_paths import (
     _expand_tilde, _path_resolution_warning, _resolve_base_dir, _resolve_path_for_task)
@@ -671,9 +671,10 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         if block_error:
             return tool_error(block_error)
 
-        extracted = None if char_offset else _read_extracted_document(path, _resolved, offset, limit, task_id)
-        if extracted is not None:
-            return extracted
+        document = (refuse_document(path, _resolved) if char_offset
+                    else _read_extracted_document(path, _resolved, offset, limit, task_id))
+        if document is not None:
+            return document
 
         # The extension is a claim, so this message names only the extension;
         # the content-sniffing path names the actual magic-byte type.
@@ -717,7 +718,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
                     _record_not_found("read", resolved_str, task_id, error_json)
                 return error_json
             return _finish_read(result_dict, path, _record_successful_read(
-                task_data, task_id, path, resolved_str, region, dedup_key, partial=True))
+                task_data, task_id, path, resolved_str, region, dedup_key, partial=bool(result_dict["content"])))
 
         result = _get_file_ops(task_id).read_file(path, offset, limit)
         result_dict = result.to_dict()

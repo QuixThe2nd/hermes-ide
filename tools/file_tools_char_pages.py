@@ -9,6 +9,8 @@ import os
 
 from tools.budget_config import _configured_result_size
 from tools.file_operations import describe_binary_file
+from tools.read_extract import is_extractable_document
+from tools.registry import tool_error
 from tools.tool_result_pages import in_saved_results_dir, page_marker, redacted_view
 
 # Every page fetches and redacts the whole file, since a secret is only recognised in full.
@@ -24,6 +26,15 @@ def parse_char_offset(value) -> int:
     if offset < 1:
         raise ValueError(f"char_offset must be a whole number of 1 or more, got {value!r}.")
     return offset
+
+
+def refuse_document(path: str, resolved) -> str | None:
+    """An error for a file whose text only a plain read extracts. A notebook is JSON and pages as it is."""
+    suffix = resolved.suffix.lower()
+    if suffix == ".ipynb" or not is_extractable_document(str(resolved)):
+        return None
+    return tool_error(f"char_offset cannot page '{path}' ({suffix}). Call read_file without char_offset: "
+                      "it extracts the document's text.")
 
 
 def read_char_page(file_ops, resolved: str, path: str, char_offset: int, max_chars: int) -> dict:
@@ -46,6 +57,9 @@ def read_char_page(file_ops, resolved: str, path: str, char_offset: int, max_cha
         data = binascii.a2b_base64(fetched.base64_content or "")  # b64decode would copy the text first
         del fetched
 
+    if not data:  # the same answer as a plain read
+        return file_ops._assemble_read_result(
+            "", offset=1, end_line=1, total_lines=0, file_size=0, file_ends_with_newline=None).to_dict()
     # A saved result is text Hermes encoded itself; a NUL in it is a character, not a file type.
     if not in_saved_results_dir(resolved) and file_ops._is_likely_binary_bytes(data[:1000]):
         return {"error": describe_binary_file(data[:1000], len(data)) + " char_offset reads UTF-8 text only."}
