@@ -156,6 +156,8 @@ class GatewayStartupMixin:
         # Bypasses the inbound restore gate (which would re-queue it here).
         try:
             setattr(event, "_hermes_startup_restore_replay", True)
+            # Parking deferred it; from here its outcome is whatever the replay does.
+            event._gateway_processing_deferred = False
         except Exception:
             pass
         # Pre-claim the runner slot exactly like _schedule_resume_pending_sessions:

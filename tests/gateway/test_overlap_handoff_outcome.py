@@ -331,3 +331,17 @@ async def test_message_parked_during_startup_restore_is_classified_once(world):
 
     assert [(turn.text, turn.leased) for turn in world.turns] == [("ship the release", True)]
     assert new.finished() == answered("ship the release", ProcessingOutcome.DEFERRED)
+
+
+@pytest.mark.asyncio
+async def test_command_parked_during_startup_restore_finishes_when_answered(world):
+    """A replayed command starts no turn, so nothing downstream clears the parked marker."""
+    new = world.generation("new").attach().hold_startup_restore()
+    await world.hub.receive("/status")
+    await new.settle()
+
+    await new.runner._finish_startup_restore()
+    await new.settle()
+
+    world.hub.adapter.send.assert_awaited()
+    assert new.finished() == {**answered("/status", ProcessingOutcome.DEFERRED), "goal_intent": []}
