@@ -58,6 +58,42 @@ def _rebuild_durable_history(turn, preparation: TurnMessagePreparation) -> None:
     )
 
 
+RETRYABLE_CLAIM_VERDICTS = frozenset({"superseded"})
+
+
+def should_retry_claim(claim: str) -> bool:
+    """Python twin of internal/startuprecovery.RetryClaimOnce.
+
+    Only "superseded" is retried: the durable transcript tail moved because
+    the dying generation persists its final row while the successor loads
+    history; reloading and claiming again compares the current tail.
+    "already_claimed" would race a duplicate recovery, "unavailable" has no
+    substrate.
+    """
+    return claim in RETRYABLE_CLAIM_VERDICTS
+
+
+def _reload_after_claim_loss(turn, preparation: TurnMessagePreparation) -> bool:
+    """Reload the transcript after losing the recovery claim to 'superseded'."""
+    ctx = turn._ctx
+    try:
+        reloaded = turn._runner.session_store.load_transcript(ctx.session_id)
+    except Exception:
+        logger.warning(
+            "Transparent resume: transcript reload after claim loss raised",
+            exc_info=True,
+        )
+        return False
+    if not isinstance(reloaded, list):
+        logger.warning(
+            "Transparent resume: transcript reload after claim loss was not a list"
+        )
+        return False
+    ctx.history = reloaded
+    _rebuild_durable_history(turn, preparation)
+    return True
+
+
 def _queue_resume_user_text(turn, text: str) -> None:
     """Preserve raced-in user bytes until the interrupted batch is closed."""
     ctx = turn._ctx
@@ -469,6 +505,10 @@ def _replay_interrupted_batch(turn, preparation: TurnMessagePreparation) -> None
     claim = claim_forced_recovery_ownership(
         turn._runner.session_store, ctx.session_id, ctx.history
     )
+    if should_retry_claim(claim) and _reload_after_claim_loss(turn, preparation):
+        claim = claim_forced_recovery_ownership(
+            turn._runner.session_store, ctx.session_id, ctx.history
+        )
     if claim != "claimed":
         _stand_down_for_claim_loss(turn, preparation, claim)
         return

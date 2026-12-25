@@ -65,3 +65,23 @@ func Decide(cleanMarker, ledgerUnclean bool) Mode {
 	}
 	return ModeRecover
 }
+
+// Claim verdicts returned by the gateway's forced-recovery claim. These are
+// the Go twin of the strings used by gateway/run_turn_recovery.py.
+const (
+	ClaimClaimed      = "claimed"
+	ClaimAlreadyOwned = "already_claimed"
+	ClaimSuperseded   = "superseded"
+	ClaimUnavailable  = "unavailable"
+)
+
+// RetryClaimOnce reports whether a lost forced-recovery claim should be
+// retried exactly once. Only "superseded" qualifies: the durable transcript
+// tail moved because the dying generation persists its final row while the
+// successor loads history; reloading and claiming again compares the current
+// tail. "already_claimed" would race a duplicate recovery, and "unavailable"
+// has no substrate to retry against. An empty claim is never retried.
+// Retry is performed at most once by the caller.
+func RetryClaimOnce(claim string) bool {
+	return claim == ClaimSuperseded
+}

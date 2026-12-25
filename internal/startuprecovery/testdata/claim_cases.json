@@ -1,0 +1,9 @@
+{
+  "cases": [
+    {"name": "claimed", "claim": "claimed", "expect_retry": false},
+    {"name": "already_claimed", "claim": "already_claimed", "expect_retry": false},
+    {"name": "superseded", "claim": "superseded", "expect_retry": true},
+    {"name": "unavailable", "claim": "unavailable", "expect_retry": false},
+    {"name": "empty", "claim": "", "expect_retry": false}
+  ]
+}

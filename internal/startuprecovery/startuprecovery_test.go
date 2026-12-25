@@ -133,3 +133,37 @@ func TestLiveOwnerIsHandoverNotDeath(t *testing.T) {
 		t.Fatal("absent sentinel read as unclean")
 	}
 }
+
+type claimCase struct {
+	Name        string `json:"name"`
+	Claim       string `json:"claim"`
+	ExpectRetry bool   `json:"expect_retry"`
+}
+
+func loadClaimCases(t *testing.T) []claimCase {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("testdata", "claim_cases.json"))
+	if err != nil {
+		t.Fatalf("read claim table: %v", err)
+	}
+	var table struct {
+		Cases []claimCase `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &table); err != nil {
+		t.Fatalf("parse claim table: %v", err)
+	}
+	if len(table.Cases) == 0 {
+		t.Fatal("claim table has no cases")
+	}
+	return table.Cases
+}
+
+func TestClaimRetryTable(t *testing.T) {
+	for _, tc := range loadClaimCases(t) {
+		t.Run(tc.Name, func(t *testing.T) {
+			if got := RetryClaimOnce(tc.Claim); got != tc.ExpectRetry {
+				t.Fatalf("RetryClaimOnce(%q) = %t, want %t", tc.Claim, got, tc.ExpectRetry)
+			}
+		})
+	}
+}
