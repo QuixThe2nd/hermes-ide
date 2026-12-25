@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Optional
@@ -46,6 +47,38 @@ def classify_uv_failure(stage: str, returncode: int, output: str) -> InstallErro
     if any(marker in lowered for marker in _RESOLVER_MARKERS):
         return ResolutionConflict("venv", cause)
     return InstallError("venv", cause)
+
+_WORKSPACE_HEADER = "[tool.uv.workspace]"
+
+
+def _strip_generated_workspace_block(core_text: str) -> str:
+    """Return core text minus a trailing workspace block this module wrote.
+
+    The process's repo_root() may itself BE a previously generated
+    workspace root (the gateway venv runs from one); its pyproject then
+    already ends with the block _generate_pyproject appended — blank
+    separator, header, one members line — and re-appending it would
+    duplicate the table, breaking uv's TOML parse ("duplicate key").
+    The generated block is always the file's tail, so truncating at the
+    LAST header is safe; anything after that header other than one
+    ``members = [...]`` line and blank lines is foreign/hand-edited and
+    fails closed instead of being silently dropped."""
+    lines = core_text.rstrip("\n").splitlines()
+    try:
+        header = len(lines) - 1 - lines[::-1].index(_WORKSPACE_HEADER)
+    except ValueError:
+        return core_text
+    remainder = [ln.strip() for ln in lines[header + 1:] if ln.strip()]
+    if len(remainder) != 1 or not re.fullmatch(r"members\s*=\s*\[.*\]", remainder[0]):
+        raise InstallError(
+            "venv",
+            "core pyproject carries a [tool.uv.workspace] block pm did not "
+            "generate; refusing to rewrite it",
+        )
+    end = header
+    while end > 0 and not lines[end - 1].strip():
+        end -= 1
+    return "\n".join(lines[:end]) + "\n"
 
 
 def workspace_root() -> Path:
@@ -141,7 +174,9 @@ def _generate_pyproject(plugin_dirs: list[Path], root: Optional[Path] = None) ->
     root.mkdir(parents=True, exist_ok=True)
 
     core_pyproject = paths.repo_root() / "pyproject.toml"
-    core_text = core_pyproject.read_text(encoding="utf-8-sig")
+    core_text = _strip_generated_workspace_block(
+        core_pyproject.read_text(encoding="utf-8-sig")
+    )
 
     members = [_member_rel(root, _workspace_member(Path(p), root))
                for p in {str(Path(p).resolve()) for p in plugin_dirs}]
