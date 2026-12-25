@@ -11491,7 +11491,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     # The one marked overlap successor may attach to the Discord hub before it wins this claim.
     from gateway.overlap_restart import (
         GATEWAY_CLAIM_SUCCESSOR_PENDING, OVERLAP_PREDECESSOR_PID_ENV, OVERLAP_SUCCESSOR_ENV,
-        overlap_predecessor_pid,
+        feed_watchdog_during_successor_boot, overlap_predecessor_pid,
     )
     runner._launched_as_overlap_successor = os.environ.get(OVERLAP_SUCCESSOR_ENV) == "1"
     _claim_state = _start_gateway_claim_pid_file()
@@ -11506,6 +11506,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         # The runner and claim task now own this one-shot launch state; do not leak it into tool children.
         os.environ.pop(OVERLAP_SUCCESSOR_ENV, None)
         os.environ.pop(OVERLAP_PREDECESSOR_PID_ENV, None)
+    await feed_watchdog_during_successor_boot(runner)
 
     # A pending successor is not a truthful control-plane authority yet; its socket starts after the claim.
     _control_server = None

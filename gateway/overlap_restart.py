@@ -296,6 +296,22 @@ async def _connect_held_adapters(runner: Any) -> None:
             runner._overlap_deferred_secondary_adapters = True
 
 
+async def feed_watchdog_during_successor_boot(runner: Any) -> None:
+    """Start an overlap successor's watchdog pings before its long boot work.
+
+    The predecessor can hand MAINPID over at any moment of that work, and
+    from then on systemd hears only this process. ``_launched_as_overlap_successor``
+    decides, not ``_overlap_successor_pending``: a predecessor frees the lock
+    when its drain starts, so its successor may own the lock before booting
+    and still be handed MAINPID in the middle of it. READY=1 stays with
+    ``_start_systemd_watchdog`` (Go twin: ResolveFeedStart).
+    """
+    if not runner._launched_as_overlap_successor or runner.config.systemd_watchdog_seconds <= 0:
+        return
+    if runner._start_watchdog_feed(booting=True):
+        await asyncio.sleep(0)  # let the first ping out before boot work can hold the loop
+
+
 async def start_deferred_adapters(runner: Any) -> None:
     """Start adapters held back during the non-authoritative overlap window.
 
@@ -790,6 +806,7 @@ def handover_systemd_overlap_successor(runner: Any, planned_exit_code: Optional[
     supervisor replacement by returning False.
     """
     from gateway.restart import GATEWAY_OVERLAP_RESTART_EXIT_CODE
+    from gateway.systemd_notify import handover_main_pid, notify, watchdog_interval_seconds
 
     if planned_exit_code != GATEWAY_OVERLAP_RESTART_EXIT_CODE:
         return False
@@ -820,8 +837,6 @@ def handover_systemd_overlap_successor(runner: Any, planned_exit_code: Optional[
         if identity == "live":
             if not managed:
                 return True
-            from gateway.systemd_notify import handover_main_pid
-
             if handover_main_pid(successor_pid):
                 # Close the check/notify race: a successor that died during the
                 # transfer must not authorize the predecessor's exit 76.
@@ -849,6 +864,10 @@ def handover_systemd_overlap_successor(runner: Any, planned_exit_code: Optional[
         watchdog_done = getattr(runner, "_shutdown_watchdog_done", None)
         if watchdog_done is not None:
             watchdog_done.set()
+        # This wait holds the event loop, so the watchdog's ping task cannot run while
+        # this process is still the unit's main PID (Go twin: PlannedExitPass).
+        if watchdog_interval_seconds() is not None:
+            notify("WATCHDOG=1")
         time.sleep(0.2)
 
 
