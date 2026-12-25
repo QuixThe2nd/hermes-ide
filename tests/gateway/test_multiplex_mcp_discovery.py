@@ -45,6 +45,38 @@ async def test_gateway_boot_discovers_mcp_under_every_profile_home(
 
 
 @pytest.mark.asyncio
+async def test_a_connect_cancelled_by_reload_does_not_cost_the_other_profiles_their_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``/reload-mcp`` stopping the shared loop surfaces in the pass as a cancelled future."""
+    from concurrent.futures import CancelledError
+
+    import gateway.run as gateway_run
+    from tools import mcp_tool_discovery as _mcp_discovery
+
+    homes = [("default", tmp_path / "default"), ("worker", tmp_path / "worker")]
+    for _name, home in homes:
+        home.mkdir()
+    seen: list[Path] = []
+
+    def fake_discover() -> list[str]:
+        seen.append(get_hermes_home())
+        if len(seen) == 1:
+            raise CancelledError
+        return []
+
+    monkeypatch.setattr(
+        "hermes_cli.profiles.profiles_to_serve",
+        lambda multiplex=True, profile_allowlist=None: homes,
+    )
+    monkeypatch.setattr(_mcp_discovery, "discover_mcp_tools", fake_discover)
+
+    await gateway_run._discover_gateway_mcp_tools(GatewayConfig(multiplex_profiles=True))
+
+    assert seen == [home for _, home in homes]
+
+
+@pytest.mark.asyncio
 async def test_reload_mcp_only_touches_requesting_profile(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

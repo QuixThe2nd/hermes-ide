@@ -303,6 +303,7 @@ def _select_new_servers(servers: Dict[str, dict]) -> Dict[str, dict]:
     refresh per-server bookkeeping. Known servers without a live session are parked or
     mid-reconnect with tools deregistered, so nothing else can nudge them: signal a reconnect."""
     with _core._lock:
+        _loop._raise_if_discovery_stopped()
         current_scope = _core._mcp_registry_scope()
         # This scope's own connections OR shared ones it adopted (``register_connected_into_current_scope``
         # ran first): a same-named server owned by ANOTHER profile with other credentials is not
@@ -485,6 +486,7 @@ def _acquire_discovery_lock_with_retry():
         return cookie
     logger.debug("Another process holds MCP discovery lock -- retrying with backoff")
     for _ in range(_core._MCP_DISCOVERY_LOCK_MAX_RETRIES):
+        _loop._raise_if_discovery_stopped()
         time.sleep(_core._MCP_DISCOVERY_LOCK_RETRY_DELAY_S)
         cookie = _loop._try_acquire_mcp_discovery_lock()
         if cookie is not None:
