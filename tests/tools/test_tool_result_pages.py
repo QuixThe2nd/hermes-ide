@@ -274,13 +274,19 @@ def test_page_size_follows_the_calling_sessions_context(tmp_path):
 
 
 def test_parallel_pages_share_a_small_models_turn_budget(tmp_path):
-    """Every turn stays inside the budget, and the markers still reach every character once."""
+    """Every turn stays inside the budget, and the markers still reach every character once, whether
+    they start at a file or at page one of a saved result."""
     (tmp_path / "home" / "config.yaml").unlink()
     sources = {"prose": "plain words " * 6000, "escapes": '"\\\n\t€😀' * 6000, "short": "tail " * 3000, "tiny": "end"}
     for name, text in sources.items():
         (tmp_path / name).write_text(text)
     budget, agent = budget_for_context_window(32_000), _agent(32_000)
     pending, walked = {name: (str(tmp_path / name), 1) for name in sources}, dict.fromkeys(sources, "")
+    sources["saved"] = "a line of output\n" * 4000
+    first = maybe_persist_tool_result(sources["saved"], "terminal", "call", None, budget)
+    walked["saved"], _, line = first.rpartition("\n")
+    _, end, _, saved_path = parse_page_marker(line)
+    pending["saved"] = (saved_path, end + 1)
     while pending:
         results = _turn(agent, "walk", *({"path": path, "char_offset": at} for path, at in pending.values()))
         assert max(map(len, results)) <= budget.default_result_size and sum(map(len, results)) <= budget.turn_budget
@@ -292,7 +298,7 @@ def test_parallel_pages_share_a_small_models_turn_budget(tmp_path):
             if end == total:
                 del pending[name]
     assert all(walked[name] == text for name, text in sources.items())
-    assert not (tmp_path / "home" / "cache" / "spillover").exists()
+    assert os.listdir(tmp_path / "home" / "cache" / "spillover") == [Path(saved_path).name]  # no page saved again
 
 
 def test_result_that_fits_the_preview_advertises_no_page():
