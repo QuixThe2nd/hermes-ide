@@ -1858,6 +1858,7 @@ class GatewayInboundMixin:
                 adapter = self._adapter_for_source(source)
                 if adapter:
                     merge_pending_message_event(adapter._pending_messages, _quick_key, event)
+                    event._gateway_processing_deferred = True
                 return None
 
 
@@ -1892,6 +1893,7 @@ class GatewayInboundMixin:
                         event,
                         merge_text=True,
                     )
+                    event._gateway_processing_deferred = True
                 return None
             if _drain_refuses:
                 return self._busy_drain_admission(event, _quick_key)

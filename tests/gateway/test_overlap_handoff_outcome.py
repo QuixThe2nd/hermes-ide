@@ -144,6 +144,22 @@ class Generation:
         self.runner._startup_restore_queue, self.runner._startup_restore_tasks = [], []
         return self
 
+    def resume_interrupted_session_during_next_admission(self):
+        """A platform reconnect schedules the auto-resume while a user message is being admitted."""
+        runner, start = self.runner, self.adapter.on_processing_start
+        runner.session_store.get_or_create_session(SOURCE)
+        runner.session_store.mark_resume_pending(KEY, reason="restart_interrupted")
+        self.resumes_scheduled = 0
+
+        async def on_start(event):
+            if not self.resumes_scheduled:
+                self.resumes_scheduled = runner._schedule_resume_pending_sessions(
+                    platform=Platform.DISCORD)
+            await start(event)
+
+        self.adapter.on_processing_start = on_start
+        return self
+
     def finished(self):
         """Everything this process and the hub recorded about the message so far."""
         return {"outcomes": self.outcomes, "reactions": self.hub.reactions,
@@ -345,3 +361,17 @@ async def test_command_parked_during_startup_restore_finishes_when_answered(worl
 
     world.hub.adapter.send.assert_awaited()
     assert new.finished() == {**answered("/status", ProcessingOutcome.DEFERRED), "goal_intent": []}
+
+
+@pytest.mark.asyncio
+async def test_message_queued_behind_an_auto_resume_is_not_reported_as_answered(world):
+    new = world.generation("new").attach().resume_interrupted_session_during_next_admission()
+    await world.hub.receive("ship the release")
+    await new.settle()
+
+    assert new.resumes_scheduled == 1
+    assert [turn.text for turn in world.turns] == ["", "ship the release"]
+    *queued, final = new.outcomes
+    assert (set(queued), final) == ({ProcessingOutcome.DEFERRED}, ProcessingOutcome.SUCCESS)
+    assert world.hub.reactions == ["✅"]
+    assert world.hub.recovery_row() == ("responded", 1)
