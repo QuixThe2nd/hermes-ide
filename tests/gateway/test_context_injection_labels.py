@@ -492,6 +492,7 @@ def _python_twin(section, case):
         context_injection_heading_lines,
         llm_call_gate,
         llm_call_heading,
+        text_queue_gate,
     )
 
     if section == "llm_call_cases":
@@ -499,6 +500,9 @@ def _python_twin(section, case):
 
     if section == "llm_call_gate_cases":
         return llm_call_gate(case["tool_progress"], case["run_current"], case["interrupted"])
+
+    if section == "text_queue_gate_cases":
+        return text_queue_gate(case["tool_progress"], case["has_queue"], case["native_cards"], case["can_edit"])
 
     if section == "llm_call_retry_cases":
         from agent.context_injection_cards import llm_call_retry_attempt
@@ -578,6 +582,9 @@ _CONTRACT_SECTIONS = {
         lambda c: {"op": "llm_call_gate", "tool_progress": c["tool_progress"],
                    "run_current": c["run_current"], "interrupted": c["interrupted"]},
         lambda c: c["expect_emit"],
+    ),
+    "text_queue_gate_cases": (
+        lambda c: {"op": "text_queue_gate", **c}, lambda c: c["expect_queue"],
     ),
     "llm_call_retry_cases": (
         lambda c: {"op": "llm_call_retry", "base_request_id": c["base_request_id"],

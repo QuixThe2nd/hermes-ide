@@ -863,7 +863,7 @@ def _memory_turn_start_and_prefetch(
     with timed_phase(agent, "mem"), suppress(Exception):
         if not is_trivial_prompt(_query):
             # Recall-start line: the prefetch below blocks the first model
-            # call for seconds; announce it on the lifecycle status rail.
+            # call for seconds; announce it before the lookup starts.
             # Best-effort — a broken presenter must never skip the recall.
             with suppress(Exception):
                 from gateway.context_injection_labels import (

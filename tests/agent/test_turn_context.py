@@ -504,7 +504,7 @@ def test_recall_indicator_skipped_when_nothing_injected():
 
 # Recall-start status line ("🧠 Initiating memory recall"): the prefetch
 # blocks the first model call for seconds, so the prologue announces the
-# lookup's START on the lifecycle status rail. The gate is pinned by the
+# lookup's START through ``_emit_status``. The gate is pinned by the
 # shared table (labels.json "recall_start_cases"); the Go twin asserts the
 # same cases against RecallStartGate, so the twins cannot drift.
 _RECALL_START_CASES = json.loads(

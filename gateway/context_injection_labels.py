@@ -83,6 +83,11 @@ def llm_call_gate(tool_progress: Any, run_current: Any, interrupted: Any) -> boo
     return bool(tool_progress) and bool(run_current) and not interrupted
 
 
+def text_queue_gate(tool_progress: Any, has_queue: Any, native_cards: Any, can_edit: Any) -> bool:
+    """Twin of ``TextQueueGate``: False means a queued line would never be shown."""
+    return bool(tool_progress and has_queue and can_edit) and not native_cards
+
+
 def _memory_heading(recalled_count: Any) -> str:
     if (
         isinstance(recalled_count, int)
