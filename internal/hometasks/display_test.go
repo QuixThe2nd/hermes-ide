@@ -9,7 +9,7 @@ import (
 // shows reports whether Discord displays the task's current record.
 func shows(f *fakeDiscord, e *Env, task Task) (problems []string) {
 	thread := f.channel(task.ThreadID)
-	if !strings.HasPrefix(thread.Name, task.Title+" · ") {
+	if thread.Name != task.Title {
 		problems = append(problems, "name "+thread.Name)
 	}
 	content := func(channelID, messageID string) string {

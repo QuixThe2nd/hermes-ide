@@ -266,7 +266,7 @@ func TestResultThreadShowsTheOutcome(t *testing.T) {
 			t.Fatal(err)
 		}
 		bad := closedWrong(t, f, e, task.ID)
-		if name := f.channel(loadTask(t, e.Home, task.ID).ThreadID).Name; bad != nil || !strings.HasSuffix(name, " · done") {
+		if name := f.channel(loadTask(t, e.Home, task.ID).ThreadID).Name; bad != nil || name != task.Title {
 			t.Errorf("thread %q: %q", name, bad)
 		}
 	})

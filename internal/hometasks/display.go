@@ -26,9 +26,9 @@ type displayPart struct {
 	send      func() error
 }
 
-// displayParts lists what Discord should show for a task. The title part
-// tracks the title alone: Discord strictly rate-limits renames, so a state
-// change must never cost one.
+// displayParts lists what Discord should show for a task. The thread's name
+// shows no state: Discord strictly rate-limits renames, so a state change must
+// never cost one.
 func (e *Env) displayParts(t *Task) []displayPart {
 	client := e.discord()
 	message := func(key, channelID, messageID, content string) displayPart {
@@ -54,25 +54,34 @@ func (e *Env) displayParts(t *Task) []displayPart {
 	if t.FirstMessageID != "" {
 		parts = append(parts, message(showPost, t.ThreadID, t.FirstMessageID, FirstPost(t)))
 	}
-	return append(parts, displayPart{showTitle, t.Title, func() error {
-		if t.Shown[showTitle] == "" {
-			// Unknown, not necessarily wrong. Look before spending a rename.
+	name := ThreadName(t)
+	return append(parts, displayPart{showTitle, ActionNonce(t.ID, name), func() error {
+		if older := namedByOlderBuild(t); older || t.Shown[showTitle] == "" {
+			// Not necessarily wrong. Look before spending a rename.
 			thread, err := client.GetChannel(t.ThreadID)
-			if err != nil || namesTask(thread.Name, t) {
+			if err != nil || thread.Name == name || older && !endsInState(thread.Name) {
 				return err
 			}
 		}
-		return client.RenameThread(t.ThreadID, ThreadName(t))
+		return client.RenameThread(t.ThreadID, name)
 	}})
 }
 
-// namesTask accepts any state label: names keep the one they were set with.
-func namesTask(name string, t *Task) bool {
-	return slices.ContainsFunc([]string{StateOpen, StateNeedsYou, StateBroken}, func(state string) bool {
-		named := *t
-		named.State, named.PendingClose = state, ""
-		return ThreadName(&named) == name
-	})
+// namedByOlderBuild reports whether the last confirmed name came from a build
+// that put the state in it. Those builds recorded the bare title as shown.
+func namedByOlderBuild(t *Task) bool { return t.Shown[showTitle] == t.Title }
+
+// endsInState accepts any state: such a name kept the one it was set with. The
+// user chose a name that ends otherwise.
+func endsInState(name string) bool {
+	for _, looks := range []map[string]look{typeLooks, stateLooks} {
+		for _, state := range looks {
+			if strings.HasSuffix(name, " · "+state.label) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // markShown records parts of drawn, the version Discord confirmed. The live
@@ -98,7 +107,8 @@ func (e *Env) owedParts(t *Task) []displayPart {
 // startSending returns t as it is drawn now, and what to send for it. An edit
 // can reach Discord even if its answer is lost or this process dies, so until
 // it is confirmed nothing is known of those parts. The caller saves that
-// before it sends them.
+// before it sends them. An older build's name stays on record as such: it is
+// looked at before every try.
 func (e *Env) startSending(t *Task, except ...string) (*Task, []displayPart) {
 	drawn := *t // keeps what was confirmed before
 	owed := slices.DeleteFunc(e.owedParts(&drawn), func(part displayPart) bool {
@@ -106,7 +116,9 @@ func (e *Env) startSending(t *Task, except ...string) (*Task, []displayPart) {
 	})
 	t.Shown = maps.Clone(t.Shown)
 	for _, part := range owed {
-		delete(t.Shown, part.key)
+		if part.key != showTitle || !namedByOlderBuild(&drawn) {
+			delete(t.Shown, part.key)
+		}
 	}
 	return &drawn, owed
 }

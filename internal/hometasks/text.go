@@ -71,16 +71,10 @@ func causesText(faults []Fault) string {
 	return strings.Join(causes, "; ")
 }
 
-// ThreadName builds the short plain-English title including the state, e.g.
-// "Uber refund · waiting". Discord strictly rate-limits renames, so callers
-// set this at creation and on explicit title edits only — never per state
-// change (forum tags / the starter message carry live state instead).
-func ThreadName(t *Task) string {
-	label := StateLabel(t)
-	room := ThreadNameMax - len([]rune(label)) - 3 // " · "
-	title := truncate(t.Title, room, "…")
-	return fmt.Sprintf("%s · %s", title, label)
-}
+// ThreadName is the task's title, cut to Discord's limit. It never includes the
+// state: Discord strictly rate-limits renames, so forum tags and the starter
+// message carry the live state instead.
+func ThreadName(t *Task) string { return truncate(t.Title, ThreadNameMax, "…") }
 
 // TaskIDMarker is the ownership proof embedded in every first post. Thread
 // adoption scans for it so two tasks that happen to share a title never get

@@ -44,8 +44,10 @@ discord_home_server:
     # 1 adds optional fields; old writers discard pending close, watcher setup,
     # cleanup, request, fault, deadline and progress data. One that does not
     # know working tasks shows them as waiting and says they need you once the
-    # finish time passes. Drain pending work first; check paused watchers
-    # against the backup. Do not mix old and new writers.
+    # finish time passes. One that put a task's state in its thread's name
+    # does so again, once per open task; the next upgrade takes it out. Drain
+    # pending work first; check paused watchers against the backup. Do not mix
+    # old and new writers.
     chat: true          # Lounges: inbox, outbox, tasks (forum or text fallback)
     memory: true        # Category "Memories": text channels explicit-facts, deductions, patterns, contradictions (renames legacy "Honcho Memory"/"Honcho Memories" in place)
     quotas: true        # Category "Models": voice channels Codex, Kimi, z.ai, Grok, except providers set to false in quota_channels.enabled_providers

@@ -17,10 +17,13 @@ func textTask() *Task {
 	}
 }
 
-func TestThreadNameHasStateAndLimit(t *testing.T) {
-	name := ThreadName(textTask())
-	if !strings.Contains(name, "Uber refund") || !strings.Contains(name, "waiting") {
-		t.Fatalf("thread name must carry title + state: %q", name)
+func TestThreadNameIsTheTitleWithinTheLimit(t *testing.T) {
+	for _, title := range []string{"Uber refund", strings.Repeat("x", ThreadNameMax)} {
+		task := textTask()
+		task.Title = title
+		if name := ThreadName(task); name != title {
+			t.Fatalf("thread name must be the title %q: %q", title, name)
+		}
 	}
 	long := textTask()
 	long.Title = strings.Repeat("x", 300)
@@ -48,7 +51,7 @@ func TestThreadNameTruncatesOnRuneBoundary(t *testing.T) {
 	task := textTask()
 	// Multi-byte title: byte-wise truncation can split a rune, producing
 	// invalid UTF-8 that Discord rejects.
-	task.Title = strings.Repeat("é", 95)
+	task.Title = strings.Repeat("é", ThreadNameMax+5)
 	name := ThreadName(task)
 	if !utf8.ValidString(name) {
 		t.Fatalf("thread name must be valid UTF-8: %q", name)
@@ -56,8 +59,8 @@ func TestThreadNameTruncatesOnRuneBoundary(t *testing.T) {
 	if got := len([]rune(name)); got > ThreadNameMax {
 		t.Fatalf("thread name over %d chars: %d", ThreadNameMax, got)
 	}
-	if !strings.HasSuffix(name, "… · waiting") {
-		t.Fatalf("truncation must preserve state: %q", name)
+	if !strings.HasSuffix(name, "é…") {
+		t.Fatalf("a cut title must show it: %q", name)
 	}
 }
 

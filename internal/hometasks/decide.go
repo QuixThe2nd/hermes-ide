@@ -346,8 +346,8 @@ func (t *Task) look() look {
 	return typeLooks[TypeWaiting]
 }
 
-// StateLabel is the short plain-English state phrase used in thread titles
-// and text-mode starter messages.
+// StateLabel is the short plain-English state phrase used in opening posts and
+// text-mode starter messages.
 func StateLabel(t *Task) string { return cmp.Or(t.look().label, t.State) }
 
 // StateTag maps a task to its forum tag ("" = no tag for closed tasks).

@@ -60,7 +60,7 @@ func TestCreateForum(t *testing.T) {
 	if thread == nil {
 		t.Fatal("thread not created on the fake")
 	}
-	if !strings.Contains(thread.Name, "Check the build") {
+	if thread.Name != "Check the build" {
 		t.Fatalf("thread name: %q", thread.Name)
 	}
 	if len(thread.AppliedTags) != 1 || thread.AppliedTags[0] != "tag-rem" {
