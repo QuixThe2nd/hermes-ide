@@ -1,10 +1,14 @@
 """Output speed, context size and cache share reach the footer from the usage each main-model
 request reports: real conversation loop, real gateway result rebuild, real footer build."""
 
+import threading
+import time
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
+import openai
 import pytest
 
 from tests.agent.test_run_agent import _mock_response, _mock_tool_call
@@ -43,12 +47,12 @@ def _provider(clock, *steps):
         clock.advance(seconds)
         if isinstance(outcome, Exception):
             raise outcome
-        return outcome
+        return outcome() if callable(outcome) else outcome
     return request
 
 
-def _turn_footer(agent, clock, model="claude-opus-5-5"):
-    agent.model, agent.valid_tool_names, agent.context_compressor.context_length = model, {"web_search"}, 555_000
+def _turn_footer(agent, clock, model="claude-opus-5-5", window=555_000):
+    agent.model, agent.valid_tool_names, agent.context_compressor.context_length = model, {"web_search"}, window
     with (patch.multiple(agent, _flush_messages_to_session_db=lambda *a, **k: True, _persist_session=lambda *a, **k: None),
           patch("model_tools.handle_function_call", side_effect=lambda *a, **k: clock.advance(5.0) or "ok")):
         result = agent.run_conversation("please summarize the quarterly report")
@@ -110,15 +114,102 @@ def test_reconnect_inside_a_request_restarts_its_clock(clock, monkeypatch, wire)
     assert request_seconds(agent) == 2.0
 
 
-def test_moa_advisors_stay_out_of_the_metrics(clock, monkeypatch, tmp_path):
+def _moa_agent(monkeypatch, tmp_path):
     (tmp_path / "config.yaml").write_text(
         "moa: {default_preset: review, presets: {review: {reference_models: [{provider: openai-codex, model: gpt-5.5}],"
-        " aggregator: {provider: openrouter, model: anthropic/claude-opus-4.8}}}}", encoding="utf-8")
+        " aggregator: {provider: openrouter, model: anthropic/claude-opus-4.8}, aggregator_temperature: 0.4}}}", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    return _make_agent(model="review", provider="moa", enabled_toolsets=["file"])
+
+
+def test_moa_advisors_stay_out_of_the_metrics(clock, monkeypatch, tmp_path):
     monkeypatch.setattr("agent.moa_loop.call_llm", _provider(
         clock, (20.0, _reply(90_000, 9_000, 0)), (2.0, _reply(1_000, 90, 500))))
-    agent = _make_agent(model="review", provider="moa", enabled_toolsets=["file"])
+    agent = _moa_agent(monkeypatch, tmp_path)
     assert _turn_footer(agent, clock, "review").startswith("review · 45t/s · 1.0k ctx (0%) · 50% cache · ")
+
+
+def _chat_client(create):
+    return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)),
+                           base_url="https://openrouter.ai/api/v1", api_key="k")
+
+
+def _moa_footer(clock, monkeypatch, tmp_path, aggregator, stream=False, **kwargs):
+    """A MoA turn's footer with both the advisor and the aggregator sent by the real ``call_llm``."""
+    advisor = _chat_client(_provider(clock, (20.0, _reply(90_000, 9_000, 0))))
+    monkeypatch.setattr("agent.auxiliary_client._get_cached_client",
+                        lambda provider, *a, **k: (advisor if provider == "openai-codex" else aggregator, "m"))
+    monkeypatch.setattr("agent.auxiliary_client.time", SimpleNamespace(**{**vars(time), "sleep": clock.advance}))
+    agent = _moa_agent(monkeypatch, tmp_path)
+    agent.stream_delta_callback = (lambda _text: None) if stream else None
+    return _turn_footer(agent, clock, "review", **kwargs).split(" · api ")[0]
+
+
+def _failure(status, message="upstream broke"):
+    error = Exception(message)
+    error.status_code = status
+    return error
+
+
+_DROPPED = openai.APIConnectionError(request=httpx.Request("POST", "https://openrouter.ai/api/v1"))
+
+
+@pytest.mark.parametrize("stream,failures", [
+    pytest.param(False, [_failure(503), _DROPPED], id="transient-retries"),
+    pytest.param(False, [_failure(402, "can only afford 7117")], id="clamped-output-cap"),
+    pytest.param(False, [_failure(400, "Unsupported parameter: temperature")], id="parameter-strip"),
+    pytest.param(False, [_failure(401)], id="credential-refresh"),
+    pytest.param(False, [_DROPPED] * 3, id="provider-fallback"),
+    pytest.param(True, [_DROPPED], id="stream-reconnect"),
+])
+def test_moa_speed_counts_only_the_attempt_that_answered(clock, monkeypatch, tmp_path, stream, failures):
+    client = _chat_client(_provider(clock, *((30.0, f) for f in failures), (2.0, _reply(1_000, 90, 500))))
+    monkeypatch.setattr("agent.auxiliary_client._refresh_provider_credentials", lambda *a, **k: True)
+    monkeypatch.setattr("agent.auxiliary_client._try_configured_fallback_chain", lambda *a, **k: (client, "fb", "openrouter"))
+    footer = _moa_footer(clock, monkeypatch, tmp_path, client, stream)
+    assert footer == "review · 45t/s · 1.0k ctx (0%) · 50% cache"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_moa_speed_leaves_out_a_rejected_anthropic_stream(clock, monkeypatch, tmp_path, stream):
+    from agent.auxiliary_client import AnthropicAuxiliaryClient
+
+    message = SimpleNamespace(content=[SimpleNamespace(type="text", text="Done.")], stop_reason="end_turn",
+                              usage=SimpleNamespace(input_tokens=1_000, output_tokens=90))
+    wire = SimpleNamespace(stream=_provider(clock, (30.0, Exception("streaming is not supported"))),
+                           create=_provider(clock, (2.0, message)))
+    client = AnthropicAuxiliaryClient(SimpleNamespace(messages=wire), "m", "k", "https://api.anthropic.com")
+    assert " · 45t/s · " in _moa_footer(clock, monkeypatch, tmp_path, client, stream)
+
+
+def test_concurrent_auxiliary_calls_leave_the_moa_speed_alone(clock, monkeypatch, tmp_path):
+    from agent.auxiliary_client import call_llm
+
+    def answer():
+        """The aggregator's reply; two title calls, one on this thread, start and end while it runs."""
+        title = partial(call_llm, task="title_generation", provider="openrouter", model="m",
+                        messages=[{"role": "user", "content": "hi"}])
+        title()
+        worker = threading.Thread(target=title)
+        worker.start()
+        worker.join()
+        return _reply(1_000, 90, 500)
+
+    title_reply = (0.5, _reply(9_000, 900, 0))
+    client = _chat_client(_provider(clock, (30.0, _failure(503)), (1.0, answer), title_reply, title_reply))
+    assert _moa_footer(clock, monkeypatch, tmp_path, client) == "review · 45t/s · 1.0k ctx (0%) · 50% cache"
+
+
+def test_abandoned_request_cannot_restart_the_next_requests_clock(clock):
+    from agent.turn_usage_metrics import mark_request_start, request_seconds, request_stamper
+
+    agent = SimpleNamespace()
+    resend = request_stamper(agent)
+    clock.advance(1.0)
+    mark_request_start(agent)  # after /stop, while the old worker still retries
+    clock.advance(2.0)
+    resend()
+    assert request_seconds(agent) == 2.0
 
 
 @pytest.mark.parametrize("cached,field", [({"cachedInputTokens": 500}, " · 50% cache"), ({}, "")])

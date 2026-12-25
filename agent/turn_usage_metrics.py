@@ -2,13 +2,13 @@
 
 Each successful request counts once: the usage its provider reported (before MoA folds advisor
 tokens in) and the seconds of the attempt that succeeded. Billing, session counters and
-``api_time`` keep their own accounting. Go twin: ``footerfmt.Usage``."""
+``api_time`` keep their own accounting. Go twins: ``footerfmt.Usage`` and ``RequestClock``."""
 
 from __future__ import annotations
 
 import time
 from dataclasses import asdict, dataclass
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from agent.usage_pricing import cache_read_reported, normalize_usage
 
@@ -30,9 +30,22 @@ def reset_turn_usage(agent: Any) -> None:
     agent._turn_usage = TurnUsage()
 
 
-def mark_request_start(agent: Any) -> None:
+def mark_request_start(agent: Any) -> float:
     """Stamp a physical request; an inner reconnect stamps again so only the last attempt counts."""
     agent._request_started_at = time.perf_counter()
+    return agent._request_started_at
+
+
+def request_stamper(agent: Any) -> Callable[[], None]:
+    """Stamp now and return the re-stamp for this request's later sends. It goes inert once another
+    request has stamped, so a worker abandoned by ``/stop`` cannot restart its successor's clock."""
+    mine = mark_request_start(agent)
+
+    def restamp() -> None:
+        nonlocal mine
+        if agent._request_started_at == mine:
+            mine = mark_request_start(agent)
+    return restamp
 
 
 def request_seconds(agent: Any) -> float:
