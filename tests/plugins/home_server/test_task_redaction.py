@@ -1,8 +1,11 @@
 """Cron and exception text loses its credentials before it is saved, posted, returned or logged."""
 
+import subprocess
+
 import pytest
 
-from tests.plugins.home_server.test_task_recovery import _call, _pings
+from plugins.home_server.tasks import _go_binary  # the real one; the tasks fixture replaces it
+from tests.plugins.home_server.test_task_recovery import _call, _pings, _shared_job
 from tests.plugins.home_server.test_tasks import (
     _SEEDED, _create_args, _make_job_task, _read_store,
     discord_server, go_binary, tasks,  # noqa: F401
@@ -110,6 +113,28 @@ def test_bridge_errors(tasks, hermes, discord_server, leaks, caplog, monkeypatch
     tasks._tick_home(hermes)
     assert "build 42 refused" in (str(result) if op == "create" else caplog.text)
     assert not leaks(result)
+
+
+def test_delivery_move_error(tasks, hermes, leaks, caplog, monkeypatch):
+    _, (first, _) = _shared_job(tasks, hermes)
+    monkeypatch.setattr("cron.jobs.update_job", _raise)
+    result = _call(tasks, action="finish", task_id=first, result="green")
+    assert result["ok"], result
+    assert "the next check moves the deliveries" in caplog.text and "build 42 refused" in caplog.text
+    assert not leaks(result)
+
+
+def test_build_error(tasks, leaks, caplog, monkeypatch):
+    assert _call(tasks, **_create_args())["ok"]
+    # Character 200 falls inside the first password. A cut there drops the "@" that marks it as one.
+    stderr = f"{'x' * 179} https://ci:{'pw-FAKE-' * 8}@ci.test\n{_ERROR}"
+    monkeypatch.setattr(tasks, "_go_binary", _go_binary)
+    monkeypatch.setattr(subprocess, "run", lambda command, **_kwargs: subprocess.CompletedProcess(
+        command, 1, "", stderr))
+    result = _call(tasks, action="list")
+    assert "engine is unavailable" in result["error"]
+    assert "pw-FAKE" not in caplog.text and not leaks(result)
+    assert "go build exit 1" in caplog.text and "build 42 refused" in caplog.text
 
 
 def test_long_engine_output_is_cut_after_redaction(tasks, leaks, tmp_path, monkeypatch):

@@ -141,7 +141,7 @@ def _go_binary() -> Optional[str]:
                     return _binary_cache
             logger.warning(
                 "hometasks build failed (go build exit %s): %s",
-                build.returncode, _redact(build.stderr)[:200],
+                build.returncode, build.stderr,  # whole: the log filter does not recognise a cut credential
             )
         except Exception as exc:
             logger.warning("hometasks build failed: %s", exc)
@@ -556,7 +556,7 @@ def _call_saving(env: Dict[str, Any], call: Dict[str, Any], accepted: Callable[[
         saved = next(filter(accepted, records), None)
         if saved is None:
             raise
-        logger.warning("task %s was saved, but the answer was lost: %s", saved["id"], _redact(exc))
+        logger.warning("task %s was saved, but the answer was lost: %s", saved["id"], exc)
         return {"task": saved, "pending": str(exc)}
 
 
@@ -593,7 +593,7 @@ def _finish_or_drop(call: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Di
             with use_cron_store(home):
                 _retarget_watcher(response["retarget"])
         except Exception as exc:
-            logger.warning("the next check moves the deliveries of %s: %s", response["retarget"]["job_id"], _redact(exc))
+            logger.warning("the next check moves the deliveries of %s: %s", response["retarget"]["job_id"], exc)
     return result
 
 
