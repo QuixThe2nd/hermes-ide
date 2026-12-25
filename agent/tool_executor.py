@@ -1077,7 +1077,9 @@ def _persist_multimodal_text_parts(result: dict, tool_name: str, tool_call_id: s
     for part in parts:
         text = part.get("text") if isinstance(part, dict) and part.get("type") == "text" else None
         if isinstance(text, str):
-            replaced = maybe_persist_tool_result(content=text, tool_name=tool_name, tool_use_id=tool_call_id,
+            # One file per saved part: a shared id would leave the first marker on the last part's text.
+            save_id = tool_call_id if first_replacement is None else f"{tool_call_id}-{len(bounded_parts)}"
+            replaced = maybe_persist_tool_result(content=text, tool_name=tool_name, tool_use_id=save_id,
                                                  env=env, config=budget)
             if replaced != text:
                 part = {**part, "text": replaced}
