@@ -1328,7 +1328,7 @@ class GatewayInboundMixin:
         # Free it before any busy check, or the message queues behind itself and re-enters here
         # (one Goal Intent each time). The adapter guard keeps the session occupied, and the turn
         # claims the slot, with its cross-process lease, like any other user turn.
-        if not is_internal:
+        if not is_internal and getattr(event, "_gateway_resume_claim", None) is not None:
             _claim_key = self._session_key_for_source(source)
             if self._slot_holds_resume_claim_of(event, _claim_key):
                 self._release_running_agent_state(_claim_key)
