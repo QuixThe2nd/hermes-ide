@@ -462,13 +462,16 @@ def newest_live_other_pid(me: Optional[int] = None) -> Optional[int]:
     event loop's RPC surface is gone; the mirror file keeps the same
     fingerprint-verified liveness as the hub's live answer. None means "no
     newer generation provably lives" — callers fall back to their own
-    successor evidence.
+    successor evidence. The mirror serves every profile on the host; a
+    generation recorded for another home runs in another unit and never counts.
     """
     from gateway.generations import array_from_registry
     from gateway.overlap_registry import read_live_rows
+    from gateway.status import recorded_gateway_home_conflicts
 
     me_pid = os.getpid() if me is None else int(me)
-    rows = read_live_rows()
+    rows = [row for row in read_live_rows()
+            if not recorded_gateway_home_conflicts({"hermes_home": row.get("gateway_home")})]
     if not rows:
         return None
     array = array_from_registry(rows, me_pid=me_pid)
@@ -826,68 +829,65 @@ def _overlap_successor_identity_state(runner: Any, successor_pid: int) -> str:
     return "live" if current_start == expected_start else "dead"
 
 
-def handover_systemd_overlap_successor(runner: Any, planned_exit_code: Optional[int]) -> bool:
-    """Return whether exit 76 is safe for the original, still-live successor.
+def _attempt_overlap_exit(runner: Any, successor_pid: int) -> tuple[str, str]:
+    """Try once to leave the service to a live gateway: (hard-exit action, evidence for the log).
 
-    A service-cgroup successor additionally needs a successful MAINPID transfer.
-    If notify fails while that successor remains alive, keep the predecessor
-    process parked here and retry rather than exiting into either a duplicate
-    (75) or an untracked survivor (76). A dead/reused successor permits serial
-    supervisor replacement by returning False.
+    systemd kills the rest of the unit when its main PID exits, whatever the code, so
+    MAINPID moves first. The receiver is checked again after the transfer: one that
+    died meanwhile must not authorize the exit. This gateway's own live successor comes
+    first; once it is gone (PID 0: none was started, or its loss was already noticed)
+    the newest live generation of this service does.
+    """
+    from gateway.systemd_notify import handover_main_pid
+
+    # Recorded when the successor was spawned, and kept when it is lost.
+    managed = getattr(runner, "_overlap_successor_systemd_managed", False) is True
+    identity = _overlap_successor_identity_state(runner, successor_pid) if successor_pid > 0 else "none"
+    handed_over, newer = False, None
+    if identity == "live" and managed and handover_main_pid(successor_pid):
+        identity = _overlap_successor_identity_state(runner, successor_pid)
+        handed_over = identity == "live"
+    if identity in ("dead", "none"):
+        # A gateway that never spawned a successor recorded nothing, so its own unit
+        # environment answers. Any descendant of a unit inherits INVOCATION_ID; without
+        # a notify socket beside it there is no transfer to wait for.
+        managed = managed or bool(os.environ.get("INVOCATION_ID") and os.environ.get("NOTIFY_SOCKET"))
+        newer = _newer_live_generation()
+        if newer is not None and managed and handover_main_pid(newer):
+            receiver, newer = newer, _newer_live_generation()
+            handed_over = newer == receiver
+    action = hard_exit_action(
+        identity, newer is not None, systemd_managed=managed, mainpid_handover_done=handed_over)
+    return action, f"own successor PID {successor_pid} is {identity}, newer generation PID is {newer}"
+
+
+def handover_systemd_overlap_successor(runner: Any, planned_exit_code: Optional[int]) -> bool:
+    """Return whether exit 76 is safe: a live gateway carries the service on.
+
+    In a systemd unit that gateway must hold MAINPID first. While it lives and the
+    transfer fails, keep this process parked here and retry rather than exit into
+    either a duplicate (75) or a killed survivor (76). With no live gateway left,
+    return False: the supervisor may start the replacement.
     """
     from gateway.restart import GATEWAY_OVERLAP_RESTART_EXIT_CODE
-    from gateway.systemd_notify import handover_main_pid, notify, watchdog_interval_seconds
+    from gateway.systemd_notify import notify, watchdog_interval_seconds
 
     if planned_exit_code != GATEWAY_OVERLAP_RESTART_EXIT_CODE:
         return False
-    successor_pid = int(getattr(runner, "_overlap_restart_successor_pid", 0))
-    managed = getattr(runner, "_overlap_successor_systemd_managed", False) is True
+    successor_pid = int(getattr(runner, "_overlap_restart_successor_pid", 0) or 0)
     logged_wait = False
     while True:
-        identity = _overlap_successor_identity_state(runner, successor_pid)
-        if identity == "dead":
-            newer = newest_live_other_pid()
-            if newer is not None:
-                # Our own successor died but a NEWER generation still lives
-                # (a restart was forwarded to it, or it forked the line):
-                # serial supervisor replacement would start a duplicate
-                # beside it. The unit loses its main pid; no-duplicate wins.
-                logger.error(
-                    "Overlap successor PID %s is dead but newer generation PID %d "
-                    "lives; exiting without supervisor replacement to avoid a duplicate",
-                    successor_pid, newer,
-                )
-                return True
-            logger.error(
-                "Overlap successor PID %d is dead or its PID was reused; "
-                "allowing serial supervisor replacement",
-                successor_pid,
-            )
+        action, evidence = _attempt_overlap_exit(runner, successor_pid)
+        if action == HARD_EXIT_OVERLAP:
+            logger.info("Leaving the service to a live gateway (%s)", evidence)
+            return True
+        if action == HARD_EXIT_REQUESTED:
+            logger.error("No live gateway carries the service on (%s); "
+                         "allowing serial supervisor replacement", evidence)
             return False
-        if identity == "live":
-            if not managed:
-                return True
-            if handover_main_pid(successor_pid):
-                # Close the check/notify race: a successor that died during the
-                # transfer must not authorize the predecessor's exit 76.
-                identity = _overlap_successor_identity_state(runner, successor_pid)
-                if identity == "live":
-                    return True
-                if identity == "dead":
-                    return False
-            if not logged_wait:
-                logger.error(
-                    "Could not hand systemd MainPID to live overlap successor PID %d; "
-                    "keeping the predecessor parked and retrying without spawning another gateway",
-                    successor_pid,
-                )
-                logged_wait = True
-        elif not logged_wait:
-            logger.error(
-                "Overlap successor PID %d has no verifiable process fingerprint; "
-                "keeping the predecessor parked rather than risking a duplicate",
-                successor_pid,
-            )
+        if not logged_wait:
+            logger.error("Cannot leave the service safely yet (%s); staying parked and "
+                         "retrying without spawning another gateway", evidence)
             logged_wait = True
         # The shutdown watchdog's hard exit would defeat the no-duplicate
         # recovery if notify stays unavailable. Parking is now intentional.
@@ -906,9 +906,9 @@ def handover_systemd_overlap_successor(runner: Any, planned_exit_code: Optional[
 # must not pick its exit code from its own arm-time default: the supervisor
 # reads the code as a unit-level instruction (RestartForceExitStatus=75,
 # KillMode=mixed) and kills the whole cgroup — successor included.
-HARD_EXIT_REQUESTED = "requested"  # no live successor: the armed code stands
-HARD_EXIT_OVERLAP = "overlap"      # verified live successor: exit 76 (handover done/unneeded)
-HARD_EXIT_PARK = "park"            # cannot prove either way: do not exit at all
+HARD_EXIT_REQUESTED = "requested"  # no live gateway to protect: the armed code stands
+HARD_EXIT_OVERLAP = "overlap"      # a live gateway carries on: exit 76 (handover done/unneeded)
+HARD_EXIT_PARK = "park"            # it does not hold MAINPID yet, or is unverifiable: do not exit
 
 
 def hard_exit_action(
@@ -925,19 +925,17 @@ def hard_exit_action(
     unknown). A live successor owns the restart line: exit through the
     overlap code once the MAINPID transfer is done (or was never needed — an
     unmanaged successor), and park while a managed transfer is still failing,
-    because both armed codes tell the supervisor it may tear the unit down.
-    An unfingerprintable successor is never guessed about: park is the only
-    action that cannot kill it or duplicate it. Dead or absent, the registry
-    mirror still decides: a NEWER live generation forbids a
-    supervisor-restart exit for the same reason a live successor does.
+    because any exit of the unit's main PID kills it. Dead or absent, the
+    registry mirror decides: a NEWER live generation is protected exactly as a
+    live successor is. An unfingerprintable successor is never guessed about:
+    park is the only action that cannot kill it or duplicate it.
     """
-    if successor_identity == "live":
+    gone = successor_identity in ("dead", "none")
+    if successor_identity == "live" or (gone and newer_live_generation):
         if not systemd_managed or mainpid_handover_done:
             return HARD_EXIT_OVERLAP
         return HARD_EXIT_PARK
-    if successor_identity in ("dead", "none"):
-        return HARD_EXIT_OVERLAP if newer_live_generation else HARD_EXIT_REQUESTED
-    return HARD_EXIT_PARK  # unknown or unrecognized: never guessed about
+    return HARD_EXIT_REQUESTED if gone else HARD_EXIT_PARK
 
 
 def stopping_notify_on_action(action: str) -> bool:
@@ -978,20 +976,19 @@ def stopping_notify_permitted(runner: Any) -> bool:
         # mirror cannot turn either into "requested", so do not read it.
         newer = False
     else:
-        newer = _newer_live_generation()
+        newer = _newer_live_generation() is not None
     # systemd_managed/mainpid_handover_done defaults are deliberate: they
     # only separate overlap from park, and both stay silent.
     return stopping_notify_on_action(hard_exit_action(identity, newer))
 
 
-def _newer_live_generation() -> bool:
+def _newer_live_generation() -> Optional[int]:
     """Registry-mirror probe; a failed read adds no evidence either way."""
     try:
-        return newest_live_other_pid() is not None
+        return newest_live_other_pid()
     except Exception:
-        logger.debug("Newer-live-generation probe failed during hard-exit planning",
-                     exc_info=True)
-        return False
+        logger.debug("Newer-live-generation probe failed during exit planning", exc_info=True)
+        return None
 
 
 def resolve_hard_exit_action(runner: Any) -> str:
@@ -999,32 +996,16 @@ def resolve_hard_exit_action(runner: Any) -> str:
 
     Reads only synchronous evidence — /proc identity, the registry mirror,
     systemd notify — never the (possibly wedged) event loop. Performs the
-    MAINPID transfer for a managed live successor so the returned overlap
-    action is always safe to act on at once; a failing transfer parks, and the
-    backstop's re-plan loop retries it. The planned-exit path
-    (``handover_systemd_overlap_successor``) makes the same decision at
-    teardown time; this is its backstop twin for when teardown never returns.
+    MAINPID transfer to a managed live successor or newer generation, so the
+    returned overlap action is always safe to act on at once; a failing
+    transfer parks, and the backstop's re-plan loop retries it. The
+    planned-exit path (``handover_systemd_overlap_successor``) makes the same
+    attempt at teardown time; this is its backstop twin for when teardown
+    never returns.
     """
-    successor_pid = int(getattr(runner, "_overlap_restart_successor_pid", 0) or 0)
     started = getattr(runner, "_overlap_restart_successor_started", False) is True
-    managed = getattr(runner, "_overlap_successor_systemd_managed", False) is True
-    if started and successor_pid > 0:
-        identity = _overlap_successor_identity_state(runner, successor_pid)
-        if identity == "dead":
-            return hard_exit_action("dead", _newer_live_generation())
-        handover_done = False
-        if identity == "live" and managed:
-            from gateway.systemd_notify import handover_main_pid
-
-            if handover_main_pid(successor_pid):
-                # Close the check/notify race (as in handover_systemd_overlap_successor):
-                # a successor that died during the transfer must not authorize 76.
-                identity = _overlap_successor_identity_state(runner, successor_pid)
-                handover_done = identity == "live"
-        return hard_exit_action(
-            identity, False, systemd_managed=managed, mainpid_handover_done=handover_done,
-        )
-    return hard_exit_action("none", _newer_live_generation())
+    successor_pid = int(getattr(runner, "_overlap_restart_successor_pid", 0) or 0)
+    return _attempt_overlap_exit(runner, successor_pid if started else 0)[0]
 
 
 async def spawn_successor(runner: Any, *, via_service: bool) -> Optional[int]:

@@ -204,7 +204,8 @@ def _planned_exit_pass(case):
                              delivered=case["mainpid_transfer_succeeds"]) as sent, \
             patch("gateway.overlap_restart._overlap_successor_identity_state",
                   return_value=case["successor_identity"]), \
-            patch("gateway.overlap_restart.newest_live_other_pid", return_value=None), \
+            patch("gateway.overlap_restart.newest_live_other_pid",
+                  return_value=case.get("newer_generation_pid") or None), \
             patch("gateway.overlap_restart.time.sleep", side_effect=InterruptedError), \
             suppress(InterruptedError):
         handover_systemd_overlap_successor(runner, 76)

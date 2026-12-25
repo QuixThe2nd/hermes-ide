@@ -417,8 +417,8 @@ var hardExitSpace = []hardExitRow{
 		why: "newer generation lives: a unit restart would start a duplicate beside it"},
 	{identity: "dead", newerLive: true, managed: false, handoverDone: true, want: HardExitOverlap,
 		why: "newer generation lives: a unit restart would start a duplicate beside it"},
-	{identity: "dead", newerLive: true, managed: true, handoverDone: false, want: HardExitOverlap,
-		why: "newer generation lives: a unit restart would start a duplicate beside it"},
+	{identity: "dead", newerLive: true, managed: true, handoverDone: false, want: HardExitPark,
+		why: "newer generation shares the unit: any exit of the main PID kills it until MAINPID names it"},
 	{identity: "dead", newerLive: true, managed: true, handoverDone: true, want: HardExitOverlap,
 		why: "newer generation lives: a unit restart would start a duplicate beside it"},
 	{identity: "none", newerLive: false, managed: false, handoverDone: false, want: HardExitRequested,
@@ -433,8 +433,8 @@ var hardExitSpace = []hardExitRow{
 		why: "no own successor but a newer generation lives: refuse the restart exit"},
 	{identity: "none", newerLive: true, managed: false, handoverDone: true, want: HardExitOverlap,
 		why: "no own successor but a newer generation lives: refuse the restart exit"},
-	{identity: "none", newerLive: true, managed: true, handoverDone: false, want: HardExitOverlap,
-		why: "no own successor but a newer generation lives: refuse the restart exit"},
+	{identity: "none", newerLive: true, managed: true, handoverDone: false, want: HardExitPark,
+		why: "newer generation shares the unit: any exit of the main PID kills it until MAINPID names it"},
 	{identity: "none", newerLive: true, managed: true, handoverDone: true, want: HardExitOverlap,
 		why: "no own successor but a newer generation lives: refuse the restart exit"},
 }
@@ -475,6 +475,37 @@ func TestHardExitNeverKillsALiveSuccessor(t *testing.T) {
 		if row.want == HardExitRequested {
 			t.Fatalf("live line (%s newer=%t) must never answer requested — %s",
 				row.identity, row.newerLive, row.why)
+		}
+	}
+}
+
+// TestRunnerLeavesALiveLineOnlyAfterItsTransfer walks every state of a
+// draining runner through both halves of the backstop. While any live gateway
+// shares the unit, a managed runner must not exit with any code before the
+// MAINPID transfer landed: systemd answers the exit of its main PID by killing
+// the rest of the unit.
+func TestRunnerLeavesALiveLineOnlyAfterItsTransfer(t *testing.T) {
+	const armed = 75
+	booleans := []bool{false, true}
+	for _, identity := range []SuccessorIdentity{IdentityLive, IdentityDead, IdentityUnknown, IdentityNone} {
+		for _, newer := range booleans {
+			for _, managed := range booleans {
+				for _, transferred := range booleans {
+					wantCode, wantExit := armed, true
+					switch carried := identity == IdentityLive || newer; {
+					case identity == IdentityUnknown, carried && managed && !transferred:
+						wantCode, wantExit = 0, false
+					case carried:
+						wantCode = OverlapRestartExitCode
+					}
+					code, exits := HardExitCode(ResolveRunnerHardExit(
+						identity != IdentityNone, string(identity), newer, managed, transferred), armed)
+					if code != wantCode || exits != wantExit {
+						t.Errorf("successor %s, newer=%t managed=%t transferred=%t: code %d, exits=%t; want %d, %t",
+							identity, newer, managed, transferred, code, exits, wantCode, wantExit)
+					}
+				}
+			}
 		}
 	}
 }

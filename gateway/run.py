@@ -9158,9 +9158,9 @@ class GatewayRunner(
 
             planned_exit_code = resolve_planned_restart_exit_code(self)
             if planned_exit_code == GATEWAY_OVERLAP_RESTART_EXIT_CODE:
-                # Exit 76 is permitted only for the same live successor, after
-                # any required MainPID transfer has succeeded. A proven-dead
-                # successor may use serial supervisor replacement instead.
+                # Exit 76 is permitted only while a live gateway carries the
+                # line on, after any required MainPID transfer to it. With none
+                # left, the supervisor may start the replacement instead.
                 from gateway.overlap_restart import handover_systemd_overlap_successor
 
                 if not handover_systemd_overlap_successor(self, planned_exit_code):
