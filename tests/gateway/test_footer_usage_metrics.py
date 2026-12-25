@@ -114,6 +114,17 @@ def test_reconnect_inside_a_request_restarts_its_clock(clock, monkeypatch, wire)
     assert request_seconds(agent) == 2.0
 
 
+def test_rejected_anthropic_stream_stays_out_of_a_plain_request(clock):
+    from agent.turn_usage_metrics import mark_request_start, request_seconds
+
+    agent = _make_agent()
+    agent._anthropic_client = _aux_client("anthropic_messages", clock, (30.0, Exception("streaming is not supported")),
+                                          (2.0, {"input_tokens": 1_000, "output_tokens": 90}))._real_client
+    mark_request_start(agent)
+    agent._anthropic_messages_create({"model": "m"})
+    assert request_seconds(agent) == 2.0
+
+
 def _moa_agent(monkeypatch, tmp_path):
     (tmp_path / "config.yaml").write_text(
         "moa: {default_preset: review, presets: {review: {reference_models: [{provider: openai-codex, model: gpt-5.5}],"
