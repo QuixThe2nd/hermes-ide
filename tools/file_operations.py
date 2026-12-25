@@ -1041,10 +1041,6 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         raw_content, _ = _strip_bom(_strip_terminal_fence_leaks(cat_result.stdout))
         return ReadResult(content=raw_content, file_size=file_size)
 
-    # Per command when fetching a file: bounds the output held at once and the time one command needs.
-    # A multiple of 3, so the pieces' base64 has no padding and joins into the whole file's.
-    _TRANSFER_PIECE_BYTES = 12 * 1024 * 1024
-
     def read_file_bytes(self, path: str, max_bytes: Optional[int] = None) -> ReadResult:
         """Read binary-safe bytes (as base64) from any shell-backed environment."""
         path = self._expand_path(path)
@@ -1061,29 +1057,21 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             return ReadResult(
                 file_size=file_size,
                 error=f"File is too large ({file_size:,} bytes, limit is {max_bytes:,})")
-        pieces, fetched = [], 0
-        while True:
-            encoded = self._exec(
-                f"( tail -c +{fetched + 1} 2>/dev/null | head -c {self._TRANSFER_PIECE_BYTES} | base64 )"
-                f" < {self._escape_shell_arg(path)}")
-            if encoded.exit_code != 0:
-                # Whatever arrived is raw file content past every redaction step; base64 holds no spaces.
-                reason = next((line for line in reversed(encoded.stdout.splitlines()) if " " in line),
-                              f"exit code {encoded.exit_code}")
-                return ReadResult(error=f"Failed to read binary file: {reason}")
-            compact = "".join(_strip_terminal_fence_leaks(encoded.stdout).split())
-            try:
-                size = len(base64.b64decode(compact, validate=True))
-            except (ValueError, base64.binascii.Error):
-                return ReadResult(error=f"Backend returned invalid binary data for: {path}")
-            pieces.append(compact)
-            fetched += size
-            # Files under /proc report size 0, so only a short piece ends those.
-            if size < self._TRANSFER_PIECE_BYTES or 0 < file_size <= fetched:
-                break
-        if fetched < file_size:
+        # One command opens the path once: a file replaced meanwhile is never mixed with the new one.
+        encoded = self._exec(f"base64 < {self._escape_shell_arg(path)}")
+        if encoded.exit_code != 0:
+            # Whatever arrived is raw file content past every redaction step; base64 holds no spaces.
+            reason = next((line for line in reversed(encoded.stdout.splitlines()) if " " in line),
+                          f"exit code {encoded.exit_code}")
+            return ReadResult(error=f"Failed to read binary file: {reason}")
+        compact = "".join(_strip_terminal_fence_leaks(encoded.stdout).split())
+        try:
+            size = len(base64.b64decode(compact, validate=True))
+        except (ValueError, base64.binascii.Error):
+            return ReadResult(error=f"Backend returned invalid binary data for: {path}")
+        if size < file_size:
             return ReadResult(error=f"File changed while it was being read: {path}. Try again.")
-        return ReadResult(base64_content="".join(pieces), file_size=file_size, is_binary=True)
+        return ReadResult(base64_content=compact, file_size=file_size, is_binary=True)
 
     def delete_file(self, path: str) -> WriteResult:
         """Delete a single file (directories rejected) via the backend's ``python -c``

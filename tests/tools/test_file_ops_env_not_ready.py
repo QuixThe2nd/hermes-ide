@@ -46,15 +46,16 @@ def test_healthy_environment_still_reports_missing_files(op):
 
 
 class _BashEnv:
-    """Runs commands for real, except that ``transfer`` answers those that send file contents."""
+    """Runs commands for real; ``transfer`` gets those that send file contents, as a function to call."""
 
     def __init__(self, cwd, transfer):
         self.cwd, self.transfer = str(cwd), transfer
 
     def execute(self, command: str, cwd=None, **kwargs) -> dict:
-        done = subprocess.run(["bash", "-c", command], capture_output=True, text=True)
-        result = {"output": done.stdout, "returncode": done.returncode}
-        return self.transfer(result) if "base64" in command else result
+        def run():
+            done = subprocess.run(["bash", "-c", command], capture_output=True, text=True)
+            return {"output": done.stdout, "returncode": done.returncode}
+        return self.transfer(run) if "base64" in command else run()
 
 
 @pytest.mark.parametrize("ending, reason", [
@@ -64,20 +65,37 @@ class _BashEnv:
 def test_a_cut_off_transfer_does_not_quote_the_file(tmp_path, ending, reason):
     """The base64 text that did arrive is the raw file: long, and past every redaction step."""
     (tmp_path / "f.txt").write_text("api key and other private text " * 40)
-    env = _BashEnv(tmp_path, lambda result: {"output": result["output"] + ending, "returncode": 124})
+    env = _BashEnv(tmp_path, lambda run: {"output": run()["output"] + ending, "returncode": 124})
     result = ShellFileOperations(env).read_file_bytes(str(tmp_path / "f.txt"))
     assert result.error == f"Failed to read binary file: {reason}"
 
 
-def test_a_file_cut_short_between_pieces_is_not_returned_as_whole(tmp_path):
+def test_a_file_cut_short_before_its_transfer_is_not_returned_as_whole(tmp_path):
     """Half a file can end inside a private key, which is only recognised by both of its ends."""
     target = tmp_path / "f.bin"
-    target.write_bytes(os.urandom(1 << 20) * 30)
-    whole = ShellFileOperations(_BashEnv(tmp_path, lambda result: result)).read_file_bytes(str(target))
+    target.write_bytes(os.urandom(1 << 20))
+    whole = ShellFileOperations(_BashEnv(tmp_path, lambda run: run())).read_file_bytes(str(target))
     assert base64.b64decode(whole.base64_content) == target.read_bytes()
 
-    def rotate(result):
+    def rotate(run):
         target.write_bytes(b"new log\n")
-        return result
+        return run()
     cut = ShellFileOperations(_BashEnv(tmp_path, rotate)).read_file_bytes(str(target))
     assert "changed" in (cut.error or "") and cut.base64_content is None
+
+
+def test_a_file_replaced_during_a_read_is_never_mixed_with_the_new_one(tmp_path):
+    """An atomic save keeps the path and can keep the size, so only the bytes would tell."""
+    target, saved, old = tmp_path / "f.log", tmp_path / "new", b"old row\n" * 1_600_000
+    target.write_bytes(old)
+    saved.write_bytes(b"new row\n" * 1_600_000)
+
+    def replace_after(run):
+        result = run()
+        if saved.exists():
+            saved.replace(target)
+        return result
+    result = ShellFileOperations(_BashEnv(tmp_path, replace_after)).read_file_bytes(str(target))
+    assert not saved.exists()
+    got = base64.b64decode(result.base64_content or "")
+    assert result.error or got == old, f"{got.count(b'old')} old rows, {got.count(b'new')} new rows, no error"
