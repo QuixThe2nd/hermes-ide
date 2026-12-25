@@ -488,8 +488,7 @@ class ResponseGateConfig:
     #: to seek its answer) shares the continuation cutoff — there is no separate knob.
     #: The defaults reproduce the gate's historical fixed
     #: cutoffs exactly; raising ``addresses_bot_min`` or ``continues_bot_thread_min``
-    #: narrows ambient admission, as does lowering ``noise_max``. Changes apply on the
-    #: next gateway start — the gate has no live reload.
+    #: narrows ambient admission, as does lowering ``noise_max``.
     addresses_bot_min: float = 0.5
     continues_bot_thread_min: float = 0.6
     noise_max: float = 0.4

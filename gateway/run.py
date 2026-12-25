@@ -9242,14 +9242,14 @@ class GatewayRunner(
     def clear_gate_config_warning(self, *, profile: str, platform: str, gate: str) -> None:
         """Drop one gate's refusals from the accumulator and republish, keeping siblings.
 
-        The writer that learns a refusal went stale (the Discord reaction-gate live
-        reload, after an accepted corrected/disabled block) holds no config to
+        The writer that learns a refusal went stale (a Discord gate's live reload,
+        after an accepted corrected/disabled block) holds no config to
         re-collect from, so it asks the accumulator's owner to prune
         ``<profile>:<platform> <gate>...`` entries and republish through the same
         status write the boot/reconcile path uses. Pruning only the disk record
         would let the next ``_record_served_profiles`` resurrect the warning. Every
         gate ValueError text starts with the gate name, so the prefix selects
-        exactly that gate's refusals (a sibling response_gate warning survives).
+        exactly that gate's refusals (the other gate's warning survives).
         """
         gate_warnings = getattr(self, "_gate_config_warnings", None)
         if not isinstance(gate_warnings, list):

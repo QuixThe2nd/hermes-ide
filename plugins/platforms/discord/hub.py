@@ -842,6 +842,12 @@ class DiscordHubServer:
                     current_profile == "default" and incoming_profile != "default"
                 )
                 if may_adopt:
+                    if current_profile != incoming_profile:
+                        # A new owner starts clean: no evidence from the previous profile's
+                        # gate, and no live reload from that profile's file. Naming its own
+                        # file below turns live reload back on.
+                        adapter._response_gate = None
+                        adapter._response_gate_reloadable = False
                     # A same-profile gateway restart re-attaches with its CURRENT
                     # config: refresh everything derived from it so config.yaml
                     # changes apply without a hub restart. The websocket and the
