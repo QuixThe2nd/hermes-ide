@@ -2,6 +2,7 @@
 reaches every character exactly once. ``internal/spillbudget/testdata/pages.json`` is shared
 with the Go twin; everything else runs the real handler against a temporary HERMES_HOME."""
 
+import base64
 import json
 import re
 import subprocess
@@ -13,6 +14,7 @@ import pytest
 from agent.redact import redact_sensitive_text
 from tools.budget_config import BudgetConfig, budget_for_context_window
 from tools.file_tools import _get_file_ops, _handle_read_file
+from tools.file_tools_char_pages import read_char_page
 from tools.file_tools_read_tracking import _has_full_write_baseline
 from tools.environments.base import BaseEnvironment
 from tools.tool_result_storage import (
@@ -117,6 +119,16 @@ def test_guards_still_apply(tmp_path):
     assert "error" in _read("/dev/zero", "guards", char_offset=1)
     assert "error" in _read(tmp_path / "home" / "auth.json", "guards", char_offset=1)
     assert _read(tmp_path / "gone.txt", "guards", char_offset=1)["error"].startswith("File not found:")
+
+
+@pytest.mark.parametrize("folder, readable", [("spillover", True), ("Downloads", False)])
+def test_binary_check_knows_a_windows_saved_path(folder, readable, monkeypatch):
+    ops, data = _get_file_ops("windows"), b"text with a \x00 in it"
+    monkeypatch.setattr(ops, "_native_read_enabled", lambda: False)
+    monkeypatch.setattr(ops, "read_file_bytes", lambda *_, **__: SimpleNamespace(
+        error=None, base64_content=base64.b64encode(data).decode()))
+    path = rf"C:\Users\p\hermes\cache\{folder}\a.txt"
+    assert ("content" in read_char_page(ops, path, path, 1, PAGE)) is readable
 
 
 def test_repeat_reads_dedupe_per_page(tmp_path):

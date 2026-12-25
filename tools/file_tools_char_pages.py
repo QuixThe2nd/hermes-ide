@@ -6,12 +6,11 @@ shift every later offset. Path and denylist guards run in ``read_file_tool`` bef
 
 import base64
 import os
-from pathlib import PurePosixPath
 
 from tools.budget_config import _configured_result_size
 from tools.file_operations import describe_binary_file
 from tools.read_extract import MAX_DOCUMENT_BYTES
-from tools.tool_result_pages import SAVED_RESULT_DIRS, page_marker, redacted_view
+from tools.tool_result_pages import in_saved_results_dir, page_marker, redacted_view
 
 
 def parse_char_offset(value) -> int:
@@ -41,8 +40,7 @@ def read_char_page(file_ops, resolved: str, path: str, char_offset: int, max_cha
         data = base64.b64decode(fetched.base64_content or "")
 
     # A saved result is text Hermes encoded itself; a NUL in it is a character, not a file type.
-    if (PurePosixPath(resolved).parent.name not in SAVED_RESULT_DIRS
-            and file_ops._is_likely_binary_bytes(data[:1000])):
+    if not in_saved_results_dir(resolved) and file_ops._is_likely_binary_bytes(data[:1000]):
         return {"error": describe_binary_file(data[:1000], len(data)) + " char_offset reads UTF-8 text only."}
     view = redacted_view(data, resolved)
     if char_offset > len(view):

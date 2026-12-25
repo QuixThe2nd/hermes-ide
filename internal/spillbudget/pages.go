@@ -166,9 +166,13 @@ func PageAt(redacted string, start, maxChars int, path string) (text string, ok 
 // line and the wrapped result starts right after it.
 const untrustedOpen = `<untrusted_tool_result source="`
 
-// savedDirs are the only directories a saved result is written to:
-// $HERMES_HOME/cache/spillover and <sandbox tmp>/hermes-results.
-var savedDirs = map[string]bool{"spillover": true, "hermes-results": true}
+// inSavedDir reports whether p sits in a directory a saved result is
+// written to: $HERMES_HOME/cache/spillover or <sandbox tmp>/hermes-results.
+// A Windows host writes the first with backslashes.
+func inSavedDir(p string) bool {
+	dir := path.Base(path.Dir(strings.ReplaceAll(p, `\`, "/")))
+	return dir == "spillover" || dir == "hermes-results"
+}
 
 // legacyBlockRE matches page one as it was stored before character pages.
 // Conversations keep that form, and it is never rewritten. It is anchored
@@ -203,7 +207,7 @@ func SavedResultPath(content string) string {
 			}
 		}
 		m, ok := markerFromGroups(groups)
-		if !ok || m.Start != 1 || !m.HasMore() || !savedDirs[path.Base(path.Dir(m.Path))] {
+		if !ok || m.Start != 1 || !m.HasMore() || !inSavedDir(m.Path) {
 			continue
 		}
 		for _, start := range starts {

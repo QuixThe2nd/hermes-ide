@@ -75,6 +75,21 @@
       "path": ""
     },
     {
+      "name": "windows_path",
+      "content": "abcde\n[chars 1-5 of 9. Next page: read_file(path=\"C:\\\\Users\\\\p\\\\AppData\\\\Local\\\\hermes\\\\cache\\\\spillover\\\\a.txt\", char_offset=6)]",
+      "path": "C:\\Users\\p\\AppData\\Local\\hermes\\cache\\spillover\\a.txt"
+    },
+    {
+      "name": "windows_path_outside_the_saved_directories",
+      "content": "abcde\n[chars 1-5 of 9. Next page: read_file(path=\"C:\\\\spillover\\\\p\\\\a.txt\", char_offset=6)]",
+      "path": ""
+    },
+    {
+      "name": "sandbox_temp_dir_is_the_root",
+      "content": "abcde\n[chars 1-5 of 9. Next page: read_file(path=\"//hermes-results/x.txt\", char_offset=6)]",
+      "path": "//hermes-results/x.txt"
+    },
+    {
       "name": "path_outside_the_saved_directories",
       "content": "abcde\n[chars 1-5 of 9. Next page: read_file(path=\"/etc/passwd\", char_offset=6)]",
       "path": ""

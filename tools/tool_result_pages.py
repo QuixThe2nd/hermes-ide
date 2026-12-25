@@ -15,8 +15,12 @@ _MARKER = (r'\[chars ([0-9,]+)-([0-9,]+) of ([0-9,]+)\. '
 _MARKER_LINE_RE = re.compile(_MARKER)
 _MARKER_AFTER_PAGE_RE = re.compile(r"\n" + _MARKER)
 _UNTRUSTED_OPEN = '<untrusted_tool_result source="'
-# The only directories a saved result is written to (host spillover, sandbox temp copy).
-SAVED_RESULT_DIRS = frozenset({"spillover", "hermes-results"})
+
+
+def in_saved_results_dir(path: str) -> bool:
+    """Whether *path* sits in a directory saved results are written to (host spillover, sandbox
+    temp copy). A Windows host writes backslashes; ``PureWindowsPath`` misreads ``//dir/file``."""
+    return PurePosixPath(path.replace("\\", "/")).parent.name in ("spillover", "hermes-results")
 
 
 def redacted_view(data: bytes, path: str) -> str:
@@ -57,8 +61,7 @@ def saved_result_path(content: str) -> str | None:
         starts.add(len(content.partition("\n\n")[0]) + 2)
     for match in _MARKER_AFTER_PAGE_RE.finditer(content):
         start, end, _, path = _parse(match) or (0, 0, 0, "")
-        if (start == 1 and match.start() - end in starts
-                and PurePosixPath(path).parent.name in SAVED_RESULT_DIRS):
+        if start == 1 and match.start() - end in starts and in_saved_results_dir(path):
             return path
     return None
 
