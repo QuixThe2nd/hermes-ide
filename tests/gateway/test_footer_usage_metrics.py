@@ -73,6 +73,12 @@ def test_turns_aggregate_calls_and_reset(phase_agent, clock):  # noqa: F811
     assert footer((9.0, _reply())) == "opus-5-5 · 1.0k ctx (0%)"
 
 
+@pytest.mark.parametrize("first,last", [((100_000, 100, 90_000), (100_000, 100)), ((100_000, 100), (100_000, 100, 90_000))])
+def test_call_without_a_cache_counter_stays_out_of_the_share(phase_agent, clock, first, last):  # noqa: F811
+    phase_agent._interruptible_api_call = _provider(clock, (2.0, _tool_reply(*first)), (2.0, _reply(*last)))
+    assert _turn_footer(phase_agent, clock).startswith("opus-5-5 · 50t/s · 100.0k ctx (18%) · 90% cache · ")
+
+
 def test_iteration_limit_summary_request_counts(phase_agent, clock):  # noqa: F811
     phase_agent.max_iterations = 1
     phase_agent._interruptible_api_call = _provider(clock, (2.0, _tool_reply(1_000, 100, 0)))

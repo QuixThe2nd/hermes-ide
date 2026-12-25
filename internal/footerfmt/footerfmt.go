@@ -26,8 +26,10 @@
 //     buckets by per-key sum before PhaseTail; negative values never count.
 //   - Speed ("45t/s") and cache share ("88% cache") come from one turn's
 //     summed main-model usage (Usage.Add). Speed is request throughput: the
-//     first-token wait counts, tools and failed attempts do not. A reported
-//     cache miss renders "0% cache"; an unreported one omits the field.
+//     first-token wait counts, tools and failed attempts do not. The cache
+//     share covers only the calls that reported a cache counter: a reported
+//     miss renders "0% cache", an unreported counter is unknown rather than a
+//     miss, and a turn without any reported counter omits the field.
 //   - Context renders the measured prompt size with its share of the window:
 //     "66.6k ctx (12%)", or "66.6k ctx" when the window is unknown.
 package footerfmt
@@ -246,6 +248,8 @@ type CallUsage struct {
 }
 
 // Usage sums one turn's calls, mirroring agent/turn_usage_metrics.py.
+// PromptTokens and CacheReadTokens are the two sides of the cache share, so
+// both cover only the calls that reported a cache counter.
 type Usage struct {
 	OutputTokens    int
 	RequestSeconds  float64
@@ -254,14 +258,16 @@ type Usage struct {
 }
 
 // Add folds one call into the turn. Output tokens and seconds count only as a
-// pair, so a call missing either side cannot skew the speed.
+// pair, so a call missing either side cannot skew the speed. Prompt tokens
+// count only beside a reported cache counter, so a call without one cannot
+// pass for a miss.
 func (u *Usage) Add(call CallUsage) {
-	u.PromptTokens += max(0, call.PromptTokens)
 	if call.OutputTokens > 0 && call.Seconds > 0 {
 		u.OutputTokens += call.OutputTokens
 		u.RequestSeconds += call.Seconds
 	}
 	if call.CacheReadTokens != nil {
+		u.PromptTokens += max(0, call.PromptTokens)
 		total := max(0, *call.CacheReadTokens)
 		if u.CacheReadTokens != nil {
 			total += *u.CacheReadTokens
@@ -290,8 +296,9 @@ func SpeedField(tokens int, seconds float64) string {
 	return text + "t/s"
 }
 
-// CacheField renders the cached share of the turn's prompt tokens. A nil read
-// count (no provider reported one) or an empty prompt omits the field.
+// CacheField renders the cached share of the prompt tokens of the calls that
+// reported a cache counter. A nil read count (no provider reported one) or an
+// empty prompt omits the field.
 func CacheField(read *int, prompt int) string {
 	if read == nil || prompt <= 0 {
 		return ""

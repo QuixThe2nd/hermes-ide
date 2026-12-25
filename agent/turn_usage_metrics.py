@@ -19,6 +19,8 @@ class TurnUsage:
     # Whole successful requests, so the speed is request throughput with the first-token wait
     # included, not pure generation rate. Tools, failed attempts and backoff stay out.
     request_seconds: float = 0.0
+    # Both sides of the cache share, over only the requests that reported a cache counter:
+    # an unreported counter is unknown, not a miss.
     prompt_tokens: int = 0  # cached tokens included
     cache_read_tokens: Optional[int] = None  # None until a provider reports a cache counter
     context_tokens: Optional[int] = None  # MoA only: last prompt without the advisors' tokens
@@ -43,12 +45,12 @@ def add_turn_usage(agent: Any, *, prompt_tokens: int, output_tokens: int = 0, se
     seconds count only as a pair, so a request missing either cannot skew the speed."""
     if not isinstance(turn := getattr(agent, "_turn_usage", None), TurnUsage):
         return
-    turn.prompt_tokens += prompt_tokens
     turn.context_tokens = context_tokens
     if output_tokens > 0 and seconds > 0:
         turn.output_tokens += output_tokens
         turn.request_seconds += seconds
     if cache_read_tokens is not None:
+        turn.prompt_tokens += prompt_tokens
         turn.cache_read_tokens = (turn.cache_read_tokens or 0) + cache_read_tokens
 
 
@@ -64,6 +66,6 @@ def note_request_usage(agent: Any, response: Any, seconds: float) -> None:
 
 
 def turn_usage_result(agent: Any) -> Optional[dict[str, Any]]:
-    """The turn's sums for the result dict, or ``None`` when no request reported usage."""
+    """The turn's sums for the result dict, or ``None`` when no request added to them."""
     turn = getattr(agent, "_turn_usage", None)
     return asdict(turn) if isinstance(turn, TurnUsage) and turn != TurnUsage() else None

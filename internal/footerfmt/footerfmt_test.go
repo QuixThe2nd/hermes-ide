@@ -313,9 +313,19 @@ func TestUsageAdd(t *testing.T) {
 		{"tokens without seconds do not speed the turn", []CallUsage{
 			{PromptTokens: 100, OutputTokens: 100, Seconds: 2}, {PromptTokens: 100, OutputTokens: 900},
 		}, "50t/s", ""},
-		{"one reporting call makes the cache measured", []CallUsage{
-			{PromptTokens: 100}, {PromptTokens: 100, CacheReadTokens: ip(100)},
-		}, "", "50% cache"},
+		{"an unreported call after a reported one is unknown, not a miss", []CallUsage{
+			{PromptTokens: 100_000, OutputTokens: 100, CacheReadTokens: ip(90_000), Seconds: 2},
+			{PromptTokens: 100_000, OutputTokens: 100, Seconds: 2},
+		}, "50t/s", "90% cache"},
+		{"an unreported call before a reported one is unknown, not a miss", []CallUsage{
+			{PromptTokens: 100_000, OutputTokens: 100, Seconds: 2},
+			{PromptTokens: 100_000, OutputTokens: 100, CacheReadTokens: ip(90_000), Seconds: 2},
+		}, "50t/s", "90% cache"},
+		{"a reported zero stays in the denominator beside an unreported call", []CallUsage{
+			{PromptTokens: 100_000, CacheReadTokens: ip(90_000)},
+			{PromptTokens: 100_000},
+			{PromptTokens: 100_000, CacheReadTokens: ip(0)},
+		}, "", "45% cache"},
 		{"a call without usage changes nothing", []CallUsage{{Seconds: 9}}, "", ""},
 	}
 	for _, tc := range cases {

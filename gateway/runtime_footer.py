@@ -111,7 +111,8 @@ def _speed_field(usage: dict) -> str:
 
 
 def _cache_field(usage: dict) -> str:
-    """Cached share of the turn's prompt tokens: a measured miss is ``0% cache``, unreported is nothing."""
+    """Cached share of the prompt tokens of the calls that reported a cache counter: a measured
+    miss is ``0% cache``, unreported is nothing."""
     read, prompt = usage.get("cache_read_tokens"), usage.get("prompt_tokens") or 0
     return f"{_percent(read / prompt)} cache" if read is not None and prompt > 0 else ""
 
