@@ -442,6 +442,8 @@ class ResponseGateConfig:
 
     #: Judge backend; ``jev`` (Jev Decisions via the litellm proxy) is the only one.
     provider: str = "jev"
+    #: Off switch: ``false`` keeps the block but turns the gate off.
+    enabled: bool = True
     #: Channel IDs (or exact channel names / ``#names``) opted in. Empty ⇒ gate off
     #: unless ``echo_channels`` is set.
     channels: tuple = ()
@@ -524,12 +526,14 @@ class ResponseGateConfig:
             result["continues_bot_thread_min"] = self.continues_bot_thread_min
         if self.noise_max != 0.4:
             result["noise_max"] = self.noise_max
+        if not self.enabled:
+            result["enabled"] = self.enabled
         return result
 
     @property
-    def enabled(self) -> bool:
-        """True when the gate is configured AND has at least one opted-in channel."""
-        return self.provider == "jev" and bool(self.channels or self.echo_channels)
+    def active(self) -> bool:
+        """True when the gate is configured, switched on, and has at least one opted-in channel."""
+        return self.provider == "jev" and self.enabled and bool(self.channels or self.echo_channels)
 
     @classmethod
     def from_dict(cls, data: Any) -> "ResponseGateConfig":
@@ -581,6 +585,7 @@ class ResponseGateConfig:
                 raise ValueError(
                     "response_gate.decisions_url must be a loopback http(s) URL"
                 )
+        enabled = _gate_bool(data, "enabled", True, "response_gate.enabled")
         threads_require_membership = _gate_bool(
             data, "threads_require_membership", True, "response_gate.threads_require_membership",
         )
@@ -594,7 +599,7 @@ class ResponseGateConfig:
             data, "noise_max", 0.4, 0.0, 1.0, "response_gate.noise_max",
         )
         return cls(
-            provider=provider, channels=channels, echo_channels=echo_channels, mode=mode,
+            provider=provider, enabled=enabled, channels=channels, echo_channels=echo_channels, mode=mode,
             threshold=threshold, timeout_seconds=timeout_seconds,
             context_messages=context_messages, context_chars=context_chars, model=model,
             bot_name=bot_name, decisions_url=decisions_url,

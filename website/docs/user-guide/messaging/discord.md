@@ -489,6 +489,7 @@ An opt-in judge for *ambient* traffic — messages that ping no one. In the chan
 ```yaml
 discord:
   response_gate:
+    enabled: true             # default; false keeps the block but turns the gate off
     provider: jev             # only provider; anything else refuses to load
     channels:                 # explicit opt-in list — no "*"
       - 1234567890

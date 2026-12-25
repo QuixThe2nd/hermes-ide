@@ -305,6 +305,14 @@ def test_response_gate_config_echo_channels_validation():
         ResponseGateConfig.from_dict({"echo_channels": ["*"]})
 
 
+def test_response_gate_enabled_false_is_off_and_survives_the_hub_wire():
+    cfg = ResponseGateConfig.from_dict({"channels": ["100"], "enabled": False})
+    assert not cfg.active
+    assert ResponseGateConfig.from_dict(cfg.to_dict()) == cfg
+    with pytest.raises(ValueError, match="response_gate.enabled"):
+        ResponseGateConfig.from_dict({"channels": ["100"], "enabled": "maybe"})
+
+
 @requires_go
 @pytest.mark.asyncio
 async def test_double_echo_guard_live_and_recovered(adapter):

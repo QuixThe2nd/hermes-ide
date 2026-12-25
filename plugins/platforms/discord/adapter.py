@@ -1623,7 +1623,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
     def _response_gate_init(self) -> None:
         """Build the gate from validated config plus the credential captured at startup."""
         gate_cfg = getattr(self.config, "response_gate", None)
-        if gate_cfg is None or not gate_cfg.enabled:
+        if gate_cfg is None or not gate_cfg.active:
             self._response_gate = None
             return
         bot_name = getattr(gate_cfg, "bot_name", None)
