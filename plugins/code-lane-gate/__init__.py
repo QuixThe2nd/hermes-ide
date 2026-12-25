@@ -24,15 +24,13 @@ What counts as a gated source edit:
   and BOTH endpoints of ``*** Move File: src -> dst`` — the same header
   grammar ``tools/patch_parser.py`` accepts, so a form the real parser
   would honour can't slip past the gate.
-* ``execute_code`` — best-effort regex heuristic over ``code`` for WRITE
-  evidence: ``open(...)`` calls whose mode string contains ``w``/``a``/
-  ``x`` or ``+`` (so ``"w"``, ``"wb+"``, ``"w+b"``, ``"r+"`` all write),
-  ``write_text`` / ``write_bytes`` / ``.write_*`` methods,
-  ``shutil.copy*`` / ``os.replace`` / ``os.rename``, or a shell redirect
-  to a deny-suffixed file. Read-only snippets (``open(..., "r")``,
-  ``open(..., "rb")``, ``Path(...).read_text()``, ``eval("1+1")``) pass.
-  No path is available for this tool, so a heuristic match blocks
-  without the suffix scoping below.
+* ``execute_code`` — best-effort heuristic over ``code``: write-mode
+  ``open(...)`` (mode contains ``w``/``a``/``x`` or ``+``), ``write_text``
+  / ``write_bytes`` / ``.write_*``, or ``shutil.copy*`` / ``os.replace``
+  / ``os.rename`` whose literal destination (or, for a move, source) is
+  deny-suffixed; a deny-suffixed shell redirect also blocks. Read-only
+  snippets pass. Non-literal destinations (``Path(tmp) / "c.sqlite"``,
+  calls, subscripts) are not judged.
 
 Each collected path is resolved BEFORE the checks, the same way the
 tool layer resolves it: relative paths anchor to the TASK workspace
@@ -60,6 +58,7 @@ parsing shell for redirect targets and is deferred.
 
 from __future__ import annotations
 
+import ast
 import os
 import re
 from pathlib import Path
@@ -86,12 +85,6 @@ _DENY_SUFFIXES = frozenset(
     }
 )
 
-# execute_code exposes no path, so the suffix scoping can't apply —
-# evidence of a WRITE in the snippet is the whole signal. Best-effort:
-# match write-mode opens and write-shaped calls only, so read-only code
-# (open(..., "r"), read_text(), eval("1+1")) passes while real writes
-# (open(f, "w"), shutil.copyfile(src, "app.py")) are caught.
-#
 # open() modes are NOT enumerated as permutations in one character class
 # — a class like [wa][+b]? silently misses real write modes Python
 # accepts ("wb+", "w+b"). Instead the mode string is captured and judged
@@ -108,17 +101,15 @@ _OPEN_MODE_RE = re.compile(
 # read-write. Modes built only from r/b/t ("r", "rb", "rt") read.
 _WRITE_MODE_CHARS = frozenset("wax+")
 
-# Write-shaped calls that carry no mode string to parse.
+# write_* methods carry no mode string; they always edit their target.
 _SOURCE_WRITE_RE = re.compile(
-    r"(?:"
-    r"write_text\s*\("
-    r"|write_bytes\s*\("
-    r"|\.write_\w+\s*\("
-    r"|shutil\.copy\w*\s*\("
-    r"|os\.replace\s*\("
-    r"|os\.rename\s*\("
-    r")",
+    r"(?:write_text\s*\(|write_bytes\s*\(|\.write_\w+\s*\()",
 )
+
+# shutil.copy*/os.replace/os.rename are judged by literal suffix: a copy
+# writes only to its destination, a move edits both endpoints.
+_COPY_DEST_KEYWORDS = frozenset({"dst", "dst_path", "new", "target"})
+_MOVE_SOURCE_KEYWORDS = frozenset({"src", "source"})
 
 # Shell redirection inside a command string (subprocess.run("... > app.py",
 # shell=True), os.system) to a deny-suffixed file. Catches `>` and `>>`.
@@ -262,21 +253,120 @@ def _first_denied_path(paths: List[str], task_id: str = "") -> Optional[str]:
     return None
 
 
+def _literal_text(node: ast.AST) -> Optional[str]:
+    """Literal path text: str constant, f-string tail, or ``p / "lit"``."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        tail: List[str] = []
+        for part in reversed(node.values):
+            if not (isinstance(part, ast.Constant) and isinstance(part.value, str)):
+                break
+            tail.append(part.value)
+        return "".join(reversed(tail)) or None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        return _literal_text(node.right)
+    return None
+
+
+def _assigned_literals(tree: ast.AST) -> Dict[str, List[Any]]:
+    """name -> [(position, literal text)] for literal assignments."""
+    assigned: Dict[str, List[Any]] = {}
+    for node in ast.walk(tree):
+        targets = getattr(node, "targets", None) or [getattr(node, "target", None)]
+        text = (
+            _literal_text(node.value)
+            if isinstance(node, (ast.Assign, ast.AnnAssign))
+            else None
+        )
+        for target in targets or []:
+            if isinstance(target, ast.Name) and text is not None:
+                assigned.setdefault(target.id, []).append(
+                    ((node.lineno, node.col_offset), text)
+                )
+    return assigned
+
+
+def _arg_denied(node: ast.AST, assigned: Dict[str, List[Any]], pos: Any) -> bool:
+    if isinstance(node, ast.Name):
+        prior = [e for e in assigned.get(node.id, []) if e[0] <= pos]
+        text = max(prior)[1] if prior else None
+    else:
+        text = _literal_text(node)
+    return text is not None and _deny_suffix(text) in _DENY_SUFFIXES
+
+
+def _keyword_arg(node: ast.Call, names: frozenset) -> Optional[ast.AST]:
+    return next((k.value for k in node.keywords if k.arg in names), None)
+
+
+def _call_kind(func: ast.AST, direct: Dict[str, str]) -> Optional[str]:
+    """``"copy"``/``"move"`` for a copy or move call, else ``None``."""
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        owner, attr = func.value.id, func.attr
+        if owner == "shutil" and attr.startswith("copy"):
+            return "copy"
+        if owner == "os" and attr in {"replace", "rename"}:
+            return "move"
+    return direct.get(func.id) if isinstance(func, ast.Name) else None
+
+
+def _call_edits_source(
+    node: ast.Call, kind: str, assigned: Dict[str, List[Any]]
+) -> bool:
+    """A copy blocks on a deny-suffixed destination; a move on either end."""
+    pos = (node.lineno, node.col_offset)
+    dest = (
+        node.args[1] if len(node.args) > 1 else _keyword_arg(node, _COPY_DEST_KEYWORDS)
+    )
+    if dest is not None and _arg_denied(dest, assigned, pos):
+        return True
+    src = node.args[0] if node.args else _keyword_arg(node, _MOVE_SOURCE_KEYWORDS)
+    return kind == "move" and src is not None and _arg_denied(src, assigned, pos)
+
+
+def _ast_looks_like_source_write(code: str) -> Optional[bool]:
+    """AST check for copy/move source writes; ``None`` when unparseable."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None
+    direct = {
+        alias.asname or alias.name: "copy" if alias.name.startswith("copy") else "move"
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module in {"shutil", "os"}
+        for alias in node.names
+        if (node.module == "shutil" and alias.name.startswith("copy"))
+        or (node.module == "os" and alias.name in {"replace", "rename"})
+    }
+    assigned = _assigned_literals(tree)
+    return any(
+        isinstance(node, ast.Call)
+        and (kind := _call_kind(node.func, direct))
+        and _call_edits_source(node, kind, assigned)
+        for node in ast.walk(tree)
+    )
+
+
 def _execute_code_looks_like_source_write(args: Any) -> bool:
     """True only when the snippet shows evidence of a file WRITE.
 
-    Best-effort, by design: execute_code exposes no path, so this is a
-    regex over the code text. Write-mode opens, write_* method calls,
-    copy/replace/rename, or a shell redirect to a deny-suffixed file all
-    count; read-only constructs do not. Every open(..., "mode") in the
-    snippet is judged — an early read open must not mask a later write.
+    Best-effort, by design: execute_code exposes no path, so write-mode
+    opens and write_* methods are matched by regex and copy/move calls by
+    AST literal suffixes (a computed destination is not judged). Every
+    open(..., "mode") in the snippet is judged — an early read open must
+    not mask a later write.
     """
     if not isinstance(args, dict):
         return False
     code = args.get("code")
     if not isinstance(code, str):
         return False
-    if _SOURCE_WRITE_RE.search(code) or _SHELL_REDIRECT_RE.search(code):
+    if (
+        _SHELL_REDIRECT_RE.search(code)
+        or _SOURCE_WRITE_RE.search(code)
+        or _ast_looks_like_source_write(code)
+    ):
         return True
     return any(
         _WRITE_MODE_CHARS.intersection(match.group(1))
