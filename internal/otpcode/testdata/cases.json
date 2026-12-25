@@ -1,0 +1,140 @@
+{
+  "comment": "Shared decision table for the unauthorized-DM verification-code rule. BOTH twins execute every row: internal/otpcode (IsCode, otpcode_test.go) and gateway/otp_capture.py (is_verification_code, tests/gateway/test_unauthorized_code_capture.py). The rule: length <= 600 runes AND a 4-8 digit ASCII run not part of a longer run AND a keyword (code|verification|verify|otp|2fa|one-time|one time|login|passcode|confirm, ASCII-case-insensitive) within 120 runes of that run (edge-to-edge gap).",
+  "cases": [
+    {
+      "name": "classic verification code",
+      "text": "Your verification code is 482916",
+      "expect": true
+    },
+    {
+      "name": "leading code with login keyword",
+      "text": "123456 is your login code",
+      "expect": true
+    },
+    {
+      "name": "four digit otp",
+      "text": "Your OTP: 8371",
+      "expect": true
+    },
+    {
+      "name": "hyphen-split digit groups are not a run",
+      "text": "Use 99-88-77 to sign in",
+      "expect": false
+    },
+    {
+      "name": "google style sender prefix",
+      "text": "G-123456 is your Google verification code",
+      "expect": true
+    },
+    {
+      "name": "eight digit passcode",
+      "text": "passcode 45678901",
+      "expect": true
+    },
+    {
+      "name": "nine digit run is an id not a code",
+      "text": "code 123456789",
+      "expect": false
+    },
+    {
+      "name": "phone number without keyword",
+      "text": "call me at 0415 758 114",
+      "expect": false
+    },
+    {
+      "name": "small count without keyword",
+      "text": "I have 3 apples",
+      "expect": false
+    },
+    {
+      "name": "empty text",
+      "text": "",
+      "expect": false
+    },
+    {
+      "name": "2fa keyword",
+      "text": "2FA code: 556677",
+      "expect": true
+    },
+    {
+      "name": "one-time passcode phrasing",
+      "text": "Confirm your one-time passcode: 0987",
+      "expect": true
+    },
+    {
+      "name": "keyword too far from digits",
+      "text": "code xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx1234",
+      "expect": false
+    },
+    {
+      "name": "keyword at the window edge",
+      "text": "code xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx1234",
+      "expect": true
+    },
+    {
+      "name": "time of day without keyword",
+      "text": "Your appointment is at 1830 tomorrow",
+      "expect": false
+    },
+    {
+      "name": "code in an overlong message",
+      "text": "code 1234 yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "expect": false
+    },
+    {
+      "name": "code at exactly the length cap",
+      "text": "code 1234 yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "expect": true
+    },
+    {
+      "name": "keyword after the code",
+      "text": "882211 — enter this verification now",
+      "expect": true
+    },
+    {
+      "name": "meeting id without keyword",
+      "text": "meeting id 842 1199 443",
+      "expect": false
+    },
+    {
+      "name": "confirmation with nine digit reference",
+      "text": "confirmation number 555666777",
+      "expect": false
+    },
+    {
+      "name": "one time code phrasing",
+      "text": "one time code: 4455",
+      "expect": true
+    },
+    {
+      "name": "bank login alert",
+      "text": "your bank: did you login? reference 884422",
+      "expect": true
+    },
+    {
+      "name": "keyword but no digits",
+      "text": "secure login attempt from new device",
+      "expect": false
+    },
+    {
+      "name": "fullwidth digits are not ascii digits",
+      "text": "code １２３４５６",
+      "expect": false
+    },
+    {
+      "name": "date without keyword",
+      "text": "the release date is 2026-12-08, see you",
+      "expect": false
+    },
+    {
+      "name": "uppercase keywords fold",
+      "text": "Your VERIFICATION Code: 332211",
+      "expect": true
+    },
+    {
+      "name": "bare verify prefix",
+      "text": "verify 1234",
+      "expect": true
+    }
+  ]
+}
