@@ -201,6 +201,147 @@ func TestContextPct(t *testing.T) {
 	}
 }
 
+func TestTokenCount(t *testing.T) {
+	cases := []struct {
+		tokens int
+		want   string
+	}{
+		{1, "1"},
+		{999, "999"},
+		{1_000, "1.0k"},
+		{1_049, "1.0k"},
+		{66_600, "66.6k"},
+		{999_949, "999.9k"},
+		{999_950, "1.0M"}, // rounds up to 1000.0k, which must read as 1.0M
+		{999_999, "1.0M"},
+		{1_000_000, "1.0M"},
+		{1_234_567, "1.2M"},
+	}
+	for _, tc := range cases {
+		if got := TokenCount(tc.tokens); got != tc.want {
+			t.Errorf("TokenCount(%d) = %q, want %q", tc.tokens, got, tc.want)
+		}
+	}
+}
+
+func TestContextField(t *testing.T) {
+	cases := []struct {
+		name         string
+		tokens, wind int
+		want         string
+	}{
+		{"count with share of the window", 66_600, 555_000, "66.6k ctx (12%)"},
+		{"small count stays an integer", 850, 100_000, "850 ctx (1%)"},
+		{"over-full window clamps the share only", 120_000, 100_000, "120.0k ctx (100%)"},
+		{"unknown window keeps the count", 66_600, 0, "66.6k ctx"},
+		{"negative window counts as unknown", 66_600, -1, "66.6k ctx"},
+		{"unmeasured tokens keep the bare percentage", 0, 100_000, "0%"},
+		{"unmeasured tokens without a window", 0, 0, ""},
+		{"negative sentinel", -1, 100_000, ""},
+	}
+	for _, tc := range cases {
+		if got := ContextField(tc.tokens, tc.wind); got != tc.want {
+			t.Errorf("%s: ContextField = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestSpeedField(t *testing.T) {
+	cases := []struct {
+		name    string
+		tokens  int
+		seconds float64
+		want    string
+	}{
+		{"integer from ten up", 360, 8, "45t/s"},
+		{"exactly ten", 100, 10, "10t/s"},
+		{"one decimal below ten", 74, 10, "7.4t/s"},
+		{"just below ten", 994, 100, "9.9t/s"},
+		{"rounds across ten without a decimal", 996, 100, "10t/s"},
+		{"smallest visible speed", 1, 10, "0.1t/s"},
+		{"rounds to zero", 1, 1_000, ""},
+		{"no tokens", 0, 5, ""},
+		{"negative tokens", -5, 5, ""},
+		{"no seconds", 50, 0, ""},
+		{"negative seconds", 50, -1, ""},
+		{"NaN seconds", 50, math.NaN(), ""},
+		{"infinite seconds", 50, math.Inf(1), ""},
+		{"overflowing speed", 50, math.SmallestNonzeroFloat64, ""},
+	}
+	for _, tc := range cases {
+		if got := SpeedField(tc.tokens, tc.seconds); got != tc.want {
+			t.Errorf("%s: SpeedField = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestCacheField(t *testing.T) {
+	cases := []struct {
+		name   string
+		read   *int
+		prompt int
+		want   string
+	}{
+		{"hit share", ip(88), 100, "88% cache"},
+		{"measured miss", ip(0), 100, "0% cache"},
+		{"unreported is not a miss", nil, 100, ""},
+		{"no prompt total", ip(5), 0, ""},
+		{"clamps above 100", ip(120), 100, "100% cache"},
+		{"clamps below 0", ip(-5), 100, "0% cache"},
+	}
+	for _, tc := range cases {
+		if got := CacheField(tc.read, tc.prompt); got != tc.want {
+			t.Errorf("%s: CacheField = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestUsageAdd(t *testing.T) {
+	cases := []struct {
+		name  string
+		calls []CallUsage
+		speed string
+		cache string
+	}{
+		{"calls sum before dividing", []CallUsage{
+			{PromptTokens: 1_000, OutputTokens: 100, CacheReadTokens: ip(0), Seconds: 2},
+			{PromptTokens: 3_000, OutputTokens: 260, CacheReadTokens: ip(3_000), Seconds: 6},
+		}, "45t/s", "75% cache"},
+		{"seconds without tokens do not slow the turn", []CallUsage{
+			{PromptTokens: 100, OutputTokens: 100, Seconds: 2}, {PromptTokens: 100, Seconds: 50},
+		}, "50t/s", ""},
+		{"tokens without seconds do not speed the turn", []CallUsage{
+			{PromptTokens: 100, OutputTokens: 100, Seconds: 2}, {PromptTokens: 100, OutputTokens: 900},
+		}, "50t/s", ""},
+		{"one reporting call makes the cache measured", []CallUsage{
+			{PromptTokens: 100}, {PromptTokens: 100, CacheReadTokens: ip(100)},
+		}, "", "50% cache"},
+		{"a call without usage changes nothing", []CallUsage{{Seconds: 9}}, "", ""},
+	}
+	for _, tc := range cases {
+		var turn Usage
+		for _, call := range tc.calls {
+			turn.Add(call)
+		}
+		if got := SpeedField(turn.OutputTokens, turn.RequestSeconds); got != tc.speed {
+			t.Errorf("%s: speed = %q, want %q", tc.name, got, tc.speed)
+		}
+		if got := CacheField(turn.CacheReadTokens, turn.PromptTokens); got != tc.cache {
+			t.Errorf("%s: cache = %q, want %q", tc.name, got, tc.cache)
+		}
+	}
+}
+
+func TestUsageAddKeepsTheCallersCounter(t *testing.T) {
+	first := ip(10)
+	var turn Usage
+	turn.Add(CallUsage{PromptTokens: 100, CacheReadTokens: first})
+	turn.Add(CallUsage{PromptTokens: 100, CacheReadTokens: ip(30)})
+	if *first != 10 || *turn.CacheReadTokens != 40 {
+		t.Errorf("caller counter = %d, turn = %d; want 10 and 40", *first, *turn.CacheReadTokens)
+	}
+}
+
 func TestAPICallsField(t *testing.T) {
 	cases := []struct {
 		calls int
@@ -233,7 +374,7 @@ func TestFooterLine(t *testing.T) {
 				APICalls: 1,
 				Phases:   map[string]float64{"mem": 3.2, "setup": 0.4, "save": 0.2},
 			},
-			"opus-5-5 (med.) · 23% · 15s · api 11s · tools 0 · mem 3.2s · setup 0.4s · save 0.2s · other 0.2s · 1 call",
+			"opus-5-5 (med.) · 230.0k ctx (23%) · 15s · api 11s · tools 0 · mem 3.2s · setup 0.4s · save 0.2s · other 0.2s · 1 call",
 		},
 		{
 			"legacy single other without phases",
@@ -243,12 +384,12 @@ func TestFooterLine(t *testing.T) {
 				TurnTime: fp(15.0), APITime: fp(11.0), ToolTime: fp(0.0), ToolCalls: ip(0),
 				APICalls: 1,
 			},
-			"opus-5-5 (med.) · 23% · 15s · api 11s · tools 0 · other 4.0s · 1 call",
+			"opus-5-5 (med.) · 230.0k ctx (23%) · 15s · api 11s · tools 0 · other 4.0s · 1 call",
 		},
 		{
 			"unmeasured timing fields skipped",
 			LineInput{Model: "m", ContextTokens: 5, ContextLength: 100, APICalls: 0},
-			"m · 5%",
+			"m · 5 ctx (5%)",
 		},
 		{
 			"empty when nothing has data",
@@ -263,7 +404,19 @@ func TestFooterLine(t *testing.T) {
 				TurnTime: fp(70.0), APITime: fp(42.0), ToolTime: fp(15.0), ToolCalls: ip(6),
 				APICalls: 3,
 			},
-			"gpt-5.4 · 12% · 1m10s · api 42s · tools 15s · other 13s · 3 calls · 6 tools",
+			"gpt-5.4 · 50.0k ctx (12%) · 1m10s · api 42s · tools 15s · other 13s · 3 calls · 6 tools",
+		},
+		{
+			"speed and cache surround the context",
+			LineInput{
+				Model: "claude-opus-5-5", Effort: "high",
+				ContextTokens: 66_600, ContextLength: 555_000,
+				Usage: Usage{OutputTokens: 360, RequestSeconds: 8,
+					PromptTokens: 100_000, CacheReadTokens: ip(88_000)},
+				TurnTime: fp(10.0), APITime: fp(8.0), ToolTime: fp(1.0), ToolCalls: ip(1),
+				APICalls: 2,
+			},
+			"opus-5-5 (high) · 45t/s · 66.6k ctx (12%) · 88% cache · 10s · api 8.0s · tools 1.0s · other 1.0s · 2 calls · 1 tool",
 		},
 	}
 	for _, tc := range cases {
@@ -320,7 +473,7 @@ func TestFooterLinePartialTimingOmitsTail(t *testing.T) {
 		Phases:   map[string]float64{"mem": 3.2},
 		APICalls: 1,
 	}
-	if got := FooterLine(in); got != "m · 5% · 9.0s · 1 call" {
+	if got := FooterLine(in); got != "m · 5 ctx (5%) · 9.0s · 1 call" {
 		t.Errorf("FooterLine = %q, want partial timing without tail", got)
 	}
 }
@@ -613,11 +766,11 @@ func TestFooterLineWithGatewayPhases(t *testing.T) {
 	calls := 0
 	in := LineInput{Model: "claude-opus-5-5", ContextTokens: 1900, ContextLength: 10000,
 		TurnTime: fp(15.4), APITime: fp(11), ToolTime: fp(0), ToolCalls: &calls, APICalls: 1}
-	if got, want := FooterLine(in), "opus-5-5 · 19% · 15s · api 11s · tools 0 · other 4.4s · 1 call"; got != want {
+	if got, want := FooterLine(in), "opus-5-5 · 1.9k ctx (19%) · 15s · api 11s · tools 0 · other 4.4s · 1 call"; got != want {
 		t.Errorf("legacy FooterLine = %q, want %q", got, want)
 	}
 	in.Phases = FooterPhases(result, fp(51.4))
-	want := "opus-5-5 · 19% · 15s · api 11s · tools 0 · mem 1.9s · setup 0.9s · save 1.4s · other 0.2s · 1 call"
+	want := "opus-5-5 · 1.9k ctx (19%) · 15s · api 11s · tools 0 · mem 1.9s · setup 0.9s · save 1.4s · other 0.2s · 1 call"
 	if got := FooterLine(in); got != want {
 		t.Errorf("FooterLine = %q, want %q", got, want)
 	}

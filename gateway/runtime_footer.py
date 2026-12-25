@@ -1,8 +1,8 @@
 
 """Gateway runtime-metadata footer.
 
-Renders a compact footer showing runtime state (model, context %, timing) and
-appends it to the FINAL message of an agent turn. Always on with the default
+Renders a compact footer showing runtime state (model, output speed, context size, cache share,
+timing) and appends it to the FINAL message of an agent turn. Always on with the default
 field set (``_DEFAULT_FIELDS``); not user-configurable.
 
 The footer is appended to the final response text in ``gateway/run.py`` right
@@ -19,7 +19,7 @@ import os
 from typing import Any, Iterable, Optional
 
 _DEFAULT_FIELDS: tuple[str, ...] = (
-    "model", "context_pct", "turn_time", "api_time", "tool_time", "overhead_time",
+    "model", "speed", "context_pct", "cache", "turn_time", "api_time", "tool_time", "overhead_time",
     "api_calls", "tool_calls",
 )
 _PHASE_ORDER: tuple[str, ...] = ("mem", "setup", "compress", "save")
@@ -88,6 +88,34 @@ def _format_latency(seconds: float) -> str:
     return f"{m}m{sec:02d}s"
 
 
+def _percent(share: float) -> str:
+    return f"{max(0, min(100, round(share * 100)))}%"
+
+
+def _token_count(tokens: int) -> str:
+    """``850``, ``66.6k``, ``1.2M``; a count that would round to ``1000.0k`` reads ``1.0M``."""
+    if tokens < 1000:
+        return str(tokens)
+    thousands = f"{tokens / 1e3:.1f}"
+    return f"{thousands}k" if tokens < 1e6 and thousands != "1000.0" else f"{tokens / 1e6:.1f}M"
+
+
+def _speed_field(usage: dict) -> str:
+    """Output tokens per request second. That is request throughput: the first-token wait counts."""
+    tokens, seconds = usage.get("output_tokens") or 0, usage.get("request_seconds") or 0.0
+    speed = tokens / seconds if tokens > 0 and seconds > 0 else 0.0
+    text = f"{speed:.1f}"
+    if text == "0.0" or speed == float("inf"):
+        return ""
+    return f"{speed:.0f}t/s" if speed >= 10 or text == "10.0" else f"{text}t/s"
+
+
+def _cache_field(usage: dict) -> str:
+    """Cached share of the turn's prompt tokens: a measured miss is ``0% cache``, unreported is nothing."""
+    read, prompt = usage.get("cache_read_tokens"), usage.get("prompt_tokens") or 0
+    return f"{_percent(read / prompt)} cache" if read is not None and prompt > 0 else ""
+
+
 def format_runtime_footer(*, model: Optional[str], context_tokens: int,
                           context_length: Optional[int], cwd: Optional[str] = None,
                           turn_seconds: Optional[float] = None,
@@ -98,7 +126,7 @@ def format_runtime_footer(*, model: Optional[str], context_tokens: int,
                           tool_calls: Optional[int] = None,
                           requested_model: Optional[str] = None, served_model: Optional[str] = None,
                           phase_times: Optional[dict] = None,
-                          reasoning_effort: Optional[str] = None,
+                          reasoning_effort: Optional[str] = None, usage: Optional[dict] = None,
                           fields: Iterable[str] = _DEFAULT_FIELDS) -> str:
     """Render the footer line, or "" if no fields have data. Fields whose data is missing (and
     unknown field names) are skipped silently — a partial footer beats ``?%`` or empty slots."""
@@ -110,9 +138,12 @@ def format_runtime_footer(*, model: Optional[str], context_tokens: int,
             return True
 
     def context_pct() -> str:
+        pct = ""
         if context_length and context_length > 0 and context_tokens >= 0:
-            return f"{max(0, min(100, round((context_tokens / context_length) * 100)))}%"
-        return ""
+            pct = _percent(context_tokens / context_length)
+        if context_tokens <= 0:
+            return pct
+        return f"{_token_count(context_tokens)} ctx" + (f" ({pct})" if pct else "")
 
     # Fork extension: per-turn timing breakdown accumulated by the conversation
     # loop (turn/api/tool), the derived overhead, and the API call count.
@@ -188,6 +219,8 @@ def format_runtime_footer(*, model: Optional[str], context_tokens: int,
 
     renderers = {
         "model": model_field,
+        "speed": lambda: _speed_field(usage or {}),
+        "cache": lambda: _cache_field(usage or {}),
         "served_model": served,
         "context_pct": context_pct,
         # Skipped when the caller did not measure (None) or the value is negative.
@@ -210,18 +243,19 @@ def build_footer_line(*, model: Optional[str], context_tokens: int, context_leng
                       tool_calls: Optional[int] = None,
                       requested_model: Optional[str] = None, served_model: Optional[str] = None,
                       phase_times: Optional[dict] = None,
-                      reasoning_effort: Optional[str] = None) -> str:
+                      reasoning_effort: Optional[str] = None, usage: Optional[dict] = None) -> str:
     """Entry point for gateway/run.py: footer text, or "" when no field has data. Callers append it
     to the final response themselves, preserving a single blank line of separation.
     ``turn_seconds`` is the caller-measured (``time.monotonic()``) run duration; ``None`` skips the
     ``api_calls`` / ``tool_calls`` feed the extended timing fields and are skipped when unset.
     ``phase_times`` (see ``phase_times_from_result``) splits the remainder into measured
-    categories; ``None``/empty keeps the single legacy ``other`` segment."""
+    categories; ``None``/empty keeps the single legacy ``other`` segment.
+    ``usage`` holds the turn's main-model sums from ``agent.turn_usage_metrics``."""
     return format_runtime_footer(model=model, context_tokens=context_tokens,
                                  context_length=context_length, cwd=cwd, turn_seconds=turn_seconds,
                                  turn_time=turn_time, api_time=api_time, tool_time=tool_time,
                                  api_calls=api_calls, tool_calls=tool_calls,
-                                 phase_times=phase_times, reasoning_effort=reasoning_effort,
+                                 phase_times=phase_times, reasoning_effort=reasoning_effort, usage=usage,
                                  requested_model=requested_model, served_model=served_model)
 
 
@@ -262,5 +296,5 @@ def turn_metrics(result: dict[str, Any] | None) -> dict[str, Any]:
     result = result or {}
     return {
         key: result.get(key)
-        for key in ("api_time", "tool_time", "tool_calls", *(f"{k}_time" for k in _PHASE_ORDER))
+        for key in ("api_time", "tool_time", "tool_calls", "turn_usage", *(f"{k}_time" for k in _PHASE_ORDER))
     }

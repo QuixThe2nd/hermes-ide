@@ -92,6 +92,7 @@ from agent.turn_response_check import _derive_finish_reason, check_api_response
 from agent.turn_response_intake import normalize_model_response
 from agent.turn_timing import reset_turn_phase_times, timed_setup_exclusive
 from agent.turn_tool_round import run_tool_round
+from agent.turn_usage_metrics import mark_request_start, note_request_usage, request_seconds, reset_turn_usage
 from hermes_logging import set_session_context
 from tools.skill_provenance import set_current_write_origin
 from utils import base_url_host_matches
@@ -1754,6 +1755,7 @@ def _run_conversation_inlined(
     # Phase buckets reset BEFORE the prologue: build_turn_context itself
     # claims mem/setup/compress time, and a later reset would wipe it.
     reset_turn_phase_times(agent)
+    reset_turn_usage(agent)
     try:
         _ctx = _timed_build_turn_context(
             agent,
@@ -3350,6 +3352,7 @@ def _run_conversation_inlined(
                 from agent.context_injection_cards import emit_llm_call
                 emit_llm_call(agent, retry_count)
 
+                mark_request_start(agent)
                 try:
                     response = run_llm_execution_middleware(
                         api_kwargs,
@@ -3367,6 +3370,7 @@ def _run_conversation_inlined(
                         api_call_count=api_call_count,
                         middleware_trace=list(_llm_middleware_trace),
                     )
+                    _request_seconds = request_seconds(agent)
                 finally:
                     if _redirect_lock is not None:
                         with _redirect_lock:
@@ -3687,6 +3691,7 @@ def _run_conversation_inlined(
                     continue  # Retry the API call
 
                 agent._turn_received_provider_response = True
+                note_request_usage(agent, response, _request_seconds)
 
                 # Check finish_reason before proceeding
                 if agent.api_mode == "codex_responses":

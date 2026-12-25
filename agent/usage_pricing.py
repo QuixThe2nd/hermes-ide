@@ -460,6 +460,25 @@ _CHAT_USAGE_SHAPE = (
 )
 
 
+def _usage_shape(provider: Optional[str], api_mode: Optional[str]) -> tuple:
+    """The usage-field candidate paths for one provider route."""
+    if (api_mode or "").strip().lower() == "anthropic_messages" or (provider or "").strip().lower() == "anthropic":
+        return _ANTHROPIC_USAGE_SHAPE
+    return _CODEX_USAGE_SHAPE if (api_mode or "").strip().lower() == "codex_responses" else _CHAT_USAGE_SHAPE
+
+
+def cache_read_reported(response_usage: Any, *, provider: Optional[str] = None, api_mode: Optional[str] = None) -> bool:
+    """True when the provider sent a cache-read counter. ``normalize_usage`` reads an absent
+    counter as 0, which would pass for a measured miss."""
+    for path in _usage_shape(provider, api_mode)[2]:
+        value = response_usage
+        for hop in path:
+            value = value.get(hop) if isinstance(value, dict) else getattr(value, hop, None)
+        if isinstance(value, (int, float)):
+            return True
+    return False
+
+
 def normalize_usage(
     response_usage: Any, *, provider: Optional[str] = None, api_mode: Optional[str] = None
 ) -> CanonicalUsage:
@@ -472,12 +491,7 @@ def normalize_usage(
     mode = (api_mode or "").strip().lower()
     u = response_usage
 
-    if mode == "anthropic_messages" or provider_name == "anthropic":
-        shape = _ANTHROPIC_USAGE_SHAPE
-    elif mode == "codex_responses":
-        shape = _CODEX_USAGE_SHAPE
-    else:
-        shape = _CHAT_USAGE_SHAPE
+    shape = _usage_shape(provider, api_mode)
     prompt_total, output_tokens, cache_read_tokens, cache_write_tokens = (
         _first_nonzero(u, *paths) for paths in shape
     )

@@ -31,15 +31,16 @@ class _Clock:
 
 def _drive_run_sync(*, clock, setup_seconds: float, conversation_seconds: float,
                     turn_started_at: float | None = None, barrier=None,
-                    resolution_error: Exception | None = None) -> dict:
+                    resolution_error: Exception | None = None, agent=None, result=None) -> dict:
     runner = MagicMock()
     runner._resolve_session_agent_runtime.return_value = ("m", {})
     runner._resolve_session_agent_runtime.side_effect = resolution_error
-    agent = SimpleNamespace(context_compressor=None, model="m")
+    agent = agent or SimpleNamespace(context_compressor=None, model="m")
     ctx = TurnContext(source=SessionSource(platform=Platform.DISCORD, chat_id="c", user_id="u"),
                       message="hello", history=[], session_id="sid", session_key="key",
                       user_config={}, _run_still_current=lambda: True,
                       turn_started_at=turn_started_at)
+    ctx.agent_holder[0] = agent
     turn = TurnRunner(runner, ctx)
 
     def _resolve_turn_agent(*_a, **_kw):
@@ -50,8 +51,8 @@ def _drive_run_sync(*, clock, setup_seconds: float, conversation_seconds: float,
 
     def _conversation(*_a, **_kw):
         clock.advance(conversation_seconds)
-        return {"final_response": "ok", "messages": [], "api_calls": 1,
-                "api_time": conversation_seconds, "tool_time": 0.0, "tool_calls": 0}
+        return result or {"final_response": "ok", "messages": [], "api_calls": 1,
+                          "api_time": conversation_seconds, "tool_time": 0.0, "tool_calls": 0}
 
     none = lambda *a, **kw: None  # noqa: E731
     stubs = {

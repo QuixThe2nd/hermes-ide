@@ -25,6 +25,7 @@ from agent.auxiliary_client import call_llm
 from agent.message_content import flatten_message_text
 from agent.moa_alternation import destination_key, is_role_alternation_rejection, merge_same_role_messages
 from agent.transports import get_transport
+from agent.turn_usage_metrics import mark_request_start
 from agent.usage_pricing import CanonicalUsage
 
 from prompts.load import load
@@ -1220,6 +1221,8 @@ class MoAChatCompletions:
             reasoning_config=_aggregator_reasoning_config(aggregator),  # same policy as direct create()
             **stream_kwargs, **agg_runtime,
         )
+        if _agent is not None:
+            mark_request_start(_agent)  # the advisor fan-out before this is not the main model
         try:
             agg_response = send(messages=agg_messages)
         except Exception as exc:
@@ -1234,6 +1237,8 @@ class MoAChatCompletions:
                 "destination for the rest of the session and retrying once: %.200s", _slot_label(aggregator), exc,
             )
             agg_messages = retry_messages
+            if _agent is not None:
+                mark_request_start(_agent)
             agg_response = send(messages=agg_messages)
         if trace is not None:
             # Trace the exact aggregator INPUT as sent (persisted copy redacted; live input raw).
