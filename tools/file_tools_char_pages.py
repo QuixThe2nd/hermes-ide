@@ -46,4 +46,7 @@ def read_char_page(file_ops, resolved: str, path: str, char_offset: int, max_cha
     if char_offset > len(view):
         return {"error": f"char_offset {char_offset:,} is past the end of '{path}' ({len(view):,} characters)."}
     end = min(char_offset - 1 + min(_configured_result_size(), max_chars), len(view))
-    return {"content": f"{view[char_offset - 1:end]}\n{page_marker(char_offset, end, len(view), path)}"}
+    result = {"content": f"{view[char_offset - 1:end]}\n{page_marker(char_offset, end, len(view), path)}"}
+    if end == len(view):
+        result["path"] = path  # "End." names no call, and a small model's budget may still shorten this page
+    return result

@@ -6,6 +6,7 @@ run ``internal/spillbudget/testdata/pages.json``.
 
 import json
 import re
+from bisect import bisect_right
 from pathlib import PurePosixPath
 
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
@@ -66,11 +67,51 @@ def saved_result_path(content: str) -> str | None:
     return None
 
 
+def _split_page_read(content: str) -> tuple[dict, str, str, tuple[int, int, int, str]] | None:
+    """``(result, text after it, page, marker)`` of a ``read_file`` character page, else None."""
+    try:
+        result, end = json.JSONDecoder().raw_decode(content)
+    except (ValueError, RecursionError):
+        return None
+    text = result.get("content") if isinstance(result, dict) else None
+    page, newline, line = text.rpartition("\n") if isinstance(text, str) else ("", "", "")
+    marker = parse_page_marker(line) if newline else None
+    return (result, content[end:], page, marker) if marker else None
+
+
 def is_page_read(content: str) -> bool:
     """Whether *content* is a ``read_file`` character page (text may follow the JSON object)."""
-    try:
-        result, _ = json.JSONDecoder().raw_decode(content)
-    except (ValueError, RecursionError):
-        return False
-    page = result.get("content") if isinstance(result, dict) else None
-    return isinstance(page, str) and "\n" in page and parse_page_marker(page.rpartition("\n")[2]) is not None
+    return _split_page_read(content) is not None
+
+
+def fit_page(content: str, max_chars: int) -> str:
+    """Shorten a character page until the whole message holds at most *max_chars* characters, and
+    name the character after the shorter page. At least one character stays: an empty page would
+    name its own offset. Returned unchanged: anything else, a last page with no path to name, and a
+    page so short that naming the next one takes more room than the cut saves."""
+    parts = _split_page_read(content) if len(content) > max_chars else None
+    if parts is None:
+        return content
+    result, rest, page, (start, end, total, path) = parts
+    path = path or result.get("path")
+    if not isinstance(path, str) or len(page) < 2 or len(page) != end - start + 1:
+        return content
+
+    def cut(n: int) -> str:
+        text = f"{page[:n]}\n{page_marker(start, start + n - 1, total, path)}"
+        return json.dumps({**result, "content": text}, ensure_ascii=False) + rest
+
+    shorter = cut(max(1, bisect_right(range(1, len(page)), max_chars, key=lambda n: len(cut(n)))))
+    return min(content, shorter, key=len)
+
+
+def fit_turn(contents: list, max_chars: int) -> list:
+    """Shorten the character pages among one turn's results until the turn holds *max_chars*. They
+    share what the other results leave, shortest first so that unused room goes to longer pages."""
+    fitted = list(contents)
+    pages = [i for i, content in enumerate(contents) if isinstance(content, str) and is_page_read(content)]
+    room = max_chars - sum(map(len, contents)) + sum(len(contents[i]) for i in pages)
+    for done, i in enumerate(sorted(pages, key=lambda i: len(contents[i]))):
+        fitted[i] = fit_page(contents[i], room // (len(pages) - done))
+        room -= len(fitted[i])
+    return fitted

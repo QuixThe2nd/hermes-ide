@@ -2,7 +2,9 @@ package spillbudget
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -31,6 +33,15 @@ type pagesTable struct {
 		MaxChars            int `json:"max_chars"`
 		Pages               []string
 	} `json:"file_pages"`
+	FitPages []struct {
+		Name, Content, Fitted string
+		MaxChars              int `json:"max_chars"`
+	} `json:"fit_pages"`
+	FitTurns []struct {
+		Name            string
+		Results, Fitted []string
+		MaxChars        int `json:"max_chars"`
+	} `json:"fit_turns"`
 }
 
 func loadPagesTable(t *testing.T) pagesTable {
@@ -116,6 +127,75 @@ func TestPageAt(t *testing.T) {
 				t.Fatalf("read past the end returned %q", got)
 			}
 		})
+	}
+}
+
+func TestFitPage(t *testing.T) {
+	for _, c := range loadPagesTable(t).FitPages {
+		t.Run(c.Name, func(t *testing.T) {
+			if got := FitPage(c.Content, c.MaxChars); got != c.Fitted {
+				t.Fatalf("FitPage =\n%s\nwant\n%s", got, c.Fitted)
+			}
+		})
+	}
+}
+
+func TestFitTurn(t *testing.T) {
+	for _, c := range loadPagesTable(t).FitTurns {
+		t.Run(c.Name, func(t *testing.T) {
+			before := slices.Clone(c.Results)
+			if got := FitTurn(c.Results, c.MaxChars); !slices.Equal(got, c.Fitted) {
+				t.Fatalf("FitTurn =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(c.Fitted, "\n"))
+			}
+			if !slices.Equal(c.Results, before) {
+				t.Fatal("FitTurn changed the results it was given")
+			}
+		})
+	}
+}
+
+// Pages of several files read in the same turns stay inside the turn budget
+// at every size, and each file is still read whole.
+func TestFittedTurnsReachEveryCharacterOnce(t *testing.T) {
+	files := map[string]string{
+		"/h/prose":   strings.Repeat("plain words ", 900),
+		"/h/escapes": strings.Repeat("\"\\\n\t\x1b€😀", 700),
+		"/h/short":   strings.Repeat("tail\n", 90),
+		"/h/one":     "x",
+	}
+	const pageSize = 4000
+	for _, budget := range []int{1000, 4097, 9000} {
+		read := map[string]string{}
+		pending := []string{"/h/prose", "/h/escapes", "/h/short", "/h/one"}
+		for len(pending) > 0 {
+			var results []string
+			for _, name := range pending {
+				text, ok := PageAt(files[name], utf8.RuneCountInString(read[name])+1, pageSize, name)
+				if !ok {
+					t.Fatalf("budget %d: a marker in %s names a page that does not exist", budget, name)
+				}
+				results = append(results, `{"content": `+quote(text)+`, "path": `+quote(name)+`}`)
+			}
+			results = FitTurn(results, budget)
+			if n := utf8.RuneCountInString(strings.Join(results, "")); n > budget {
+				t.Fatalf("a turn of %d characters is over the budget of %d", n, budget)
+			}
+			var unfinished []string
+			for i, name := range pending {
+				p, ok := splitPageRead(results[i])
+				if !ok || len(p.page) != p.marker.End-p.marker.Start+1 || p.marker.Path != name {
+					t.Fatalf("marker %v does not describe the page of %s", p.marker, name)
+				}
+				read[name] += string(p.page)
+				if p.marker.HasMore() {
+					unfinished = append(unfinished, name)
+				}
+			}
+			pending = unfinished
+		}
+		if !maps.Equal(read, files) {
+			t.Fatalf("budget %d: walked text differs from the files", budget)
+		}
 	}
 }
 

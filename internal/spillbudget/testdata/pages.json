@@ -1,6 +1,11 @@
 {
   "markers": [
     {
+      "name": "path_with_a_line_separator_character",
+      "start": 1, "end": 5, "total": 9, "path": "/h/a\u2028b/spillover/x.txt",
+      "line": "[chars 1-5 of 9. Next page: read_file(path=\"/h/a\u2028b/spillover/x.txt\", char_offset=6)]"
+    },
+    {
       "name": "first_page",
       "start": 1, "end": 2000, "total": 22759, "path": "/h/cache/spillover/call_1.txt",
       "line": "[chars 1-2,000 of 22,759. Next page: read_file(path=\"/h/cache/spillover/call_1.txt\", char_offset=2001)]"
@@ -154,6 +159,112 @@
         "+155****8901 \n[chars 1-13 of 29. Next page: read_file(path=\"/h/x.txt\", char_offset=14)]",
         "+155****8902 \n[chars 14-26 of 29. Next page: read_file(path=\"/h/x.txt\", char_offset=27)]",
         "end\n[chars 27-29 of 29. End.]"
+      ]
+    }
+  ],
+  "fit_pages": [
+    {
+      "name": "fits",
+      "content": "{\"content\": \"ab\\\"\\n€😀\u2028\\u0001gh\\n[chars 6-15 of 20. Next page: read_file(path=\\\"/h/x.txt\\\", char_offset=16)]\"}\n\n[Subdirectory context]",
+      "max_chars": 133,
+      "fitted": "{\"content\": \"ab\\\"\\n€😀\u2028\\u0001gh\\n[chars 6-15 of 20. Next page: read_file(path=\\\"/h/x.txt\\\", char_offset=16)]\"}\n\n[Subdirectory context]"
+    },
+    {
+      "name": "cut_to_the_exact_limit_counting_escapes_and_hint",
+      "content": "{\"content\": \"ab\\\"\\n€😀\u2028\\u0001gh\\n[chars 6-15 of 20. Next page: read_file(path=\\\"/h/x.txt\\\", char_offset=16)]\"}\n\n[Subdirectory context]",
+      "max_chars": 124,
+      "fitted": "{\"content\": \"ab\\\"\\n€😀\\n[chars 6-11 of 20. Next page: read_file(path=\\\"/h/x.txt\\\", char_offset=12)]\"}\n\n[Subdirectory context]"
+    },
+    {
+      "name": "one_character_less_room",
+      "content": "{\"content\": \"ab\\\"\\n€😀\u2028\\u0001gh\\n[chars 6-15 of 20. Next page: read_file(path=\\\"/h/x.txt\\\", char_offset=16)]\"}\n\n[Subdirectory context]",
+      "max_chars": 123,
+      "fitted": "{\"content\": \"ab\\\"\\n€\\n[chars 6-10 of 20. Next page: read_file(path=\\\"/h/x.txt\\\", char_offset=11)]\"}\n\n[Subdirectory context]"
+    },
+    {
+      "name": "last_page_names_its_next_call",
+      "content": "{\"content\": \"jklmnopqrsjklmnopqrsjklmnopqrsjklmnopqrsjklmnopqrsjklmnopqrs\\n[chars 11-70 of 70. End.]\", \"path\": \"/h/x.txt\", \"_warning\": \"seen\"}",
+      "max_chars": 140,
+      "fitted": "{\"content\": \"jklmnop\\n[chars 11-17 of 70. Next page: read_file(path=\\\"/h/x.txt\\\", char_offset=18)]\", \"path\": \"/h/x.txt\", \"_warning\": \"seen\"}"
+    },
+    {
+      "name": "no_room_keeps_one_character",
+      "content": "{\"content\": \"ab\\\"\\n€😀\u2028\\u0001gh\\n[chars 6-15 of 20. Next page: read_file(path=\\\"/h/x.txt\\\", char_offset=16)]\"}\n\n[Subdirectory context]",
+      "max_chars": 0,
+      "fitted": "{\"content\": \"a\\n[chars 6-6 of 20. Next page: read_file(path=\\\"/h/x.txt\\\", char_offset=7)]\"}\n\n[Subdirectory context]"
+    },
+    {
+      "name": "last_page_without_a_path_is_kept",
+      "content": "{\"content\": \"jklmnopqrs\\n[chars 11-20 of 20. End.]\"}",
+      "max_chars": 10,
+      "fitted": "{\"content\": \"jklmnopqrs\\n[chars 11-20 of 20. End.]\"}"
+    },
+    {
+      "name": "last_page_is_kept_when_a_cut_would_be_longer",
+      "content": "{\"content\": \"jklmnopqrs\\n[chars 11-20 of 20. End.]\", \"path\": \"/h/x.txt\"}",
+      "max_chars": 10,
+      "fitted": "{\"content\": \"jklmnopqrs\\n[chars 11-20 of 20. End.]\", \"path\": \"/h/x.txt\"}"
+    },
+    {
+      "name": "single_character_page_is_kept",
+      "content": "{\"content\": \"j\\n[chars 11-11 of 20. Next page: read_file(path=\\\"/h/x.txt\\\", char_offset=12)]\"}",
+      "max_chars": 10,
+      "fitted": "{\"content\": \"j\\n[chars 11-11 of 20. Next page: read_file(path=\\\"/h/x.txt\\\", char_offset=12)]\"}"
+    },
+    {
+      "name": "marker_that_does_not_describe_the_text_is_kept",
+      "content": "{\"content\": \"abc\\n[chars 1-5 of 9. Next page: read_file(path=\\\"/h/x.txt\\\", char_offset=6)]\"}",
+      "max_chars": 10,
+      "fitted": "{\"content\": \"abc\\n[chars 1-5 of 9. Next page: read_file(path=\\\"/h/x.txt\\\", char_offset=6)]\"}"
+    },
+    {
+      "name": "line_numbered_read_is_kept",
+      "content": "{\"content\": \"1|jkl\\n2|[chars 10-12 of 12. End.]\"}",
+      "max_chars": 10,
+      "fitted": "{\"content\": \"1|jkl\\n2|[chars 10-12 of 12. End.]\"}"
+    }
+  ],
+  "fit_turns": [
+    {
+      "name": "under_the_limit",
+      "results": [
+        "plain",
+        "{\"content\": \"tail\\n[chars 1-4 of 4. End.]\", \"path\": \"/h/t\"}"
+      ],
+      "max_chars": 500,
+      "fitted": [
+        "plain",
+        "{\"content\": \"tail\\n[chars 1-4 of 4. End.]\", \"path\": \"/h/t\"}"
+      ]
+    },
+    {
+      "name": "room_a_short_page_leaves_goes_to_longer_ones",
+      "results": [
+        "{\"content\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n[chars 1-150 of 900. Next page: read_file(path=\\\"/h/a\\\", char_offset=151)]\"}",
+        "other output",
+        "{\"content\": \"tail\\n[chars 1-4 of 4. End.]\", \"path\": \"/h/t\"}",
+        "{\"content\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\\n[chars 1-140 of 900. Next page: read_file(path=\\\"/h/b\\\", char_offset=141)]\"}"
+      ],
+      "max_chars": 350,
+      "fitted": [
+        "{\"content\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n[chars 1-51 of 900. Next page: read_file(path=\\\"/h/a\\\", char_offset=52)]\"}",
+        "other output",
+        "{\"content\": \"tail\\n[chars 1-4 of 4. End.]\", \"path\": \"/h/t\"}",
+        "{\"content\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\\n[chars 1-50 of 900. Next page: read_file(path=\\\"/h/b\\\", char_offset=51)]\"}"
+      ]
+    },
+    {
+      "name": "no_room_names_every_next_page",
+      "results": [
+        "{\"content\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n[chars 1-150 of 900. Next page: read_file(path=\\\"/h/a\\\", char_offset=151)]\"}",
+        "other output",
+        "{\"content\": \"tail\\n[chars 1-4 of 4. End.]\", \"path\": \"/h/t\"}"
+      ],
+      "max_chars": 5,
+      "fitted": [
+        "{\"content\": \"a\\n[chars 1-1 of 900. Next page: read_file(path=\\\"/h/a\\\", char_offset=2)]\"}",
+        "other output",
+        "{\"content\": \"tail\\n[chars 1-4 of 4. End.]\", \"path\": \"/h/t\"}"
       ]
     }
   ]

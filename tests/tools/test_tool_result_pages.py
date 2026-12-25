@@ -12,11 +12,13 @@ from types import SimpleNamespace
 import pytest
 
 from agent.redact import redact_sensitive_text
+from tests.agent.test_tool_call_incremental_persistence import _make_agent, _mock_tool_call
 from tools.budget_config import BudgetConfig, budget_for_context_window
 from tools.file_tools import _get_file_ops, _handle_read_file
 from tools.file_tools_char_pages import read_char_page
 from tools.file_tools_read_tracking import _has_full_write_baseline
 from tools.environments.base import BaseEnvironment
+from tools.tool_result_pages import parse_page_marker
 from tools.tool_result_storage import (
     _write_to_sandbox, enforce_turn_budget, extract_persisted_path, maybe_persist_tool_result)
 
@@ -71,6 +73,28 @@ def _walk(text, task_id):
             assert marker.endswith("End.]"), marker
             return pages
         text = _read(json.loads(call[1]), task_id, char_offset=int(call[2]))["content"]
+
+
+def _agent(context_length):
+    agent = _make_agent()
+    agent.context_compressor.context_length = context_length
+    return agent
+
+
+def _turn(agent, task_id, *reads):
+    """Results of one model turn of ``read_file`` calls, through the real tool executor."""
+    calls = [_mock_tool_call("read_file", json.dumps(args), f"call_{i}") for i, args in enumerate(reads)]
+    messages = []
+    agent._execute_tool_calls(SimpleNamespace(content="", tool_calls=calls), messages, task_id)
+    return [message["content"] for message in messages]
+
+
+def _shown(content):
+    """Text of a page result and its ``(start, end, total, path)``, which must describe that text."""
+    page, _, line = json.JSONDecoder().raw_decode(content)[0]["content"].rpartition("\n")
+    marker = parse_page_marker(line)
+    assert marker and len(page) == marker[1] - marker[0] + 1 and "[chars " not in page, line
+    return page, marker
 
 
 @pytest.mark.parametrize("content", [
@@ -178,16 +202,54 @@ def test_read_without_char_offset_is_line_numbered(tmp_path):
     assert _read(tmp_path / "f.txt", "plain3")["content"].startswith("1|one\n2|two")
 
 
-def test_paged_results_are_not_saved_again():
-    """The turn budget may be exceeded by pages alone; re-saving one would nest markers."""
+def test_paged_results_are_not_saved_again(tmp_path):
+    """Re-saving a page would nest markers. A ``read_file`` page is shortened instead, and still names
+    the next character when the turn has no room left."""
     paged = _save("p" * 9000, "first")
     page_two = json.dumps({"content": _walk(paged, "budget")[1]})
-    read = _handle_read_file({"path": extract_persisted_path(paged), "char_offset": 1}, task_id="budget2")
+    path, whole = extract_persisted_path(paged), tmp_path / "whole.txt"
+    whole.write_text("w" * 900)
+    reads = [_handle_read_file({"path": str(p), "char_offset": 1}, task_id="budget2") for p in (path, whole)]
     legacy = next(c["content"] for c in TABLE["saved_results"] if c["name"] == "legacy_block")
-    messages = [{"tool_call_id": f"t{i}", "content": c} for i, c in enumerate([paged, legacy, read, page_two])]
+    messages = [{"tool_call_id": f"t{i}", "content": c} for i, c in enumerate([paged, legacy, page_two, *reads])]
     enforce_turn_budget(messages, config=BudgetConfig(turn_budget=100, preview_size=PREVIEW))
-    assert [m["content"] for m in messages[:3]] == [paged, legacy, read]
-    assert messages[3]["content"] != page_two  # no marker of its own: ordinary output
+    assert [m["content"] for m in messages[:2]] == [paged, legacy]
+    assert messages[2]["content"] != page_two  # no marker of its own: ordinary output
+    shown = [_shown(m["content"]) for m in messages[3:]]
+    assert [marker for _, marker in shown] == [(1, 1, 9000, path), (1, 1, 900, str(whole))]
+    assert [page[:2] for page, _ in shown] == ["p", "w"]
+
+
+def test_page_size_follows_the_calling_sessions_context(tmp_path):
+    (tmp_path / "home" / "config.yaml").unlink()
+    (tmp_path / "f.txt").write_text("plain words " * 20_000)
+    small, large = _agent(32_000), _agent(1_000_000)
+    sizes = [len(_turn(agent, "contexts", {"path": str(tmp_path / "f.txt"), "char_offset": at})[0])
+             for at, agent in enumerate([small, large, small], 1)]
+    limit = budget_for_context_window(32_000).default_result_size
+    assert max(sizes[0], sizes[2]) <= limit < 90_000 < sizes[1] <= 100_000
+
+
+def test_parallel_pages_share_a_small_models_turn_budget(tmp_path):
+    """Every turn stays inside the budget, and the markers still reach every character once."""
+    (tmp_path / "home" / "config.yaml").unlink()
+    sources = {"prose": "plain words " * 6000, "escapes": '"\\\n\t€😀' * 6000, "short": "tail " * 3000, "tiny": "end"}
+    for name, text in sources.items():
+        (tmp_path / name).write_text(text)
+    budget, agent = budget_for_context_window(32_000), _agent(32_000)
+    pending, walked = {name: (str(tmp_path / name), 1) for name in sources}, dict.fromkeys(sources, "")
+    while pending:
+        results = _turn(agent, "walk", *({"path": path, "char_offset": at} for path, at in pending.values()))
+        assert max(map(len, results)) <= budget.default_result_size and sum(map(len, results)) <= budget.turn_budget
+        for name, content in zip(list(pending), results):
+            page, (start, end, total, path) = _shown(content)
+            assert start == pending[name][1]
+            walked[name] += page
+            pending[name] = (path, end + 1)
+            if end == total:
+                del pending[name]
+    assert all(walked[name] == text for name, text in sources.items())
+    assert not (tmp_path / "home" / "cache" / "spillover").exists()
 
 
 def test_result_that_fits_the_preview_advertises_no_page():
@@ -217,7 +279,7 @@ def test_file_pages_shared_table(case, tmp_path, monkeypatch, request):
 
 
 def test_contract_matches_the_go_twin():
-    from tools.tool_result_pages import is_page_read, page_marker, parse_page_marker
+    from tools.tool_result_pages import fit_page, fit_turn, is_page_read, page_marker, parse_page_marker
     from tools.tool_result_storage import generate_preview
 
     for c in TABLE["markers"]:
@@ -229,3 +291,7 @@ def test_contract_matches_the_go_twin():
         assert generate_preview(c["content"], c["max_chars"]) == (c["page"], c["has_more"]), c["name"]
     for c in TABLE["page_reads"]:
         assert is_page_read(c["content"]) is c["paged"], c["name"]
+    for c in TABLE["fit_pages"]:
+        assert fit_page(c["content"], c["max_chars"]) == c["fitted"], c["name"]
+    for c in TABLE["fit_turns"]:
+        assert fit_turn(c["results"], c["max_chars"]) == c["fitted"], c["name"]

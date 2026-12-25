@@ -1,8 +1,8 @@
 package spillbudget
 
 import (
-	"bytes"
 	"encoding/json"
+	"fmt"
 	"path"
 	"regexp"
 	"strconv"
@@ -26,6 +26,9 @@ import (
 //     every character exactly once, in order.
 //   - A mask cut by a page boundary continues on the next page, like any
 //     other text, so no page exceeds its configured size.
+//   - A read_file page is shortened, never saved, when it is over the
+//     calling model's per-result size or the turn is over its budget
+//     (fit.go). Its marker is rewritten to match the text left.
 
 // PageMarker is the one line that follows a page.
 type PageMarker struct {
@@ -44,19 +47,28 @@ func (m PageMarker) String() string {
 	if !m.HasMore() {
 		return head + "End.]"
 	}
-	return head + "Next page: read_file(path=" + quotePath(m.Path) +
+	return head + "Next page: read_file(path=" + quote(m.Path) +
 		", char_offset=" + strconv.Itoa(m.End+1) + ")]"
 }
 
-// quotePath quotes like json.dumps(path, ensure_ascii=False), so a path
-// holding quotes or backslashes still yields a call that parses.
-func quotePath(p string) string {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	// Encoding a string cannot fail: invalid UTF-8 becomes U+FFFD.
-	_ = enc.Encode(p)
-	return strings.TrimSuffix(buf.String(), "\n")
+// quote renders s like json.dumps(s, ensure_ascii=False), which is what the
+// runtime sends. encoding/json also escapes U+2028 and U+2029, which would
+// name a different path and make a result measure longer than it is.
+func quote(s string) string {
+	var out strings.Builder
+	out.WriteByte('"')
+	for _, r := range s {
+		if short := strings.IndexRune("\"\\\n\r\t\b\f", r); short >= 0 {
+			out.WriteByte('\\')
+			out.WriteByte(`"\nrtbf`[short])
+		} else if r < 0x20 {
+			fmt.Fprintf(&out, `\u%04x`, r)
+		} else {
+			out.WriteRune(r)
+		}
+	}
+	out.WriteByte('"')
+	return out.String()
 }
 
 // comma groups digits in threes, like Python's f"{n:,}".
@@ -225,16 +237,6 @@ func SavedResultPath(content string) string {
 // again. Trailing text after the object (directory hints) is allowed.
 // Ordinary read_file lines carry an "N|" prefix and cannot match.
 func IsPageRead(content string) bool {
-	var result struct {
-		Content string `json:"content"`
-	}
-	if json.NewDecoder(strings.NewReader(content)).Decode(&result) != nil {
-		return false
-	}
-	i := strings.LastIndex(result.Content, "\n")
-	if i < 0 {
-		return false
-	}
-	_, ok := ParsePageMarker(result.Content[i+1:])
+	_, ok := splitPageRead(content)
 	return ok
 }

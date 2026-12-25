@@ -44,7 +44,7 @@ DEFAULT_CONFIG = {
     "runtime": {"nofile_soft_limit": 4096},
     # Tool-result persistence budgets (runtime reader: tools/budget_config.py). A tool
     # result over result_size_chars chars is saved to $HERMES_HOME/cache/spillover; its first
-    # preview_chars stay inline and later pages hold result_size_chars. mcp_* tools use the tighter
+    # preview_chars stay inline and later pages hold at most result_size_chars. mcp_* tools use the tighter
     # mcp_result_size_chars. Small-context models scale these DOWN automatically —
     # the smaller of configured and context-scaled wins. Non-positive/invalid falls
     # back to the defaults below.

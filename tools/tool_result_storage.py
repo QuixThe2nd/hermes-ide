@@ -4,7 +4,8 @@ output over the tool's threshold is persisted and replaced by its first page + t
 names the next one (``tool_result_pages``); canonical home is ALWAYS host-side
 ``$HERMES_HOME/cache/spillover/{id}.txt`` (works for sessions that never ran a terminal), remote
 backends get the translated in-sandbox path (probed for readability) else a copy in the sandbox
-temp dir; (3) ``enforce_turn_budget``."""
+temp dir; (3) ``enforce_turn_budget``. ``read_file`` character pages are never persisted: (2) and
+(3) shorten them to the calling session's budget."""
 
 import hashlib
 import logging
@@ -16,7 +17,8 @@ import threading
 import time
 
 from tools.budget_config import DEFAULT_PREVIEW_SIZE_CHARS, BudgetConfig, DEFAULT_BUDGET
-from tools.tool_result_pages import is_page_read, page_marker, redacted_view, saved_result_path
+from tools.tool_result_pages import (
+    fit_page, fit_turn, is_page_read, page_marker, redacted_view, saved_result_path)
 
 logger = logging.getLogger(__name__)
 STORAGE_DIR = os.path.join(tempfile.gettempdir(), "hermes-results")
@@ -235,9 +237,11 @@ def maybe_persist_tool_result(content: str, tool_name: str, tool_use_id: str, en
                               threshold: int | float | None = None) -> str:
     """Layer 2: persist an oversized result, return its first page + marker. ``threshold``
     overrides ``config.resolve_threshold(tool_name)``; falls back to inline truncation when no
-    write location succeeds."""
+    write location succeeds. A ``read_file`` character page is shortened instead."""
     if threshold is None:
         threshold = config.resolve_threshold(tool_name)
+    if tool_name == "read_file" and threshold == float("inf"):
+        return fit_page(content, config.default_result_size)
     if threshold == float("inf") or len(content) <= max(threshold, config.preview_size):
         return content  # page one would be the whole result: there is no next page to name
     filename = _safe_result_filename(tool_use_id)
@@ -285,7 +289,8 @@ def is_paged(content) -> bool:
 def enforce_turn_budget(tool_messages: list[dict], env=None,
                         config: BudgetConfig = DEFAULT_BUDGET) -> list[dict]:
     """Layer 3: persist the largest results that are not pages already until the turn's aggregate
-    is under budget. Mutates the list in-place and returns it."""
+    is under budget; if that is not enough, the turn's ``read_file`` character pages share what is
+    left. Mutates the list in-place and returns it."""
     sizes = [len(msg.get("content", "")) for msg in tool_messages]
     total_size = sum(sizes)
     if total_size <= config.turn_budget:
@@ -305,6 +310,10 @@ def enforce_turn_budget(tool_messages: list[dict], env=None,
             tool_messages[idx]["content"] = replacement
             logger.info("Budget enforcement: persisted tool result %s (%d chars)",
                         tool_use_id, size)
+    if total_size > config.turn_budget:
+        contents = [msg.get("content", "") for msg in tool_messages]
+        for msg, fitted in zip(tool_messages, fit_turn(contents, config.turn_budget)):
+            msg["content"] = fitted
     return tool_messages
 
 

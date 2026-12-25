@@ -21,9 +21,9 @@
 //     hardcoded behavior.
 //   - Pinned tools (read_file, skill_view) resolve to +Inf and are NEVER
 //     saved: read_file is how saved results are read back, so saving a
-//     page would only start another; skill_view returns instructional
-//     content the model must read in full, and paging it would let the
-//     model stop after page one.
+//     page would only start another (it is shortened instead, FitPage);
+//     skill_view returns instructional content the model must read in
+//     full, and paging it would let the model stop after page one.
 //   - Resolution priority: pinned > per-call tool_overrides > mcp_
 //     prefix > registry per-tool value > default. Registry and MCP
 //     values are CAPPED by the effective default_result_size so a
