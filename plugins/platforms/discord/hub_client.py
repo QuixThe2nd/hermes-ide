@@ -55,7 +55,59 @@ async def ack_hub_delivery(adapter: Any, hub_label: str, session_key: str,
                      adapter.name, hub_label, exc_info=True)
 
 
-class HubOverlapClientMixin:
+class HubControlClientMixin:
+    """Answers controls the hub sends to a generation, for every hub-attached
+    adapter: each one gets a ``control_result``, because the hub blocks on it.
+
+    Hosts provide ``_writer`` and ``_write_lock``, and override
+    ``_platform_control`` for controls only they understand.
+    """
+    _hub_label: str
+    _writer: Optional[asyncio.StreamWriter]
+    _write_lock: asyncio.Lock
+
+    def set_restart_request_handler(self, handler) -> None:
+        """Wire the runner's forwarded-restart entry (gateway/run.py)."""
+        self._restart_request_handler = handler
+
+    async def _restart_request_control(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Hub-control entry: a newer-generation restart was forwarded here."""
+        handler = getattr(self, "_restart_request_handler", None)
+        if not callable(handler):
+            raise RuntimeError("gateway restart handler is not wired")
+        requester = params.get("requester")
+        try:
+            result = await handler(
+                restart_hub=bool(params.get("restart_hub")),
+                requester=requester if isinstance(requester, dict) else None,
+            )
+        except Exception as exc:
+            if str(exc).strip():
+                raise
+            # The hub reads a blank error as success.
+            raise RuntimeError(type(exc).__name__) from exc
+        return result if isinstance(result, dict) else {"status": "restarting"}
+
+    async def _platform_control(self, method: Any, params: Dict[str, Any]) -> Any:
+        raise ValueError(f"unknown {self._hub_label} control method")
+
+    async def _receive_control(self, message: Dict[str, Any]) -> None:
+        response = {"type": "control_result", "id": message.get("id")}
+        try:
+            method, params = message.get("method"), message.get("params") or {}
+            if method == "restart_request":
+                response["result"] = await self._restart_request_control(params)
+            else:
+                response["result"] = await self._platform_control(method, params)
+        except Exception as exc:
+            response["error"] = str(exc)
+        if self._writer is not None:
+            async with self._write_lock:
+                self._writer.write((json.dumps(response, separators=(",", ":")) + "\n").encode())
+                await self._writer.drain()
+
+
+class HubOverlapClientMixin(HubControlClientMixin):
     """Client half of the instant-overlap hub protocol, shared by hub-attached
     adapters (Discord, browser sidebar).
 
@@ -238,10 +290,6 @@ class HubOverlapClientMixin:
                     f"{self._hub_label} successor did not attach within {timeout:g} seconds")
             await asyncio.sleep(min(_OVERLAP_SUCCESSOR_ATTACH_POLL_SECONDS, remaining))
 
-    def set_restart_request_handler(self, handler) -> None:
-        """Wire the runner's forwarded-restart entry (gateway/run.py)."""
-        self._restart_request_handler = handler
-
     async def forward_restart_to_newest(self, *, restart_hub: bool = False,
                                         requester: Optional[dict] = None,
                                         timeout: float = 30.0) -> Optional[dict]:
@@ -268,18 +316,6 @@ class HubOverlapClientMixin:
                          self.name, self._hub_label, exc)
             return None
         return result if isinstance(result, dict) else None
-
-    async def _restart_request_control(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Hub-control entry: a newer-generation restart was forwarded here."""
-        handler = getattr(self, "_restart_request_handler", None)
-        if not callable(handler):
-            raise RuntimeError("gateway restart handler is not wired")
-        requester = params.get("requester")
-        result = await handler(
-            restart_hub=bool(params.get("restart_hub")),
-            requester=requester if isinstance(requester, dict) else None,
-        )
-        return result if isinstance(result, dict) else {"status": "restarting"}
 
     async def spawn_overlap_successor(
         self, *, via_service: bool = False, predecessor_pid: Optional[int] = None
@@ -618,30 +654,15 @@ class DiscordHubClientAdapter(HubOverlapClientMixin, BasePlatformAdapter):
             "discord_hub_token": self._token_key,
         }
 
-    async def _receive_control(self, message: Dict[str, Any]) -> None:
-        try:
-            method = message.get("method")
-            params = message.get("params") or {}
-            if method == "restart_request":
-                result = await self._restart_request_control(params)
-            elif method == "invoke_picker_callback":
-                picker_id = str(params.get("picker_id") or "")
-                callback = self._picker_callbacks.pop(picker_id, None)
-                if not callable(callback):
-                    raise RuntimeError("Discord picker is no longer available")
-                result = callback(*(params.get("args") or []))
-                if inspect.isawaitable(result):
-                    result = await result
-            else:
-                raise ValueError("unknown Discord hub control method")
-            response = {"type": "control_result", "id": message.get("id"), "result": result}
-        except Exception as exc:
-            response = {"type": "control_result", "id": message.get("id"), "error": str(exc)}
-        if self._writer is not None:
-            async with self._write_lock:
-                self._writer.write((json.dumps(response, separators=(",", ":")) + "\n").encode())
-                await self._writer.drain()
-
+    async def _platform_control(self, method: Any, params: Dict[str, Any]) -> Any:
+        if method != "invoke_picker_callback":
+            return await super()._platform_control(method, params)
+        picker_id = str(params.get("picker_id") or "")
+        callback = self._picker_callbacks.pop(picker_id, None)
+        if not callable(callback):
+            raise RuntimeError("Discord picker is no longer available")
+        result = callback(*(params.get("args") or []))
+        return await result if inspect.isawaitable(result) else result
 
     async def _rpc(self, method: str, *args: Any, **kwargs: Any) -> Any:
         return await self._call("rpc", {

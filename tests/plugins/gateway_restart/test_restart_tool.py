@@ -1259,6 +1259,29 @@ def test_handler_refuses_direct_gateway_loop_invocation(gateway_loop, monkeypatc
     runner.request_restart.assert_not_called()
 
 
+@pytest.mark.parametrize("failure, named", [
+    (None, "TimeoutError: timed out after 2s"),
+    (ConnectionResetError(), "ConnectionResetError"),
+])
+def test_handler_names_failures_with_blank_text(gateway_loop, monkeypatch, failure, named):
+    """Live incident: a timed-out forward reported "restart: " and nothing else."""
+    from plugins.gateway_restart import tool
+
+    async def _queue(*_args, **_kwargs):
+        if failure is None:
+            await asyncio.sleep(60)
+        raise failure
+
+    runner = _live_runner(monkeypatch, gateway_loop)
+    monkeypatch.setattr(tool, "_queue_user_restart", _queue)
+    monkeypatch.setattr(tool, "_BEGIN_RESTART_TIMEOUT_S", 2.0)
+    result = json.loads(tool.handle_restart({}))
+
+    assert result["success"] is False
+    assert named in result["error"]
+    runner.request_restart.assert_not_called()
+
+
 
 # ── immediate queueing beside other work ────────────────────────────────
 
