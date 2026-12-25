@@ -190,3 +190,34 @@ async def test_delayed_worker_completion_finally_unblocks_the_count():
     assert worker not in runner._deferred_agent_workers
     assert runner._active_deferred_agent_worker_count() == 0
     assert runner._authoritative_active_work_count() == 0
+
+
+def test_overlap_successor_discounts_idle_cached_agents():
+    """A finished turn's cached agent must not pin an overlap predecessor:
+    the discount applies only under the successor latch, and a live turn
+    (or a pending admission sentinel) must still block."""
+    from gateway.run import _AGENT_PENDING_SENTINEL
+
+    runner, _adapter = make_restart_runner()
+    live_agent = object()
+    husk = object()
+    runner._running_agents["live"] = live_agent
+    runner._running_agents["husk"] = husk
+    state = runner._session_state("live")
+    state.turn.agent = live_agent
+    state.turn.lease_tokens[1] = object()  # live turn holds its lease token
+
+    # No successor yet: both agents block, husk included.
+    assert runner._restart_wait_blocking_count() == 2
+
+    # Successor owns authority: the live turn blocks, the husk does not.
+    runner._overlap_restart_successor_started = True
+    assert runner._restart_wait_blocking_count() == 1
+
+    # Turn delivered: lease released, agent still cached (the husk).
+    state.turn.lease_tokens.pop(1, None)
+    assert runner._restart_wait_blocking_count() == 0
+
+    # A pending admission is a turn being born, never a husk.
+    runner._running_agents["pending"] = _AGENT_PENDING_SENTINEL
+    assert runner._restart_wait_blocking_count() == 1
