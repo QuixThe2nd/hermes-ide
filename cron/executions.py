@@ -136,7 +136,8 @@ def _owner_is_live(pid: int, started_at: Optional[int]) -> bool:
 
 def _prune_unlocked(conn: sqlite3.Connection) -> None:
     # A job's last delivery stays as long as newer attempts of that job do: they may all have been
-    # quiet, and then only this row tells that the job can deliver.
+    # quiet, and then only this row tells that the job can deliver. Checking the row's own outcome
+    # first keeps NULL out for a job that never delivered, and spares quiet rows the job scan.
     conn.execute(
         """WITH old AS (
              SELECT id FROM executions
@@ -144,6 +145,7 @@ def _prune_unlocked(conn: sqlite3.Connection) -> None:
              ORDER BY finished_at DESC, claimed_at DESC, id DESC LIMIT -1 OFFSET ?
            )
            DELETE FROM executions WHERE id IN old AND NOT (
+             delivery_outcome IS 'delivered' AND
              id=(SELECT id FROM executions sent
                  WHERE sent.job_id=executions.job_id AND sent.delivery_outcome='delivered'
                  ORDER BY claimed_at DESC, id DESC LIMIT 1)

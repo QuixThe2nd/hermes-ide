@@ -7,7 +7,10 @@ import os
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
+
+import pytest
 
 
 def _point_ledger(monkeypatch, tmp_path):
@@ -218,6 +221,56 @@ def test_retention_keeps_the_last_delivery_of_a_job_with_newer_runs(monkeypatch,
     for index in range(6):
         run(f"once-{index}", "delivered")
     assert {row["job_id"] for row in executions.list_executions()} == {"once-3", "once-4", "once-5"}
+
+
+@pytest.mark.parametrize("outcome", ["suppressed", "not_configured", None, "failed"])
+def test_retention_trims_a_job_that_never_delivered(monkeypatch, tmp_path, outcome):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    monkeypatch.setattr(executions, "MAX_TERMINAL_EXECUTIONS", 3)
+    done = []
+    for _ in range(8):
+        done.append(executions.create_execution("quiet", source="builtin")["id"])
+        executions.finish_execution(done[-1], success=True, delivery_outcome=outcome)
+
+    assert [row["id"] for row in executions.list_executions()] == done[:-4:-1]
+
+
+def test_retention_of_mixed_jobs_keeps_only_the_last_delivery_and_open_attempts(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    monkeypatch.setattr(executions, "MAX_TERMINAL_EXECUTIONS", 5)
+    claimed = executions.create_execution("suppressed", source="builtin")["id"]
+    running = executions.create_execution("failed", source="builtin")["id"]
+    executions.mark_execution_running(running)
+
+    done = []
+    quiet = [("suppressed", "suppressed"), ("not configured", "not_configured"), ("no outcome", None),
+             ("failed", "failed"), ("sent before", "suppressed")]
+    for job_id, outcome in [("sent before", "delivered")] * 2 + quiet * 4:
+        done.append(executions.create_execution(job_id, source="builtin")["id"])
+        executions.finish_execution(done[-1], success=True, delivery_outcome=outcome)
+
+    kept = [row["id"] for row in executions.list_executions()]
+    assert kept == [*done[:-6:-1], done[1], running, claimed]
+
+
+def test_next_prune_quickly_removes_rows_that_piled_up(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    monkeypatch.setattr(executions, "MAX_TERMINAL_EXECUTIONS", 3)
+    current = executions.create_execution("quiet", source="builtin")["id"]
+    with executions._transaction() as conn:
+        conn.executemany(
+            "INSERT INTO executions (id, job_id, source, process_id, pid, status, claimed_at,"
+            " finished_at, delivery_outcome) VALUES (?, 'quiet', 'builtin', 'x', 1, 'completed', ?, ?, ?)",
+            ((f"old-{n:05}", f"2020-01-01T{n:05}", f"2020-01-01T{n:05}",
+              ("suppressed", "not_configured", None, "failed")[n % 4]) for n in range(10_000)))
+
+    started = time.monotonic()
+    executions.finish_execution(current, success=True, delivery_outcome="suppressed")
+    elapsed = time.monotonic() - started
+
+    assert [row["id"] for row in executions.list_executions()] == [current, "old-09999", "old-09998"]
+    # Looking for a delivery through the whole job once per old row takes far longer than this.
+    assert elapsed < 5
 
 
 def test_corrupt_store_fails_closed_without_overwrite(monkeypatch, tmp_path):
