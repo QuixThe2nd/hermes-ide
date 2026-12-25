@@ -18,6 +18,7 @@ tests patch ``_load_config`` directly, mirroring test_code_execution_modes.
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -178,6 +179,18 @@ class TestKernelLifecycle(unittest.TestCase):
             result = _run(code)
         self.assertEqual(result["status"], "success", result)
         self.assertIn("raw-passthrough", result["output"])
+
+
+@pytest.mark.parametrize("size", [60_000, 1_200_000], ids=["host_spill", "cell_spill"])
+def test_spilled_one_line_stdout_is_reachable_through_its_own_recipe(size):
+    """A line offset cannot get past the per-line clamp of a one-line file."""
+    from tools.file_tools import _handle_read_file
+
+    with _kernel_config():
+        warning = _run(f"print(''.join(f'{{n:07d}},' for n in range({size // 8})))")["warning"]
+    path, offset = re.search(r'read_file\(path="([^"]+)", char_offset=(\d+)\)', warning).groups()
+    page = json.loads(_handle_read_file({"path": path, "char_offset": int(offset)}, task_id="spill"))["content"]
+    assert page.startswith("0000000,") and "0001000," in page
 
 
 class TestSchemaSurface(unittest.TestCase):

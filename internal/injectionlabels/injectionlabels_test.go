@@ -16,18 +16,17 @@ import (
 
 // sharedTable mirrors testdata/labels.json.
 type sharedTable struct {
-	GenericLabel               string              `json:"generic_label"`
-	KindLabels                 map[string]string   `json:"kind_labels"`
-	KindDetailTemplates        map[string]string   `json:"kind_detail_templates"`
-	SpilloverContinuationLabel string              `json:"spillover_continuation_label"`
-	RecallStartLabel           string              `json:"recall_start_label"`
-	RecallStartCases           []recallStartCase   `json:"recall_start_cases"`
-	TextQueueGateCases         []textQueueGateCase `json:"text_queue_gate_cases"`
-	LLMCallLabel               string              `json:"llm_call_label"`
-	LLMCallCases               []llmCallCase       `json:"llm_call_cases"`
-	LLMCallGateCases           []llmCallGateCase   `json:"llm_call_gate_cases"`
-	LLMCallRetryCases          []llmCallRetryCase  `json:"llm_call_retry_cases"`
-	Memory                     struct {
+	GenericLabel        string              `json:"generic_label"`
+	KindLabels          map[string]string   `json:"kind_labels"`
+	KindDetailTemplates map[string]string   `json:"kind_detail_templates"`
+	RecallStartLabel    string              `json:"recall_start_label"`
+	RecallStartCases    []recallStartCase   `json:"recall_start_cases"`
+	TextQueueGateCases  []textQueueGateCase `json:"text_queue_gate_cases"`
+	LLMCallLabel        string              `json:"llm_call_label"`
+	LLMCallCases        []llmCallCase       `json:"llm_call_cases"`
+	LLMCallGateCases    []llmCallGateCase   `json:"llm_call_gate_cases"`
+	LLMCallRetryCases   []llmCallRetryCase  `json:"llm_call_retry_cases"`
+	Memory              struct {
 		Plain string `json:"plain"`
 		One   string `json:"one"`
 		Many  string `json:"many"`
@@ -37,15 +36,12 @@ type sharedTable struct {
 		EphemeralRow   string            `json:"ephemeral_row"`
 		ToolSchemasRow string            `json:"tool_schemas_row"`
 	} `json:"section_row_labels"`
-	Cases             []sharedCase       `json:"cases"`
-	ClassifierCases   []classifierCase   `json:"classifier_cases"`
-	SessionCardCases  []sessionCardCase  `json:"session_card_cases"`
-	EventCardCases    []eventCardCase    `json:"event_card_cases"`
-	CompactionCases   []compactionCase   `json:"compaction_cases"`
-	SpilloverCases    []spilloverCase    `json:"spillover_cases"`
-	SummaryPrefixes   []string           `json:"summary_prefixes"`
-	ContinuationCases []continuationCase `json:"continuation_cases"`
-	PersistedTag      string             `json:"persisted_output_tag"`
+	Cases            []sharedCase      `json:"cases"`
+	ClassifierCases  []classifierCase  `json:"classifier_cases"`
+	SessionCardCases []sessionCardCase `json:"session_card_cases"`
+	EventCardCases   []eventCardCase   `json:"event_card_cases"`
+	CompactionCases  []compactionCase  `json:"compaction_cases"`
+	SummaryPrefixes  []string          `json:"summary_prefixes"`
 }
 
 // sessionCardCase is one manifest→(content, sha) expectation for
@@ -68,7 +64,6 @@ type eventCardCase struct {
 	Name    string `json:"name"`
 	Op      string `json:"op"`
 	Text    string `json:"text"`
-	Stub    string `json:"stub"`
 	Hints   string `json:"hints"`
 	Summary string `json:"summary"`
 	Kind    string `json:"kind"`
@@ -87,16 +82,6 @@ type compactionCase struct {
 	ExpectSummary *string   `json:"expect_summary"`
 }
 
-// spilloverCase is one tool-result→stub expectation for the
-// persisted-output detection: string results and multimodal parts lists.
-type spilloverCase struct {
-	Name       string     `json:"name"`
-	Op         string     `json:"op"`
-	Text       string     `json:"text"`
-	Parts      []TextPart `json:"parts"`
-	ExpectStub *string    `json:"expect_stub"`
-}
-
 // sharedCase is one kinds→heading-lines expectation. An absent kinds array
 // is the legacy payload shape; an absent recalled_count means no usable
 // count (plain memory heading); an absent meta map means no kind carried a
@@ -108,16 +93,6 @@ type sharedCase struct {
 	RecalledCount int               `json:"recalled_count"`
 	Meta          map[string]string `json:"meta"`
 	ExpectLines   []string          `json:"expect_lines"`
-}
-
-// continuationCase pins when a later chunk gets its own continuation label
-// and when the card's existing heading must be retained.
-type continuationCase struct {
-	Name    string            `json:"name"`
-	Kinds   []string          `json:"kinds"`
-	Meta    map[string]string `json:"meta"`
-	Default string            `json:"default"`
-	Expect  string            `json:"expect"`
 }
 
 // classifierCase is one clean-user-message→(kind, detail) expectation for
@@ -153,9 +128,6 @@ func TestLabelsMatchSharedTable(t *testing.T) {
 	}
 	if !reflect.DeepEqual(KindLabels, table.KindLabels) {
 		t.Errorf("KindLabels = %q, want %q", KindLabels, table.KindLabels)
-	}
-	if SpilloverContinuationLabel != table.SpilloverContinuationLabel {
-		t.Errorf("SpilloverContinuationLabel = %q, want %q", SpilloverContinuationLabel, table.SpilloverContinuationLabel)
 	}
 	if got := MemoryHeading(0); got != table.Memory.Plain {
 		t.Errorf("MemoryHeading(0) = %q, want %q", got, table.Memory.Plain)
@@ -332,7 +304,7 @@ func TestLLMCallLabelDistinctFromInjectionHeadings(t *testing.T) {
 	}
 	for _, heading := range []string{
 		MemoryHeading(0), MemoryHeading(1), MemoryHeading(3),
-		RecallStartLabel, SpilloverContinuationLabel,
+		RecallStartLabel,
 	} {
 		if LLMCallLabel == heading {
 			t.Errorf("LLMCallLabel = %q collides with lifecycle heading %q", LLMCallLabel, heading)
@@ -681,16 +653,6 @@ func TestSubdirectoryCardDetailMeta(t *testing.T) {
 	}
 }
 
-func TestContinuationHeadingMatchSharedTable(t *testing.T) {
-	for _, tc := range loadTable(t).ContinuationCases {
-		got := ContinuationHeading(tc.Kinds, tc.Meta, tc.Default)
-		if got != tc.Expect {
-			t.Errorf("%s: ContinuationHeading(%q, %q, %q) = %q, want %q",
-				tc.Name, tc.Kinds, tc.Meta, tc.Default, got, tc.Expect)
-		}
-	}
-}
-
 // TestClassifierMatchSharedTable drives ClassifyUserMessage through every
 // anchored expectation in the shared table, both positive and negative.
 func TestClassifierMatchSharedTable(t *testing.T) {
@@ -827,8 +789,6 @@ func TestEventCardsMatchSharedTable(t *testing.T) {
 		switch c.Op {
 		case "steer":
 			card = SteerCard(c.Text)
-		case "spillover":
-			card = SpilloverCard(c.Stub)
 		case "subdirectory":
 			card = SubdirectoryCard(c.Hints, c.Detail)
 		case "compaction":
@@ -867,46 +827,13 @@ func TestCompactionMatchSharedTable(t *testing.T) {
 	}
 }
 
-// TestSpilloverMatchSharedTable drives the persisted-output detection: a
-// string stub, a plain string, multimodal parts with and without a
-// replaced text part.
-func TestSpilloverMatchSharedTable(t *testing.T) {
-	for _, c := range loadTable(t).SpilloverCases {
-		var stub string
-		var found bool
-		switch c.Op {
-		case "string":
-			stub, found = c.Text, IsSpilledStub(c.Text)
-		case "parts":
-			stub, found = SpilledStubFromParts(c.Parts)
-		default:
-			t.Fatalf("unknown spillover op %q", c.Op)
-		}
-		if c.ExpectStub == nil {
-			if found {
-				t.Errorf("%s: detected stub %q, want none", c.Name, stub)
-			}
-			continue
-		}
-		if !found {
-			t.Errorf("%s: missed stub %q", c.Name, *c.ExpectStub)
-		} else if stub != *c.ExpectStub {
-			t.Errorf("%s: stub = %q, want %q", c.Name, stub, *c.ExpectStub)
-		}
-	}
-}
-
 // TestSummaryPrefixesMatchSharedTable pins the compaction anchors: the Go
 // twin's prefix set must equal the shared table the Python contract test
-// checks against context_compressor's own constants, and the persisted-
-// output tag likewise.
+// checks against context_compressor's own constants.
 func TestSummaryPrefixesMatchSharedTable(t *testing.T) {
 	table := loadTable(t)
 	if !reflect.DeepEqual(SummaryPrefixes, table.SummaryPrefixes) {
 		t.Error("SummaryPrefixes drifted from the shared table")
-	}
-	if PersistedOutputTag != table.PersistedTag {
-		t.Errorf("PersistedOutputTag = %q, want %q", PersistedOutputTag, table.PersistedTag)
 	}
 }
 

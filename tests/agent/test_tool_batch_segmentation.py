@@ -28,19 +28,18 @@ from agent.tool_dispatch_helpers import (
 )
 from agent.prompt_builder import STEER_MARKER_OPEN
 from tools.budget_config import BudgetConfig
-from tools.tool_result_storage import PERSISTED_OUTPUT_TAG
+from tools.tool_result_storage import extract_persisted_path
 
 
 def _assert_budget_replaced(content: str) -> None:
     """The oversized result must have been replaced by budget enforcement.
 
-    With an active sandbox env (or host-side spillover) the replacement is a
-    ``<persisted-output>`` preview+path block; when persistence is impossible
-    it falls back to inline truncation. Either way the raw oversized payload
-    must be gone — that is the behavior these tests pin, not which
-    replacement shape was used.
+    With an active sandbox env (or host-side spillover) the replacement is page
+    one and its marker; when persistence is impossible it falls back to inline
+    truncation. Either way the raw oversized payload must be gone — that is the
+    behavior these tests pin, not which replacement shape was used.
     """
-    assert PERSISTED_OUTPUT_TAG in content or "Truncated:" in content, content[:200]
+    assert extract_persisted_path(content) or "Truncated:" in content, content[:200]
     assert "L" * 1_000 not in content
 
 

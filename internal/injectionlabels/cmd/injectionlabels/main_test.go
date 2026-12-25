@@ -46,12 +46,6 @@ func TestRunDecodesEveryOpShape(t *testing.T) {
 			`["📌 Injecting saved notes"]`,
 		},
 		{
-			"continuation",
-			`{"op":"continuation","kinds":["spillover"],"meta":{"spillover":"result.txt"},` +
-				`"default":"📦 Large tool result saved to disk (result.txt)"}`,
-			`"📄 Large tool result saved to disk (continued)"`,
-		},
-		{
 			"llm_call_heading_first_attempt",
 			`{"op":"llm_call_heading","model":"gpt-5.2","attempt":1}`,
 			`"📤 Sending to LLM provider (gpt-5.2)"`,
@@ -131,12 +125,6 @@ func TestRunDecodesEveryOpShape(t *testing.T) {
 			cardJSON("steer", "turn left", "user"),
 		},
 		{
-			"spillover_card",
-			`{"op":"spillover_card","stub":"<persisted-output>/tmp/s</persisted-output>"}`,
-			cardJSON("spillover", "<persisted-output>/tmp/s</persisted-output>",
-				"tool_result"),
-		},
-		{
 			"subdirectory_card",
 			`{"op":"subdirectory_card","hints":"[Subdirectory context discovered: pkg/AGENTS.md]"}`,
 			cardJSON("subdirectory",
@@ -174,17 +162,6 @@ func TestRunDecodesEveryOpShape(t *testing.T) {
 			`{"op":"compaction_summary","before":[],` +
 				`"after":[{"role":"user","content":"[CONTEXT SUMMARY]: x"}]}`,
 			`{"summary":"[CONTEXT SUMMARY]: x","changed":true}`,
-		},
-		{
-			"spilled_stub_string",
-			`{"op":"spilled_stub","text":"<persisted-output>x</persisted-output>"}`,
-			`{"stub":"<persisted-output>x</persisted-output>","found":true}`,
-		},
-		{
-			"spilled_stub_parts",
-			`{"op":"spilled_stub","parts":[{"type":"text","text":"clean"},` +
-				`{"type":"text","text":"<persisted-output>y"}]}`,
-			`{"stub":"<persisted-output>y","found":true}`,
 		},
 	}
 	for _, c := range cases {
