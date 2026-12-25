@@ -44,6 +44,7 @@ We keep the parts that work until their replacement is ready. We don't need a fu
 ## Opinions
 
 - **Discord first.** Discord is the operator surface, not just another adapter. Your home server is mission control. Mentions arrive as readable names — `@Alice (<@111>)`, not a raw `<@111>` token or a hole where the bot itself was named — and auto-thread titles read the same way, so the agent always knows who was mentioned and can ping them back. When one message mentions several Hermes bots, the losers of Discord's one-thread-per-message race adopt the winner's thread and answer there instead of dropping the request.
+- **Promises get a thread.** Ask for a reminder, or to be told when something is done, and it becomes a tracked task with its own thread in `#tasks`, tagged with its state. Reminders fire from the task record without a model call, and Hermes tracks its own long jobs there too.
 - **Code is delegated, not written in chat.** Coding lanes (Claude Code and friends) do the work; the agent plans, verifies, and publishes.
 - **Delegated coding agents own the codebase.** They merge duplicates, fix related bugs, and keep adjacent cleanups in separate tested commits.
 - **Quiet checks stay quiet.** A no-change cron reply is still suppressed when the sign-off emoji shares the marker's line; a report that merely ends in the token still delivers.
