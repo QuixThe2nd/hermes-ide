@@ -2188,9 +2188,14 @@ class GatewayTurnMixin:
             from gateway.run import _terminal_scope_cwd
             from gateway.runtime_footer import build_footer_line as _bfl
             from gateway.runtime_footer import footer_phase_times as _ftp
+            _usage = agent_result.get("turn_usage") or {}
+            _context_tokens = agent_result.get("last_prompt_tokens", 0) or 0
+            if _usage.get("context_tokens"):
+                # MoA folds its advisors' tokens into last_prompt_tokens; show the main model's prompt.
+                _context_tokens = min(_context_tokens, _usage["context_tokens"])
             _footer_line = _bfl(
                 model=agent_result.get("model"),
-                context_tokens=agent_result.get("last_prompt_tokens", 0) or 0,
+                context_tokens=_context_tokens,
                 context_length=agent_result.get("context_length") or None,
                 cwd=_terminal_scope_cwd(""),
                 turn_seconds=turn_seconds,
@@ -2202,7 +2207,7 @@ class GatewayTurnMixin:
                 phase_times=_ftp(agent_result, turn_ended_at=turn_ended_at),
                 requested_model=agent_result.get("requested_model"),
                 served_model=agent_result.get("served_model"),
-                reasoning_effort=reasoning_effort,
+                reasoning_effort=reasoning_effort, usage=_usage,
             )
         except Exception as _footer_err:
             logger.debug("runtime_footer build failed: %s", _footer_err)

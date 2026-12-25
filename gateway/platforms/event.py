@@ -91,6 +91,10 @@ class MessageEvent:
     _gateway_accepted: bool = field(default=False, init=False, repr=False, compare=False)
     # A queued/deferred handler result is not a delivered answer. Execution admission clears this.
     _gateway_processing_deferred: bool = field(default=False, init=False, repr=False, compare=False)
+    # Session key whose Goal Intent waits until this process, not another, is known to own the event.
+    _goal_intent_held: Optional[str] = field(default=None, init=False, repr=False, compare=False)
+    # (text, task) of this event's Goal Intent; a merged follow-up changes the text and is classified anew.
+    _goal_intent_task: Any = field(default=None, init=False, repr=False, compare=False)
     # Process-local replay settlement hook. The drain queue binds its record/claim
     # identity before enqueue; base processing invokes it with the real outcome.
     _gateway_replay_completion: Any = field(default=None, init=False, repr=False, compare=False)

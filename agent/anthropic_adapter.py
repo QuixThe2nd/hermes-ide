@@ -690,19 +690,22 @@ def _stream_final_message(stream_fn, api_kwargs, log_prefix, on_stream_event, on
 
 def create_anthropic_message(
     client: Any, api_kwargs: dict, *, log_prefix: str = "", prefer_stream: bool = True,
-    on_stream_event=None, on_response=None,
+    on_stream_event=None, on_response=None, on_request=None,
 ) -> Any:
     """Create an Anthropic message, aggregating via stream when available. Some Anthropic-compatible
     gateways are SSE-only and answer ``create()`` with ``text/event-stream``, which the SDK surfaces
     as raw text (callers then crash on ``.content``), so prefer ``messages.stream()`` like the main
     turn path and fall back to ``create()`` only for providers that don't support streaming.
-    Both callbacks are best-effort and fire only on the
+    ``on_request()`` fires before each physical send, so a rejected stream and its fallback count
+    as two. The other callbacks are best-effort and fire only on the
     streaming path: ``on_stream_event(event)`` lets liveness watchdogs see forward progress;
     ``on_response(httpx_response)`` exposes headers the parsed Message drops."""
     sanitize_anthropic_kwargs(api_kwargs, log_prefix=log_prefix)
     messages_api = getattr(client, "messages", None)
     stream_fn = getattr(messages_api, "stream", None)
     if prefer_stream and callable(stream_fn):
+        if callable(on_request):
+            on_request()
         try:
             return _stream_final_message(stream_fn, api_kwargs, log_prefix, on_stream_event, on_response)
         except TimeoutError:
@@ -713,6 +716,8 @@ def create_anthropic_message(
             logger.debug(
                 "%sAnthropic Messages stream unavailable; falling back to messages.create(): %s", log_prefix, exc
             )
+    if callable(on_request):
+        on_request()
     return messages_api.create(**{k: v for k, v in api_kwargs.items() if k != "stream"})
 
 

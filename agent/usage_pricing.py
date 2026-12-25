@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any, Dict, Literal, Optional
 
 from agent.model_metadata import fetch_endpoint_model_metadata, fetch_model_metadata
@@ -460,6 +461,41 @@ _CHAT_USAGE_SHAPE = (
 )
 
 
+def _usage_shape(provider: Optional[str], api_mode: Optional[str]) -> tuple:
+    """The usage-field candidate paths for one provider route."""
+    if (api_mode or "").strip().lower() == "anthropic_messages" or (provider or "").strip().lower() == "anthropic":
+        return _ANTHROPIC_USAGE_SHAPE
+    return _CODEX_USAGE_SHAPE if (api_mode or "").strip().lower() == "codex_responses" else _CHAT_USAGE_SHAPE
+
+
+def _counter_reported(response_usage: Any, paths: tuple) -> bool:
+    """True when any candidate path holds a number, zero included."""
+    for path in paths:
+        value = response_usage
+        for hop in path:
+            value = value.get(hop) if isinstance(value, dict) else getattr(value, hop, None)
+        if isinstance(value, (int, float)):
+            return True
+    return False
+
+
+def cache_read_reported(response_usage: Any, *, provider: Optional[str] = None, api_mode: Optional[str] = None) -> bool:
+    """True when the provider sent a cache-read counter. ``normalize_usage`` reads an absent
+    counter as 0, which would pass for a measured miss."""
+    return _counter_reported(response_usage, _usage_shape(provider, api_mode)[2])
+
+
+def chat_usage(response_usage: Any, *, api_mode: str) -> SimpleNamespace:
+    """Another API's usage in the Chat Completions shape: the prompt total includes both cache
+    buckets, and an unreported cache counter stays absent. Go twin: ``footerfmt.ChatUsage``."""
+    usage, shape = normalize_usage(response_usage, api_mode=api_mode), _usage_shape(None, api_mode)
+    counters = (("cached_tokens", usage.cache_read_tokens, shape[2]), ("cache_write_tokens", usage.cache_write_tokens, shape[3]))
+    details = {name: count for name, count, paths in counters if _counter_reported(response_usage, paths)}
+    return SimpleNamespace(
+        prompt_tokens=usage.prompt_tokens, completion_tokens=usage.output_tokens, total_tokens=usage.total_tokens,
+        prompt_tokens_details=SimpleNamespace(**details) if details else None)
+
+
 def normalize_usage(
     response_usage: Any, *, provider: Optional[str] = None, api_mode: Optional[str] = None
 ) -> CanonicalUsage:
@@ -472,12 +508,7 @@ def normalize_usage(
     mode = (api_mode or "").strip().lower()
     u = response_usage
 
-    if mode == "anthropic_messages" or provider_name == "anthropic":
-        shape = _ANTHROPIC_USAGE_SHAPE
-    elif mode == "codex_responses":
-        shape = _CODEX_USAGE_SHAPE
-    else:
-        shape = _CHAT_USAGE_SHAPE
+    shape = _usage_shape(provider, api_mode)
     prompt_total, output_tokens, cache_read_tokens, cache_write_tokens = (
         _first_nonzero(u, *paths) for paths in shape
     )

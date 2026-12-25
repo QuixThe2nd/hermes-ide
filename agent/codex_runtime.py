@@ -18,6 +18,7 @@ from agent.stream_single_writer import claim_stream_writer, stream_writer_is_cur
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
 from agent.sdk_transform_bypass import bypass_sdk_request_transform
 from agent.turn_timing import reset_turn_phase_times, timed_phase
+from agent.turn_usage_metrics import add_turn_usage, mark_request_start
 from agent.usage_anchor import set_usage_anchor
 
 logger = logging.getLogger(__name__)
@@ -534,6 +535,11 @@ def _finish_codex_turn(agent, turn, messages: List[Dict[str, Any]], *, original_
     agent._iters_since_skill = getattr(agent, "_iters_since_skill", 0) + turn.tool_iterations
     _record_codex_app_server_compaction(agent, turn)
     usage_result = _record_codex_app_server_usage(agent, turn, messages=messages)
+    if usage_result:
+        # The protocol reports no request duration, so this runtime has no speed.
+        reported = isinstance(turn.token_usage_last.get("cachedInputTokens"), (int, float))
+        add_turn_usage(agent, prompt_tokens=usage_result["prompt_tokens"],
+                       cache_read_tokens=usage_result["cache_read_tokens"] if reported else None)
     # Skill nudge check AFTER iters were incremented (same as chat_completions).
     should_review_skills = (0 < agent._skill_nudge_interval <= agent._iters_since_skill
                             and "skill_manage" in agent.valid_tool_names)
@@ -1110,6 +1116,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
             # announced call: number its row on from the outer count.
             from agent.context_injection_cards import emit_llm_call_retry
             emit_llm_call_retry(agent, attempt)
+            mark_request_start(agent)
         writer_token["value"] = writer_token["raw_stream"] = event_stream = None
         try:
             try:
