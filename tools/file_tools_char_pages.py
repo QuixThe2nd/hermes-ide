@@ -4,13 +4,16 @@ Bytes are decoded here because ``read_file_raw`` strips a BOM and terminal fence
 shift every later offset. Path and denylist guards run in ``read_file_tool`` before this.
 """
 
-import base64
+import binascii
 import os
 
 from tools.budget_config import _configured_result_size
 from tools.file_operations import describe_binary_file
-from tools.read_extract import MAX_DOCUMENT_BYTES
 from tools.tool_result_pages import in_saved_results_dir, page_marker, redacted_view
+
+# Every page fetches and redacts the whole file, since a secret is only recognised in full.
+# This bounds the memory and transfer time of one call on a backend reached through its shell.
+MAX_FETCHED_BYTES = 200 * 1024 * 1024
 
 
 def parse_char_offset(value) -> int:
@@ -29,15 +32,19 @@ def read_char_page(file_ops, resolved: str, path: str, char_offset: int, max_cha
         with open(resolved, "rb") as stream:
             data = stream.read()
     else:
-        fetched = file_ops.read_file_bytes(resolved, max_bytes=MAX_DOCUMENT_BYTES)
+        fetched = file_ops.read_file_bytes(resolved, max_bytes=MAX_FETCHED_BYTES)
         if (fetched.error or "").startswith("File not found:"):
             variant = file_ops._unicode_variant_match(resolved)
             if variant is not None:
                 return read_char_page(file_ops, variant, variant, char_offset, max_chars)
             return file_ops._suggest_similar_files(resolved).to_dict()
+        if fetched.error and fetched.file_size > MAX_FETCHED_BYTES:
+            return {"error": f"{fetched.error}. char_offset reads the whole file to hide secrets in it; "
+                             "use offset and limit instead."}
         if fetched.error:
             return {"error": fetched.error}
-        data = base64.b64decode(fetched.base64_content or "")
+        data = binascii.a2b_base64(fetched.base64_content or "")  # b64decode would copy the text first
+        del fetched
 
     # A saved result is text Hermes encoded itself; a NUL in it is a character, not a file type.
     if not in_saved_results_dir(resolved) and file_ops._is_likely_binary_bytes(data[:1000]):

@@ -4,6 +4,7 @@ with the Go twin; everything else runs the real handler against a temporary HERM
 
 import base64
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -122,6 +123,25 @@ def test_remote_backend_pages_the_same_bytes(tmp_path, monkeypatch):
     target.write_bytes(content.encode())
     monkeypatch.setattr(type(_get_file_ops("remote")), "_native_read_enabled", lambda self: False)
     assert "".join(_walk(_read(target, "remote", char_offset=1)["content"], "remote")) == content
+
+
+def test_remote_backend_pages_a_file_over_the_document_limit(tmp_path, monkeypatch):
+    """The last page: a byte lost or a character split anywhere before it would move it."""
+    content = "row €😀 of a long log\n" * 2_100_000
+    (tmp_path / "large.log").write_bytes(content.encode())
+    monkeypatch.setattr(type(_get_file_ops("large")), "_native_read_enabled", lambda self: False)
+    start = len(content) - 999
+    result = _read(tmp_path / "large.log", "large", char_offset=start)
+    assert "error" not in result, result["error"]
+    assert result["content"] == f"{content[-1000:]}\n[chars {start:,}-{len(content):,} of {len(content):,}. End.]"
+
+
+def test_remote_backend_limit_names_the_way_out(tmp_path, monkeypatch):
+    (tmp_path / "huge.log").touch()
+    os.truncate(tmp_path / "huge.log", 1 << 30)  # sparse
+    monkeypatch.setattr(type(_get_file_ops("huge")), "_native_read_enabled", lambda self: False)
+    error = _read(tmp_path / "huge.log", "huge", char_offset=1)["error"]
+    assert re.search(r"limit is [\d,]+\).* offset and limit ", error), error
 
 
 @pytest.mark.parametrize("args, fragment", [
