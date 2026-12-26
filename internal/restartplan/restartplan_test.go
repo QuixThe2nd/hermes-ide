@@ -64,8 +64,10 @@ type sharedCase struct {
 	AgeSeconds float64 `json:"age_seconds"`
 	MaxSeconds float64 `json:"max_seconds"`
 	ExpectLive *bool   `json:"expect_live"`
-	// accepted_result inputs: what became of an accepted result's turn.
+	// accepted_result inputs: what became of an accepted result's turn, and
+	// whether the end of the event's processing is what reports it.
 	Turn             TurnOutcome     `json:"turn"`
+	EventEnded       bool            `json:"event_ended"`
 	ExpectSettlement DeliveryOutcome `json:"expect_settlement"`
 	// held_adapter inputs (RestartRequested is shared) and the full answer.
 	Draining     bool             `json:"draining"`
@@ -189,8 +191,9 @@ func TestSharedTable(t *testing.T) {
 						tc.AgeSeconds, tc.MaxSeconds, got, *tc.ExpectLive)
 				}
 			case "accepted_result":
-				if got := SettleAcceptedResult(tc.Turn); got != tc.ExpectSettlement {
-					t.Fatalf("SettleAcceptedResult(%q) = %q, want %q", tc.Turn, got, tc.ExpectSettlement)
+				if got := SettleAcceptedResult(tc.Turn, tc.EventEnded); got != tc.ExpectSettlement {
+					t.Fatalf("SettleAcceptedResult(%q, ended=%t) = %q, want %q",
+						tc.Turn, tc.EventEnded, got, tc.ExpectSettlement)
 				}
 			case "held_adapter":
 				checkHeldAdapterCase(t, tc)
@@ -1165,7 +1168,10 @@ func TestAcceptedResultHoldsUntilItsTurnIsKnown(t *testing.T) {
 		if got := l.LiveCount(); got != 1 {
 			t.Fatalf("accepted, turn unknown: LiveCount = %d, want 1", got)
 		}
-		settlement := SettleAcceptedResult(turn)
+		if ended := SettleAcceptedResult(turn, true); ended != OutcomeReturned || !OutcomeReleasesHold(ended) {
+			t.Fatalf("unsettled at the event's end after %q: %q, want a return that frees the restart", turn, ended)
+		}
+		settlement := SettleAcceptedResult(turn, false)
 		if delivered := settlement == OutcomeDelivered; delivered != (turn == TurnStarted) {
 			t.Fatalf("SettleAcceptedResult(%q) = %q — only a started turn delivers the result", turn, settlement)
 		}

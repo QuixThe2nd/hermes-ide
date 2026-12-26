@@ -631,6 +631,13 @@
       "expect_settlement": "delivered"
     },
     {
+      "name": "accepted_result_unsettled_when_its_event_ends_is_returned",
+      "op": "accepted_result",
+      "turn": "success",
+      "event_ended": true,
+      "expect_settlement": "returned"
+    },
+    {
       "name": "accepted_result_failed_before_turn_is_returned",
       "op": "accepted_result",
       "turn": "failure",

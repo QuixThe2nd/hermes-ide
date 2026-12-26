@@ -75,11 +75,14 @@
 //	  forever; its durable row stays pending for the next boot.
 //
 //	{"op": "accepted_result",
-//	 "turn": "success" | "failure" | "cancelled" | "deferred"}
+//	 "turn": "success" | "failure" | "cancelled" | "deferred",
+//	 "event_ended": bool}
 //	  → prints {"settlement": "delivered" | "returned", "releases_hold": bool}:
 //	  what the ledger records for a background result an adapter accepted,
 //	  given what became of its turn (SettleAcceptedResult), and whether a
-//	  restart may stop waiting for it (OutcomeReleasesHold).
+//	  restart may stop waiting for it (OutcomeReleasesHold). event_ended
+//	  says that the end of the event's processing reports the turn, which
+//	  proves no delivery.
 //
 //	{"op": "stopping_ping", ...the stopping_notify inputs...}
 //	  → prints {"keep_pinging": bool}: must the stopping gateway keep sending
@@ -159,6 +162,7 @@ func main() {
 		AgeSeconds float64 `json:"age_seconds"`
 		MaxSeconds float64 `json:"max_seconds"`
 		Turn       string  `json:"turn"`
+		EventEnded bool    `json:"event_ended"`
 	}
 	if err := json.NewDecoder(os.Stdin).Decode(&request); err != nil {
 		fmt.Fprintf(os.Stderr, "restartplan: unreadable request: %v\n", err)
@@ -234,7 +238,8 @@ func main() {
 			Live bool `json:"live"`
 		}{restartplan.CompletionHoldLive(request.AgeSeconds, request.MaxSeconds)})
 	case "accepted_result":
-		settlement := restartplan.SettleAcceptedResult(restartplan.TurnOutcome(request.Turn))
+		settlement := restartplan.SettleAcceptedResult(
+			restartplan.TurnOutcome(request.Turn), request.EventEnded)
 		emit(struct {
 			Settlement   restartplan.DeliveryOutcome `json:"settlement"`
 			ReleasesHold bool                        `json:"releases_hold"`

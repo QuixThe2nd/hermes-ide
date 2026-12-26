@@ -101,6 +101,8 @@ class MessageEvent:
     # Process-local replay settlement hook: the owner of a durable record binds it before
     # enqueue; ``settle_replay_completion`` reports what became of the turn.
     _gateway_replay_completion: Any = field(default=None, init=False, repr=False, compare=False)
+    # The owner took its record back, so another turn will carry it: this event must not run.
+    _gateway_replay_returned: bool = field(default=False, init=False, repr=False, compare=False)
     # Original durable inbound ids absorbed by replay dedup/media merges. These move
     # with the completion callback so platform hooks can settle every accepted row.
     _gateway_replay_message_ids: List[str] = field(default_factory=list, init=False, repr=False, compare=False)
@@ -167,6 +169,7 @@ def transfer_replay_completion(
                 previous(outcome)
             finally:
                 following(outcome)
+        combined.needs_turn = awaits_turn(consumer) or awaits_turn(incoming)
     else:
         combined = callback
     consumer._gateway_replay_completion = combined
@@ -174,18 +177,34 @@ def transfer_replay_completion(
     return consumer
 
 
-def settle_replay_completion(event: Optional[MessageEvent], outcome: ProcessingOutcome) -> None:
-    """Report the event's outcome to its replay owner, once: the first caller wins."""
+def settle_replay_completion(event: Optional[MessageEvent], outcome: ProcessingOutcome) -> bool:
+    """Report the event's outcome to its replay owner, once: the first caller wins.
+    False means the owner already took the record back, so this event must not run."""
     callback = getattr(event, "_gateway_replay_completion", None)
     if not callable(callback):
-        return
+        return not getattr(event, "_gateway_replay_returned", False)
+    event._gateway_replay_returned = outcome is not ProcessingOutcome.SUCCESS
     event._gateway_replay_completion = None
     try:
-        callback(outcome)
+        return callback(outcome) is not False
     except Exception:
         # A failed settlement must not replace the turn's real outcome; the durable claim
         # is resumed by a later replay pass.
         logger.error("Replay completion failed", exc_info=True)
+        return True
+
+
+def awaits_turn(event: Optional[MessageEvent]) -> bool:
+    """Whether the event carries a background result that no turn has received yet."""
+    return getattr(getattr(event, "_gateway_replay_completion", None), "needs_turn", None) is True
+
+
+def settle_finished_event(event: Optional[MessageEvent], outcome: ProcessingOutcome) -> None:
+    """Settle an event whose processing is over. The launch of a turn settles the result it
+    receives, so one still waiting here reached none, whatever the handler returned."""
+    if outcome is ProcessingOutcome.SUCCESS and awaits_turn(event):
+        outcome = ProcessingOutcome.DEFERRED
+    settle_replay_completion(event, outcome)
 
 
 def inbound_platform_message_id(event: MessageEvent) -> Optional[str]:

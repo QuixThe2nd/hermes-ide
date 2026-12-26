@@ -1,4 +1,4 @@
-"""Real adapter admission is the completion acknowledgement boundary."""
+"""A completion is acknowledged once a real adapter admitted it and its turn received it."""
 import asyncio
 import logging
 import time
@@ -6,7 +6,7 @@ import time
 import pytest
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig
-from gateway.platforms.event import MessageEvent
+from gateway.platforms.event import MessageEvent, ProcessingOutcome, settle_replay_completion
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, build_session_key
 from hermes_state import SessionDB
@@ -40,6 +40,7 @@ async def test_completion_ack_requires_admission_and_replay_never_repeats(tmp_pa
 
     async def handler(event):
         received.append(event.text)
+        settle_replay_completion(event, ProcessingOutcome.SUCCESS)  # as the launch of the agent run does
         started.set()
         await release.wait()
         if key not in adapter._pending_messages:

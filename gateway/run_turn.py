@@ -24,7 +24,7 @@ from gateway.config import Platform
 from gateway.context_injection_labels import tag_turn_note
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome
-from gateway.platforms.event import MessageEvent, settle_replay_completion
+from gateway.platforms.event import MessageEvent, awaits_turn, settle_finished_event, settle_replay_completion
 from gateway.response_filters import display_kind_for_event, is_machinery_display_kind
 from gateway.warning_notifications import diagnostic_metadata, diagnostic_turn_muted, diagnostic_wake_muted
 from gateway.session import (
@@ -4116,6 +4116,7 @@ class GatewayTurnMixin:
                 run_generation=run_generation,
                 event_message_id=self._reply_anchor_for_event(event),
                 inbound_message_id=self._inbound_message_id_for_event(event),
+                turn_event=event,
                 channel_prompt=event.channel_prompt,
                 moa_config=getattr(event, "_moa_config", None),
                 persist_user_message=persist_user_message,
@@ -4720,7 +4721,9 @@ class GatewayTurnMixin:
             # ownership. If this turn's owner marker is already present, the
             # agent persisted the row itself and we skip the duplicate.
             try:
-                if 'message_text' in locals() and message_text is not None and session_entry is not None:
+                # A background result comes back whole with its row; a copy here would repeat it.
+                if ('message_text' in locals() and message_text is not None and session_entry is not None
+                        and not awaits_turn(event)):
                     _owned = await self.async_session_store.has_input_owner(
                         session_entry.session_id, persistence_owner)
                     if _owned:
@@ -5420,7 +5423,7 @@ class GatewayTurnMixin:
         self, message: str, context_prompt: str, history: List[Dict[str, Any]],
         source: "SessionSource", session_id: str, session_key: str = None,
         run_generation: Optional[int] = None, event_message_id: Optional[str] = None,
-        scheduled_heartbeat: bool = False,
+        scheduled_heartbeat: bool = False, turn_event: Any = None,
     ) -> Dict[str, Any]:
         """Forward the message to a remote Hermes API server instead of running a local AIAgent.
 
@@ -5528,6 +5531,7 @@ class GatewayTurnMixin:
                         error_text = await resp.text()
                         logger.warning("Proxy error (%d) from %s: %s", resp.status, proxy_url, error_text[:500])
                         return self._proxy_error_result(f"⚠️ Proxy error ({resp.status}): {error_text[:300]}")
+                    settle_replay_completion(turn_event, ProcessingOutcome.SUCCESS)
 
                     buffer = ""
                     async for chunk in resp.content.iter_any():
@@ -6467,7 +6471,7 @@ class GatewayTurnMixin:
                 event=pending_event, source=next_source, history=updated_history, session_key=next_session_key,
             )
             if next_message is None:
-                settle_replay_completion(pending_event, ProcessingOutcome.SUCCESS)
+                settle_finished_event(pending_event, ProcessingOutcome.SUCCESS)
                 return result
             from gateway.run_inbound import strip_discord_triggering_note
             next_persist_message = strip_discord_triggering_note(pending_event, next_message)
@@ -6509,7 +6513,7 @@ class GatewayTurnMixin:
                 message=next_message, context_prompt=turn_ctx.context_prompt, history=updated_history,
                 source=next_source, session_id=session_id, session_key=next_session_key,
                 run_generation=run_generation, _interrupt_depth=_interrupt_depth + 1,
-                event_message_id=next_message_id, inbound_message_id=next_inbound_id,
+                event_message_id=next_message_id, inbound_message_id=next_inbound_id, turn_event=pending_event,
                 channel_prompt=next_channel_prompt, message_type=next_message_type,
                 persist_user_message=next_persist_message,
                 persist_user_display_kind=next_display_kind,
@@ -6757,6 +6761,7 @@ class GatewayTurnMixin:
         _interrupt_depth: int = 0,
         event_message_id: Optional[str] = None,
         inbound_message_id: Optional[str] = None,
+        turn_event: Any = None,
         channel_prompt: Optional[str] = None,
         moa_config: Optional[dict] = None,
         persist_user_message: Optional[Any] = None,
@@ -6810,6 +6815,7 @@ class GatewayTurnMixin:
                 run_generation=run_generation,
                 event_message_id=event_message_id,
                 scheduled_heartbeat=scheduled_heartbeat,
+                turn_event=turn_event,
             )
 
         from run_agent import AIAgent
@@ -7142,6 +7148,7 @@ class GatewayTurnMixin:
             _interrupt_depth=_interrupt_depth,
             event_message_id=event_message_id,
             inbound_message_id=inbound_message_id,
+            turn_event=turn_event,
             moa_config=moa_config,
             persist_user_message=persist_user_message,
             persist_user_timestamp=persist_user_timestamp,
@@ -7662,6 +7669,7 @@ class GatewayTurnMixin:
                             _edit_err,
                         )
 
+        pending_event = None
         try:
             # Run in thread pool to not block.  Use an *inactivity*-based
             # timeout instead of a wall-clock limit: the agent can run for
@@ -7978,7 +7986,6 @@ class GatewayTurnMixin:
 
             # Get pending message from adapter.
             # Use session_key (not source.chat_id) to match adapter's storage keys.
-            pending_event = None
             pending = None
             if result and adapter and session_key:
                 pending_event = _dequeue_pending_event(adapter, session_key)
@@ -8218,8 +8225,7 @@ class GatewayTurnMixin:
                         session_key=next_session_key,
                     )
                     if next_message is None:
-                        # Answered with the policy notice, as on the idle path.
-                        settle_replay_completion(pending_event, ProcessingOutcome.SUCCESS)
+                        settle_finished_event(pending_event, ProcessingOutcome.SUCCESS)
                         return result
                     next_message_id = self._reply_anchor_for_event(pending_event)
                     next_channel_prompt = getattr(pending_event, "channel_prompt", None)
@@ -8281,6 +8287,7 @@ class GatewayTurnMixin:
                         _interrupt_depth=_interrupt_depth + 1,
                         event_message_id=next_message_id,
                         inbound_message_id=next_inbound_id,
+                        turn_event=pending_event,
                         channel_prompt=next_channel_prompt,
                         message_type=next_message_type,
                         persist_user_message=next_persist_message,
@@ -8314,6 +8321,7 @@ class GatewayTurnMixin:
                     user_config=user_config,
                 )
         finally:
+            settle_replay_completion(pending_event, ProcessingOutcome.DEFERRED)  # dequeued, then cut off before its turn
             # Capture the exact mutable object an early return may already have
             # evaluated before awaiting stream cleanup below.
             _held_agent_result = result_holder[0]

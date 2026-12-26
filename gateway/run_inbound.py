@@ -18,7 +18,8 @@ import time
 from contextlib import suppress
 from gateway.config import Platform
 from gateway.platforms.base import DeferredReply, EphemeralReply
-from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, settle_replay_completion
+from gateway.platforms.event import (
+    MessageEvent, MessageType, ProcessingOutcome, awaits_turn, settle_replay_completion)
 from gateway.run_common import _UNSET
 from gateway.run_inbound_unauthorized import (
     PAIRING_RATE_LIMITED_REPLY, UnauthorizedOwnerNotifier, pairing_code_reply, pairing_profile_arg,
@@ -2675,6 +2676,8 @@ class GatewayInboundMixin:
                 logger.debug("post-turn hook failed: %s", _goal_exc)
             return _agent_result
         finally:
+            if awaits_turn(event):  # base cannot see a rescued event, only the one it dispatched
+                settle_replay_completion(event, ProcessingOutcome.DEFERRED)
             self._restore_pending_one_turn_model_override(_quick_key, run_generation=_run_generation)
             # Normal completion/exception/interrupt owns and clears this exact
             # durable marker.  SIGKILL/OOM skips finally, leaving the marker for
@@ -3414,9 +3417,7 @@ class GatewayInboundMixin:
                 session_key,
                 exc,
             )
-            token = None
-        # Counted as active work from here on, so a background result it carries is delivered.
-        settle_replay_completion(event, ProcessingOutcome.SUCCESS)
+            return False
         if not token:
             return False
         # Private event attributes are process-local ownership state.  Keep the

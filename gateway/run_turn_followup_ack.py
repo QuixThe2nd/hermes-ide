@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 
 from gateway.platforms.base import BasePlatformAdapter, MessageEvent, ProcessingOutcome
-from gateway.platforms.event import settle_replay_completion
+from gateway.platforms.event import settle_finished_event
 
 
 def _followup_processing_hooks_apply(adapter, event: MessageEvent | None) -> bool:
@@ -54,9 +54,9 @@ def _followup_cancel_outcome(adapter) -> ProcessingOutcome:
 
 async def _run_followup_processing_hook(adapter, event: MessageEvent | None, hook_name: str, *args) -> None:
     """Fire one lifecycle hook for a runner-drained follow-up; no-op per ``_followup_processing_hooks_apply``.
-    Base never processes this event, so its start also settles a background result it carries."""
-    if hook_name == "on_processing_start":
-        settle_replay_completion(event, ProcessingOutcome.SUCCESS)
+    Base never processes this event, so its end also settles it."""
+    if hook_name == "on_processing_complete":
+        settle_finished_event(event, args[0])
     if not _followup_processing_hooks_apply(adapter, event):
         return
     run_hook = getattr(adapter, "_run_processing_hook", None)

@@ -292,7 +292,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.helpers import fence_state_after
-from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, settle_replay_completion
+from gateway.platforms.event import (
+    MessageEvent, MessageType, ProcessingOutcome, settle_finished_event, settle_replay_completion)
 from gateway.warning_notifications import diagnostic_wake_muted
 from gateway.session import SessionSource, build_session_key
 from gateway.session_transcript import TranscriptReadError
@@ -3796,7 +3797,7 @@ class BasePlatformAdapter(ABC):
             )
             await self._run_processing_hook("on_processing_complete", event, outcome)
             if refused or not is_deferred_response:  # a requeued event settles with its own turn
-                settle_replay_completion(event, outcome)
+                settle_finished_event(event, outcome)
             # Clear the Event BEFORE the stop-typing await so concurrent inbound sees a live guard.
             if session_key in self._pending_messages:
                 pending_event = self._pending_messages.pop(session_key)

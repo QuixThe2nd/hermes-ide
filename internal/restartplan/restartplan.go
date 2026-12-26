@@ -541,10 +541,11 @@ func OutcomeReleasesHold(outcome DeliveryOutcome) bool {
 type TurnOutcome string
 
 const (
-	// TurnStarted: the agent turn began, so it now counts as active work of
-	// its own, or the hub confirmed that the successor took the event.
+	// TurnStarted: the agent run received the result's text, so it now
+	// counts as active work of its own, or the hub confirmed that the
+	// successor took the event.
 	TurnStarted TurnOutcome = "success"
-	// TurnFailed: an error ended the event before its turn began.
+	// TurnFailed: an error ended the event before the agent ran.
 	TurnFailed TurnOutcome = "failure"
 	// TurnCancelled: stop() or an adapter replacement cancelled the task.
 	TurnCancelled TurnOutcome = "cancelled"
@@ -554,15 +555,22 @@ const (
 
 // SettleAcceptedResult decides what the ledger records for a completion an
 // adapter accepted. Twin of
-// gateway/completion_settlement.py::settlement_operation.
+// gateway/completion_settlement.py::settlement_operation, and of
+// gateway/platforms/event.py::settle_finished_event for eventEnded.
 //
 // Acceptance only schedules a task or queues the event, so it settles
 // nothing: a row marked delivered there is lost when the restart cancels
 // the task. Only a started turn delivers. Every other end, a future outcome
 // included, returns the row, because replaying a result is recoverable and
 // losing it is not.
-func SettleAcceptedResult(turn TurnOutcome) DeliveryOutcome {
-	if turn == TurnStarted {
+//
+// eventEnded means that the report comes from the end of the event's
+// processing. The launch and the hub settle at once and the first report
+// wins, so a result still unsettled there reached no agent. The handler can
+// return without a turn and without an error (a /stop, a session that moved,
+// an unreadable transcript), so its success proves nothing about the result.
+func SettleAcceptedResult(turn TurnOutcome, eventEnded bool) DeliveryOutcome {
+	if turn == TurnStarted && !eventEnded {
 		return OutcomeDelivered
 	}
 	return OutcomeReturned

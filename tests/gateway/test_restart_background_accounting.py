@@ -22,7 +22,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import gateway.run as gateway_run
-from gateway.platforms.event import MessageEvent
+from gateway.completion_settlement import unsettled_completions
+from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionStore, TranscriptReadError
 from hermes_state import AsyncSessionDB
 from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
@@ -341,27 +342,24 @@ def _delivering_runner(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", [
     "slow_hook", "batched", "queued", "refused", "session_cap", "starting_at_stop", "queued_at_stop"])
-async def test_accepted_result_settles_with_its_turn(_delegation_state, monkeypatch, case):
+async def test_accepted_result_settles_with_its_turn(_delegation_state, monkeypatch, tmp_path, case):
     """Acceptance only schedules the turn. The restart waits until it starts, and a
     result whose turn never starts is left pending for the next boot."""
-    runner, adapter = _delivering_runner(monkeypatch)
+    runner, adapter = _turn_runner(monkeypatch, tmp_path)
     ids = ["deleg_a", "deleg_b"] if case == "batched" else ["deleg_a"]
     refusals = ("refused", "session_cap")
     starts = case not in refusals and not case.endswith("at_stop")
-    gate, turns, stopped = asyncio.Event(), [], []
-
-    async def turn(event, _source, session_key, _generation):
-        turns.append(event.text)
-        await runner._mark_durable_active_turn(event, session_key)
+    gate, turns, stopped = asyncio.Event(), _GatedAgent.calls, []
+    _GatedAgent.gate.set()
 
     async def handler(event):
-        return await (runner._handle_message(event) if event.internal else gate.wait())
+        return await runner._handle_message(event) if event.internal else await gate.wait() and None
 
     async def stop(**kwargs):
         stopped.append(len(turns))
         await real_stop(**kwargs)
 
-    real_stop, runner.stop, runner._handle_message_with_agent = runner.stop, stop, turn
+    real_stop, runner.stop = runner.stop, stop
     adapter.set_message_handler(handler)
     if case == "refused":  # a hub adapter with no successor to hand the result to
         adapter.supports_overlap_restart = True
@@ -455,29 +453,44 @@ async def _turns_when_idle(runner, adapter):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["runs", "stopped_while_resolving", "route_changed", "history_unreadable"])
+@pytest.mark.parametrize("case", [
+    "runs", "stopped_while_resolving", "route_changed", "history_unreadable", "rescued_history_unreadable",
+    "taken_back_while_the_agent_is_built"])
 async def test_only_a_turn_that_receives_the_result_delivers_it(_delegation_state, monkeypatch, tmp_path, case):
     """A turn can end before its agent starts. The agent never saw the result, so the next boot replays it."""
     runner, adapter = _turn_runner(monkeypatch, tmp_path)
     store, turn = runner.session_store, runner._handle_message_with_agent
-    parent, lookup = store.get_or_create_session(make_restart_source("4242")).session_id, runner._session_db.get_session
+    source, session_key = make_restart_source("4242"), "agent:main:discord:dm:4242"
+    parent, lookup = store.get_or_create_session(source).session_id, runner._session_db.get_session
 
     async def stop_during_lookup(session_id):
-        runner._invalidate_session_run_generation("agent:main:discord:dm:4242", reason="stop")
+        runner._invalidate_session_run_generation(session_key, reason="stop")
         return await lookup(session_id)
 
     async def reroute_then_run(*args):
         runner._session_key_for_source = lambda _source: "agent:main:discord:dm:other"
         return await turn(*args)
 
-    if case == "stopped_while_resolving":
+    def take_back(_agent, **_kwargs):
+        for settlement in unsettled_completions(runner):
+            settlement.close("return")
+
+    if case.startswith("taken_back"):  # what stop() does with every result still waiting
+        monkeypatch.setattr(_GatedAgent, "__init__", take_back)
+    elif case == "stopped_while_resolving":
         store._db.create_session(parent := "older", source="discord")
         runner._session_db.get_session = stop_during_lookup
     elif case == "route_changed":
         runner._handle_message_with_agent = reroute_then_run
-    elif case == "history_unreadable":
+    elif case.endswith("history_unreadable"):
         store.load_transcript = MagicMock(side_effect=TranscriptReadError(parent))
+    if case.startswith("rescued"):  # left in the queue of an idle session until the user writes
+        runner._running_agents[session_key] = gateway_run._AGENT_PENDING_SENTINEL
     await _accept_result(runner, parent_session_id=parent)
+    if case.startswith("rescued"):
+        await asyncio.sleep(0.2)
+        del runner._running_agents[session_key]
+        await adapter.handle_message(MessageEvent(text="user", source=source, message_id="2"))
     assert await _turns_when_idle(runner, adapter) == ["result"] * (case == "runs")
     state = ad.get_durable_delegation("deleg_a")["delivery_state"]
     assert state == ("delivered" if case == "runs" else "pending")

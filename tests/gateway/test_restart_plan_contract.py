@@ -45,7 +45,8 @@ from gateway.restart import (
     restart_transport_plan,
 )
 from gateway.completion_settlement import settlement_operation
-from gateway.platforms.event import ProcessingOutcome
+from gateway.platforms.event import (
+    MessageEvent, ProcessingOutcome, settle_finished_event, settle_replay_completion)
 from gateway.run_shutdown import GatewayShutdownMixin
 from gateway.systemd_notify import SystemdWatchdog, handover_main_pid
 
@@ -143,8 +144,14 @@ def _completion_hold(case):
     return completion_hold_live(case["age_seconds"], case["max_seconds"])
 
 def _accepted_result(case):
-    """The Python twin of SettleAcceptedResult, as the ledger operation it runs."""
-    return settlement_operation(ProcessingOutcome(case["turn"]))
+    """Drive the runtime settlement of an event: which ledger operation does it run?"""
+    event, operations = MessageEvent(text=""), []
+    completion = type("Completion", (), {
+        "needs_turn": True, "__call__": lambda _self, outcome: operations.append(settlement_operation(outcome))})
+    event._gateway_replay_completion = completion()
+    settle = settle_finished_event if case.get("event_ended") else settle_replay_completion
+    settle(event, ProcessingOutcome(case["turn"]))
+    return operations[0]
 
 def _keep_pinging(case):
     """Drive the runtime stop head itself: does it leave the watchdog running?"""
