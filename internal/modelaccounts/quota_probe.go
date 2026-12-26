@@ -73,14 +73,14 @@ type QuotaProbe struct {
 }
 
 // quotaBody is the endpoint's 200 contract: a quota reading plus the echoed
-// route id. Pointers distinguish "absent" from zero. WindowSeconds is optional:
-// proxies deployed before the field existed, and windows of unstated length,
-// leave it out.
+// route id. Pointers distinguish "absent" from zero. KimiUsage is optional:
+// older proxies, and upstreams listing no limits, leave it out. It stays raw so
+// that a malformed one costs only the window length, never the reading.
 type quotaBody struct {
-	Remaining     *int     `json:"remaining"`
-	ResetSeconds  *float64 `json:"reset_seconds"`
-	WindowSeconds float64  `json:"window_seconds"`
-	RouteID       string   `json:"route_id"`
+	Remaining    *int            `json:"remaining"`
+	ResetSeconds *float64        `json:"reset_seconds"`
+	KimiUsage    json.RawMessage `json:"kimi_usage"`
+	RouteID      string          `json:"route_id"`
 }
 
 // CheckQuotaEndpoint GETs baseURL + /quota/routes/<routeID> with the admin
@@ -116,7 +116,8 @@ func CheckQuotaEndpoint(ctx context.Context, client *http.Client, baseURL, route
 		if body.RouteID != "" && body.RouteID != routeID {
 			return QuotaProbe{Verdict: ProbeBadPayload, Detail: "200 body echoes a different route id"}
 		}
-		return QuotaProbe{Verdict: ProbeOK, Remaining: *body.Remaining, ResetSeconds: *body.ResetSeconds, WindowSeconds: body.WindowSeconds}
+		reset := QuotaReset{Seconds: *body.ResetSeconds, Source: "kimi", Window: body.KimiUsage}
+		return QuotaProbe{Verdict: ProbeOK, Remaining: *body.Remaining, ResetSeconds: reset.Seconds, WindowSeconds: reset.windowSeconds()}
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return QuotaProbe{Verdict: ProbeAuthRejected, Detail: fmt.Sprintf("admin credential rejected (HTTP %d)", resp.StatusCode)}
 	case http.StatusNotFound:

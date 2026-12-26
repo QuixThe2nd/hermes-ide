@@ -164,23 +164,49 @@ class TestKimiQuotaRead:
         assert body["route_id"] == "kimi-deploy-1"
         assert ROUTE_KEY not in json.dumps(body)
 
-    STATED = {
-        "window": {"duration": 300, "timeUnit": "TIME_UNIT_MINUTE"},
-        "detail": {"resetTime": "2030-01-01T00:00:00Z"},
-    }
+    RESET = "2030-01-01T00:00:00Z"
+    WINDOW = {"duration": 300, "timeUnit": "TIME_UNIT_MINUTE"}
+    STATED = {"window": WINDOW, "detail": {"resetTime": RESET}}
 
-    @pytest.mark.parametrize("limits", [[STATED], [], 7, {"a": 1}, ["x"], [{"detail": "x"}], [None]])
-    def test_window_length_is_optional(self, limits):
-        """Reported when stated; otherwise left out, never failing the read."""
-        payload = {"usage": {"remaining": 92, "resetTime": "2030-01-01T00:00:00Z"}, "limits": limits}
-        status, body = _handle(
+    def _read(self, payload):
+        return _handle(
             "GET",
             f"{ROUTE_PREFIX}kimi-deploy-1",
             routes=routes_from_deployments(_deployments()),
             http_get=_http_get(lambda *_: (200, json.dumps(payload).encode())),
         )
-        assert (status, body["remaining"]) == (200, 92)
-        assert body.get("window_seconds", "absent") == (18000 if limits == [self.STATED] else "absent")
+
+    def test_states_the_upstream_windows_and_nothing_else(self):
+        """Units and entries go through uninterpreted; every other upstream
+        field, at any depth, stays inside the proxy."""
+        private = {"id": "acct-private", "owner": {"id": "acct-private"}}
+        other = {
+            "window": {"duration": 1, "timeUnit": "TIME_UNIT_MONTH"},
+            "detail": {"resetTime": "2030-01-09T00:00:00Z"},
+        }
+        status, body = self._read({
+            **private,
+            "usage": {"limit": "100", "used": "8", "resetTime": self.RESET, **private},
+            "limits": [
+                {"window": {**limit["window"], **private}, "detail": {"used": "1", **limit["detail"], **private}, **private}
+                for limit in (self.STATED, other)
+            ],
+        })
+        assert (status, body.pop("remaining"), body.pop("route_id")) == (200, 92, "kimi-deploy-1")
+        assert body.pop("reset_seconds") > 0
+        assert body == {"kimi_usage": {"usage": {"resetTime": self.RESET}, "limits": [self.STATED, other]}}
+
+    @pytest.mark.parametrize("limits", [
+        None, [], {}, 7, "x", {"a": 1}, ["x"], [None], [{"detail": "x"}], [STATED, {"detail": {}}],
+        [{"window": WINDOW, "detail": {"resetTime": {"id": "acct-private"}}}],
+        # Values the JSON response cannot carry would turn the read into a 500.
+        [{"window": {"duration": float("inf")}, "detail": {}}],
+        [{"window": {"timeUnit": "\ud800"}, "detail": {}}],
+    ])
+    def test_malformed_limits_never_fail_the_read(self, limits):
+        status, body = self._read({"usage": {"remaining": 92, "resetTime": self.RESET}, "limits": limits})
+        assert status == 200
+        assert set(body) == {"remaining", "reset_seconds", "route_id"}
 
     def test_upstream_failure_sanitized(self):
         def leaky(host, path, auth):

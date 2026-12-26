@@ -679,8 +679,7 @@ def _route_quota_metrics(
     try:
         payload = json.loads(text)
         remaining = int(payload["remaining"])
-        window = {"window_seconds": payload.get("window_seconds")}
-        reset_secs = WindowedReset(payload["reset_seconds"], "route", window)
+        reset_secs = WindowedReset(payload["reset_seconds"], "kimi", payload.get("kimi_usage"))
     except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
         raise QuotaChannelsError("litellm route quota: invalid payload") from exc
     return remaining, reset_secs, None, None

@@ -46,20 +46,30 @@ func TestCheckQuotaEndpointOK(t *testing.T) {
 	}
 }
 
-// The window length is optional: a proxy that states it and an older one that
-// omits it both satisfy the contract.
+// The probe derives the window length with the row label's own Kimi reader. The
+// statement is optional: without a usable one the contract still holds.
 func TestCheckQuotaEndpointWindowLength(t *testing.T) {
+	const usage = `"usage": {"resetTime": "2030-01-05T00:00:00Z"}`
+	limits := func(duration, unit, resetTime string) string {
+		return `, "kimi_usage": {` + usage + `, "limits": [{"window": {"duration": ` + duration +
+			`, "timeUnit": "` + unit + `"}, "detail": {"resetTime": "` + resetTime + `"}}]}`
+	}
 	cases := []struct {
-		name string
-		body string
-		want float64
+		name  string
+		field string
+		want  float64
 	}{
-		{"stated", `{"remaining": 92, "reset_seconds": 3600, "window_seconds": 604800}`, 604800},
-		{"older proxy", `{"remaining": 92, "reset_seconds": 3600}`, 0},
+		{"displayed window", limits("300", "TIME_UNIT_MINUTE", "2030-01-05T00:00:00Z"), 18000},
+		{"another window", limits("300", "TIME_UNIT_MINUTE", "2030-01-01T03:00:00Z"), 0},
+		{"unknown unit", limits("1", "TIME_UNIT_MONTH", "2030-01-05T00:00:00Z"), 0},
+		{"negative duration", limits("-300", "TIME_UNIT_MINUTE", "2030-01-05T00:00:00Z"), 0},
+		{"no limits", `, "kimi_usage": {` + usage + `}`, 0},
+		{"malformed statement", `, "kimi_usage": "weekly"`, 0},
+		{"older proxy", ``, 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := probeServer(t, 200, tc.body, nil)
+			srv := probeServer(t, 200, `{"remaining": 92, "reset_seconds": 3600`+tc.field+`}`, nil)
 			defer srv.Close()
 			probe := CheckQuotaEndpoint(context.Background(), srv.Client(), srv.URL, "dep-kimi-1", probeTestKey)
 			if probe.Verdict != ProbeOK || probe.WindowSeconds != tc.want {

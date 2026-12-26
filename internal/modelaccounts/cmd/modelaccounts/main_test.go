@@ -95,7 +95,9 @@ func TestDispatchCheckQuotaEndpoint(t *testing.T) {
 	t.Setenv("TEST_LITELLM_ADMIN_KEY", "sk-litellm-admin-TESTKEY")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"remaining": 92, "reset_seconds": 3600, "route_id": "dep-kimi-1"}`)
+		fmt.Fprint(w, `{"remaining": 92, "reset_seconds": 3600, "route_id": "dep-kimi-1", "kimi_usage": {
+			"usage": {"resetTime": "2030-01-05T00:00:00Z"}, "limits": [
+				{"window": {"duration": 300, "timeUnit": "TIME_UNIT_MINUTE"}, "detail": {"resetTime": "2030-01-05T00:00:00Z"}}]}}`)
 	}))
 	defer srv.Close()
 
@@ -106,8 +108,8 @@ func TestDispatchCheckQuotaEndpoint(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "remaining=92") {
-		t.Fatalf("stdout = %q, want the quota reading", stdout.String())
+	if want := "remaining=92 reset_seconds=3600 window_seconds=18000\n"; !strings.HasSuffix(stdout.String(), want) {
+		t.Fatalf("stdout = %q, want the quota reading %q", stdout.String(), want)
 	}
 }
 

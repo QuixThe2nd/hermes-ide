@@ -32,12 +32,13 @@ func (r QuotaReset) Label() string {
 	return left + " left"
 }
 
+// windowSeconds is the window's length, or 0 when it is not stated.
 func (r QuotaReset) windowSeconds() float64 {
 	read, ok := windowReaders[r.Source]
 	if !ok {
 		return 0
 	}
-	return read(r.Window)
+	return max(0, read(r.Window))
 }
 
 // windowReaders maps a source to its reader: the window's length in seconds,
@@ -48,7 +49,6 @@ var windowReaders = map[string]func(json.RawMessage) float64{
 	"kimi":      windowReader(kimiUsage.windowSeconds),
 	"zai":       windowReader(func(l zaiLimit) float64 { return l.Number * zaiUnitSeconds[l.Unit] }),
 	"grok":      windowReader(grokPeriod.windowSeconds),
-	"route":     windowReader(func(b quotaBody) float64 { return b.WindowSeconds }),
 }
 
 // windowReader decodes one source's shape. A window that does not decode
@@ -98,7 +98,7 @@ var kimiUnitSeconds = map[string]float64{
 
 // windowSeconds takes the length of the one limits entry that resets with the
 // displayed usage, which states none itself. No such entry, or several, leaves
-// it unknown. litellm_quota_proxy._kimi_window_seconds applies the same rule.
+// it unknown. Direct reads and the LiteLLM proxy's kimi_usage both end here.
 func (k kimiUsage) windowSeconds() float64 {
 	matches, seconds := 0, 0.0
 	for _, limit := range k.Limits {

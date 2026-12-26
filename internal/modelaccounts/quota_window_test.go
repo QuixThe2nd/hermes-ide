@@ -50,9 +50,13 @@ func TestQuotaResetLabelBySource(t *testing.T) {
 			{"window": {"duration": 5, "timeUnit": "TIME_UNIT_HOUR"}, "detail": {"resetTime": "2030-01-05T00:00:00Z"}},
 			{"window": {"duration": 7, "timeUnit": "TIME_UNIT_DAY"}, "detail": {"resetTime": "2030-01-05T00:00:00Z"}}]}`,
 			4 * testDay, "4d left"},
+		{"kimi duration not a number", "kimi", `{` + kimiWeekly + `, "limits": [
+			{"window": {"duration": "300", "timeUnit": "TIME_UNIT_MINUTE"}, "detail": {"resetTime": "2030-01-05T00:00:00Z"}}]}`,
+			4 * testDay, "4d left"},
 		{"kimi no limits", "kimi", `{` + kimiWeekly + `, "limits": null}`, 4 * testDay, "4d left"},
 		{"kimi no reset times to match", "kimi", `{"usage": {}, "limits": [
 			{"window": {"duration": 5, "timeUnit": "TIME_UNIT_HOUR"}, "detail": {}}]}`, testHour, "1h left"},
+		{"kimi statement absent", "kimi", `null`, 4 * testDay, "4d left"},
 
 		{"zai hours", "zai", `{"unit": 3, "number": 5, "percentage": 1}`, 2 * testHour, "2h/5h"},
 		{"zai weeks", "zai", `{"unit": 6, "number": 1, "percentage": 1}`, 4 * testDay, "4d/7d"},
@@ -63,9 +67,6 @@ func TestQuotaResetLabelBySource(t *testing.T) {
 		{"grok period is not the displayed one", "grok", `{"start": 1700000000, "end": 1700604800, "reset_at": 1702592000}`, 4 * testDay, "4d left"},
 		{"grok start absent", "grok", `{"start": 0, "end": 1700604800, "reset_at": 1700604800}`, 4 * testDay, "4d left"},
 		{"grok no period", "grok", `{"start": 0, "end": 0, "reset_at": 1700604800}`, 4 * testDay, "4d left"},
-
-		{"route states the length", "route", `{"window_seconds": 604800}`, 4 * testDay, "4d/7d"},
-		{"route from an older proxy", "route", `{"window_seconds": null}`, 4 * testDay, "4d left"},
 
 		{"unknown source", "elsewhere", `{"limit_window_seconds": 604800}`, 4 * testDay, "4d left"},
 		{"no window", "codex", ``, 4 * testDay, "4d left"},
