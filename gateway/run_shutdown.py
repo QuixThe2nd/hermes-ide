@@ -2462,11 +2462,22 @@ class GatewayShutdownMixin:
                 lambda: _interrupt_async(reason=f"gateway shutdown ({phase})"),
             )
 
+        def _abandon_inline_waits() -> None:
+            # Foreground delegation waits block tool threads that die with the process. Release each claim
+            # without losing its outcome: a parked result is published durably and replays after the
+            # restart, a pending one flips back to the completion rail.
+            from tools.async_delegation import abandon_all_inline_waits
+            _count_step(
+                "Shutdown (%s): abandoned %d foreground delegation wait(s)",
+                lambda: abandon_all_inline_waits(reason=f"gateway shutdown ({phase})"),
+            )
+
         _step("process_registry.kill_all", _kill_processes)
         _marked_cron_jobs = _step("mark_running_jobs_interrupted", _mark_cron_interrupted) or []
         _step("async interrupt_all", _interrupt_delegations)
+        _step("abandon_all_inline_waits", _abandon_inline_waits)
         def _cleanup_environments() -> None:
-            from tools.terminal_tool_lifecycle import cleanup_all_environments
+            from tools.terminal_tool import cleanup_all_environments
             cleanup_all_environments()
 
         def _cleanup_browsers() -> None:

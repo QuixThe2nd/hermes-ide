@@ -247,7 +247,7 @@ class TestDrainAdmission:
 # but `GatewayRunner._interrupt_running_agents()` only walked
 # `self._running_agents`, which no API turn ever enters.  So an API turn held
 # the drain open for the full timeout and was then amputated by
-# `_kill_tool_subprocesses("post-interrupt")` with no cooperative interrupt.
+# `_stop_kill_tool_subprocesses("post-interrupt")` with no cooperative interrupt.
 #
 # `/v1/runs` is only one of seven API agent-entry points.  The other six all
 # funnel through `_run_agent()` — both session-chat routes and
