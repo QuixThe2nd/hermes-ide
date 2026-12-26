@@ -377,6 +377,18 @@ def test_omp_run_that_timed_out_is_no_longer_listed_as_running(systemd, clock, t
     assert json.loads((tmp_path / "procs.json").read_text()) == []
 
 
+def test_lane_whose_unit_was_stopped_did_not_succeed(systemd, clock, tmp_path, registry):
+    """systemd forgets a stopped unit, and the wrapper died before it could record a code."""
+    clock.at(60, lambda: _end_lane(systemd, *systemd.outputs, "half of it is built", code=None))
+
+    result = _lane(tmp_path)
+
+    assert result["success"] is False
+    assert "exit code" in result["error"]
+    assert result["final_report"] == "half of it is built"
+    assert len(systemd.outputs) == 1  # not started again: somebody ended it
+
+
 # --- run_agent_cli ---------------------------------------------------------
 
 

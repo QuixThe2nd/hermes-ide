@@ -476,6 +476,8 @@ def _soul_file(soul: str):
 
 
 class _Completed:
+    stopped = False  # the whole unit was ended from outside, before the run's exit code was recorded
+
     def __init__(self, returncode, stdout: str, stderr: str, pid: Optional[int] = None, pids=()) -> None:
         self.returncode = returncode
         self.stdout = stdout
@@ -689,7 +691,7 @@ def _run_omp_process(argv, directory: Path, env: dict, *, timeout_seconds: int, 
 
 
 def _collect_detached_run(unit: str, stdout_path: Path, *, timeout_seconds: int, pid=None, pids=()) -> _Completed:
-    """Wait for the omp run in *unit* and read what it left."""
+    """Wait for the omp run in *unit* and read what it left. ``returncode`` is None if it left no exit code."""
     code_path = Path(str(stdout_path) + ".code")
     try:
         code = wait_service(unit, timeout_seconds=timeout_seconds, code_path=code_path)
@@ -699,7 +701,12 @@ def _collect_detached_run(unit: str, stdout_path: Path, *, timeout_seconds: int,
     stdout, stderr = (
         path.read_text(encoding="utf-8-sig", errors="replace") if path.exists() else ""
         for path in (stdout_path, stdout_path.with_suffix(".stderr")))
-    return _Completed(code, stdout, stderr, pid=pid, pids=pids)
+    completed = _Completed(code, stdout, stderr, pid=pid, pids=pids)
+    if recorded is None:
+        completed.stopped = True
+        # systemd forgets a stopped unit, and answers 0 for the status of one it does not know.
+        completed.returncode = code or None
+    return completed
 
 
 def _result_from_completed(base, completed, started, mcp_path) -> Dict[str, Any]:
@@ -712,11 +719,12 @@ def _result_from_completed(base, completed, started, mcp_path) -> Dict[str, Any]
         log_error = _log_error_for_pids(_child_pids(completed))
         if log_error:
             error = log_error
+    detail = stderr.strip()[-2000:]
     if code not in (0, None) and not error:
-        detail = stderr.strip()[-2000:]
         error = f"OMP exited with code {code}" + (f": {detail}" if detail else "")
-    elif code in (0, None) and not error and not (parsed.get("final_report") or "").strip():
-        detail = stderr.strip()[-2000:]
+    elif code is None and not error:
+        error = "OMP ended without recording an exit code; its outcome is unknown" + (f": {detail}" if detail else "")
+    elif not error and not (parsed.get("final_report") or "").strip():
         error = detail or "OMP returned no final assistant text"
     result = {
         **base,
@@ -742,6 +750,17 @@ def _lane_output_time(directory: Path) -> float:
                 if info.st_size:
                     latest = max(latest, info.st_mtime)
     return latest
+
+
+def _restore_from(result, completed, session_dir: Path, restores: int) -> Optional[Path]:
+    """The transcript to continue an interrupted run from, or None if *result* is final."""
+    # Whoever stopped a whole unit wants it to stay stopped.
+    if result["success"] or restores >= _MAX_RESTORES or getattr(completed, "stopped", False):
+        return None
+    transcript = _session_jsonl(session_dir)
+    if transcript is None or not recoverable_lane_failure(result.get("error"), completed.returncode, True):
+        return None
+    return transcript
 
 
 def run_omp_lane(
@@ -804,15 +823,9 @@ def run_omp_lane(
                     argv, directory, env, timeout_seconds=timeout,
                     output_dir=session_dir if startup_evidence is not None else None)
                 result = _result_from_completed(base, completed, started, mcp_path)
-                transcript = _session_jsonl(session_dir)
-                if (
-                    result["success"]
-                    or restores >= _MAX_RESTORES
-                    or transcript is None
-                    or not recoverable_lane_failure(result.get("error"), completed.returncode, True)
-                ):
+                restore_path = _restore_from(result, completed, session_dir, restores)
+                if restore_path is None:
                     return result
                 restores += 1
-                restore_path = transcript
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         return {**base, "error": str(exc), "duration_seconds": time.monotonic() - started, "quota": False}
