@@ -298,6 +298,8 @@ def summarize_shell_command(command: str) -> str:
 
 
 def _read_file_line_label(args: dict) -> str:
+    if isinstance(args.get("char_offset"), int):
+        return f"from char {args['char_offset']:,}"
     offset, limit = args.get("offset"), args.get("limit")
     if not isinstance(offset, int) or offset <= 0:
         return ""

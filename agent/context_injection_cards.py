@@ -68,7 +68,6 @@ def session_card_unseen(session_id: Any, sha: str) -> bool:
 # (cards.go), which the shared table pins against this module.
 _CARD_SOURCES = {
     "steer": "user",
-    "spillover": "tool_result",
     "subdirectory": "tool_result",
     "compaction": "session",
     "goal": "session",
@@ -231,23 +230,6 @@ def session_inventory_card(
         rows.append(TOOL_SCHEMAS_ROW.format(count=tool_count))
     content = "\n".join(rows)
     return event_card("session", content), hashlib.sha256(content.encode("utf-8")).hexdigest()
-
-
-def spilled_stub_from_result(result: Any) -> Optional[str]:
-    """The persisted-output stub inside a persisted tool result, else None."""
-    from tools.tool_result_storage import PERSISTED_OUTPUT_TAG
-
-    if isinstance(result, str):
-        return result if PERSISTED_OUTPUT_TAG in result else None
-    if isinstance(result, dict):
-        for part in (result.get("content") or []):
-            if (
-                isinstance(part, dict)
-                and isinstance(part.get("text"), str)
-                and PERSISTED_OUTPUT_TAG in part["text"]
-            ):
-                return part["text"]
-    return None
 
 
 def new_compaction_summary(before: Any, after: Any) -> Optional[str]:

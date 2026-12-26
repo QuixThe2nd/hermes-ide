@@ -328,17 +328,17 @@ def test_multimodal_content_never_stubbed_and_breaks_streak():
     assert c.observe_call("vision", args, _BIG, tool_call_id="c3").stub is None
 
 
-def test_extract_persisted_path_round_trip():
-    # The stub's spillover reference is parsed from the <persisted-output>
-    # block that maybe_persist_tool_result builds — assert the round trip.
-    from tools.tool_result_storage import (
-        _build_persisted_message,
-        extract_persisted_path,
-    )
+def test_reference_stub_names_the_call_that_reads_the_saved_result(tmp_path, monkeypatch):
+    from tools.tool_result_storage import extract_persisted_path, maybe_persist_tool_result
 
-    block = _build_persisted_message("preview", True, 50_000, "/tmp/spill/x.txt")
-    assert extract_persisted_path(block) == "/tmp/spill/x.txt"
-    assert extract_persisted_path("plain result") is None
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    c = ToolCallGuardrailController()
+    args, big = {"query": "hermes"}, "x" * 150_000
+    assert c.observe_call("web_search", args, big, tool_call_id="c1").stub is None
+    path = extract_persisted_path(maybe_persist_tool_result(big, "web_search", "c1"))
+    c.record_persisted_result("c1", path)
+    stub = c.observe_call("web_search", args, big, tool_call_id="c2").stub
+    assert f'read_file(path="{path}", char_offset=1)' in stub
 
 
 # ── said-continue-but-stopped detector ─────────────────────────────────────

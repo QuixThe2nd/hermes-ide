@@ -333,7 +333,7 @@ class ToolCallGuardrailController:
         # (signature, result_hash, repeatable) for every observed call this turn, so a repeating
         # multi-call cycle (A,B,A,B,...) is caught even though it resets the consecutive streak above.
         self._call_history: deque[tuple[ToolCallSignature, str, bool]] = deque(maxlen=_STALL_GUARD_CYCLE_HISTORY)
-        # tool_call_id -> spillover path, so a stub referencing a persisted-output preview can't dangle.
+        # tool_call_id -> saved file, so a stub referencing page one of a saved result can't dangle.
         self._persisted_result_paths: dict[str, str] = {}
         self._turn_web_search_count = 0
         self._turn_subagent_count = 0
@@ -541,7 +541,8 @@ class ToolCallGuardrailController:
         )
         spill_path = self._persisted_result_paths.get(first_id) if first_id else None
         if spill_path:
-            stub += f"\n[The referenced result was persisted to: {spill_path} — page through it with read_file if you need the full content.]"
+            stub += (f"\n[The referenced result was saved in full; read it with "
+                     f"read_file(path={json.dumps(spill_path, ensure_ascii=False)}, char_offset=1).]")
         return stub
 
     def _check_loop_cap(
