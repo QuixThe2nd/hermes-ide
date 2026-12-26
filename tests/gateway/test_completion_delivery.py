@@ -898,6 +898,45 @@ def test_sibling_claimed_by_other_consumer_is_not_double_delivered(
     assert row["delivery_state"] == "pending"
 
 
+def _watch(monkeypatch, runner, now, ticks=1):
+    """Run the real watcher for this many drains at this wall-clock time."""
+    monkeypatch.setattr("time.time", lambda: now)
+    runner._running = True
+    _stop_after_sleeps(monkeypatch, runner, count=ticks + 1)
+    asyncio.run(runner._async_delegation_watcher(interval=0))
+
+
+@pytest.mark.parametrize("case", ["offline", "ledger_error", "api"])
+def test_restored_result_claimed_elsewhere_stays_queued_once(monkeypatch, isolated_registry, tmp_path, case):
+    """A crashed process left one of a session's two results claimed. However a tick ends, each
+    undelivered result stays queued exactly once, and it is delivered once when that is possible."""
+    from hermes_state import SessionDB
+    from tools import async_delegation
+    names, now, queued = ["claimed", "pending"], time.time(), isolated_registry.completion_queue
+    handler, db, api = AdmittingHandler(), SessionDB(tmp_path / "api.db"), case == "api"
+    db.create_session("client", "api_server")
+    runner = _runner(SimpleNamespace(handle_message=handler))
+    runner.adapters[Platform.API_SERVER] = SimpleNamespace(supports_async_delivery=False, _ensure_session_db=lambda: db)
+    for name in names:
+        event = dict(_distinct_async_event(name), completed_at=now)
+        _persist_pending_completion(event | {"session_key": "client", "origin_session_id": "client"} if api else event)
+    assert async_delegation.claim_completion_delivery("claimed", "crashed-process")
+    assert async_delegation.restore_undelivered_completions(queued) == 2
+    with monkeypatch.context() as broken:
+        if case == "offline":
+            broken.setattr(runner, "adapters", {})
+        elif case == "ledger_error":
+            broken.setattr(async_delegation, "completion_claimed", lambda unit: unit == "claimed" or 1 / 0)
+        _watch(broken, runner, now, ticks=4)
+    assert sorted(event["delegation_id"] for event in queued.queue) == (["claimed"] if api else names)
+    _watch(monkeypatch, runner, now + 301)  # the claim has expired
+    texts = [call.args[0].text for call in handler.await_args_list] + [row["content"] for row in db.get_messages("client")]
+    db.close()
+    assert [sum(f"Result for {name}" in text for text in texts) for name in names] == [1, 1]
+    assert {async_delegation.get_durable_delegation(name)["delivery_state"] for name in names} == {"delivered"}
+    assert queued.empty()
+
+
 def test_waiting_claim_is_renewed_and_its_handed_back_row_is_retried(monkeypatch, isolated_registry):
     """A result can wait behind a turn longer than the 300s claim. The successor's restored copy
     must neither run beside it nor be forgotten: it runs once the holder hands the row back."""
@@ -908,23 +947,17 @@ def test_waiting_claim_is_renewed_and_its_handed_back_row_is_retried(monkeypatch
         synthetic._gateway_accepted = True
         accepted.append(synthetic)
 
-    def tick(runner, elapsed):
-        monkeypatch.setattr("time.time", lambda: started + elapsed)
-        runner._running = True
-        _stop_after_sleeps(monkeypatch, runner, count=2)
-        asyncio.run(runner._async_delegation_watcher(interval=0))
-
     started, handler = time.time(), AdmittingHandler()
     holder = _runner(SimpleNamespace(handle_message=accept))
     successor = _runner(SimpleNamespace(handle_message=handler))
     isolated_registry.completion_queue.put(dict(event))
     for elapsed in (0, 200, 400):
-        tick(holder, elapsed)
+        _watch(monkeypatch, holder, started + elapsed)
     isolated_registry.completion_queue.put(dict(event, restored=True))
-    tick(successor, 401)
+    _watch(monkeypatch, successor, started + 401)
     handler.assert_not_awaited()
     accepted[0]._gateway_replay_completion(ProcessingOutcome.CANCELLED)
-    tick(successor, 402)
+    _watch(monkeypatch, successor, started + 402)
     handler.assert_awaited_once()
     assert len(accepted) == 1 and isolated_registry.completion_queue.empty()
 

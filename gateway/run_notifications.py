@@ -1724,13 +1724,24 @@ class GatewayNotificationsMixin:
         consolidated text of every sibling THIS runner claimed (siblings owned elsewhere are excluded;
         their claims are acked only after adapter acceptance). True after acceptance, False to requeue
         the group, None when nothing is deliverable here (retry siblings requeued)."""
+        from tools.async_delegation import completion_claimed
+        from tools.process_registry import process_registry as _pr
         # The group shares one session_key, hence one profile: scope the pre-checks and sibling claims too.
         async with self._completion_event_scope(group[0]):
-            return await self._deliver_async_delegation_group_scoped(group)
+            held, ready = [], []
+            for evt in group:
+                identity = self._completion_delivery_identity(evt)
+                seen = identity is not None and self._completion_identity_seen(identity)
+                waits = evt.get("restored") and not seen and completion_claimed(evt.get("delegation_id"))
+                (held if waits else ready).append(evt)
+            delivered = await self._deliver_async_delegation_group_scoped(ready)
+            if delivered is not False:  # after a False or an exception the caller requeues these too
+                for evt in held:  # an older process holds the row and may still hand it back: keep our copy
+                    _pr.completion_queue.put(evt)
+            return delivered
 
     async def _deliver_async_delegation_group_scoped(self, group: list[dict]) -> Optional[bool]:
         from gateway.run import _format_gateway_process_notification
-        from tools.async_delegation import completion_claimed
         from tools.process_registry import process_registry as _pr
         # API delivery does not start a model turn, so there is nothing to coalesce.
         # Keep each unit's stable identity with its row across partial delivery/retry.
@@ -1748,10 +1759,6 @@ class GatewayNotificationsMixin:
                 continue
             identity = self._completion_delivery_identity(evt)
             if identity is not None and self._completion_identity_seen(identity):
-                continue
-            if evt.get("restored") and completion_claimed(evt.get("delegation_id")):
-                # An older process holds this row and may still hand it back: keep our copy.
-                _pr.completion_queue.put(evt)
                 continue
             deliverable.append((evt, synth_text))
         if not deliverable:
