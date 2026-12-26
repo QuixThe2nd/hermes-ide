@@ -540,6 +540,8 @@ def format_codex_name(
 
 
 def parse_kimi_usage(text: str, now_fn: NowFn = time.time) -> Tuple[int, float]:
+    """(remaining, reset_secs) of the displayed ``usage`` limit. Kimi does not
+    state its length; a ``limits`` entry resetting with it is another limit."""
     try:
         payload = json.loads(text)
     except json.JSONDecodeError as exc:
@@ -584,8 +586,7 @@ def parse_kimi_usage(text: str, now_fn: NowFn = time.time) -> Tuple[int, float]:
         reset_secs = max(0.0, (reset_at - now).total_seconds())
     except TypeError as exc:
         raise QuotaChannelsError("kimi: invalid resetTime in usage payload") from exc
-    window = {"usage": usage, "limits": payload.get("limits")}
-    return remaining, WindowedReset(reset_secs, "kimi", window)
+    return remaining, reset_secs
 
 
 def format_kimi_name(remaining: int, reset_secs: float) -> str:

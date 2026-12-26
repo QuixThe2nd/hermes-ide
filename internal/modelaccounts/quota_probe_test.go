@@ -46,39 +46,6 @@ func TestCheckQuotaEndpointOK(t *testing.T) {
 	}
 }
 
-// The probe derives the window length with the row label's own Kimi reader. The
-// statement is optional: without a usable one the contract still holds.
-func TestCheckQuotaEndpointWindowLength(t *testing.T) {
-	const usage = `"usage": {"resetTime": "2030-01-05T00:00:00Z"}`
-	limits := func(duration, unit, resetTime string) string {
-		return `, "kimi_usage": {` + usage + `, "limits": [{"window": {"duration": ` + duration +
-			`, "timeUnit": "` + unit + `"}, "detail": {"resetTime": "` + resetTime + `"}}]}`
-	}
-	cases := []struct {
-		name  string
-		field string
-		want  float64
-	}{
-		{"displayed window", limits("300", "TIME_UNIT_MINUTE", "2030-01-05T00:00:00Z"), 18000},
-		{"another window", limits("300", "TIME_UNIT_MINUTE", "2030-01-01T03:00:00Z"), 0},
-		{"unknown unit", limits("1", "TIME_UNIT_MONTH", "2030-01-05T00:00:00Z"), 0},
-		{"negative duration", limits("-300", "TIME_UNIT_MINUTE", "2030-01-05T00:00:00Z"), 0},
-		{"no limits", `, "kimi_usage": {` + usage + `}`, 0},
-		{"malformed statement", `, "kimi_usage": "weekly"`, 0},
-		{"older proxy", ``, 0},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := probeServer(t, 200, `{"remaining": 92, "reset_seconds": 3600`+tc.field+`}`, nil)
-			defer srv.Close()
-			probe := CheckQuotaEndpoint(context.Background(), srv.Client(), srv.URL, "dep-kimi-1", probeTestKey)
-			if probe.Verdict != ProbeOK || probe.WindowSeconds != tc.want {
-				t.Fatalf("probe = %v window %v (%s), want ok window %v", probe.Verdict, probe.WindowSeconds, probe.Detail, tc.want)
-			}
-		})
-	}
-}
-
 func TestCheckQuotaEndpointVerdicts(t *testing.T) {
 	// The 422 row carries the exact body FastAPI 0.136 produced in the live
 	// regression: every request to the mounted endpoint answered with it.

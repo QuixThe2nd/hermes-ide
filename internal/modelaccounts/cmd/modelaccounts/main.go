@@ -75,8 +75,7 @@ func runQuotaProbe(args []string, stdout, stderr io.Writer) int {
 	}
 	probe := modelaccounts.CheckQuotaEndpoint(context.Background(), nil, *baseURL, *routeID, key)
 	if probe.Verdict == modelaccounts.ProbeOK {
-		fmt.Fprintf(stdout, "quota probe ok: route=%s remaining=%d reset_seconds=%g window_seconds=%g\n",
-			*routeID, probe.Remaining, probe.ResetSeconds, probe.WindowSeconds)
+		fmt.Fprintf(stdout, "quota probe ok: route=%s remaining=%d reset_seconds=%g\n", *routeID, probe.Remaining, probe.ResetSeconds)
 		return 0
 	}
 	fmt.Fprintf(stderr, "quota probe %s: %s\n", probe.Verdict, probe.Detail)

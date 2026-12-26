@@ -6,14 +6,7 @@ onto the local proxy and names :data:`quota_channels_quota_hook` in
 LiteLLM's ``litellm_settings.callbacks`` — where the deployment keys
 already live. It exposes exactly one route::
 
-    GET /quota/routes/<route_id>  ->  {"remaining": int, "reset_seconds": float,
-                                       "kimi_usage": {...}, "route_id": str}
-
-``kimi_usage`` is the upstream's own statement of its windows, for the caller
-to name the one being counted down: ``usage.resetTime`` and, per ``limits``
-entry, ``window`` (``duration``, ``timeUnit``) and ``detail.resetTime``. No
-other upstream field is passed on, and it is left out when the upstream lists
-no well-formed limits.
+    GET /quota/routes/<route_id>  ->  {"remaining": int, "reset_seconds": float}
 
 ``route_id`` is the LiteLLM deployment id (``model_info.id``) or, when no id
 is set, the deployment's model name. The allowlist is derived from the
@@ -186,35 +179,6 @@ def _parse_kimi_usage(text: str, now_fn: NowFn) -> Tuple[int, float]:
     return remaining, reset_secs
 
 
-def _only(source: Any, *keys: str) -> Dict[str, Any]:
-    """The named plain values of one upstream object, and nothing else."""
-    picked = {key: value for key, value in source.items() if key in keys}
-    if any(isinstance(value, (dict, list)) for value in picked.values()):
-        raise TypeError("expected plain values")
-    return picked
-
-
-def _kimi_usage_statement(text: str) -> Optional[Dict[str, Any]]:
-    """What the Go label reader (``kimiUsage`` in
-    ``internal/modelaccounts/quota_window.go``) needs to find the displayed
-    window's length. All or nothing: dropping only a malformed entry could make
-    an ambiguous list look certain."""
-    payload = json.loads(text)
-    try:
-        statement = {
-            "usage": _only(payload["usage"], "resetTime"),
-            "limits": [
-                {"window": _only(limit["window"], "duration", "timeUnit"), "detail": _only(limit["detail"], "resetTime")}
-                for limit in payload["limits"]
-            ],
-        }
-        # The strict encoding JSONResponse applies, where a failure is a 500.
-        json.dumps(statement, ensure_ascii=False, allow_nan=False).encode()
-    except (AttributeError, KeyError, TypeError, ValueError):
-        return None
-    return statement if statement["limits"] else None
-
-
 def _kimi_quota(route: Mapping[str, str], http_get: HttpGet, now_fn: NowFn) -> Dict[str, Any]:
     req = urllib.request.Request(
         _kimi_usage_url(str(route.get("api_base") or "")),
@@ -229,11 +193,7 @@ def _kimi_quota(route: Mapping[str, str], http_get: HttpGet, now_fn: NowFn) -> D
         # Sanitized: upstream bodies can echo request material.
         raise QuotaProxyError(f"upstream quota read returned HTTP {status}")
     remaining, reset_secs = _parse_kimi_usage(text, now_fn)
-    body: Dict[str, Any] = {"remaining": int(remaining), "reset_seconds": float(reset_secs)}
-    statement = _kimi_usage_statement(text)
-    if statement is not None:
-        body["kimi_usage"] = statement
-    return body
+    return {"remaining": int(remaining), "reset_seconds": float(reset_secs)}
 
 
 _QUOTA_READERS = {

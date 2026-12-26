@@ -983,17 +983,22 @@ class TestFullHouseTick:
 # ---------------------------------------------------------------------------
 
 
-def _kimi_limit(duration, unit, reset_time):
+def _kimi_usage(reset_time):
+    """Kimi's reply when its displayed ``usage`` and its separate 300-minute
+    limit happen to reset together."""
     return {
-        "window": {"duration": duration, "timeUnit": unit},
-        "detail": {"limit": 100, "remaining": 99, "resetTime": reset_time},
+        "usage": {"limit": "100", "used": "8", "resetTime": reset_time},
+        "limits": [{
+            "window": {"duration": 300, "timeUnit": "TIME_UNIT_MINUTE"},
+            "detail": {"limit": "100", "used": "1", "resetTime": reset_time},
+        }],
     }
 
 
 class TestWindowLengthRows:
     def _names(self, monkeypatch, tmp_path, *, stated):
         """Final row names of one tick over every provider, whose responses
-        either state their window length or leave it out."""
+        either state their window length or, as Kimi always does, leave it out."""
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         now = time.time()
         section = _write_home(
@@ -1026,22 +1031,15 @@ class TestWindowLengthRows:
         }
         world.anthropic_profiles = {ANTHROPIC_TOKEN_ONE: "uuid-one", ANTHROPIC_TOKEN_TWO: "uuid-two"}
         codex = {"used_percent": 2, "reset_after_seconds": 7 * DAY}
-        zai = {"unit": 5, "number": 1, "percentage": 20, "nextResetTime": (now + 4 * DAY) * 1000}
-        limits = [_kimi_limit(300, "TIME_UNIT_MINUTE", two_hours)]
+        zai = {"unit": 5, "number": 1, "percentage": 20, "nextResetTime": (now + 4 * DAY - 60) * 1000}
         world.grok_usage = (20.0, int(now) + 3 * DAY)
         if stated:
             codex["limit_window_seconds"] = 7 * DAY
             zai["unit"] = 6
-            limits.append(_kimi_limit(7, "TIME_UNIT_DAY", four_days))
             world.grok_usage += (int(now) - 4 * DAY,)
         world.codex_usage = {"rate_limit": {"primary_window": codex, "secondary_window": None}}
         world.zai_usage = {ZAI_TOKEN: (200, {"data": {"limits": [zai]}})}
-        world.kimi_usage = {
-            KIMI_LIVE_KEY: (200, {
-                "usage": {"limit": "100", "used": "8", "resetTime": four_days},
-                "limits": limits,
-            })
-        }
+        world.kimi_usage = {KIMI_LIVE_KEY: (200, _kimi_usage(four_days))}
         run_tick(_config(section), force=True, now_fn=lambda: now, http_fn=world)
         return sorted(world.channel_names.values())
 
@@ -1051,13 +1049,11 @@ class TestWindowLengthRows:
             f"Claude 2: 61% {BULLET} 2h/7d",
             f"Codex: 98% {BULLET} 7d/7d",
             f"Grok: 80% {BULLET} 3d/7d",
-            f"Kimi: 92% {BULLET} 4d/7d",
+            f"Kimi: 92% {BULLET} 4d left",
             f"z.ai: 80% {BULLET} 4d/7d",
         ]
 
     def test_unstated_lengths_keep_the_plain_countdown(self, monkeypatch, tmp_path, bridge):
-        """Kimi still lists its 5h limit here: another window's length must
-        never be paired with the displayed usage."""
         assert self._names(monkeypatch, tmp_path, stated=False)[2:] == [
             f"Codex: 98% {BULLET} 7d left",
             f"Grok: 80% {BULLET} 3d left",
@@ -1074,57 +1070,32 @@ class TestWindowLengthRows:
         names = self._names(monkeypatch, tmp_path, stated=True)
         assert len(names) == 6 and all(name.endswith(" left") for name in names), names
 
-    def _route_row(self, monkeypatch, tmp_path, reply, now):
-        """The channel name one tick gives a masked route the proxy answers with ``reply``."""
+    @pytest.mark.parametrize(
+        ("env", "extra"),
+        [
+            pytest.param(f"KIMI_API_KEY={KIMI_LIVE_KEY}", {}, id="direct"),
+            pytest.param(f"LITELLM_ADMIN_KEY={LITELLM_ADMIN_KEY}", {}, id="litellm"),
+            # Proxies deployed with an earlier module still send this field.
+            pytest.param(f"LITELLM_ADMIN_KEY={LITELLM_ADMIN_KEY}", {"kimi_usage": _kimi_usage("r")}, id="old-proxy"),
+            pytest.param(f"LITELLM_ADMIN_KEY={LITELLM_ADMIN_KEY}", {"kimi_usage": "x"}, id="old-proxy-malformed"),
+        ],
+    )
+    def test_kimi_limits_resetting_together_stay_two_limits(self, monkeypatch, tmp_path, bridge, env, extra):
+        """An equal reset time says nothing about the displayed limit's length."""
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-        section = _write_home(
-            tmp_path, auth_doc={}, env_lines=[f"LITELLM_ADMIN_KEY={LITELLM_ADMIN_KEY}"]
-        )
-        world = FakeWorld(litellm_rows=[_litellm_kimi_masked_row()])
-        world.route_quota = {"kimi-deploy-1": reply}
-        run_tick(_config(section), force=True, now_fn=lambda: now, http_fn=world)
-        [name] = world.channel_names.values()
-        return name
-
-    @pytest.mark.parametrize(
-        ("extra", "segment"),
-        [
-            ({"kimi_usage": {"usage": {"resetTime": "r"}, "limits": [_kimi_limit(300, "TIME_UNIT_MINUTE", "r")]}}, "4d/5h"),
-            ({}, "4d left"),  # a proxy deployed before the field existed
-            ({"kimi_usage": "weekly"}, "4d left"),
-            ({"kimi_usage": {"limits": 7}}, "4d left"),
-        ],
-    )
-    def test_route_row_reads_the_optional_statement(self, monkeypatch, tmp_path, bridge, extra, segment):
-        reply = (200, {"remaining": 92, "reset_seconds": 4 * DAY, **extra})
-        assert self._route_row(monkeypatch, tmp_path, reply, time.time()) == f"Kimi: 92% {BULLET} {segment}"
-
-    @pytest.mark.parametrize(
-        ("limits", "segment"),
-        [
-            ([_kimi_limit(300, "TIME_UNIT_MINUTE", "2030-01-05T00:00:00Z")], "4d/5h"),
-            ([_kimi_limit(300, "TIME_UNIT_MINUTE", "2030-01-01T03:00:00Z")], "4d left"),
-            ([_kimi_limit(1, "TIME_UNIT_MONTH", "2030-01-05T00:00:00Z")], "4d left"),
-            (None, "4d left"),
-        ],
-    )
-    def test_direct_and_proxied_kimi_rows_agree(self, monkeypatch, tmp_path, bridge, limits, segment):
-        """One upstream response, read with the native key and through the real
-        proxy module up to the channel name: the same window either way."""
-        upstream = json.dumps({
-            "usage": {"remaining": 74, "resetTime": "2030-01-05T00:00:00Z"}, "limits": limits,
-        })
-        now = datetime(2030, 1, 1, tzinfo=timezone.utc).timestamp()
-        reply = litellm_quota_proxy.handle_quota_request(
+        upstream = _kimi_usage(_iso(570))
+        _, reply = litellm_quota_proxy.handle_quota_request(
             "GET", "/quota/routes/kimi-deploy-1",
             routes={"kimi-deploy-1": {"provider": "kimi", "api_key": "k", "api_base": ""}},
             allowed_tokens=["admin"], authorization="Bearer admin",
-            http_get=lambda req, timeout: (200, upstream.encode()), now_fn=lambda: now,
+            http_get=lambda req, timeout: (200, json.dumps(upstream).encode()),
         )
-        pct, reset_secs = core.parse_kimi_usage(upstream, now_fn=lambda: now)
-        direct = modelaccounts._format_account_name("Kimi", pct, reset_secs, binary=bridge)
-        proxied = self._route_row(monkeypatch, tmp_path, reply, now)
-        assert [direct, proxied] == [f"Kimi: 74% {BULLET} {segment}"] * 2
+        world = FakeWorld(litellm_rows=[_litellm_kimi_masked_row()])
+        world.kimi_usage = {KIMI_LIVE_KEY: (200, upstream)}
+        world.route_quota = {"kimi-deploy-1": (200, {**reply, **extra})}
+        section = _write_home(tmp_path, auth_doc={}, env_lines=[env], litellm=env.startswith("LITELLM"))
+        run_tick(_config(section), force=True, http_fn=world)
+        assert list(world.channel_names.values()) == [f"Kimi: 92% {BULLET} 10m left"]
 
     def test_long_label_stays_within_the_discord_limit(self, go_binary):
         reset = core.WindowedReset(4 * DAY, "anthropic", "seven_day")

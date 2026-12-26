@@ -38,15 +38,15 @@ func (r QuotaReset) windowSeconds() float64 {
 	if !ok {
 		return 0
 	}
-	return max(0, read(r.Window))
+	return read(r.Window)
 }
 
 // windowReaders maps a source to its reader: the window's length in seconds,
-// or 0 when the response does not state one.
+// or 0 when the response does not state one. Kimi has no reader: it never
+// states the length of the limit it displays.
 var windowReaders = map[string]func(json.RawMessage) float64{
 	"anthropic": windowReader(anthropicWindowSeconds),
 	"codex":     windowReader(func(w codexWindow) float64 { return w.LimitWindowSeconds }),
-	"kimi":      windowReader(kimiUsage.windowSeconds),
 	"zai":       windowReader(func(l zaiLimit) float64 { return l.Number * zaiUnitSeconds[l.Unit] }),
 	"grok":      windowReader(grokPeriod.windowSeconds),
 }
@@ -70,48 +70,6 @@ func anthropicWindowSeconds(name string) float64 {
 
 type codexWindow struct {
 	LimitWindowSeconds float64 `json:"limit_window_seconds"`
-}
-
-// kimiUsage is the displayed usage object plus the limits list beside it.
-type kimiUsage struct {
-	Usage struct {
-		ResetTime string `json:"resetTime"`
-	} `json:"usage"`
-	Limits []struct {
-		Window struct {
-			Duration float64 `json:"duration"`
-			TimeUnit string  `json:"timeUnit"`
-		} `json:"window"`
-		Detail struct {
-			ResetTime string `json:"resetTime"`
-		} `json:"detail"`
-	} `json:"limits"`
-}
-
-var kimiUnitSeconds = map[string]float64{
-	"TIME_UNIT_SECOND": 1,
-	"TIME_UNIT_MINUTE": minuteSeconds,
-	"TIME_UNIT_HOUR":   hourSeconds,
-	"TIME_UNIT_DAY":    daySeconds,
-	"TIME_UNIT_WEEK":   weekSeconds,
-}
-
-// windowSeconds takes the length of the one limits entry that resets with the
-// displayed usage, which states none itself. No such entry, or several, leaves
-// it unknown. Direct reads and the LiteLLM proxy's kimi_usage both end here.
-func (k kimiUsage) windowSeconds() float64 {
-	matches, seconds := 0, 0.0
-	for _, limit := range k.Limits {
-		if limit.Detail.ResetTime == "" || limit.Detail.ResetTime != k.Usage.ResetTime {
-			continue
-		}
-		matches++
-		seconds = limit.Window.Duration * kimiUnitSeconds[limit.Window.TimeUnit]
-	}
-	if matches != 1 {
-		return 0
-	}
-	return seconds
 }
 
 type zaiLimit struct {

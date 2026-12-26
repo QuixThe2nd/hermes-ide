@@ -13,7 +13,6 @@ const (
 // Each provider states its window length in its own field; whatever the
 // response leaves unstated keeps the plain countdown.
 func TestQuotaResetLabelBySource(t *testing.T) {
-	const kimiWeekly = `"usage": {"limit": 100, "used": 39, "resetTime": "2030-01-05T00:00:00Z"}`
 	cases := []struct {
 		name    string
 		source  string
@@ -33,30 +32,9 @@ func TestQuotaResetLabelBySource(t *testing.T) {
 		{"codex length zero", "codex", `{"limit_window_seconds": 0}`, 7 * testDay, "7d left"},
 		{"codex length negative", "codex", `{"limit_window_seconds": -18000}`, testHour, "1h left"},
 
-		{"kimi entry is the displayed usage", "kimi", `{` + kimiWeekly + `, "limits": [
+		{"kimi limits resetting together", "kimi", `{"usage": {"limit": "100", "used": "8", "resetTime": "2030-01-05T00:00:00Z"}, "limits": [
 			{"window": {"duration": 300, "timeUnit": "TIME_UNIT_MINUTE"}, "detail": {"resetTime": "2030-01-05T00:00:00Z"}}]}`,
-			2 * testHour, "2h/5h"},
-		{"kimi entry in days", "kimi", `{` + kimiWeekly + `, "limits": [
-			{"window": {"duration": 300, "timeUnit": "TIME_UNIT_MINUTE"}, "detail": {"resetTime": "2030-01-01T03:00:00Z"}},
-			{"window": {"duration": 7, "timeUnit": "TIME_UNIT_DAY"}, "detail": {"resetTime": "2030-01-05T00:00:00Z"}}]}`,
-			4 * testDay, "4d/7d"},
-		{"kimi entry is another window", "kimi", `{` + kimiWeekly + `, "limits": [
-			{"window": {"duration": 300, "timeUnit": "TIME_UNIT_MINUTE"}, "detail": {"resetTime": "2030-01-01T03:00:00Z"}}]}`,
-			4 * testDay, "4d left"},
-		{"kimi unrecognised unit", "kimi", `{` + kimiWeekly + `, "limits": [
-			{"window": {"duration": 1, "timeUnit": "TIME_UNIT_MONTH"}, "detail": {"resetTime": "2030-01-05T00:00:00Z"}}]}`,
-			4 * testDay, "4d left"},
-		{"kimi two entries claim the usage", "kimi", `{` + kimiWeekly + `, "limits": [
-			{"window": {"duration": 5, "timeUnit": "TIME_UNIT_HOUR"}, "detail": {"resetTime": "2030-01-05T00:00:00Z"}},
-			{"window": {"duration": 7, "timeUnit": "TIME_UNIT_DAY"}, "detail": {"resetTime": "2030-01-05T00:00:00Z"}}]}`,
-			4 * testDay, "4d left"},
-		{"kimi duration not a number", "kimi", `{` + kimiWeekly + `, "limits": [
-			{"window": {"duration": "300", "timeUnit": "TIME_UNIT_MINUTE"}, "detail": {"resetTime": "2030-01-05T00:00:00Z"}}]}`,
-			4 * testDay, "4d left"},
-		{"kimi no limits", "kimi", `{` + kimiWeekly + `, "limits": null}`, 4 * testDay, "4d left"},
-		{"kimi no reset times to match", "kimi", `{"usage": {}, "limits": [
-			{"window": {"duration": 5, "timeUnit": "TIME_UNIT_HOUR"}, "detail": {}}]}`, testHour, "1h left"},
-		{"kimi statement absent", "kimi", `null`, 4 * testDay, "4d left"},
+			10 * 60, "10m left"},
 
 		{"zai hours", "zai", `{"unit": 3, "number": 5, "percentage": 1}`, 2 * testHour, "2h/5h"},
 		{"zai weeks", "zai", `{"unit": 6, "number": 1, "percentage": 1}`, 4 * testDay, "4d/7d"},

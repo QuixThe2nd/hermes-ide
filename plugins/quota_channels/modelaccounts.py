@@ -661,7 +661,7 @@ def _route_quota_metrics(
 ) -> Tuple[int, float, Any, Optional[str]]:
     """Quota for a masked LiteLLM deployment via the proxy's read-only
     route endpoint; the upstream key never leaves the LiteLLM process."""
-    from plugins.quota_channels.core import QuotaChannelsError, WindowedReset
+    from plugins.quota_channels.core import QuotaChannelsError
 
     if admin is None:
         raise QuotaChannelsError("litellm admin credential unreadable")
@@ -679,7 +679,7 @@ def _route_quota_metrics(
     try:
         payload = json.loads(text)
         remaining = int(payload["remaining"])
-        reset_secs = WindowedReset(payload["reset_seconds"], "kimi", payload.get("kimi_usage"))
+        reset_secs = float(payload["reset_seconds"])
     except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
         raise QuotaChannelsError("litellm route quota: invalid payload") from exc
     return remaining, reset_secs, None, None

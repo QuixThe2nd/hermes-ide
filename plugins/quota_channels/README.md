@@ -17,10 +17,9 @@ Each row reads `<label>: <remaining>% • <countdown>/<window length>`, e.g. `Cl
 |---|---|
 | Anthropic | the window's key: `five_hour` or `seven_day` |
 | Codex | `limit_window_seconds` on the displayed window |
-| Kimi | `window` of the one `limits[]` entry whose `detail.resetTime` equals the displayed `usage.resetTime` |
+| Kimi, direct or through LiteLLM | nowhere: Kimi does not state the length of the displayed `usage` limit, so the row always reads `7d left`. A `limits[]` entry with the same reset time is a different limit |
 | z.ai | `unit` × `number` on the displayed limit; unit 3 is hours, unit 6 is weeks, any other unit is unknown |
 | Grok | start and end of the usage period (billing config field 8), when that period ends at the displayed reset |
-| LiteLLM route | the Kimi rule above, applied to `kimi_usage` from the proxy endpoint below |
 
 Discovery and the countdown text run in a Go helper (`internal/modelaccounts`, built on demand and cached by source hash under `HERMES_HOME/cache/modelaccounts/`). If the helper is unavailable the tick falls back to the legacy config-driven 4-provider behaviour for that tick, whose names show the plain countdown — quota display keeps working.
 
@@ -43,9 +42,9 @@ The admin credential must resolve unambiguously. Without `key_file` the key is r
 
 ## LiteLLM quota endpoint (proxy side)
 
-Production LiteLLM omits upstream secrets from Admin `/model/info`, so masked deployments are read through a small read-only endpoint that runs **inside the LiteLLM proxy**, where the deployment keys live (`plugins/quota_channels/litellm_quota_proxy.py`). It exposes exactly `GET /quota/routes/<route_id>` → `{"remaining", "reset_seconds", "route_id"}` plus an optional `kimi_usage`, authenticates with the proxy's master key, and denies everything else — unknown routes, non-GET methods, arbitrary paths, request-steered upstream URLs.
+Production LiteLLM omits upstream secrets from Admin `/model/info`, so masked deployments are read through a small read-only endpoint that runs **inside the LiteLLM proxy**, where the deployment keys live (`plugins/quota_channels/litellm_quota_proxy.py`). It exposes exactly `GET /quota/routes/<route_id>` → `{"remaining", "reset_seconds", "route_id"}`, authenticates with the proxy's master key, and denies everything else — unknown routes, non-GET methods, arbitrary paths, request-steered upstream URLs.
 
-`kimi_usage` is the upstream's own statement of its windows, cut down to `usage.resetTime` and, per `limits[]` entry, `window.duration`, `window.timeUnit` and `detail.resetTime`; no other upstream field leaves the proxy. The Go helper works out the window's length from it, for the row and for the `-check-quota-endpoint` probe alike. The field is left out when the upstream lists no well-formed limits. A proxy still running an older copy of the module never sends it, and its rows keep the plain countdown until the module is updated and LiteLLM restarted.
+An already deployed copy of the module may also send `kimi_usage`; it is ignored.
 
 Deploy on the LiteLLM host:
 
@@ -66,7 +65,7 @@ Verify after restart (never paste a real key into tickets or docs):
 ```bash
 curl -fsS -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
   "https://litellm.internal/quota/routes/<model_info.id>"
-# {"remaining": 92, "reset_seconds": 6120.0, "kimi_usage": {"usage": {"resetTime": "2030-01-01T00:00:00Z"}, "limits": [{"window": {"duration": 300, "timeUnit": "TIME_UNIT_MINUTE"}, "detail": {"resetTime": "2030-01-01T00:00:00Z"}}]}, "route_id": "<model_info.id>"}
+# {"remaining": 92, "reset_seconds": 6120.0, "route_id": "<model_info.id>"}
 ```
 
 

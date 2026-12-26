@@ -90,7 +90,8 @@ func TestDispatchPrintEnvVars(t *testing.T) {
 }
 
 // The deploy-probe mode: one authenticated GET against the mounted quota
-// endpoint, verdict line on stdout, exit code classifying the outcome.
+// endpoint, verdict line on stdout, exit code classifying the outcome. The
+// kimi_usage an earlier proxy module still sends changes nothing.
 func TestDispatchCheckQuotaEndpoint(t *testing.T) {
 	t.Setenv("TEST_LITELLM_ADMIN_KEY", "sk-litellm-admin-TESTKEY")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -108,7 +109,7 @@ func TestDispatchCheckQuotaEndpoint(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
 	}
-	if want := "remaining=92 reset_seconds=3600 window_seconds=18000\n"; !strings.HasSuffix(stdout.String(), want) {
+	if want := "remaining=92 reset_seconds=3600\n"; !strings.HasSuffix(stdout.String(), want) {
 		t.Fatalf("stdout = %q, want the quota reading %q", stdout.String(), want)
 	}
 }
