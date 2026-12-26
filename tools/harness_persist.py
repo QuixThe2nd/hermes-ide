@@ -175,8 +175,19 @@ def launch_detached_service(
         cmd.append(f"--setenv={key}={value}")
     cmd.append("--")
     cmd.extend(str(part) for part in argv)
-    subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                   timeout=30)
+    # Callers log and store the error of a failed launch, and subprocess's own one quotes the whole
+    # command: every environment value is in there.
+    try:
+        launch = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", timeout=30)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"systemd-run did not start {unit_name} within 30 seconds") from None
+    if launch.returncode:
+        reason = launch.stderr.strip()
+        for key, value in env.items():
+            reason = reason.replace(f"{key}={value}", key)  # it quotes an assignment it rejects
+        raise RuntimeError(
+            f"systemd-run could not start {unit_name} (exit status {launch.returncode}): {reason[-2000:]}")
     _system_units.add(unit_name)
     deadline = time.time() + 15
     pid = None
