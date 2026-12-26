@@ -31,6 +31,7 @@ from gateway.session import (
     SessionSource, _session_key_namespace, build_channel_continuity_note,
     build_session_context,
 )
+from gateway.session_route import home_source, runs_elsewhere
 from gateway.session_transcript import TranscriptReadError
 from gateway.turn_context import TurnContext
 from gateway.turn_lease import DEFAULT_LEASE_WAIT, TurnLeaseTimeoutError
@@ -189,6 +190,7 @@ class GatewayTurnMixin:
             logger,
         )
 
+        source = home_source(source)
         resolved_session_key = session_key
         if not resolved_session_key and source is not None:
             try:
@@ -1634,6 +1636,7 @@ class GatewayTurnMixin:
             try:
                 await self.async_session_store.clear_resume_pending(session_key)
                 await self._clear_resume_inbound_metadata(session_key)
+                await self._remember_route(session_key)
             except Exception as _e:
                 logger.debug("clear_resume_pending failed for %s: %s", session_key, _e)
 
@@ -2249,7 +2252,8 @@ class GatewayTurnMixin:
             _platform_name, source.user_name or source.user_id or "unknown",
             source.chat_id or "unknown", _msg_preview, _reply_id, _reply_txt,
         )
-
+        if not await self._route_still_holds(event, source):
+            return
 
         event_metadata = getattr(event, "metadata", None) or {}
         expected_session_key = str(
@@ -2302,7 +2306,7 @@ class GatewayTurnMixin:
             if resolved_entry is None:
                 return
             session_entry = resolved_entry
-        self._cache_session_source(session_key, source)
+        self._cache_session_source(session_key, home_source(source))
 
         # Remember the last REAL user message id per session (persisted via
         # session metadata, so it survives restarts). Synthetic injections —
@@ -2311,7 +2315,7 @@ class GatewayTurnMixin:
         # turn-final replies without a Discord reply anchor and
         # therefore without a user ping. Those injections now fall back to this
         # remembered id (see _inject_watch_notification / _loop_wakeup_watcher).
-        if not getattr(event, "internal", False) and getattr(event, "message_id", None):
+        if not getattr(event, "internal", False) and getattr(event, "message_id", None) and not runs_elsewhere(source):
             try:
                 await self.async_session_store.set_session_metadata(
                     session_key,
@@ -2324,6 +2328,7 @@ class GatewayTurnMixin:
                     session_key, exc_info=True,
                 )
         await self._persist_resume_inbound_for_event(session_key, event)
+        await self._remember_route(session_key, source)
         # Capture and immediately consume was_auto_reset so it does not
         # re-fire on subsequent messages — preventing the cleanup from
         # wiping model/reasoning overrides set between turns (Closes #48031).
@@ -2364,7 +2369,7 @@ class GatewayTurnMixin:
             })
 
         # Build session context
-        context = build_session_context(source, self.config, session_entry)
+        context = build_session_context(home_source(source), self.config, session_entry)
 
         # Set session context variables for tools (task-local, concurrency-safe)
         _session_env_tokens = self._set_session_env(context)
@@ -2402,7 +2407,8 @@ class GatewayTurnMixin:
         # turn1→turn2 system-prompt diff and a full agent rebuild.  They now
         # ride the current user message via the api_content sidecar instead
         # (staged below, consumed in run_sync → build_turn_context).
-        turn_sidecar_notes: List[Any] = []
+        turn_sidecar_notes: List[Any] = [
+            tag_turn_note("plugin", note) for note in await self._route_notes(source, session_key)]
 
         # If the previous session expired and was auto-reset, deliver a notice
         # so the agent knows this is a fresh conversation (not an intentional /reset).
@@ -4111,7 +4117,7 @@ class GatewayTurnMixin:
                 run_generation=run_generation,
                 event_message_id=self._reply_anchor_for_event(event),
                 inbound_message_id=self._inbound_message_id_for_event(event),
-                channel_prompt=event.channel_prompt,
+                channel_prompt=self._session_channel_prompt(event.channel_prompt, source),
                 moa_config=getattr(event, "_moa_config", None),
                 persist_user_message=persist_user_message,
                 persist_user_timestamp=persist_user_timestamp,
@@ -4929,6 +4935,7 @@ class GatewayTurnMixin:
         """
         from hermes_cli.tools_config import _get_platform_tools
 
+        source = home_source(source)
         override = None
         try:
             adapter = self._adapter_for_source(source)
@@ -7959,7 +7966,9 @@ class GatewayTurnMixin:
             # Use session_key (not source.chat_id) to match adapter's storage keys.
             pending_event = None
             pending = None
-            if result and adapter and session_key:
+            if result and adapter and session_key and self._leave_followup_to_delivery(session_key, adapter, source):
+                logger.debug("Leaving the queued message for %s to its own chat", session_key)
+            elif result and adapter and session_key:
                 pending_event = _dequeue_pending_event(adapter, session_key)
                 # /queue overflow: after consuming the adapter's "next-up"
                 # slot, promote the next queued event into it so the

@@ -28,6 +28,7 @@ from gateway.run_inbound_unauthorized import (
 from gateway.session import (
     SessionSource, is_shared_multi_user_session, neutralize_untrusted_inline_text
 )
+from gateway.session_route import routed_from, runs_elsewhere
 from gateway.turn_lease import TurnLeaseTimeoutError
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -1417,6 +1418,7 @@ class GatewayInboundMixin:
         _up_state = self._peek_session_state(_quick_key)
         if (
             allow_gateway_control
+            and not runs_elsewhere(source)
             and _up_state is not None
             and _up_state.persistent.update_prompt_pending
         ):
@@ -1500,6 +1502,7 @@ class GatewayInboundMixin:
             _pending_clarify = None
         if (
             allow_gateway_control
+            and self._answers_prompt(_quick_key, source)
             and _pending_clarify is not None
             and _clarify_mod is not None
         ):
@@ -1602,7 +1605,7 @@ class GatewayInboundMixin:
         # to normal dispatch — a stale pending confirm does NOT block other commands.
         from tools import slash_confirm as _slash_confirm_mod
         _pending_confirm = _slash_confirm_mod.get_pending(_quick_key)
-        if allow_gateway_control and _pending_confirm:
+        if allow_gateway_control and _pending_confirm and not runs_elsewhere(source):
             _raw_reply = (event.text or "").strip()
             # Accept bang-prefixed replies (`!always`, `!cancel`) verbatim.
             # Slack/Matrix instruction text shows the `!` prefix (typed `/`
@@ -1830,6 +1833,11 @@ class GatewayInboundMixin:
             if _drain_refuses and await handoff_overlap_event(
                 self, event, _quick_key, require_successor_ready=True,
             ):
+                return None
+            if self._is_turn_of_its_own(_quick_key, source):
+                if _drain_refuses:
+                    return self._busy_drain_admission(event, _quick_key)
+                self._queue_or_replace_pending_event(_quick_key, event)
                 return None
             if event.message_type == MessageType.PHOTO:
                 logger.debug("PRIORITY photo follow-up for session %s — queueing without interrupt", _quick_key)
@@ -2586,6 +2594,7 @@ class GatewayInboundMixin:
                 _orphan_adapter is not None
                 and not bool(getattr(event, "internal", False))
                 and not event.get_command()
+                and not self._starts_ahead_of_queue(_quick_key, event, _orphan_adapter)
             ):
                 _rescued = self._rescue_orphaned_overflow(
                     _quick_key, _orphan_adapter
@@ -2621,6 +2630,7 @@ class GatewayInboundMixin:
             _claim_state.turn.lease = _active_session_lease
         _claim_state.turn.agent = _AGENT_PENDING_SENTINEL
         _claim_state.turn.started_ts = time.time()
+        _claim_state.turn.routed_from = routed_from(source)
         self._persist_active_agents()
         _run_generation = self._begin_session_run_generation(_quick_key)
 

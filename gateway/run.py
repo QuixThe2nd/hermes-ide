@@ -3957,6 +3957,7 @@ from gateway.run_agent_cache import GatewayAgentCacheMixin
 from gateway.run_profile_reconcile import GatewayProfileReconcileMixin
 from gateway.run_hygiene_compression import GatewayHygieneCompressionMixin
 from gateway.session_incognito import GatewayIncognitoMixin
+from gateway.session_route import GatewaySessionRouteMixin
 from gateway.run_drain_queue import discard_drain_queue_snapshots_for_profiles
 from gateway.turn_context import TurnContext
 from gateway.platforms.base import (
@@ -5924,7 +5925,8 @@ class GatewayRunner(
     GatewayShutdownMixin, GatewayBusySessionMixin, GatewayConfigLoadersMixin, GatewayStartupMixin,
     GatewaySessionWatchersMixin, GatewayNotificationsMixin, GatewayInboundMixin, GatewayGoalsMixin,
     GatewayGoalIntentMixin, GatewayGoalAutoMixin, GatewayGoalRetrospectiveMixin, GatewayAgentCacheMixin, GatewayProfileReconcileMixin,
-    GatewayHygieneCompressionMixin, GatewayIncognitoMixin, GatewayFrictionRetrospectiveMixin):
+    GatewayHygieneCompressionMixin, GatewayIncognitoMixin, GatewayFrictionRetrospectiveMixin,
+    GatewaySessionRouteMixin):
     """Main gateway controller: manages adapter lifecycles, routes messages to/from the agent."""
 
     # Class-level defaults so partial construction in tests doesn't
@@ -7707,6 +7709,9 @@ class GatewayRunner(
             adapter.set_fatal_error_handler(self._handle_adapter_fatal_error)
             adapter.set_session_store(self.session_store)
             adapter.set_busy_session_handler(self._handle_active_session_busy_message)
+            _set_router = getattr(adapter, "set_session_router", None)
+            if callable(_set_router):
+                _set_router(self._route_inbound_event)
             _set_reaction = getattr(adapter, "set_reaction_handler", None)
             if callable(_set_reaction):
                 _set_reaction(self._handle_reaction_event)
@@ -9663,7 +9668,7 @@ class GatewayRunner(
             )
             return True
 
-        restored = self._restored_source(entry) or source
+        restored = self._resume_source(entry) or source
         try:
             if not self._is_user_authorized(restored):
                 logger.info(

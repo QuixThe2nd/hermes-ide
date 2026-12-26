@@ -26,6 +26,7 @@ from gateway.config import Platform
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.runtime_footer import turn_metrics
 from gateway.platforms.base import BasePlatformAdapter
+from gateway.session_route import home_source
 from gateway.turn_context import TurnContext
 from hermes_cli.config import cfg_get
 from utils import is_truthy_value
@@ -1427,7 +1428,7 @@ class TurnRunner(_TurnRunnerCore):
                 "Gateway auto-title failure suppressed (not user-visible): %s: %s", task, exc,
             )
             session_id = getattr(agent, "session_id", None)
-            source = ctx.source
+            source = home_source(ctx.source)
             runner = self._runner
             # Both lanes spend a rate-limited platform call per title, so they use the model's title
             # only (TitleCallback); renaming twice burns Discord's 2-per-10-min budget on a throwaway.
@@ -1703,7 +1704,7 @@ class TurnRunner(_TurnRunnerCore):
         from gateway.run import _checkpoint_agent_kwargs
         ctx = self._ctx
         runner = self._runner
-        src = ctx.source
+        src = home_source(ctx.source)
         return ctx.AIAgent(
             model=turn_route["model"], **turn_route["runtime"], **_checkpoint_agent_kwargs(ctx.user_config),
             max_iterations=max_iterations, quiet_mode=True, verbose_logging=False,
@@ -1733,12 +1734,13 @@ class TurnRunner(_TurnRunnerCore):
         hits) or build a fresh one. Returns (agent, reused_cached_agent)."""
         ctx = self._ctx
         runner = self._runner
+        src = home_source(ctx.source)
         skip_context_files = self._skip_context_files(platform_key)
         sig = runner._agent_config_signature(
             turn_route["model"], turn_route["runtime"], ctx.enabled_toolsets, combined_ephemeral,
             cache_keys=runner._extract_cache_busting_config(ctx.user_config),
-            user_id=getattr(ctx.source, "user_id", None),
-            user_id_alt=getattr(ctx.source, "user_id_alt", None),
+            user_id=getattr(src, "user_id", None),
+            user_id_alt=getattr(src, "user_id_alt", None),
             skip_context_files=skip_context_files,
         )
         cache_lock = getattr(runner, "_agent_cache_lock", None)
@@ -2375,13 +2377,13 @@ class TurnRunner(_TurnRunnerCore):
     def _combined_ephemeral_prompt(self) -> str:
         """Platform context + YAML channel_prompts hint + channel_overrides system_prompt (or global
         ephemeral) + the gateway ephemeral prompt."""
-        ctx = self._ctx
+        ctx, src = self._ctx, home_source(self._ctx.source)
         combined = ctx.context_prompt or ""
         for extra in (
             (ctx.channel_prompt or "").strip(),
             self._runner._get_system_prompt_for_channel(
-                ctx.source.platform, ctx.source.chat_id or "", thread_id=getattr(ctx.source, "thread_id", None),
-                parent_id=getattr(ctx.source, "parent_chat_id", None),
+                src.platform, src.chat_id or "", thread_id=getattr(src, "thread_id", None),
+                parent_id=getattr(src, "parent_chat_id", None),
             ),
         ):
             if extra:

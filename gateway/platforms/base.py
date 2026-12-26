@@ -1460,6 +1460,8 @@ class BasePlatformAdapter(ABC):
     # ``format_message`` renders ``` fences as real code blocks (tool-progress then sends a bare
     # fenced terminal command; plain-text platforms get the preview).
     supports_code_blocks: bool = False
+    # Set by the runner (``set_session_router``).
+    _session_router: Optional[Callable[[MessageEvent], Awaitable[None]]] = None
     # Typing indicator renders TEXT (status line); the gateway then feeds set_status_text().
     supports_status_text: bool = False
     # Opt-in async-delegation typing supervisor.  Discord enables this so the
@@ -1859,6 +1861,10 @@ class BasePlatformAdapter(ABC):
     def set_busy_session_handler(self, handler: Optional[Callable[[MessageEvent, str], Awaitable[bool]]]) -> None:
         """Set an optional handler for messages arriving during active sessions."""
         self._busy_session_handler = handler
+
+    def set_session_router(self, router: Optional[Callable[[MessageEvent], Awaitable[None]]]) -> None:
+        """Set the callback that may give an event's source a ``route`` before its session key is derived."""
+        self._session_router = router
 
     def set_reaction_handler(self, handler: Optional[Callable[[Dict[str, Any]], Awaitable[None]]]) -> None:
         """Set the handler for platform-native emoji-reaction events: a normalised dict
@@ -3326,6 +3332,12 @@ class BasePlatformAdapter(ABC):
             raise
         await self._drain_pending_after_session_command(session_key, command_guard)
 
+    async def _route_event(self, event: MessageEvent) -> bool:
+        """Settle which session *event* belongs to; False when another process has taken it over."""
+        if self._session_router is not None:
+            await self._session_router(event)
+        return True
+
     async def handle_message(self, event: MessageEvent) -> None:
         """Process an incoming message; returns quickly by spawning a background
         task so new messages (and interrupts) can arrive while an agent runs."""
@@ -3349,6 +3361,8 @@ class BasePlatformAdapter(ABC):
         if self._drop_unresolved(event):
             return
         expected_session_key = str((event.metadata or {}).get("gateway_session_key") or "").strip()
+        if not expected_session_key and not await self._route_event(event):
+            return
         session_key = self._event_session_key(event)
         if expected_session_key and session_key != expected_session_key:
             logger.warning("Dropping internally routed event: expected session=%s derived=%s",

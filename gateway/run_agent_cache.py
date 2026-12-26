@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from agent.interrupt_compat import _accepts_keyword, request_hard_interrupt
 from gateway.config import Platform
 from gateway.session import SessionSource, build_session_context_prompt
+from gateway.session_route import routed_from, runs_elsewhere
 from gateway.run_shutdown import _log_suppressed
 from hermes_cli.config import cfg_get
 from hermes_cli.local_runtime.endpoint import LLAMACPP_ALIASES
@@ -583,7 +584,10 @@ class GatewayAgentCacheMixin:
         # call — no per-attribute pop-list to drift.
         state = self._peek_session_state(session_key)
         if state is not None:
+            # Messages from another chat outlive this conversation; each is routed afresh.
+            waiting = [queued for queued in state.conversation.queued_events if runs_elsewhere(queued.source)]
             state.conversation.clear()
+            state.conversation.queued_events = waiting
         # Legacy plain-dict stores still registered in
         # _CONVERSATION_SCOPED_STATE (not yet folded into SessionState),
         # e.g. _pending_model_notes.  SessionState-backed names resolve to
@@ -842,18 +846,17 @@ class GatewayAgentCacheMixin:
             # session — the same invariant run_busy.py's overflow rule encodes — so it
             # survives: restage it for the command drain to restart, or, when the
             # discarded head was human, pull the oldest internal wake out of the
-            # overflow ahead of the humans queued before it.
-            if parked is not None and getattr(parked, "internal", False) \
-                    and not self._is_goal_continuation_event(parked):
+            # overflow ahead of the humans queued before it. So does a message from
+            # another chat than the one that canceled.
+            def _survives(queued) -> bool:
+                return (getattr(queued, "internal", False) and not self._is_goal_continuation_event(queued)) \
+                    or routed_from(getattr(queued, "source", None)) != routed_from(source)
+
+            if parked is not None and _survives(parked):
                 adapter._pending_messages[session_key] = parked
             elif parked is not None or self._overflow_queue(session_key):
                 overflow = self._overflow_queue(session_key) or ()
-                wake_idx = next(
-                    (i for i, queued in enumerate(overflow)
-                     if getattr(queued, "internal", False)
-                     and not self._is_goal_continuation_event(queued)),
-                    None,
-                )
+                wake_idx = next((i for i, queued in enumerate(overflow) if _survives(queued)), None)
                 if wake_idx is not None:
                     adapter._pending_messages[session_key] = overflow.pop(wake_idx)
         if _iac_state is not None:

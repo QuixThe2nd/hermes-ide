@@ -22,6 +22,7 @@ from gateway.config import Platform
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
+from gateway.session_route import is_routed
 from gateway.whatsapp_identity import canonical_whatsapp_identifier
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -610,7 +611,10 @@ class GatewayBusySessionMixin:
             "gateway_session_strict",
         )
         same_security_context = existing is not None and (
-            getattr(existing, "internal", False) == getattr(event, "internal", False)
+            # Each routed message is answered in its own chat.
+            not is_routed(existing.source)
+            and not is_routed(event.source)
+            and getattr(existing, "internal", False) == getattr(event, "internal", False)
             and getattr(existing, "allow_gateway_control", True)
             == getattr(event, "allow_gateway_control", True)
             and all(
@@ -1116,6 +1120,15 @@ class GatewayBusySessionMixin:
             return True
         if getattr(event, "internal", False):
             return False
+
+        if self._is_turn_of_its_own(session_key, event.source):
+            # The other chat's turn is neither interrupted nor steered, and the message is not lost in it.
+            self._queue_or_replace_pending_event(session_key, event)
+            _busy_state = self._peek_session_state(session_key)
+            await self._send_busy_ack(
+                event, adapter, session_key, _busy_state.turn.agent if _busy_state else None,
+                self._BusySteerOutcome("queue", False, False, False))
+            return True
 
         _busy_state = self._peek_session_state(session_key)
         running_agent = _busy_state.turn.agent if _busy_state else None
