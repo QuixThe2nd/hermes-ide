@@ -2163,7 +2163,12 @@ def register_background_delegation(
         ):
             return {"status": "duplicate", "delegation_id": delegation_id}
         _records[delegation_id] = record
-    _persist_dispatch(record)
+    try:
+        _persist_dispatch(record)
+    except BaseException:
+        with _records_lock:
+            _records.pop(delegation_id, None)
+        raise
     return {"status": "dispatched", "delegation_id": delegation_id}
 
 
