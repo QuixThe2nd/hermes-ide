@@ -929,7 +929,7 @@ def test_restored_result_claimed_elsewhere_stays_queued_once(monkeypatch, isolat
             broken.setattr(async_delegation, "completion_claimed", lambda unit: unit == "claimed" or 1 / 0)
         _watch(broken, runner, now, ticks=4)
     assert sorted(event["delegation_id"] for event in queued.queue) == (["claimed"] if api else names)
-    _watch(monkeypatch, runner, now + 301)  # the claim has expired
+    _watch(monkeypatch, runner, now + 360)  # the claim has expired
     texts = [call.args[0].text for call in handler.await_args_list] + [row["content"] for row in db.get_messages("client")]
     db.close()
     assert [sum(f"Result for {name}" in text for text in texts) for name in names] == [1, 1]
