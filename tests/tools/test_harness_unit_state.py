@@ -75,6 +75,7 @@ class Systemd:
         self.down = {}
         self.then = None  # runs once, after the queued failures were used up and answered past
         self.stopped = []
+        self.outputs = {}  # stdout file of each launched unit
         self.clock = None
         self._lock = threading.Lock()
 
@@ -83,6 +84,8 @@ class Systemd:
         if name == "systemd-run":
             unit = next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("--unit="))
             self.units["system"][unit] = _running()
+            self.outputs[unit] = Path(next(
+                arg.split("=file:", 1)[1] for arg in cmd if arg.startswith("--property=StandardOutput=")))
             return subprocess.CompletedProcess(cmd, 0, "", "")
         assert name == "systemctl", cmd
         manager = "user" if "--user" in cmd else "system"
@@ -305,6 +308,50 @@ def test_omp_timeout_still_stops_the_unit_while_its_state_is_unknown(systemd, cl
     with pytest.raises(subprocess.TimeoutExpired):
         _run_omp(tmp_path, monkeypatch, timeout_seconds=60)
     assert len(systemd.stopped) == 1
+
+
+# --- what an omp run leaves behind -----------------------------------------
+
+
+@pytest.fixture
+def registry(tmp_path, monkeypatch):
+    fresh = ProcessRegistry()
+    monkeypatch.setattr("tools.process_registry.CHECKPOINT_PATH", tmp_path / "procs.json")
+    monkeypatch.setattr("tools.process_registry.process_registry", fresh)
+    return fresh
+
+
+def _lane(tmp_path):
+    """One lane run, the way a background delegation starts it."""
+    secrets = tmp_path / "omp.env"
+    secrets.write_text("LITELLM_API_KEY=test-key\n")
+    return omp.run_omp_lane(
+        {"mcp": None}, "task", str(tmp_path), "provider/model",
+        omp_config={"secrets_file": str(secrets)}, startup_evidence={})
+
+
+def _end_lane(systemd, unit, report, code=0):
+    """End *unit* with *report*. Without a *code* the whole unit was stopped, its wrapper included."""
+    output = systemd.outputs[unit]
+    output.write_text(json.dumps({"type": "turn_end", "message": {"content": [{"text": report}]}}))
+    if code is not None:
+        output.with_name(output.name + ".code").write_text(str(code))
+    del systemd.units["system"][unit]
+
+
+def test_two_lanes_in_one_directory_each_get_their_own_result(systemd, clock, tmp_path, registry):
+    results = {}
+
+    def second_lane():
+        clock.at(10, lambda: _end_lane(systemd, list(systemd.outputs)[1], "second"))
+        results["second"] = _lane(tmp_path)
+
+    clock.at(5, second_lane)
+    clock.at(60, lambda: _end_lane(systemd, list(systemd.outputs)[0], "first"))
+    results["first"] = _lane(tmp_path)
+
+    assert {name: result["final_report"] for name, result in results.items()} == {
+        "first": "first", "second": "second"}
 
 
 # --- run_agent_cli ---------------------------------------------------------

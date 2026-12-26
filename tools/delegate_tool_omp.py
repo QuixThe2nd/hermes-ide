@@ -664,12 +664,16 @@ def _run_in_process(argv, directory: Path, env: dict, timeout_seconds: int):
     return _attach_pid(completed, _PidPopen.latest)
 
 
-def _run_omp_process(argv, directory: Path, env: dict, *, timeout_seconds: int):
-    """Run omp in-process, or outside the gateway cgroup when a unit stop would kill it."""
+def _run_omp_process(argv, directory: Path, env: dict, *, timeout_seconds: int, output_dir: Optional[Path] = None):
+    """Run omp in-process, or outside the gateway cgroup when a unit stop would kill it.
+
+    An outside run writes its output to *output_dir* (default: *directory*), which it must not share
+    with another one: each launch starts these files anew."""
     if not caller_killed_service_cgroup():
         return _run_in_process(argv, directory, env, timeout_seconds)
-    stdout_path = directory / ".hermes-harness.stdout"
-    stderr_path = directory / ".hermes-harness.stderr"
+    output_dir = output_dir or directory
+    stdout_path = output_dir / ".hermes-harness.stdout"
+    stderr_path = output_dir / ".hermes-harness.stderr"
     launched = launch_detached_service(
         argv, cwd=str(directory), env=env, stdout_path=stdout_path, stderr_path=stderr_path,
     )
@@ -788,7 +792,9 @@ def run_omp_lane(
                     tools_allowlist=spec.get("tools_allowlist"),
                     session_dir=session_dir, restore=restore_path,
                 )
-                completed = _run_omp_process(argv, directory, env, timeout_seconds=timeout)
+                completed = _run_omp_process(
+                    argv, directory, env, timeout_seconds=timeout,
+                    output_dir=session_dir if startup_evidence is not None else None)
                 result = _result_from_completed(base, completed, started, mcp_path)
                 transcript = _session_jsonl(session_dir)
                 if (
