@@ -35,7 +35,7 @@ func TestRetrospectiveClassificationSendsExchangeAndInitialDecision(t *testing.T
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			t.Fatalf("request JSON: %v", err)
 		}
-		if payload["model"] != JEVModel {
+		if payload["model"] != "jev-preview" {
 			t.Errorf("model = %#v", payload["model"])
 		}
 		state, ok := payload["state"].(map[string]any)

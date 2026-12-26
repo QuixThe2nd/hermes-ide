@@ -8,7 +8,9 @@ both config.yaml spellings) are pinned here. Adapter-level wiring lives in
 ``test_discord_reaction_gate_wiring.py``; only the HTTP socket is stubbed.
 """
 
+import json
 import logging
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -18,6 +20,7 @@ from gateway.config import (
     Platform,
     PlatformConfig,
     ReactionGateConfig,
+    ResponseGateConfig,
     load_gateway_config,
 )
 from plugins.platforms.discord.reaction_gate import (
@@ -34,6 +37,7 @@ from plugins.platforms.discord.reaction_gate import (
 )
 from plugins.platforms.discord.response_gate import (
     JEV_DECISIONS_URL,
+    GateRuntime,
     ResponseGateError,
     build_conversation_state,
 )
@@ -51,7 +55,7 @@ BASE_DISTRIBUTION = {"👍": 0.50, "❤️": 0.30, "😂": 0.00, NONE_OPTION: 0.
 def _choice_client(*, emojis=EMOJIS, criteria=None) -> JevChoiceClient:
     """A real client; only its transport is ever stubbed, never its validation."""
     return JevChoiceClient(
-        credential="test-credential", model="jev-1.14.0", timeout_seconds=3.0,
+        credential="test-credential", model="jev-preview", timeout_seconds=3.0,
         emojis=emojis, criteria=build_reaction_criteria(emojis, criteria),
         instructions=build_reaction_instructions(),
     )
@@ -90,13 +94,31 @@ class TestJevLitellmContract:
         # platform plugin module); the two spellings must never drift apart.
         assert goal_intent.JEV_DECISIONS_URL == JEV_DECISIONS_URL
 
-    def test_default_judge_model_is_proxy_native(self):
-        from gateway.config import ResponseGateConfig
+    def test_goal_intent_and_gates_share_one_default_model(self):
         import hermes_cli.goal_intent as goal_intent
 
-        assert ResponseGateConfig().model == "jev-1.14.0"
-        assert ReactionGateConfig().model == "jev-1.14.0"
-        assert goal_intent.JEV_MODEL == ResponseGateConfig().model
+        assert goal_intent.JEV_MODEL == ResponseGateConfig().model == ReactionGateConfig().model
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("config_type, build", [
+        (ResponseGateConfig, partial(GateRuntime.build, bot_name="Winnie")),
+        (ReactionGateConfig, ReactionGateRuntime.build),
+    ])
+    @pytest.mark.parametrize("block, sent", [({}, "jev-preview"), ({"model": "jev-1.14.0"}, "jev-1.14.0")])
+    async def test_request_body_carries_default_or_pinned_model(self, monkeypatch, config_type, build, block, sent):
+        models = []
+
+        def refuse(_session, _url, *, data, **_kwargs):
+            models.append(json.loads(data)["model"])
+            raise OSError("no network in tests")
+
+        monkeypatch.setattr("aiohttp.ClientSession.post", refuse)
+        message, channel = SimpleNamespace(id=42, content="hi"), SimpleNamespace(id=1)
+        loaded = config_type.from_dict({"enabled": True, "channels": [1], **block})
+        for config in (config_type(**block), loaded):
+            runtime = build(config, "key", logger=logging.getLogger(__name__))
+            await runtime.evaluate(message, channel=channel, bot_name="Winnie", bot_id=1)
+        assert models == [sent, sent]
 
     def test_gate_credential_env_is_litellm_api_key(self, monkeypatch):
         import asyncio
@@ -401,7 +423,7 @@ class TestReactionGateConfigFromDict:
         assert config.include_threads is True
         assert config.emojis == DEFAULT_REACTION_EMOJIS
         assert config.criteria == {}
-        assert config.model == "jev-1.14.0"
+        assert config.model == "jev-preview"
         assert config.timeout_seconds == 3.0
         assert config.context_messages == 10
         assert config.context_chars == 8000
