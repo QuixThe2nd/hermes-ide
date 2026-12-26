@@ -86,6 +86,23 @@ func (c *Card) Deliver() {
 	}
 }
 
+// RenameLive puts line, naming the model that really served call, in place of
+// call's live line, and reports whether it did. It is the text of an existing
+// line and nothing else: once rows, a newer call or a close took the live line
+// away the correction is dropped, and so is a name so long that showing it
+// would open another bubble. Repeat counting and the batch gap are untouched.
+func (c *Card) RenameLive(line string, call int) bool {
+	if c.Live == "" || c.Live == line || call == 0 || c.call != call {
+		return false
+	}
+	renamed := append(slices.Clone(c.Rows), line)
+	if len(Split(renamed, c.limit)) > len(Split(c.Lines(), c.limit)) {
+		return false
+	}
+	c.Live = line
+	return true
+}
+
 // Close ends the bubble because other output lands below it. The write that
 // happens on close anyway drops the live line. With no rows there is nothing to
 // write: a delivered bubble holding only the live line is left as it is (never

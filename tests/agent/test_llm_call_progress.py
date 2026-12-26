@@ -2,8 +2,12 @@
 real model API call — every loop iteration, every retry of a failed call,
 and every transport-level reconnect inside an announced call — carrying
 the model and the 1-based attempt. Subagents stay silent; auxiliary LLM
-calls never pin a base and never row."""
+calls never pin a base and never row. The response's served model corrects
+the line of its own request (llm.served), never another one."""
 
+import contextvars
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -179,3 +183,91 @@ def test_subagent_inner_retry_stays_silent():
     assert emit_llm_call(agent, 0) is False
     assert emit_llm_call_retry(agent, 1) is False
     assert events == []
+
+
+_SERVED_SCENARIOS = json.loads(
+    (Path(__file__).resolve().parents[2] / "internal/injectionlabels/testdata/served_model_scenarios.json")
+    .read_text("utf-8"))["scenarios"]
+
+
+def _respond(agent, served, deployment=False):
+    """The response names its model: in the proxy's header, or in a stream event."""
+    from agent.served_model import capture_served_model_from_event, capture_served_model_from_stream
+    if deployment:
+        capture_served_model_from_stream(
+            agent, SimpleNamespace(response=SimpleNamespace(headers={"x-litellm-model-name": served})))
+    else:
+        capture_served_model_from_event(agent, {"type": "response.created", "response": {"model": served}})
+
+
+@pytest.mark.parametrize("scenario", _SERVED_SCENARIOS, ids=lambda s: s["name"])
+def test_shared_served_model_scenario(scenario):
+    """Each request runs in its own context, as its worker thread does, so a
+    response can arrive after newer requests went out."""
+    from agent.context_injection_cards import emit_llm_call
+    from gateway.context_injection_labels import llm_call_heading
+
+    events, contexts, ids = [], [contextvars.Context()], [None]
+    agent = _codex_stand_in(tool_progress_callback=lambda *a: events.append(a))
+    for step in scenario["steps"]:
+        events.clear()
+        if "send" in step:
+            agent.model, agent.base_url, agent.provider, attempt = step["send"]
+            contexts.append(contextvars.copy_context())
+            contexts[-1].run(emit_llm_call, agent, attempt - 1)
+            kind, call = "llm.calling", events[0][3]["call"]
+            assert call and call not in ids
+            ids.append(call)
+        else:
+            contexts[step["call"]].run(_respond, agent, step["served"], step["deployment"])
+            kind, call = "llm.served", ids[step["call"]]
+        shown = [(e[0], e[3]["call"], llm_call_heading(e[3]["model"], e[3]["attempt"])) for e in events]
+        assert shown == ([(kind, call, step["line"])] if step["line"] else []), step
+
+
+def test_the_line_names_the_wire_model_and_ends_with_the_call():
+    """Request middleware may rewrite the model; a response read after the
+    call returned (a turn-end summary request) has no line to correct."""
+    agent = _new_test_agent()
+    agent.model = "vendor/test-model"
+    rewrite = lambda kwargs, **_: SimpleNamespace(
+        payload={**kwargs, "model": "vendor/rewritten"}, original_payload=kwargs, trace=[])
+    with patch("hermes_cli.middleware.apply_llm_request_middleware", side_effect=rewrite):
+        _, calls = _run(agent, [_mock_response(content="done")])
+    assert [c[3]["model"] for c in calls] == ["vendor/rewritten"]
+    assert agent.client.chat.completions.create.call_args.kwargs["model"] == "vendor/rewritten"
+
+    late = []
+    agent.tool_progress_callback = lambda *a, **k: late.append(a)
+    _respond(agent, "other-model")
+    assert late == [] and agent.last_served_model == "other-model"
+
+
+def test_a_deployment_id_is_not_shown_as_a_model_name():
+    from agent.context_injection_cards import emit_llm_call
+    from agent.served_model import capture_served_model_from_stream
+
+    events = []
+    agent = _codex_stand_in(tool_progress_callback=lambda *a: events.append(a))
+    headers = {"x-litellm-model-id": "team-deployment-a"}
+    emit_llm_call(agent, 0)
+    capture_served_model_from_stream(agent, SimpleNamespace(response=SimpleNamespace(headers=headers)))
+    assert [e[0] for e in events] == ["llm.calling"]
+    assert agent.last_served_model == "team-deployment-a"  # the footer keeps its fallback
+
+
+def test_child_agent_and_broken_display_are_harmless():
+    """A child agent runs in a copy of its parent's context; its responses
+    must not rename the parent's line. A raising display loses nothing else."""
+    from agent.context_injection_cards import emit_llm_call
+
+    events = []
+    parent, child = (_codex_stand_in(platform=platform, tool_progress_callback=lambda *a: events.append(a))
+                     for platform in ("discord", "subagent"))
+    emit_llm_call(parent, 0)
+    contextvars.copy_context().run(_respond, child, "child-model")
+    assert [e[0] for e in events] == ["llm.calling"]
+
+    parent.tool_progress_callback = lambda *a: 1 / 0
+    _respond(parent, "served-model", deployment=True)
+    assert (parent.last_served_model, child.last_served_model) == ("served-model", "child-model")

@@ -155,10 +155,10 @@ func TextQueueGate(toolProgress, hasQueue, nativeCards, canEdit bool) bool {
 	return toolProgress && hasQueue && !nativeCards && canEdit
 }
 
-// LLMCallLabel is the progress line announcing one real model API call:
-// the agent's turn loop emits it once per provider request — every
-// iteration and every retry of a failed call — and the gateway renders it
-// through the same progress card as the tool-progress and
+// LLMCallLabel is the progress line announcing one real model API call whose
+// model is unknown: the agent's turn loop emits it once per provider request —
+// every iteration and every retry of a failed call — and the gateway renders
+// it through the same progress card as the tool-progress and
 // context-injection lines. Display-only: no request bytes, message
 // ordering, or prompt content change. Auxiliary/side LLM calls
 // (compression, titles, memory) never pass the emit site. Mirrors
@@ -166,25 +166,21 @@ func TextQueueGate(toolProgress, hasQueue, nativeCards, canEdit bool) bool {
 // (testdata/labels.json, "llm_call_label") pins both byte-for-byte.
 const LLMCallLabel = "📤 Sending to LLM provider"
 
-// LLMCallHeading renders the per-call progress line: the bare label plus a
-// parenthesized detail naming the model, with the attempt number appended
-// when the call is a retry ("(model, retry 2)"). Attempt ≤ 1 is the first
-// try and carries no retry marker; an empty model is omitted rather than
-// leaving empty parentheses, and a retry with no model still numbers.
-// Mirrors llm_call_heading in the Python twin; the shared table
-// ("llm_call_cases") pins both.
+// LLMCallHeading renders the per-call progress line: the model's display name
+// in place of the generic "LLM provider", with " (retry N)" appended when the
+// call is a retry. Attempt ≤ 1 is the first try and carries no marker; a
+// blank model renders the bare label, and its retries still number. Mirrors
+// llm_call_heading in the Python twin; the shared table ("llm_call_cases")
+// pins both.
 func LLMCallHeading(model string, attempt int) string {
-	var details []string
-	if model != "" {
-		details = append(details, model)
+	heading := LLMCallLabel
+	if name := DisplayModelName(model); name != "" {
+		heading = "📤 Sending to " + name
 	}
 	if attempt > 1 {
-		details = append(details, fmt.Sprintf("retry %d", attempt))
+		heading += fmt.Sprintf(" (retry %d)", attempt)
 	}
-	if len(details) == 0 {
-		return LLMCallLabel
-	}
-	return LLMCallLabel + " (" + strings.Join(details, ", ") + ")"
+	return heading
 }
 
 // LLMCallGate decides whether the per-call line renders: tool progress is

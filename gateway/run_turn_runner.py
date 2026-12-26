@@ -24,7 +24,8 @@ from agent.interrupt_compat import _accepts_keyword
 from agent.replay_cleanup import canonicalize_replay_history
 from gateway.config import Platform
 from gateway.media_repair import repair_explicit_computer_use_media_paths
-from gateway.progress_live_line import LiveLine, card_lines, freeze_card, open_row, place_live, split_card_lines
+from gateway.progress_live_line import (
+    LiveLine, ServedLine, card_lines, freeze_card, open_row, place_live, rename_live, split_card_lines)
 from gateway.runtime_footer import turn_metrics
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.turn_context import TurnContext
@@ -137,8 +138,8 @@ class TurnRunner(_TurnRunnerCore):
         # One row per real model API call on the shared progress card; before
         # the run-current guard because _progress_llm_call owns the display
         # decision. Direct queue put: identical calls must never collapse (×N).
-        if event_type == "llm.calling":
-            self._progress_llm_call(args)
+        if event_type in ("llm.calling", "llm.served"):
+            self._progress_llm_call(event_type, args)
             return
         if not ctx.progress_queue or not ctx._run_still_current():
             return
@@ -290,10 +291,10 @@ class TurnRunner(_TurnRunnerCore):
         ctx.last_progress_msg[0] = messages[-1] if messages else None
         ctx.repeat_count[0] = 0
 
-    def _progress_llm_call(self, args) -> None:
-        """Queue the per-provider-call line when ``llm_call_gate`` opens;
-        resets the tool-row dedup memory so a repeated tool row after it is
-        not mis-counted."""
+    def _progress_llm_call(self, event_type: str, args) -> None:
+        """Queue the per-provider-call line, or its corrected model name, when
+        ``llm_call_gate`` opens. A new line resets the tool-row dedup memory so a
+        repeated tool row after it is not mis-counted; a correction is no row."""
         ctx = self._ctx
         queue = ctx.progress_queue
         from gateway.context_injection_labels import llm_call_gate, llm_call_heading
@@ -301,8 +302,11 @@ class TurnRunner(_TurnRunnerCore):
             ctx.tool_progress_enabled, ctx._run_still_current(), self._agent_interrupted()
         ):
             return
-        line = LiveLine(llm_call_heading(args.get("model"), args.get("attempt")))
-        self._queue_non_tool_row(line)
+        line, call = llm_call_heading(args.get("model"), args.get("attempt")), args.get("call") or 0
+        if event_type == "llm.served":
+            queue.put(ServedLine(line, call))
+        else:
+            self._queue_non_tool_row(LiveLine(line, call))
 
     def _queue_non_tool_row(self, line: str) -> None:
         """Queue *line*; a repeated tool row after it starts a new count."""
@@ -723,7 +727,7 @@ class TurnRunner(_TurnRunnerCore):
         # Narration hold opened this box: show the row text, not a (×N) rewrite.
         # A content-bubble ``__reset__`` still uses the counted retry form.
         plain_repeats: bool = False
-        # Live "Sending to LLM provider" line and the batch it opens (gateway/progress_live_line.py).
+        # Live "Sending to <model>" line and the batch it opens (gateway/progress_live_line.py).
         live_line: Any = None
         new_batch: bool = False
 
@@ -790,6 +794,9 @@ class TurnRunner(_TurnRunnerCore):
         return split_card_lines(
             lines, lambda group: st._progress_len_fn(self._progress_text(st, group)) <= st._PROGRESS_TEXT_LIMIT
         )
+
+    def _rename_live_line(self, st, line) -> bool:
+        return rename_live(st, line, lambda lines: self._split_progress_groups(st, lines))
 
     async def _send_progress_text(self, st, text: str):
         ctx = self._ctx
@@ -1105,6 +1112,8 @@ class TurnRunner(_TurnRunnerCore):
                     # in its finally; release here too so the pump never waits.
                     self._release_hold_marker(raw)
                     continue
+                if isinstance(raw, ServedLine):
+                    continue
                 if is_claude_delegation_start_marker(raw):
                     if not self._agent_interrupted():
                         await claude_delivery.deliver_start(raw)
@@ -1153,6 +1162,10 @@ class TurnRunner(_TurnRunnerCore):
                 logger.info("[%s] Progress edit flood control, backing off", st.adapter.name)
             else:
                 freeze_card(st)
+            if isinstance(msg, LiveLine) and msg.correction:
+                if not st.can_edit:
+                    st._delivered_rows = len(st.progress_lines)
+                return True
             result = await self._send_progress_row(st, msg)
             if result.success:
                 st._delivered_rows = len(st.progress_lines)
@@ -1253,6 +1266,11 @@ class TurnRunner(_TurnRunnerCore):
                 if self._is_flush_marker(raw):
                     if dirty and card_lines(st):
                         await _publish(card_lines(st)[-1])
+                        if st.can_edit and st.progress_msg_id is not None:
+                            # That was this flush's write. The handler would repeat it, and
+                            # where edits are refused send the line a second time.
+                            self._signal_flush_marker(raw)
+                            continue
                     await self._handle_flush_marker(st, raw)
                     continue
                 if self._is_hold_marker(raw):
@@ -1280,6 +1298,12 @@ class TurnRunner(_TurnRunnerCore):
                 if _is_agent_status_queue_marker(raw):
                     await claude_delivery.deliver_viewer_marker(raw)
                     continue
+                if isinstance(raw, ServedLine):
+                    # An in-place edit of a delivered line; the idle path below sends it.
+                    if self._rename_live_line(st, raw) and st.progress_msg_id is not None:
+                        st.live_line.correction |= not dirty
+                        dirty = True
+                    continue
                 msg = self._progress_absorb(st, raw)
                 dirty = True
                 # Accumulate: fold every row already queued into this box before
@@ -1300,6 +1324,10 @@ class TurnRunner(_TurnRunnerCore):
                         ):
                             pending = nxt
                             break
+                        if isinstance(nxt, ServedLine):
+                            if self._rename_live_line(st, nxt) and isinstance(msg, LiveLine):
+                                msg = st.live_line
+                            continue
                         msg = self._progress_absorb(st, nxt)
                     if pending is not None and not st.progress_lines:
                         continue  # only the live line: a close drops it, a flush sends it
