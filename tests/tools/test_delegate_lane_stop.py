@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import queue
 import sys
+import threading
 import time
 from types import SimpleNamespace
 
@@ -17,6 +18,7 @@ import pytest
 from tools import async_delegation as ad
 from tools import delegate_lane_specs as specs
 from tools import delegate_lane_tool as lanes
+from tools import delegate_tool, delegate_tool_registry
 from tools import delegate_tool_omp as omp
 from tools.agent_dispatch_context import bound_agent_dispatch_context
 from tools.delegate_tool import delegate_agent
@@ -143,3 +145,81 @@ def test_stopped_run_that_does_not_heed_its_signal_is_killed_and_keeps_its_outpu
     completed = omp._run_in_process([sys.executable, "-X", "utf8", "-c", code], tmp_path, {}, 0, ready.exists)
     assert (completed.stdout, completed.interrupted, completed.stopped) == ("Größe\n", True, True)
     assert not psutil.pid_exists(completed.pid)
+
+
+class _Child:
+    """A subagent that works until it is told to stop."""
+
+    _delegate_role = "leaf"
+
+    def __init__(self, subagent_id: str, before_it_is_known=lambda: None):
+        self._subagent_id, self._before_it_is_known = subagent_id, before_it_is_known
+        self.told = threading.Event()
+
+    @property
+    def _delegate_depth(self):
+        self._before_it_is_known()  # read while the child is being registered
+        return 1
+
+    def hard_interrupt(self, message=None):
+        self.told.set()
+
+    def close(self):
+        self.told.set()
+
+    def run_conversation(self, **_kwargs):
+        stopped = self.told.wait(30)
+        return {
+            "final_response": "Operation interrupted.", "interrupted": stopped,
+            "messages": [{"role": "assistant", "content": "Half of it is built."}]}
+
+
+@pytest.fixture
+def subagent_lane(monkeypatch, tmp_path):
+    """Starts a lane that runs the given child. Its fallback model must never be asked."""
+    def start(child, conversation):
+        def build(**_kwargs):
+            assert child not in built, "the lane started again"
+            built.append(child)
+            return child
+
+        built = []
+        monkeypatch.setattr(delegate_tool, "_build_child_agent", build)
+        parent = SimpleNamespace(session_id=conversation, _delegate_depth=0, _active_children=[])
+        return parent, _start(parent, "backend_dev", tmp_path)
+
+    _configure(monkeypatch, lanes={"backend_dev": {
+        "harness": "subagent", "models": ["provider/model", "provider/fallback"], "soul": "", "reviewer": ""}})
+    credentials = dict.fromkeys(("provider", "base_url", "api_key", "api_mode", "command", "args"))
+    monkeypatch.setattr(
+        delegate_tool, "_resolve_delegation_credentials", lambda *_args: {**credentials, "model": "provider/model"})
+    return start
+
+
+def test_stop_ends_the_subagent_of_its_lane_and_no_other(subagent_lane):
+    child, other = _Child("child"), _Child("other")
+    parent, delegation = subagent_lane(child, "conversation")
+    _wait_for(lambda: "child" in delegate_tool_registry._active_subagents)
+    subagent_lane(other, "another conversation")
+    _wait_for(lambda: "other" in delegate_tool_registry._active_subagents)
+    try:
+        delegate_agent(action="stop", subagent_id=delegation, parent_agent=parent)
+        _assert_stopped_once(delegation)
+        assert not other.told.is_set()
+    finally:
+        other.told.set()
+    assert process_registry.completion_queue.get(timeout=20)["delegation_id"] != delegation
+
+
+def test_stop_reaches_a_subagent_the_lane_is_still_starting(subagent_lane):
+    starting, stopped = threading.Event(), threading.Event()
+
+    def before_it_is_known():
+        starting.set()
+        assert stopped.wait(20)
+
+    parent, delegation = subagent_lane(_Child("child", before_it_is_known), "conversation")
+    assert starting.wait(20)
+    delegate_agent(action="stop", subagent_id=delegation, parent_agent=parent)
+    stopped.set()
+    _assert_stopped_once(delegation)

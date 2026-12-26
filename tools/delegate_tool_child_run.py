@@ -17,7 +17,9 @@ from tools import file_state
 from tools.delegate_tool_progress import _quiet, _safe_progress
 from tools.delegate_tool_registry import (
     _capture_gateway_steer_authority, _close_subagent_steering, _register_subagent, _unregister_subagent,
+    background_lane, interrupt_subagent,
 )
+from tools.interrupt import is_interrupted
 from tools.delegate_tool_results import (
     _extract_output_tail, _looks_like_error_output, _stringify_tool_content, _summarize_tool_arguments,
 )
@@ -328,6 +330,7 @@ def _register_child(
         "depth": max(0, _raw_depth - 1) if isinstance(_raw_depth, int) else 0,
         "goal": goal,
         "delegation_id": _str_or_none(getattr(child, "_delegation_id", None)),
+        "lane_id": background_lane.get(),
         "model": _str_or_none(getattr(child, "model", None)),
         "started_at": time.time(), "status": "running", "tool_count": 0, "agent": child,
         # Owning conversation's durable session id (same lineage completion delivery routes by), sourced from the
@@ -342,6 +345,8 @@ def _register_child(
         "owner_transport": owner_transport,
         "owner_session_record": owner_session_record,
     })
+    if background_lane.get() and is_interrupted():
+        interrupt_subagent(_subagent_id)  # the lane was told to stop before it had this child
     return _subagent_id
 
 def _create_isolated_worktree(parent_agent: Any, parent_task_id: Any, subagent_id: Optional[str]):

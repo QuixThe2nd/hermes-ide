@@ -192,6 +192,8 @@ interrupted entry's `summary` is the child's last real assistant text (`_build_r
 `action="list"`/`"stop"` also reaches the live background runs of `async_delegation.CODING_RUN_KINDS`
 (`delegate_claude_agent` and the lanes) of the calling conversation by their `deleg_*` id; none of them can be steered.
 A stop sets the interrupt bit of the delegation's worker thread: whatever waits there for a run has to poll it.
+The wait for a child does not poll it, so a lane with the subagent harness ends its child through its
+`interrupt_fn` (`delegate_tool_registry.interrupt_lane_children`).
 API: see the subagent-lifecycle developer guide.
 
 ## Tests

@@ -6,6 +6,7 @@ import logging
 import json
 import threading
 import time
+from contextvars import ContextVar
 from typing import Any, Dict, List, Optional
 from agent.interrupt_compat import request_hard_interrupt
 from tools.registry import tool_error
@@ -18,6 +19,8 @@ _active_subagents_lock = threading.Lock()
 # subagent_id -> mutable record tracking the live child agent.  Stays only
 # for the lifetime of the run; _run_single_child is the owner.
 _active_subagents: Dict[str, Dict[str, Any]] = {}
+# The ``deleg_*`` id of the background lane that runs in this context. Its child is recorded with it.
+background_lane: ContextVar[Optional[str]] = ContextVar("background_lane", default=None)
 # subagent_id -> {goal, delegation_id, owner_agent_session_id} retained AFTER the child finishes (bounded FIFO).
 # Child-started background processes routinely outlive the child (its npm ci with notify_on_complete=true finishes
 # after the summary was delivered); their completion notifications reach the parent via the shared completion_queue
@@ -103,6 +106,13 @@ def interrupt_subagent(subagent_id: str) -> bool:
     except Exception as exc:
         logger.debug("interrupt_subagent(%s) failed: %s", subagent_id, exc)
         return False
+
+def interrupt_lane_children(delegation_id: str) -> None:
+    """Stop what the background lane *delegation_id* runs as a subagent."""
+    with _active_subagents_lock:
+        children = [sid for sid, record in _active_subagents.items() if record.get("lane_id") == delegation_id]
+    for subagent_id in children:
+        interrupt_subagent(subagent_id)
 
 def _subagent_transport_matches(record, transport) -> bool:
     """Authority follows the owning session's LIVE transport slot, read at check time.

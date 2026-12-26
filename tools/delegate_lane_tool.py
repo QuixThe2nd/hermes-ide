@@ -158,6 +158,8 @@ def _error(payload: Mapping[str, Any]) -> str:
         return error if isinstance(error, str) else json.dumps(error, ensure_ascii=False)
     results = payload.get("results")
     if isinstance(results, list):
+        if any(isinstance(item, dict) and item.get("status") == "interrupted" for item in results):
+            return "interrupted"
         failures = [
             str(item.get("error") or item.get("failure_reason") or item.get("summary") or "failed")
             for item in results if isinstance(item, dict) and item.get("status") != "completed"
@@ -172,7 +174,7 @@ def _one_line(value: Any) -> str:
 
 
 def _quota_failure(payload: Mapping[str, Any]) -> bool:
-    if _succeeded(payload) or payload.get("stopped"):
+    if _succeeded(payload) or payload.get("stopped") or _error(payload) == "interrupted":
         return False  # a stopped run stays stopped, whatever its last output mentions
     return payload.get("quota") is True or is_quota_error(payload) or is_quota_error(_error(payload))
 
@@ -423,6 +425,7 @@ def _dispatch_lane_background(
     evidence: Dict[str, Any] = {"delegation_id": delegation_id}
 
     def _runner() -> Dict[str, Any]:
+        background_lane.set(delegation_id)  # in this run's own copy of the context
         return _background_result(_execute_lane_chain(
             spec, task, prompt, workdir, timeout_seconds, dict(dispatch_context, _lane_evidence=evidence),
             claude_soul_file,
@@ -430,12 +433,14 @@ def _dispatch_lane_background(
 
     from tools import workstart_bridge
     from tools.delegate_tool import _get_max_async_children
+    from tools.delegate_tool_registry import background_lane, interrupt_lane_children
 
     dispatch = _ad.dispatch_background_delegation(
         tool=f"delegate_{spec['name']}",
         result_kind=_ad.RESULT_KIND_LANE,
         goal=task,
         runner=_runner,
+        interrupt_fn=partial(interrupt_lane_children, delegation_id),
         delegation_id=delegation_id,
         startup_evidence=evidence,
         context=context or None,
