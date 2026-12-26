@@ -473,6 +473,29 @@ def _validate_watcher(home: Path, wake: Dict[str, Any]) -> None:
         load_jobs()  # an unreadable store must refuse before anything is saved
 
 
+def _created_from(session_id: str) -> Dict[str, Any]:
+    """The profile and conversation a new task belongs to, as the runtime knows them. The
+    model has no say in it: a reply in the task's thread reaches the conversation named here."""
+    from agent.delegation_context import is_delegated_child_context
+    from gateway.session_context import get_session_env
+    from hermes_cli.profiles import get_active_profile_name
+    from utils import is_truthy_value
+
+    profile = get_active_profile_name()
+    if is_truthy_value(get_session_env("HERMES_CRON_SESSION")):
+        return {"profile": profile}  # nobody replies to a scheduled run
+    return {"profile": profile, "origin": {
+        "profile": get_session_env("HERMES_SESSION_PROFILE") or profile,
+        "platform": get_session_env("HERMES_SESSION_PLATFORM"),
+        "session_key": get_session_env("HERMES_SESSION_KEY"),
+        "session_id": session_id,
+        "chat_id": get_session_env("HERMES_SESSION_CHAT_ID"),
+        "thread_id": get_session_env("HERMES_SESSION_THREAD_ID"),
+        "user_id": get_session_env("HERMES_SESSION_USER_ID"),
+        "delegated": is_delegated_child_context(),
+    }}
+
+
 def _create(call: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Dict[str, Any]:
     wake, task_id = call["create"]["wake"], call["create"]["id"]
     _validate_watcher(home, wake)
@@ -597,7 +620,33 @@ def _finish_or_drop(call: Dict[str, Any], home: Path, env: Dict[str, Any]) -> Di
     return result
 
 
-def handle_track_task(args: Dict[str, Any], **_kwargs: Any) -> str:
+def route_reply(*, platform: str = "", parent_chat_id: str = "", thread_id: str = "", user_id: str = "",
+                **_kwargs: Any) -> Optional[Dict[str, str]]:
+    """``resolve_session_route`` hook: the owner's message in a task's thread belongs to the
+    conversation the task was created in, and says what the task was waiting for."""
+    meta = tasks_channel_meta() if platform == "discord" else None
+    if meta is None or str(meta["id"]) != parent_chat_id:
+        return None
+    from hermes_cli.profiles import get_active_profile_name
+
+    found = _call_bridge({"op": "thread_task", "home": str(get_hermes_home()), "thread_id": thread_id,
+                          "user_id": user_id, "profile": get_active_profile_name()})["found"]
+    if not found:
+        return None
+    task, request, origin = found["task"], found.get("request"), found.get("origin") or {}
+    note = (f"The owner wrote this message in the Discord thread of tracked task {task['id']} "
+            f"({task['title']}), and your answer is posted there. The task is {task['state']}: {task['what']}")
+    if request:
+        link = f" ({request['link']})" if request.get("link") else ""
+        note += (f"\nWhen the message was sent, the task was waiting for the owner: {request['what']}{link}\n"
+                 f"Expected reply: {request['reply']}\nIf the message settles that, call `track_task` with "
+                 f"action=\"update\", task_id=\"{task['id']}\" and updates={{\"needs_you\": \"\"}}, "
+                 "or finish the task if it is done.")
+    return {"note": note, "user_id": user_id,
+            "session_key": origin.get("session_key", ""), "session_id": origin.get("session_id", "")}
+
+
+def handle_track_task(args: Dict[str, Any], **kwargs: Any) -> str:
     """Registry handler for the track_task tool. Returns a JSON string."""
     home = get_hermes_home()
     try:
@@ -610,7 +659,7 @@ def handle_track_task(args: Dict[str, Any], **_kwargs: Any) -> str:
             # The cron store checks the same text at best after the task is saved.
             check_gateway_lifecycle(plan["job_prompt"])
         if call["op"] == "create":
-            result = _create(call, home, env)
+            result = _create(call, home, {**env, **_created_from(str(kwargs.get("session_id") or ""))})
         elif call["op"] in ("finish", "drop"):
             result = _finish_or_drop(call, home, env)
         else:
@@ -1058,4 +1107,5 @@ def register(ctx: Any) -> None:
         emoji="🧵",
     )
     ctx.register_hook("on_gateway_start", lambda **_kw: start_tick_loop())
+    ctx.register_hook("resolve_session_route", route_reply)
     ctx.register_system_prompt_section("home_server_tasks", _tasks_prompt_section)

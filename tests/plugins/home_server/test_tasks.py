@@ -825,7 +825,7 @@ def test_register_wires_tool_hook_and_prompt_section():
     assert set(schema["parameters"]["properties"]["action"]["enum"]) == {
         "create", "list", "update", "finish", "drop",
     }
-    assert (("on_gateway_start", calls["hooks"][0][1]),) == tuple(calls["hooks"])
+    assert "on_gateway_start" in dict(calls["hooks"])
     (section_id, content), = calls["sections"]
     assert section_id == "home_server_tasks"
     assert callable(content)  # static text gated on a recorded channel

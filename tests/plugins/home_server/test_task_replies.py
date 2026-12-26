@@ -1,0 +1,484 @@
+"""The owner's reply in a task's thread reaches the session that created the task.
+
+Two profiles share one real gateway: runner, session store, dispatch, agent and task bridge
+are the real ones. Only the Discord transport and the model's HTTP client are fakes.
+"""
+
+import asyncio
+import json
+import re
+import shutil
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from gateway.config import GatewayConfig, Platform, PlatformConfig
+from gateway.platforms.base import BasePlatformAdapter, SendResult
+from gateway.platforms.event import MessageEvent, MessageType
+from gateway.session import SessionSource
+from tests.plugins.home_server.test_tasks import (
+    _TASKS_CHANNEL_ID, _create_args, _read_store, discord_server, go_binary, tasks,  # noqa: F401
+)
+
+OWNER, OTHER, DM = "4242", "5555", "8000"
+SECRET, WHAT = "the vault code is 9931", "Oven is on with the bread"
+
+
+class _Bot(BasePlatformAdapter):
+    def __init__(self):
+        super().__init__(PlatformConfig(enabled=True, token="t", typing_indicator=False), Platform.DISCORD)
+        self.sent = []
+
+    async def connect(self, *, is_reconnect=False):
+        return True
+
+    async def disconnect(self):
+        pass
+
+    async def get_chat_info(self, chat_id):
+        return {}
+
+    async def send(self, chat_id, content, reply_to=None, metadata=None):
+        self.sent.append((chat_id, content))
+        return SendResult(success=True, message_id=f"m{len(self.sent)}")
+
+
+def _text(call):
+    return json.dumps(call["input"])
+
+
+class _Model:
+    """Answers every user message with ``re: <message>``; can call a tool or hold a turn open."""
+
+    def __init__(self):
+        self.calls, self.tool_calls, self.held, self.release = [], {}, {}, threading.Event()
+
+    def create(self, **kwargs):
+        call = json.loads(json.dumps({**kwargs, **kwargs.pop("extra_body", {})}, default=str))
+        last, call["about"] = call["input"][-1], None
+        if last.get("role") == "user":
+            # Notes may quote earlier messages: the new one is what nobody asked before.
+            asked = {c["about"] for c in self.calls}
+            words = re.findall(r"msg-[a-z]+", json.dumps(last["content"]))
+            call["about"] = next((w for w in words if w not in asked), None)
+        self.calls.append(call)
+        about = call["about"]
+        if about in self.held:
+            self.held[about].set()
+            assert self.release.wait(20)
+        if args := self.tool_calls.pop(about, None):
+            return self._stream(SimpleNamespace(
+                type="function_call", id="fc_1", call_id="call_1", name="track_task",
+                arguments=json.dumps(args), status="completed"))
+        return self._stream(SimpleNamespace(
+            type="message", status="completed",
+            content=[SimpleNamespace(type="output_text", text=f"re: {about}")]))
+
+    @staticmethod
+    def _stream(item):
+        usage = SimpleNamespace(input_tokens=5, output_tokens=3, total_tokens=8)
+        events = [SimpleNamespace(type="response.created"),
+                  SimpleNamespace(type="response.output_item.done", item=item),
+                  SimpleNamespace(type="response.completed",
+                                  response=SimpleNamespace(status="completed", usage=usage))]
+        return type("Stream", (), {"__iter__": lambda _: iter(events), "close": lambda _: None})()
+
+    def about(self, message):
+        return [c for c in self.calls if c["about"] == message]
+
+
+class _Gateway:
+    def __init__(self, runner, bots, model, tasks, home, start):
+        self.runner, self.bots, self.model, self.tasks, self.home = runner, bots, model, tasks, home
+        self.store, self.ids, self.start = runner.session_store, 0, start
+
+    async def say(self, text, chat=DM, user=OWNER, bot="default", wait=True, file=None, **source):
+        self.ids += 1
+        thread = None if chat == DM else chat
+        source = SessionSource(platform=Platform.DISCORD, chat_id=chat, user_id=user, user_name=f"u{user}",
+                               chat_type="thread" if thread else "dm", thread_id=thread,
+                               parent_chat_id=_TASKS_CHANNEL_ID if thread else None, **source)
+        sent = {} if not file else {
+            "media_urls": [str(file)], "media_types": ["text/plain"], "message_type": MessageType.DOCUMENT}
+        await self.bots[bot].handle_message(
+            MessageEvent(text=text, source=source, message_id=f"in{self.ids}", **sent))
+        if wait:
+            await self.settle()
+
+    async def ask(self, message, **where):
+        """Say something and return the one model call it leads to."""
+        await self.say(message, **where)
+        call, = self.model.about(message)
+        return call
+
+    async def settle(self):
+        for owner in (self.runner, *self.bots.values()):
+            while owner._background_tasks:
+                await asyncio.wait_for(asyncio.gather(*list(owner._background_tasks), return_exceptions=True), 30)
+
+    async def busy(self, message, **where):
+        """Start a turn and return once it is inside the model call."""
+        self.model.held[message] = threading.Event()
+        await self.say(message, **where, wait=False)
+        assert await asyncio.to_thread(self.model.held[message].wait, 20)
+
+    async def free(self):
+        self.model.release.set()
+        await self.settle()
+
+    async def task(self, bot="default", **args):
+        """Create a task from a turn in the owner's DM and return (task, origin entry)."""
+        self.model.tool_calls["msg-create"] = _create_args(what=WHAT, **args)
+        await self.say(f"msg-create {SECRET}", bot=bot)
+        task, = _read_store(self.home(bot))["tasks"].values()
+        return task, self.entry(DM)
+
+    def entry(self, chat):
+        found = [e for e in self.store._entries.values() if e.origin.chat_id == chat and e.origin.user_id == OWNER]
+        return found[-1] if found else None
+
+    def row(self, entry, session_id=None):
+        return self.store._db_for_key(entry.session_key).get_session(session_id or entry.session_id)
+
+    def answers(self, message, bot="default"):
+        # The line after the answer is the runtime footer.
+        return [chat for chat, text in self.bots[bot].sent if text.split("\n")[0] == f"re: {message}"]
+
+
+@pytest.fixture
+def gateway(tasks, hermes, monkeypatch):  # noqa: F811
+    import gateway.run as gateway_run
+    import hermes_state
+    import run_agent
+    from hermes_cli import plugins
+
+    work = hermes / "profiles" / "work"
+    for home in (hermes, work):
+        (home / "home_server").mkdir(parents=True, exist_ok=True)
+        (home / ".env").write_text("GATEWAY_ALLOW_ALL_USERS=true\nDISCORD_BOT_TOKEN=fake\n")
+        (home / "config.yaml").write_text(
+            "display:\n  tool_progress: off\n  interim_assistant_messages: false\n  streaming: false\n"
+            "goals:\n  auto:\n    enabled: false\nmemory:\n  enabled: false\n")
+    for shared in ("home_server", "secrets"):
+        shutil.copytree(hermes / shared, work / shared, dirs_exist_ok=True)
+    monkeypatch.setattr(gateway_run, "_hermes_home", hermes)
+    monkeypatch.setenv("GATEWAY_ALLOW_ALL_USERS", "true")
+    # The suite pins one database for everything; here each profile must find its own.
+    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", hermes_state._IMPORT_DEFAULT_DB_PATH)
+    plugins.discover_plugins(force=True)
+
+    model = _Model()
+    client = SimpleNamespace(responses=SimpleNamespace(create=model.create))
+    monkeypatch.setattr(run_agent.AIAgent, "_create_request_openai_client", lambda self, **_: client)
+    for name in ("_close_request_openai_client", "_abort_request_openai_client"):
+        monkeypatch.setattr(run_agent.AIAgent, name, lambda self, *_a, **_k: None)
+    runners = []
+
+    def start():
+        """A gateway process on the same home; the one before it is gone as after a crash."""
+        runner = gateway_run.GatewayRunner(GatewayConfig(sessions_dir=hermes / "sessions", multiplex_profiles=True))
+        monkeypatch.setattr(runner, "_resolve_session_agent_runtime", lambda **_: ("gpt-5-codex", {
+            "base_url": "https://chatgpt.com/backend-api/codex", "api_key": "k", "api_mode": "codex_responses",
+            "provider": "openai-codex", "skip_memory": True}))
+        bots = {"default": _Bot(), "work": _Bot()}
+        for bot in bots.values():
+            bot.gateway_runner = runner
+        runner.adapters[Platform.DISCORD] = bots["default"]
+        runner._wire_adapter_handlers(bots["default"])
+        runner._profile_adapters["work"] = {Platform.DISCORD: bots["work"]}
+        runner._configure_profile_adapter(bots["work"], "work", Platform.DISCORD)
+        runners.append(runner)
+        return _Gateway(runner, bots, model, tasks, lambda bot: work if bot == "work" else hermes, start)
+
+    yield start()
+    model.release.set()
+    for runner in runners:
+        runner._executor and runner._executor.shutdown(wait=True, cancel_futures=True)
+
+
+# -- the creating session is on record --------------------------------------
+
+
+def _origins(home):
+    stored = json.loads((home / "home_server" / "tasks.json").read_text())["origins"]
+    return {task: {name: value for name, value in origin.items() if value} for task, origin in stored.items()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bot", ["default", "work"])
+async def test_create_records_the_conversation_that_asked(gateway, bot):
+    task, origin = await gateway.task(bot)
+    assert _origins(gateway.home(bot)) == {task["id"]: {
+        "platform": "discord", "profile": bot, "session_key": origin.session_key,
+        "session_id": origin.session_id, "chat_id": DM, "user_id": OWNER}}
+
+
+@pytest.mark.parametrize("unattended", ["subagent", "cron"])
+def test_unattended_create_records_no_conversation(tasks, hermes, unattended):  # noqa: F811
+    from contextlib import nullcontext
+
+    from agent.delegation_context import delegated_child_context
+    from gateway.session_context import clear_session_vars, set_session_vars
+
+    tokens = set_session_vars(platform="discord", chat_id=DM, user_id=OWNER, session_key="k", profile="default",
+                              cron_session="1" if unattended == "cron" else "")
+    try:
+        with delegated_child_context() if unattended == "subagent" else nullcontext():
+            result = json.loads(tasks.handle_track_task(_create_args(), session_id="s"))
+    finally:
+        clear_session_vars(tokens)
+    assert _origins(hermes) == {result["task_id"]: {"profile": "default"}}
+
+
+def test_the_model_cannot_name_another_conversation(tasks, hermes):  # noqa: F811
+    forged = {"platform": "discord", "profile": "default", "session_key": "k", "session_id": "s",
+              "chat_id": DM, "user_id": OTHER}
+    tasks.handle_track_task(_create_args(origin=forged, profile="work"))
+    tasks.handle_track_task(_create_args())
+    assert set(map(str, _origins(hermes).values())) == {str({"profile": "default"})}
+
+
+# -- the reply runs there and is answered in the thread ----------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bot", ["default", "work"])
+async def test_reply_continues_the_creating_session_in_the_thread(gateway, bot):
+    task, origin = await gateway.task(bot)
+    session, first = origin.session_id, gateway.model.calls[0]
+    call = await gateway.ask("msg-reply", chat=task["thread_id"], bot=bot)
+
+    assert SECRET in _text(call)
+    assert gateway.answers("msg-reply", bot) == [task["thread_id"]]
+    # The prompt cache holds: same instructions, and every earlier item is where it was.
+    before = gateway.model.calls[-2]["input"]
+    assert call["instructions"] == first["instructions"] and call["input"][:len(before)] == before
+    # The new message comes with the task it is about.
+    assert WHAT in json.dumps(call["input"][len(before):])
+
+    assert "msg-reply" in _text(await gateway.ask("msg-back", bot=bot))
+    assert gateway.answers("msg-back", bot) == [DM]
+    after = gateway.entry(DM)
+    assert (after.session_id, after.origin.chat_id, after.origin.thread_id) == (session, DM, None)
+    row = gateway.row(after)
+    assert (row["chat_id"], row["thread_id"], row["end_reason"]) == (DM, None, None)
+
+
+@pytest.mark.asyncio
+async def test_reply_carries_the_open_question(gateway):
+    task, _ = await gateway.task()
+    gateway.tasks.handle_track_task({"action": "update", "task_id": task["id"], "updates": {
+        "needs_you": "Rye or wheat?", "needs_you_reply": "the flour"}})
+    said = json.dumps((await gateway.ask("msg-rye", chat=task["thread_id"]))["input"][-1])
+    assert "Rye or wheat?" in said and "the flour" in said and task["id"] in said
+    gateway.tasks.handle_track_task({"action": "update", "task_id": task["id"], "updates": {"needs_you": ""}})
+    assert "Rye or wheat?" not in json.dumps((await gateway.ask("msg-thanks", chat=task["thread_id"]))["input"][-1])
+
+
+@pytest.mark.asyncio
+async def test_reply_follows_the_creating_session_through_compression(gateway):
+    task, origin = await gateway.task()
+    parent, db = origin.session_id, gateway.store._db
+    db.end_session(parent, "compression")
+    db.create_session("continued", "discord", user_id=OWNER, session_key=origin.session_key, chat_id=DM,
+                      chat_type="dm", parent_session_id=parent)
+    db.append_message("continued", "user", "the summary of before")
+    db.append_message("continued", "assistant", "understood")
+
+    assert "the summary of before" in _text(await gateway.ask("msg-reply", chat=task["thread_id"]))
+    assert gateway.answers("msg-reply") == [task["thread_id"]]
+    assert gateway.entry(DM).session_id == "continued"
+    assert gateway.row(origin, parent)["end_reason"] == "compression"
+
+
+async def _restarted(gateway, origin):
+    """The gateway that takes over after a crash, with the turn that was running scheduled again."""
+    after = gateway.start()
+    # That turn's lease names a live process here; a dead one's is taken over.
+    after.store._db_for_key(origin.session_key)._execute_write(
+        lambda db: db.execute("DELETE FROM session_turn_leases"))
+    await after.runner._recover_unclean_sessions()
+    assert after.runner._schedule_resume_pending_sessions() == 1
+    return after
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bot", ["default", "work"])
+@pytest.mark.parametrize("last", ["thread", "dm"])
+async def test_a_turn_cut_off_by_a_restart_goes_on_in_its_own_chat(gateway, bot, last):
+    task, origin = await gateway.task(bot)
+    here, there = (task["thread_id"], DM) if last == "thread" else (DM, task["thread_id"])
+    await gateway.say("msg-before", chat=there, bot=bot)
+    await gateway.busy("msg-cut", chat=here, bot=bot)
+    async with asyncio.timeout(20):
+        while not gateway.runner._snapshot_running_agents():
+            await asyncio.sleep(0.01)
+    await gateway.runner._notify_active_sessions_of_shutdown()
+    assert gateway.bots[bot].sent[-1][0] == here
+
+    after = await _restarted(gateway, origin)
+    await after.settle()
+    assert [chat for chat, _ in after.bots[bot].sent] == [here]
+    said = after.model.calls[-1]
+    assert SECRET in _text(said) and "msg-cut" in _text(said)
+    assert (WHAT in json.dumps(said["input"][-1])) == (last == "thread")
+    assert (after.entry(DM).session_id, after.entry(DM).origin.chat_id) == (origin.session_id, DM)
+
+
+@pytest.mark.asyncio
+async def test_a_turn_cut_off_by_a_restart_ends_with_its_session(gateway):
+    task, origin = await gateway.task()
+    await gateway.busy("msg-cut", chat=task["thread_id"])
+    after = await _restarted(gateway, origin)
+    after.store.suspend_session(origin.session_key)  # before the scheduled turn starts
+    calls = len(after.model.calls)
+    await after.settle()
+    assert after.bots["default"].sent == [] and len(after.model.calls) == calls
+    assert not after.runner._is_session_running(origin.session_key)
+
+
+# -- a busy session -----------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("running", ["dm", "thread"])
+async def test_a_message_from_the_other_chat_waits_its_turn(gateway, running):
+    task, _ = await gateway.task()
+    here, there = (DM, task["thread_id"]) if running == "dm" else (task["thread_id"], DM)
+    await gateway.busy("msg-running", chat=here)
+    waiting = {"msg-one": there, "msg-two": there}
+    if running == "thread":
+        waiting["msg-three"] = here
+    for message, chat in waiting.items():
+        await gateway.say(message, chat=chat, wait=False)
+    await gateway.free()
+
+    turns = [c["about"] for c in gateway.model.calls if c["about"]]
+    assert turns == ["msg-create", "msg-running", *waiting]
+    for message, chat in {"msg-running": here, **waiting}.items():
+        assert gateway.answers(message) == [chat]
+    assert all(message in _text(gateway.model.calls[-1]) for message in ("msg-running", *waiting))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attached", [False, True])  # a text redirects the turn, a file aborts it
+async def test_interrupting_the_creating_chat_keeps_a_waiting_reply(gateway, attached, tmp_path):
+    (tmp_path / "list.txt").write_text("flour")
+    task, _ = await gateway.task()
+    await gateway.busy("msg-running")
+    await gateway.say("msg-one", chat=task["thread_id"], wait=False)
+    await gateway.say("msg-now", wait=False, file=attached and tmp_path / "list.txt")
+    await gateway.settle()  # the held call is never released: the turn really was cut short
+
+    assert [text for chat, text in gateway.bots["default"].sent if "nterrupted" in text] == []
+    for message, chat in {"msg-one": task["thread_id"], "msg-now": DM}.items():
+        assert len(gateway.model.about(message)) == 1 and gateway.answers(message) == [chat]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["/stop", "/new"])
+async def test_a_command_in_the_creating_chat_keeps_a_waiting_reply(gateway, command):
+    task, origin = await gateway.task()
+    session = origin.session_id
+    await gateway.busy("msg-running")
+    await gateway.say("msg-one", chat=task["thread_id"], wait=False)
+    await gateway.say("msg-two", chat=task["thread_id"], wait=False)
+    await gateway.say(command, wait=False)
+    await gateway.free()
+
+    for message in ("msg-one", "msg-two"):
+        assert len(gateway.model.about(message)) == 1 and gateway.answers(message) == [task["thread_id"]]
+        assert SECRET in _text(gateway.model.about(message)[0])
+    assert (gateway.entry(DM).session_id == session) == (command == "/stop")
+    later = _text(await gateway.ask("msg-later"))
+    assert (SECRET in later, "msg-one" in later) == ((True, True) if command == "/stop" else (False, False))
+
+
+# -- the creating session cannot take it -------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bot, ending", [("default", "new"), ("work", "new"), ("default", "suspended"),
+                                         ("default", "deleted"), ("default", "incomplete")])
+async def test_reply_falls_back_to_its_own_session(gateway, bot, ending):
+    task, origin = await gateway.task(bot)
+    session, db = origin.session_id, gateway.store._db_for_key(origin.session_key)
+    if ending == "new":
+        await gateway.say("/new", bot=bot)
+    elif ending == "suspended":
+        gateway.store.suspend_session(origin.session_key)
+    elif ending == "deleted":
+        db.delete_session(session)
+    else:
+        db.end_session(session, "agent_close")
+    closed = db.get_session(session)
+
+    first = _text(await gateway.ask("msg-reply", chat=task["thread_id"], bot=bot))
+    second = _text(await gateway.ask("msg-more", chat=task["thread_id"], bot=bot))
+    assert gateway.answers("msg-reply", bot) == gateway.answers("msg-more", bot) == [task["thread_id"]]
+    assert WHAT in first and "msg-reply" in second
+    assert first.count(SECRET) == second.count(SECRET) == (0 if ending == "deleted" else 1)
+    row = db.get_session(session)
+    assert (row and (row["ended_at"], row["end_reason"])) == (closed and (closed["ended_at"], closed["end_reason"]))
+    if ending != "incomplete":
+        assert "msg-reply" not in _text(await gateway.ask("msg-dm", bot=bot))
+
+
+@pytest.mark.asyncio
+async def test_task_without_a_conversation_keeps_the_shared_thread(gateway):
+    result = json.loads(gateway.tasks.handle_track_task(_create_args(what=WHAT)))
+    assert WHAT in _text(await gateway.ask("msg-reply", chat=result["thread_id"]))
+    assert "msg-reply" in _text(await gateway.ask("msg-other", chat=result["thread_id"], user=OTHER))
+
+
+# -- nobody else gets in ------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closed", [False, True])
+async def test_only_the_owner_reaches_the_creating_session(gateway, closed):
+    task, origin = await gateway.task()
+    if closed:
+        await gateway.say("/new")
+    assert SECRET in _text(await gateway.ask("msg-reply", chat=task["thread_id"]))
+    strangers = {"msg-other": {"user": OTHER}, "msg-bot": {"user": "6666", "is_bot": True}, "msg-work": {"bot": "work"}}
+    for message, who in strangers.items():
+        said = _text(await gateway.ask(message, chat=task["thread_id"], **who))
+        assert SECRET not in said and "msg-reply" not in said
+        assert gateway.answers(message, who.get("bot", "default")) == [task["thread_id"]]
+    said = _text(await gateway.ask("msg-again", chat=task["thread_id"]))
+    assert "msg-reply" in said and not any(message in said for message in strangers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user", [OWNER, OTHER])
+@pytest.mark.parametrize("command", ["/new", "/stop", "/resume {}"])
+async def test_a_command_in_the_thread_leaves_the_creating_session_alone(gateway, command, user):
+    task, origin = await gateway.task()
+    session = origin.session_id
+    await gateway.busy("msg-running")
+    await gateway.say(command.format(session), chat=task["thread_id"], user=user, wait=False)
+    await gateway.free()
+    assert gateway.answers("msg-running") == [DM]
+    assert gateway.entry(DM).session_id == session
+    assert (gateway.row(origin)["chat_id"], gateway.row(origin)["end_reason"]) == (DM, None)
+
+    # A fresh start in the thread is meant for the thread: the next reply stays in it.
+    fresh = command == "/new" and user == OWNER
+    said = _text(await gateway.ask("msg-reply", chat=task["thread_id"]))
+    assert WHAT in said and (SECRET in said) == (not fresh)
+    assert (SECRET in _text(await gateway.ask("msg-more", chat=task["thread_id"]))) == (not fresh)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("running", [True, False])
+async def test_nobody_else_can_resume_the_owners_session_in_the_thread(gateway, running):
+    task, _ = await gateway.task()
+    await gateway.say("/new")
+    assert SECRET in _text(await gateway.ask("msg-reply", chat=task["thread_id"]))
+    private = gateway.entry(task["thread_id"]).session_id
+    if not running:  # only the database still knows whose it was
+        await gateway.say("/new", chat=task["thread_id"])
+    await gateway.say(f"/resume {private}", chat=task["thread_id"], user=OTHER)
+    assert SECRET not in _text(await gateway.ask("msg-other", chat=task["thread_id"], user=OTHER))
