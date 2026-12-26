@@ -24,7 +24,8 @@ import pytest
 import gateway.run as gateway_run
 from gateway.completion_settlement import unsettled_completions
 from gateway.platforms.event import MessageEvent, MessageType
-from gateway.session import SessionStore, TranscriptReadError
+from gateway.session import SessionStore
+from gateway.session_transcript import TranscriptReadError
 from hermes_state import AsyncSessionDB
 from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
 from tests.gateway.test_queued_followup_processing_hooks import SESSION_KEY, _TwoTurnAgent, _install_fake_agent
