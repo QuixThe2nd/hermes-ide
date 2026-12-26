@@ -228,6 +228,32 @@ def test_stop_command_ends_the_run(lane, taken_over):
     assert len(lane.launches("widget")) == 1
 
 
+@pytest.mark.parametrize("taken_over", [False, True], ids=["first-gateway", "successor"])
+def test_only_the_conversation_that_started_the_run_sees_and_stops_it(lane, taken_over):
+    lane.configure(models=["provider/first", "provider/second"])
+    gateway = lane.gateway()
+    delegation = lane.dispatch(gateway, "Build the widget")
+    if taken_over:
+        gateway = _hand_over(lane, gateway, delegation)
+
+    assert gateway.call("control", action="list", chat="456")["subagents"] == []
+    refused = gateway.call("control", action="stop", chat="456", subagent_id=delegation)
+    assert "No live subagent" in refused["error"]
+    run, = gateway.call("control", action="list")["subagents"]
+    assert (run["subagent_id"], run["tool"], run["status"]) == (delegation, "delegate_backend_dev", "running")
+    assert not _ended(lane.pid("widget"))
+
+    assert gateway.call("control", action="stop", subagent_id=delegation)["status"] == "interrupt_requested"
+
+    delivered = lane.only_delivery()
+    assert (delivered["gateway"], delivered["chat"]) == (gateway.pid, "123")
+    assert "was interrupted before completing" in delivered["text"] and "Half of it is built." in delivered["text"]
+    assert _ended(lane.pid("widget"))
+    assert len(lane.launches("widget")) == 1
+    assert lane.host.entries() == []
+    assert gateway.call("control", action="list")["subagents"] == []
+
+
 def test_run_somebody_stopped_is_neither_a_success_nor_started_again(lane):
     lane.configure(models=["provider/first", "provider/second"])
     old = lane.gateway()

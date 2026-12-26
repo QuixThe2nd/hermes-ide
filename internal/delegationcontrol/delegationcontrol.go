@@ -1,5 +1,5 @@
 // Package delegationcontrol is the Go twin of the delegate_agent control
-// plane for live CLI coding runs in QuixThe2nd/hermes-ide: the ownership,
+// plane for live coding runs in QuixThe2nd/hermes-ide: the ownership,
 // list-inclusion, steer-outcome, and acceptance-envelope rules implemented by
 // tools/delegate_tool_registry.py (_owns_coding_run_record,
 // _owned_live_coding_run, _coding_run_list_entries, _coding_run_steer_reply,
@@ -10,7 +10,8 @@
 // implementation.
 //
 // Contract (shared with the Python twin):
-//   - A live coding run (result_kind cli_agent for delegate_claude_agent)
+//   - A live coding run (result_kind cli_agent for delegate_claude_agent,
+//     lane_receipt for a lane)
 //     is registered only in the async
 //     delegation registry under a deleg_* id, never in the live-subagent
 //     registry.
@@ -20,7 +21,7 @@
 //     is suppressed.
 //   - steer of an owned live coding run answers not_steerable (never an
 //     error, never "No live subagent", never fires the interrupt channels):
-//     a Claude CLI run's stdin is closed. The note tells the caller to stop
+//     a run takes no input once it started. The note tells the caller to stop
 //     the same id and re-delegate.
 //   - stop of an owned live coding run signals the runner exactly once (both
 //     the worker-thread bit and interrupt_fn channels) and answers
@@ -48,6 +49,7 @@ const (
 	KindSubagentBatch = "subagent_batch"
 	KindCLIAgent      = "cli_agent"
 	KindMission       = "mission"
+	KindLane          = "lane_receipt"
 )
 
 // Record statuses that matter to control decisions (mirrors _ACTIVE_STATES:
@@ -124,7 +126,7 @@ func (c *Caller) lineage(sid string) string {
 
 // IsCodingKind reports whether a result kind is a controllable coding run.
 func IsCodingKind(kind string) bool {
-	return kind == KindCLIAgent
+	return kind == KindCLIAgent || kind == KindLane
 }
 
 // IsLiveStatus reports whether a record status is live (running or stalling).
@@ -282,7 +284,7 @@ func interruptFailedError(id string) error {
 // to stop it (same id), and to re-delegate the course correction.
 func NotSteerableNote(id string) string {
 	return fmt.Sprintf(
-		"Live coding run '%s' cannot accept mid-run text: a Claude CLI run's stdin is closed. "+
+		"Live coding run '%s' cannot accept mid-run text: it takes no input once started. "+
 			"To change course, stop it first "+
 			"(action='stop', subagent_id='%s' — the same id), then re-delegate a new run "+
 			"carrying the course correction.", id, id)
@@ -397,12 +399,12 @@ type ControlHandle struct {
 func ControlHandleSentence(delegationID string) string {
 	return fmt.Sprintf(
 		"Control this run via delegate_agent with its id '%s': action='stop' ends it "+
-			"(it cannot be steered mid-run — the Claude CLI runs with stdin closed); "+
+			"(it cannot be steered mid-run — it takes no input once started); "+
 			"re-delegate a new run with the course correction.",
 		delegationID)
 }
 
-// AttachControlHandle mirrors the envelope assembly: ONLY cli_agent payloads
+// AttachControlHandle mirrors the envelope assembly: ONLY coding-run payloads
 // gain a control block and a handle sentence appended to
 // any caller-supplied control_hint (caller text is preserved, never dropped).
 // Every other result kind — subagent_batch included — gains nothing and keeps

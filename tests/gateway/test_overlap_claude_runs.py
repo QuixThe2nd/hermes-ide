@@ -138,6 +138,29 @@ _ENDINGS = {
 }
 
 
+@pytest.mark.parametrize("taken_over", [False, True], ids=["first-gateway", "successor"])
+def test_only_the_conversation_that_started_the_run_sees_and_stops_it(claude_lane, taken_over):
+    claude = claude_lane
+    gateway = claude.gateway()
+    delegation = claude.dispatch(gateway, "Build the widget")
+    if taken_over:
+        gateway = _hand_over(claude, gateway, delegation)
+
+    assert gateway.call("control", action="list", chat="456")["subagents"] == []
+    assert "error" in gateway.call("control", action="stop", chat="456", subagent_id=delegation)
+    run, = gateway.call("control", action="list")["subagents"]
+    assert run["subagent_id"] == delegation
+    assert not _ended(claude.pid("widget"))
+
+    assert gateway.call("control", action="stop", subagent_id=delegation)["status"] == "interrupt_requested"
+
+    delivered = claude.only_delivery()
+    assert (delivered["gateway"], delivered["chat"]) == (gateway.pid, "123")
+    assert "was interrupted before completing" in delivered["text"]
+    assert _ended(claude.pid("widget"))
+    assert claude.host.entries() == []
+
+
 @pytest.mark.parametrize("ending", _ENDINGS)
 def test_run_that_ends_under_the_successor_reports_like_an_uninterrupted_one(claude, ending):
     old = claude.gateway()

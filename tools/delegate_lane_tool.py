@@ -365,10 +365,11 @@ def _lane_dispatch_routing() -> Dict[str, Any]:
 def _background_result(receipt_json: str) -> Dict[str, Any]:
     """Shape a lane receipt for the completion rail."""
     receipt = json.loads(receipt_json)
+    error = receipt.get("error")
     return {
-        "status": "completed" if receipt.get("success") else "error",
-        "summary": receipt.get("final_report") or receipt.get("error") or "",
-        "error": receipt.get("error"),
+        "status": "completed" if receipt.get("success") else "interrupted" if error == "interrupted" else "error",
+        "summary": receipt.get("final_report") or error or "",
+        "error": error,
         "model": receipt.get("model"),
         "lane_receipt": receipt,
     }

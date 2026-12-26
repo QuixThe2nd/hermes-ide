@@ -188,7 +188,10 @@ delegation is process-local; work that must survive restart uses `cronjob` or
 idle paths, TUI `session.interrupt`, ACP `cancel`, CLI `/stop` via `interrupt_all`) calls
 `async_delegation.interrupt_for_session` too. Depth>0 delegations are always synchronous
 (`_model_background_value`), so the stop recurses through the child's own `_active_children` fan-out; an
-interrupted entry's `summary` is the child's last real assistant text (`_build_result_entry`). API: see the subagent-lifecycle developer guide.
+interrupted entry's `summary` is the child's last real assistant text (`_build_result_entry`). `delegate_agent`
+`action="list"`/`"stop"` also reaches the live background runs of `async_delegation.CODING_RUN_KINDS`
+(`delegate_claude_agent` and the lanes) of the calling conversation by their `deleg_*` id; none of them can be steered.
+API: see the subagent-lifecycle developer guide.
 
 ## Tests
 

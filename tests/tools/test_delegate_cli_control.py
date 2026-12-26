@@ -22,6 +22,8 @@ import time
 import weakref
 from typing import Any, Dict, cast
 
+import pytest
+
 import tools.async_delegation as ad
 from tools.delegate_tool import (
     DELEGATE_TASK_SCHEMA,
@@ -58,6 +60,12 @@ def _interrupt_spy():
         calls.append(1)
 
     return _fn, calls
+
+
+# Every run that only the async registry knows. A lane is one, whatever its harness.
+_EVERY_RUN = pytest.mark.parametrize("tool, result_kind", [
+    ("delegate_claude_agent", "cli_agent"), ("delegate_reverse_engineer", "lane_receipt"),
+], ids=["claude", "lane"])
 
 
 def _seed_cli_record(
@@ -109,16 +117,17 @@ def _drop_records(*delegation_ids: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Pin 1: steer on an owned live Claude coding run -> honest not_steerable
+# Pin 1: steer on an owned live coding run -> honest not_steerable
 # ---------------------------------------------------------------------------
 
 
-def test_steer_owned_live_claude_run_is_not_steerable():
+@_EVERY_RUN
+def test_steer_owned_live_run_is_not_steerable(tool, result_kind):
     fn, calls = _interrupt_spy()
     rec = _seed_cli_record(
         "deleg_5c686284",
-        tool="delegate_claude_agent",
-        result_kind="cli_agent",
+        tool=tool,
+        result_kind=result_kind,
         parent_session_id="sess-cli-steer-1",
     )
     rec["interrupt_fn"] = fn
@@ -171,6 +180,8 @@ def test_list_shows_owned_live_coding_runs_and_excludes_the_rest():
         "deleg_3aa10003",  # foreign parent session -> hidden
         "deleg_3aa10004",  # owned but completed -> hidden
         "deleg_3aa10005",  # owned running subagent_batch -> not a coding run
+        "deleg_3aa10006",  # owned live lane -> listed
+        "deleg_3aa10007",  # foreign lane -> hidden
     )
     _seed_cli_record(
         "deleg_3aa10001",
@@ -208,10 +219,18 @@ def test_list_shows_owned_live_coding_runs_and_excludes_the_rest():
         parent_session_id="sess-cli-list-1",
         goal="Native batch unit",
     )
+    for lane_id, session in (("deleg_3aa10006", "sess-cli-list-1"), ("deleg_3aa10007", "sess-someone-else")):
+        _seed_cli_record(
+            lane_id,
+            tool="delegate_reverse_engineer",
+            result_kind="lane_receipt",
+            parent_session_id=session,
+            goal="Map the string table",
+        )
     try:
         out = json.loads(_handle_control_action("list", None, None, parent))
         listed = {e.get("subagent_id"): e for e in out.get("subagents", [])}
-        assert set(listed) == {"deleg_3aa10001", "deleg_3aa10002"}, listed
+        assert set(listed) == {"deleg_3aa10001", "deleg_3aa10002", "deleg_3aa10006"}, listed
 
         claude = listed["deleg_3aa10001"]
         assert claude["tool"] == "delegate_claude_agent"
@@ -224,6 +243,9 @@ def test_list_shows_owned_live_coding_runs_and_excludes_the_rest():
         assert second["accepting_steer"] is False
         assert second["goal"] and second["status"]
 
+        assert listed["deleg_3aa10006"]["tool"] == "delegate_reverse_engineer"
+        assert listed["deleg_3aa10006"]["accepting_steer"] is False
+
         # With an owned coding run live, the empty-registry note must be gone.
         assert "No live subagents right now" not in json.dumps(out)
     finally:
@@ -235,12 +257,13 @@ def test_list_shows_owned_live_coding_runs_and_excludes_the_rest():
 # ---------------------------------------------------------------------------
 
 
-def test_stop_owned_live_coding_run_interrupts_exactly_once():
+@_EVERY_RUN
+def test_stop_owned_live_coding_run_interrupts_exactly_once(tool, result_kind):
     fn, calls = _interrupt_spy()
     rec = _seed_cli_record(
         "deleg_4bb10001",
-        tool="delegate_claude_agent",
-        result_kind="cli_agent",
+        tool=tool,
+        result_kind=result_kind,
         parent_session_id="sess-cli-stop-1",
     )
     rec["interrupt_fn"] = fn
@@ -258,12 +281,13 @@ def test_stop_owned_live_coding_run_interrupts_exactly_once():
         _drop_records("deleg_4bb10001")
 
 
-def test_stop_foreign_coding_run_is_refused_without_interrupt():
+@_EVERY_RUN
+def test_stop_foreign_coding_run_is_refused_without_interrupt(tool, result_kind):
     fn, calls = _interrupt_spy()
     rec = _seed_cli_record(
         "deleg_4bb10002",
-        tool="delegate_claude_agent",
-        result_kind="cli_agent",
+        tool=tool,
+        result_kind=result_kind,
         parent_session_id="sess-someone-else-2",
     )
     rec["interrupt_fn"] = fn
@@ -436,10 +460,11 @@ def test_native_subagent_still_listed_and_steerable():
 # ---------------------------------------------------------------------------
 
 
-def test_envelope_streams_control_handle_for_claude_run():
+@_EVERY_RUN
+def test_envelope_streams_control_handle_for_coding_run(tool, result_kind):
     payload = ad.build_background_acceptance_envelope(
-        tool="delegate_claude_agent",
-        result_kind="cli_agent",
+        tool=tool,
+        result_kind=result_kind,
         delegation_id="deleg_5c686284",
     )
     assert payload["control"] == {

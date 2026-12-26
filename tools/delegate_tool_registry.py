@@ -229,10 +229,9 @@ def _owns_subagent_record(record: Dict[str, Any], parent_agent: Any) -> bool:
     # Compression rotation on either side: compare lineage tips.
     return _resolve_session_lineage(owner_sid, parent_agent) in {parent_sid, _resolve_session_lineage(parent_sid, parent_agent)}
 
-# Live CLI coding runs (delegate_claude_agent) register ONLY in
-# tools.async_delegation._records under a deleg_* id — there
-# is no _active_subagents entry, which is why steer/stop used to miss them.
-_CODING_RUN_KINDS = frozenset({"cli_agent"})
+# Live coding runs (async_delegation.CODING_RUN_KINDS: delegate_claude_agent and
+# the lanes) register ONLY in tools.async_delegation._records under a deleg_* id
+# — there is no _active_subagents entry, which is why steer/stop used to miss them.
 # "finalizing" is already delivering its terminal result — not controllable.
 _CODING_RUN_LIVE_STATES = frozenset({"running", "stalling"})
 _STEER_MESSAGE_REQUIRED = (
@@ -281,13 +280,13 @@ def _owned_live_coding_run(sid: str, parent_agent: Any) -> Optional[Dict[str, An
     (it may hit the parent's SessionDB) and interrupting happens outside it
     too, so an ``interrupt_fn`` that re-enters the registry cannot deadlock.
     None when absent, not a coding run, no longer live, or not owned."""
-    from tools.async_delegation import _records, _records_lock
+    from tools.async_delegation import CODING_RUN_KINDS, _records, _records_lock
 
     with _records_lock:
         record = _records.get(sid)
         if record is None:
             return None
-        if record.get("result_kind") not in _CODING_RUN_KINDS:
+        if record.get("result_kind") not in CODING_RUN_KINDS:
             return None
         if record.get("status") not in _CODING_RUN_LIVE_STATES:
             return None
@@ -300,12 +299,12 @@ def _owned_live_coding_run(sid: str, parent_agent: Any) -> Optional[Dict[str, An
 def _coding_run_list_entries(parent_agent: Any) -> List[Dict[str, Any]]:
     """list entries for owned live coding runs. The deleg_* id doubles as the
     subagent_id the model steers/stops with; steer is never accepted."""
-    from tools.async_delegation import _records, _records_lock
+    from tools.async_delegation import CODING_RUN_KINDS, _records, _records_lock
 
     with _records_lock:
         candidates = [
             dict(r) for r in _records.values()
-            if r.get("result_kind") in _CODING_RUN_KINDS
+            if r.get("result_kind") in CODING_RUN_KINDS
             and r.get("status") in _CODING_RUN_LIVE_STATES
         ]
     entries: List[Dict[str, Any]] = []
@@ -328,11 +327,11 @@ def _coding_run_list_entries(parent_agent: Any) -> List[Dict[str, Any]]:
 
 def _coding_run_steer_reply(sid: str) -> str:
     """Honest steer answer for a live owned coding run: no error — the run IS
-    live and owned — but no text can be injected (Claude runs with stdin
-    closed), so the reply says how to act instead."""
+    live and owned — but no text can be injected (a run takes no input once it
+    started), so the reply says how to act instead."""
     note = (
-        f"Live coding run '{sid}' cannot accept mid-run text: a Claude CLI "
-        "run's stdin is closed. To change "
+        f"Live coding run '{sid}' cannot accept mid-run text: it takes no "
+        "input once started. To change "
         f"course, stop it first (action='stop', subagent_id='{sid}' — the "
         "same id), then re-delegate a new run carrying the course correction."
     )
@@ -427,7 +426,7 @@ def _handle_control_action(action: str, subagent_id: Optional[str], message: Opt
     with _active_subagents_lock:
         record = _active_subagents.get(sid)
     if record is None or not _owns_subagent_record(record, parent_agent):
-        # deleg_* CLI coding runs live only in the async-delegation
+        # deleg_* coding runs live only in the async-delegation
         # registry: steer must answer honestly (never "No live subagent"),
         # stop must reach the runner's interrupt channel.
         coding_run = _owned_live_coding_run(sid, parent_agent)
