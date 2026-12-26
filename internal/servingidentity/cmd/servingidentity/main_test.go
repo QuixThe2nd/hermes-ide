@@ -65,6 +65,10 @@ func TestRequestMappingMatchesSharedTable(t *testing.T) {
 			if got := recordVerdictFromRequest(request); got != str(c.Expect) {
 				t.Errorf("%s: got %q want %q", c.Name, got, str(c.Expect))
 			}
+		case "note_eligibility":
+			if got := eligibilityVerdictFromRequest(request); got != str(c.Expect) {
+				t.Errorf("%s: got %q want %q", c.Name, got, str(c.Expect))
+			}
 		case "owner_guard":
 			if got := servingidentity.OwnerAction(intValue(request["serving_pid"]),
 				identifyFromRecord(request["identify"]),

@@ -1909,13 +1909,17 @@ class TurnRunner(_TurnRunnerCore):
         # or its wording changes. When that record names a different process, a transition note
         # rides beside it: persisted context carried over (not a new task); process-local state
         # (terminals, background processes, kernels, caches, pids) did not and must be revalidated.
-        from gateway.serving_transition import session_turn_notes
+        # Only the main profile's turns get these notes; a named profile's turn never reads or
+        # writes its served-by record.
+        from gateway.serving_transition import active_profile_gets_serving_notes, session_turn_notes
         from gateway.context_injection_labels import join_turn_notes, tag_turn_note
 
         turn_notes = list(runner._consume_pending_turn_sidecar_notes(ctx.session_key))
-        runtime_note, transition_note, delta_note, pending_served_note = session_turn_notes(
-            getattr(runner, "session_store", None),
-            getattr(ctx, "session_id", None), runner)
+        runtime_note = transition_note = delta_note = pending_served_note = None
+        if active_profile_gets_serving_notes():
+            runtime_note, transition_note, delta_note, pending_served_note = session_turn_notes(
+                getattr(runner, "session_store", None),
+                getattr(ctx, "session_id", None), runner)
         if runtime_note:
             # The per-turn serving-identity runtime note is serving-process
             # info, not a restart notice — it names which process serves THIS

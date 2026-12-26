@@ -123,6 +123,30 @@ func TestRecordAndOwnerOpsMatchSharedTable(t *testing.T) {
 	}
 }
 
+// TestNoteEligibilityMatchesSharedTable drives the profile gate through the
+// table both twins read: the main install (or a failed lookup) stages the
+// serving notes, every named profile skips them.
+func TestNoteEligibilityMatchesSharedTable(t *testing.T) {
+	verdicts := map[string]int{}
+	for _, c := range loadSharedCases(t) {
+		if c.Op != "note_eligibility" {
+			continue
+		}
+		input, _ := c.Input.(map[string]any)
+		got := "skip"
+		if ProfileGetsServingNotes(tableString(input["profile"])) {
+			got = "stage"
+		}
+		if got != c.expectString() {
+			t.Errorf("%s: got %q want %q", c.Name, got, c.expectString())
+		}
+		verdicts[got]++
+	}
+	if verdicts["stage"] == 0 || verdicts["skip"] == 0 {
+		t.Errorf("the table must exercise both verdicts, got %v", verdicts)
+	}
+}
+
 // TestAckRewriteAndTurnNotesMatchSharedTable pins the two JSON-valued
 // ops: the control-socket ack rewrite and the per-turn note pair.
 func TestAckRewriteAndTurnNotesMatchSharedTable(t *testing.T) {

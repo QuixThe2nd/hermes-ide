@@ -37,6 +37,26 @@ logger = logging.getLogger(__name__)
 META_KEY_PREFIX = "served_by:"
 
 
+def active_profile_gets_serving_notes() -> bool:
+    """Whether the current turn belongs to the main install.
+
+    The serving notes are for the agent that looks after the gateway, so a
+    turn under a named profile gets none. Call it once per turn, inside the
+    turn's profile scope, and never keep the answer: one multiplexed runner
+    serves many profiles, and outside a scope this reads the launch profile.
+    ``custom`` is a main install in a non-standard home. If the lookup fails
+    the turn counts as main, because losing the notes there is worse than an
+    extra note elsewhere. Shared contract with ``internal/servingidentity``.
+    """
+    try:
+        from hermes_cli.profiles import get_active_profile_name
+
+        return (get_active_profile_name() or "default") in ("default", "custom")
+    except Exception:
+        logger.debug("serving notes: active profile lookup failed", exc_info=True)
+        return True
+
+
 def _meta_key(session_id: str) -> str:
     return f"{META_KEY_PREFIX}{session_id}"
 

@@ -78,7 +78,7 @@ def _table_runner(snap: dict):
 # line list. The Go binary prints them differently: the scalar ops print a
 # bare value, the ack-rewrite op prints JSON.
 _VALUE_OPS = ("note", "transition", "record", "owner_guard", "owner_refusal",
-              "ack_rewrite", "code_delta_decision", "code_delta_note")
+              "ack_rewrite", "code_delta_decision", "code_delta_note", "note_eligibility")
 
 # The ack-rewrite op prints JSON (its value is a dict), not a bare scalar.
 _BARE_OUTPUT_OPS = tuple(o for o in _VALUE_OPS if o != "ack_rewrite")
@@ -140,6 +140,12 @@ def _python_render(case: dict):
         return ("write" if _record_write_needed(
             request["stored"], request["record"]["pid"],
             request["record"]["start_time"], request.get("note")) else "skip")
+    if case["op"] == "note_eligibility":
+        from gateway.serving_transition import active_profile_gets_serving_notes
+        profile = case["input"]["profile"]
+        lookup = {"side_effect": OSError} if profile is None else {"return_value": profile}
+        with patch("hermes_cli.profiles.get_active_profile_name", **lookup):
+            return "stage" if active_profile_gets_serving_notes() else "skip"
     if case["op"] == "code_delta_decision":
         from gateway.serving_codedelta import code_delta_decision
         request = case["input"]
@@ -266,6 +272,11 @@ def test_shared_table_covers_the_honesty_contract():
         "record_same_process_skip",
         "record_process_change_write",
         "record_invalid_session_skip",
+        # serving notes go only to the main install; a failed lookup is main
+        "note_eligibility_default_profile",
+        "note_eligibility_custom_home",
+        "note_eligibility_lookup_failed",
+        "note_eligibility_named_profile",
         # CONTRACT CHANGE: the record durably remembers the exact note the
         # session saw; an unchanged note is a skip, a wording change writes,
         # and the turn composition suppresses the proven-seen note

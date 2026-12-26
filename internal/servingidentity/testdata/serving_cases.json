@@ -1373,6 +1373,42 @@
         "git aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa aaaaaaaa 1.2.3",
         "git aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa aaaaaaaa 1.2.3"
       ]
+    },
+    {
+      "name": "note_eligibility_default_profile",
+      "op": "note_eligibility",
+      "input": {"profile": "default"},
+      "expect": "stage"
+    },
+    {
+      "name": "note_eligibility_custom_home",
+      "op": "note_eligibility",
+      "input": {"profile": "custom"},
+      "expect": "stage"
+    },
+    {
+      "name": "note_eligibility_lookup_failed",
+      "op": "note_eligibility",
+      "input": {"profile": null},
+      "expect": "stage"
+    },
+    {
+      "name": "note_eligibility_named_profile",
+      "op": "note_eligibility",
+      "input": {"profile": "coder"},
+      "expect": "skip"
+    },
+    {
+      "name": "note_eligibility_named_like_default",
+      "op": "note_eligibility",
+      "input": {"profile": "default-2"},
+      "expect": "skip"
+    },
+    {
+      "name": "note_eligibility_named_main",
+      "op": "note_eligibility",
+      "input": {"profile": "main"},
+      "expect": "skip"
     }
   ]
 }

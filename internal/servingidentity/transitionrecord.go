@@ -384,6 +384,37 @@ func StageServedBy(
 	return notes, delta, pending
 }
 
+// ProfileGetsServingNotes is the decision twin of
+// gateway.serving_transition.active_profile_gets_serving_notes: the serving
+// notes are for the agent that looks after the gateway, so only the main
+// install's turns get them. "custom" is a main install in a non-standard
+// home. An empty name means the lookup failed, and that turn counts as main:
+// losing the notes there is worse than an extra note elsewhere.
+func ProfileGetsServingNotes(profile string) bool {
+	switch profile {
+	case "", "default", "custom":
+		return true
+	}
+	return false
+}
+
+// StageForProfile is StageServedBy behind the profile gate, the decision twin
+// of the gateway's per-turn wiring. A named profile's turn stages nothing and
+// neither reads nor writes the session's record: recording this process would
+// claim the session was told about a handoff it never saw.
+func StageForProfile(
+	profile, sessionID string,
+	s Snapshot,
+	get func(string) string,
+	set func(string, string) error,
+	render DeltaRender,
+) ([]string, string, string) {
+	if !ProfileGetsServingNotes(profile) {
+		return nil, "", ""
+	}
+	return StageServedBy(sessionID, s, get, set, render)
+}
+
 // derefCodeSHA renders a sha pointer as the EncodeRecord string form.
 func derefCodeSHA(sha *string) string {
 	if sha == nil {
