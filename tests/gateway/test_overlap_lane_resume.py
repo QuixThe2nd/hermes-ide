@@ -33,7 +33,8 @@ def _hand_over(lane, old: GatewayProcess, delegation: str, **serve) -> GatewayPr
     """The successor of *old*, once it waits for the run of *delegation*."""
     new = lane.gateway(**serve)
     old.die()
-    _wait_until(lambda: lane.owner(delegation) == new.pid)
+    _wait_until(lambda: delegation in new.call("delegations"))  # the row names its new owner a moment earlier
+    assert lane.owner(delegation) == new.pid
     return new
 
 

@@ -130,25 +130,32 @@ write only ever keeps such an entry, never adds it back: if it is missing, it be
 profile's file or a successor settled it. The file is per profile: a multiplexer does
 both for every served profile too (`gateway/run_profile_reconcile.py::run_in_secondary_profiles`).
 
-**A detached lane run is finished by the next gateway.** A coding lane's omp runs in its own systemd
-unit, so it outlives the gateway that waits for it. Before each launch the lane names the run on its
-ledger row (`task_json.detached_run`, `async_delegation_handover.py::record_detached_run`). Once the
-row's owner process is gone, the gateway serving that profile takes the row over and runs the normal
-lane code again, which waits for the recorded unit instead of launching one
-(`delegate_lane_tool.py::resume_lane`): parsing, resuming, review, receipt and delivery have one
-implementation. The row also carries what a resume depends on (start time, `restores`, `dropped`): add
-any new such state there and read it with a default, since rows of the previous version lack it. Only
-that row reports the run; its process entry has no watcher. A closing gateway does not interrupt such a
-delegation (`async_delegation.py::interrupt_all`): between two runs that would report the first one's
-failure as the result. `/stop` still ends it.
-`recover_abandoned_delegations` leaves such rows alone, because CLI starts call it too. Goal lanes,
-claude lanes and subagent lanes record no run and still end as "outcome unknown".
+**A detached run is finished by the next gateway.** The omp or claude process of a coding lane, and that
+of a background `delegate_claude_agent`, runs in its own systemd unit, so it outlives the gateway that
+waits for it. Before each launch the run is named on its delegation's ledger row
+(`task_json.detached_run`, `async_delegation_handover.py::record_detached_run`). Once the row's owner
+process is gone, the gateway serving that profile takes the row over and runs the normal code again,
+which waits for the recorded unit instead of launching one (`delegate_lane_tool.py::resume_lane`,
+`claude_agent_tool.py::resume_claude_background`): parsing, resuming, review, receipt and delivery have
+one implementation. The row also carries what a resume depends on (start time, `restores`, `dropped`, a
+lane's `claude_soul_file`): add any new such state there and read it with a default, since rows of the
+previous version lack it. Never put a key or an environment value there. A file the run reads belongs
+to the run, not to the gateway: whoever sees the run end removes it. Only that row reports the run; the
+process entry of an omp run has no watcher, and a claude run has no entry. A closing gateway does not
+interrupt such a delegation (`async_delegation.py::interrupt_all`): between two runs that would report the
+first one's failure as the result. `/stop` still ends it.
+`recover_abandoned_delegations` leaves such rows alone, because CLI starts call it too. Goal lanes and
+subagent lanes record no run and still end as "outcome unknown". A gateway older than a row's kind of run
+cannot finish it: after a downgrade a claude lane starts a second run, a background claude run reports a
+failure.
 
 **A recovered process reports only what it recorded.** Nobody can wait for a process another gateway
-started. A harness service writes its exit code next to its output (`ProcessSession.output_path`), and
-the exit notice reads both. Without such a record the exit code stays None: never fill in 0. The
-gateway that launched the run waits for it in a turn. If it got the result (`receipt_path` exists), no
-other gateway reports it. While it lives without a receipt, the others keep the run listed and wait.
+started. A harness service writes its exit code next to its output (`<output>.code`; the output is
+`ProcessSession.output_path` or the row's `detached_run.stdout`), and the exit notice or the delegation's
+result reads both. Without such a record the exit code stays None: never fill in 0, nor any other code.
+Most likely somebody stopped the unit, so such a run is not started again either. The gateway that
+launched the run waits for it in a turn. If it got the result (`receipt_path` exists), no other gateway
+reports it. While it lives without a receipt, the others keep the run listed and wait.
 
 ## Delegation (`tools/delegate_tool.py`)
 

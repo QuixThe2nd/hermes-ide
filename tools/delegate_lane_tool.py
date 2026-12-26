@@ -66,6 +66,9 @@ def _run_omp(spec, task, workdir, model, timeout_seconds, _context):
 
 
 def _run_external(spec, task, workdir, model, timeout_seconds, context):
+    if context.get("_lane_resume"):
+        from tools.claude_agent_tool import resume_claude_run
+        return resume_claude_run(context["_lane_resume"])
     from tools.delegate_tool import _delegate_agent_handler
 
     args = {
@@ -83,6 +86,11 @@ def _run_external(spec, task, workdir, model, timeout_seconds, context):
     # delivery mode through the trusted internal channel (model args would be
     # ignored — there is no public `background` parameter).
     forwarded["background"] = False
+    evidence = context.get("_lane_evidence")
+    if evidence is not None:
+        from tools.async_delegation_handover import record_detached_run
+        forwarded["record"] = partial(
+            record_detached_run, evidence["delegation_id"], **evidence["detached_run"])
     return _delegate_agent_handler(args, **forwarded)
 
 
@@ -164,6 +172,8 @@ def _one_line(value: Any) -> str:
 
 
 def _quota_failure(payload: Mapping[str, Any]) -> bool:
+    if _succeeded(payload) or payload.get("stopped"):
+        return False  # a stopped run stays stopped, whatever its last output mentions
     return payload.get("quota") is True or is_quota_error(payload) or is_quota_error(_error(payload))
 
 
@@ -267,7 +277,7 @@ def _execute_lane_chain(
     whether it runs on the caller's thread or on the async-delegation worker.
 
     ``_lane_resume`` in the context is the detached run a previous gateway recorded: the chain
-    goes on with it, at the model it belongs to.
+    goes on with it, at the model it belongs to, and takes over its soul file.
     """
     resume, evidence = dispatch_context.get("_lane_resume"), dispatch_context.get("_lane_evidence")
     attempts = list(resume["attempts"]) if resume else []
@@ -280,7 +290,8 @@ def _execute_lane_chain(
                 # What a gateway that replaces this one needs to go on from here.
                 evidence["detached_run"] = {
                     "spec": {**spec, "models": list(spec["models"][index:])}, "prompt": prompt, "workdir": workdir,
-                    "timeout_seconds": timeout_seconds, "attempts": list(attempts)}
+                    "timeout_seconds": timeout_seconds, "attempts": list(attempts),
+                    "claude_soul_file": claude_soul_file}
             if index:
                 dispatch_context = {key: value for key, value in dispatch_context.items() if key != "_lane_resume"}
             try:
@@ -292,9 +303,9 @@ def _execute_lane_chain(
             error = _error(payload)
             attempts.append({
                 "model": model, "success": _succeeded(payload),
-                "error": error or None, "quota": not _succeeded(payload) and _quota_failure(payload),
+                "error": error or None, "quota": _quota_failure(payload),
             })
-            if _succeeded(payload) or not _quota_failure(payload):
+            if not _quota_failure(payload):
                 break
     finally:
         if claude_soul_file:
@@ -365,9 +376,10 @@ def _background_result(receipt_json: str) -> Dict[str, Any]:
 
 def resume_lane(run: Mapping[str, Any], task: str, evidence: Dict[str, Any]) -> Dict[str, Any]:
     """Finish a lane whose detached *run* outlived the gateway that started it (async_delegation_handover)."""
+    soul_file = run.get("claude_soul_file")
     return _background_result(_execute_lane_chain(
         run["spec"], task, run["prompt"], run["workdir"], run["timeout_seconds"],
-        {"_lane_evidence": evidence, "_lane_resume": run}, None,
+        {"_lane_evidence": evidence, "_lane_resume": run, "_claude_soul_file": soul_file}, soul_file,
     ))
 
 

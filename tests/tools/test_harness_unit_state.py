@@ -451,8 +451,31 @@ def test_agent_unit_that_died_without_a_code_ends_the_run(systemd, tmp_path, use
 
     error, _text, code = _run_cli(tmp_path, lambda proc: systemd.units["system"].clear())
 
-    assert (error, code) == (None, 1)
+    assert (error, code) == (None, None)
     assert time.monotonic() - started < 10
+
+
+@pytest.mark.parametrize("ending,silent_for,limits", [
+    ("timeout", 0, {"timeout_seconds": 60}),
+    ("stalled", 100, {"stall_watchdog_seconds": 60}),
+    (None, 30, {"timeout_seconds": 3600, "stall_watchdog_seconds": 60}),
+])
+def test_adopted_agent_run_keeps_its_limits(systemd, tmp_path, ending, silent_for, limits):
+    log = tmp_path / "run.jsonl"
+    log.write_text("first\n")
+    os.utime(log, (time.time() - silent_for,) * 2)
+    systemd.units["system"][UNIT] = _running()
+    systemd.outputs[UNIT] = log
+    if ending is None:
+        threading.Timer(0.5, _finish_cli, (systemd, UNIT, 0)).start()
+
+    error, _path, text, duration, code = runner.adopt_agent_cli(UNIT, log, started_at=time.time() - 100, **limits)
+
+    assert error == ending
+    assert 100 <= duration < 110
+    assert systemd.stopped == ([UNIT] if ending else [])
+    if ending is None:
+        assert (text, code) == ("first\nlast\n", 0)
 
 
 def test_exit_code_file_that_is_still_being_written_is_not_an_exit(systemd, tmp_path):

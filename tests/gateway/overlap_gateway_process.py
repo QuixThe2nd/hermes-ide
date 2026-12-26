@@ -85,8 +85,9 @@ def _run_lane(workdir: str) -> str:
 
 
 def _act_as_service() -> None:
-    from tools import delegate_tool_omp
-    delegate_tool_omp.caller_killed_service_cgroup = lambda: "/system.slice/gateway.service"
+    from tools import delegate_tool_omp, harness_persist
+    for module in (delegate_tool_omp, harness_persist):
+        module.caller_killed_service_cgroup = lambda: "/system.slice/gateway.service"
 
 
 def _enter_chat(chat: str, profile: str = "main") -> list:
@@ -95,14 +96,14 @@ def _enter_chat(chat: str, profile: str = "main") -> list:
                             session_key=f"agent:{profile}:discord:dm:{chat}")
 
 
-def _dispatch_lane(task: str, workdir: str, chat: str = "123", home: str = "", timeout_seconds: int = 0) -> dict:
-    """The model's own lane call, in a Discord chat of the default profile or of the one at *home*."""
+def _start_in_chat(start, chat: str, home: str = "") -> dict:
+    """The reply to *start*, a call the model makes to begin work, in a Discord chat of the default
+    profile or of the one at *home*."""
     from contextlib import nullcontext
 
     from gateway.run import _profile_runtime_scope
     from gateway.session_context import clear_session_vars
     from tools import async_delegation, workstart_bridge
-    from tools.delegate_lane_tool import delegate_lane
 
     _act_as_service()
     # Go helpers decide this and word the reply. Compiling them into every temporary home takes seconds.
@@ -111,9 +112,21 @@ def _dispatch_lane(task: str, workdir: str, chat: str = "123", home: str = "", t
     with _profile_runtime_scope(Path(home)) if home else nullcontext():
         tokens = _enter_chat(chat, Path(home).name if home else "main")
         try:
-            return json.loads(delegate_lane("backend_dev", task, workdir, timeout_seconds=timeout_seconds))
+            return json.loads(start())
         finally:
             clear_session_vars(tokens)
+
+
+def _dispatch_lane(task: str, workdir: str, chat: str = "123", home: str = "", timeout_seconds: int = 0) -> dict:
+    from tools.delegate_lane_tool import delegate_lane
+    return _start_in_chat(
+        lambda: delegate_lane("backend_dev", task, workdir, timeout_seconds=timeout_seconds), chat, home)
+
+
+def _dispatch_claude(task: str, workdir: str, chat: str = "123", home: str = "", timeout_seconds: int = 0) -> dict:
+    from tools.delegate_tool import _delegate_agent_handler
+    call = {"backend": "claude", "goal": task, "workdir": workdir, "timeout_seconds": timeout_seconds}
+    return _start_in_chat(lambda: _delegate_agent_handler(call), chat, home)
 
 
 def _run_inline_harness(argv: list[str], workdir: str, home: str = "") -> None:
@@ -216,6 +229,12 @@ def _interrupt_chat(chat: str) -> int:
     return interrupt_for_session(session_key=f"agent:main:discord:dm:{chat}", reason="stop_command")
 
 
+def _delegations() -> list[str]:
+    """The delegations a worker of this gateway has begun to wait for; only those can be interrupted."""
+    from tools.async_delegation import list_async_delegations
+    return [record["delegation_id"] for record in list_async_delegations() if record.get("runner_tid")]
+
+
 def _agent_that_owns(task_id: str):
     from agent.turn_context import _bind_turn_identity
     from run_agent import AIAgent
@@ -298,10 +317,12 @@ _OPS = {
     "spawn": _spawn,
     "run_lane": _run_lane,
     "dispatch_lane": _dispatch_lane,
+    "dispatch_claude": _dispatch_claude,
     "run_inline_harness": _run_inline_harness,
     "serve_chats": _serve_chats,
     "interrupt_all": _interrupt_all,
     "interrupt_chat": _interrupt_chat,
+    "delegations": _delegations,
     "stop": _stop,
     "start_multiplexer": _start_multiplexer,
     "hub_state_path": _hub_state_path,

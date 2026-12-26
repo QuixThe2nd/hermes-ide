@@ -183,6 +183,7 @@ class _ServiceProc:
         self.pid = pid
         self.unit = unit
         self.returncode = None
+        self.exit_unknown = False  # ended, but nothing says how; ``returncode`` is 1 then
         self._code_path = Path(str(stdout_path) + ".code")
 
     def terminate(self) -> None:
@@ -201,6 +202,7 @@ class _ServiceProc:
                 return None
             # The wrapper may have recorded its code after the read above.
             code = recorded_exit_code(self._code_path)
+        self.exit_unknown = code is None
         self.returncode = 1 if code is None else code
         return self.returncode
 
@@ -219,10 +221,10 @@ class _ServiceProc:
             self.returncode = -15
 
 
-def _spawn_agent_cli(cmd, *, workdir, env, log_path_for):
+def _spawn_agent_cli(cmd, *, workdir, env, log_path_for, record=None):
     """Spawn in-cgroup unless a unit stop would kill the tool call. Returns the process and its log path,
     ``log_path_for`` the number that ends the log's name."""
-    from tools.harness_persist import caller_killed_service_cgroup, launch_detached_service
+    from tools.harness_persist import caller_killed_service_cgroup, launch_detached_service, new_harness_unit
     if not caller_killed_service_cgroup():
         proc = subprocess.Popen(
             cmd, cwd=workdir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -231,11 +233,15 @@ def _spawn_agent_cli(cmd, *, workdir, env, log_path_for):
         return proc, log_path_for(proc.pid)
     # The service opens the log before the run has a pid.
     log_path = log_path_for(int(uuid.uuid4().hex[:12], 16))
+    unit = new_harness_unit()
+    if record is not None:
+        # Before the launch: a gateway that dies during it leaves no run nobody knows of.
+        record(unit=unit, stdout=str(log_path), started_at=time.time())
     launched = launch_detached_service(
         list(cmd), cwd=str(workdir), env=env, stdout_path=log_path,
-        stderr_path=log_path.with_name(log_path.name + ".err"),
+        stderr_path=log_path.with_name(log_path.name + ".err"), unit=unit,
     )
-    return _ServiceProc(launched["pid"], launched["unit"], log_path), log_path
+    return _ServiceProc(launched["pid"], unit, log_path), log_path
 
 
 def run_agent_cli(
@@ -250,6 +256,7 @@ def run_agent_cli(
     env: Optional[Mapping[str, str]] = None,
     on_spawn: Optional[Callable[[Path], None]] = None,
     on_proc: Optional[Callable[[subprocess.Popen], None]] = None,
+    record: Optional[Callable[..., object]] = None,
 ) -> Tuple[Optional[str], str, str, float, Optional[int]]:
     """Spawn the agent, stream stdout to a log file, enforce watchdogs.
 
@@ -280,7 +287,11 @@ def run_agent_cli(
     ``interrupt_fn``, so an explicit stop can kill the process group even if
     the monitoring thread is briefly descheduled.
 
+    ``record`` gets what ``adopt_agent_cli`` needs to go on with a run that is
+    about to start in a system service of its own.
+
     Returns ``(error_code, log_path, log_text, duration_seconds, returncode)``.
+    ``returncode`` is None for such a run that ended without recording one.
     """
     start_mono = time.monotonic()
 
@@ -295,7 +306,8 @@ def run_agent_cli(
         )
         return log_dir / f"{run_timestamp}-{number}.jsonl"
 
-    proc, log_path = _spawn_agent_cli(cmd, workdir=workdir, env=dict(env), log_path_for=log_path_for)
+    proc, log_path = _spawn_agent_cli(
+        cmd, workdir=workdir, env=dict(env), log_path_for=log_path_for, record=record)
 
     if on_proc is not None:
         try:
@@ -314,6 +326,25 @@ def run_agent_cli(
     return _watch_agent_cli(
         proc, log_path, start_mono=start_mono, timeout_seconds=timeout_seconds,
         stall_watchdog_seconds=stall_watchdog_seconds,
+    )
+
+
+def adopt_agent_cli(
+    unit: str,
+    log_path: Path,
+    *,
+    started_at: float,
+    timeout_seconds: int = 0,
+    stall_watchdog_seconds: float = 0.0,
+    on_proc: Optional[Callable[["_ServiceProc"], None]] = None,
+) -> Tuple[Optional[str], str, str, float, Optional[int]]:
+    """Go on with a run that ``run_agent_cli`` recorded in a gateway that is gone."""
+    proc = _ServiceProc(None, unit, log_path)  # by now its pid may be that of another process
+    if on_proc is not None:
+        on_proc(proc)
+    return _watch_agent_cli(
+        proc, log_path, start_mono=time.monotonic() - (time.time() - started_at),
+        timeout_seconds=timeout_seconds, stall_watchdog_seconds=stall_watchdog_seconds,
     )
 
 
@@ -416,5 +447,7 @@ def _watch_agent_cli(
             returncode = proc.wait(timeout=_TERMINATE_GRACE_SECONDS)
         except Exception:
             returncode = -1
+    if error_code is None and getattr(proc, "exit_unknown", False):
+        returncode = None
 
     return error_code, str(log_path), log_text, duration, returncode

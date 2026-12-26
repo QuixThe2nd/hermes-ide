@@ -1,9 +1,10 @@
 """Let the next gateway finish a delegation whose run outlived the gateway that dispatched it.
 
-A coding lane can run in a system service of its own. The run then survives a gateway restart, but the
-thread that waits for it does not. So the delegation's ledger row names the run, and once the row's owner
-is gone the gateway that now serves the profile takes the row over. It waits for the run inside the normal
-lane code: parsing, resuming, review, receipt and delivery are those of a run nothing interrupted.
+A coding lane or a background Claude run can run in a system service of its own. The run then survives a
+gateway restart, but the thread that waits for it does not. So the delegation's ledger row names the run,
+and once the row's owner is gone the gateway that now serves the profile takes the row over. It waits for
+the run inside the code that would have waited in the first gateway: parsing, resuming, review, receipt and
+delivery are those of a run nothing interrupted.
 """
 
 from __future__ import annotations
@@ -89,6 +90,7 @@ def _requeue(row: Dict[str, Any]) -> None:
 
 def _take_over(row: Dict[str, Any]) -> None:
     """Become the owner of an unfinished delegation and wait for its run on a normal delegation worker."""
+    from tools.claude_agent_tool import resume_claude_background
     from tools.delegate_lane_tool import resume_lane
     from tools.delegate_tool import _get_max_async_children
 
@@ -98,13 +100,14 @@ def _take_over(row: Dict[str, Any]) -> None:
     if not _change_owner(delegation_id, dead, own):
         return
     evidence: Dict[str, Any] = {"delegation_id": delegation_id}
+    resume = resume_claude_background if task.get("result_kind") == _ad.RESULT_KIND_CLI_AGENT else resume_lane
     dispatch = _ad._dispatch(
         delegation_id=delegation_id, goal=task["goal"], goals=None, context=task.get("context"), toolsets=None,
         role=task.get("role") or "", model=task.get("model"), session_key=row["origin_session"],
         parent_session_id=row["parent_session_id"], origin_ui_session_id=row["origin_ui_session_id"] or "",
         origin_session_id=row["origin_session_id"] or "", tool=task.get("tool") or "",
         result_kind=task.get("result_kind") or "", interrupt_fn=None, progress_fn=None, startup_evidence=evidence,
-        runner=partial(resume_lane, task["detached_run"], task["goal"], evidence),
+        runner=partial(resume, task["detached_run"], task["goal"], evidence),
         max_async_children=_get_max_async_children(), capacity_error=str,
         adopted={"dispatched_at": row["dispatched_at"], "_outlives_gateway": True,
                  **{key: task[key] for key in ("goal_id", *_ad._ROUTING_KEYS) if key in task}})

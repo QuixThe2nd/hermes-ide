@@ -49,7 +49,7 @@ def _patch_stream(monkeypatch, *, watchdog=None, log_path="/tmp/log.jsonl",
     """
 
     def _fake(cmd, *, workdir, timeout_seconds, log_dir, run_timestamp,
-              on_spawn=None, on_proc=None):
+              on_spawn=None, on_proc=None, record=None):
         if on_spawn is not None:
             on_spawn(Path(log_path))
         return watchdog, log_path, log_text, 1.0, rc

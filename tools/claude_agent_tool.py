@@ -77,11 +77,12 @@ import time
 from datetime import datetime
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from hermes_constants import get_hermes_home
 from tools.agent_cli_runner import (
     _clamp_timeout_seconds as _clamp_timeout_seconds_impl,
+    adopt_agent_cli,
     run_agent_cli,
 )
 from tools.claude_run_receipts import write_spawn_receipt
@@ -458,12 +459,14 @@ def _run_and_stream(
     run_timestamp: str,
     on_spawn: Optional[Callable[[Path], None]] = None,
     on_proc: Optional[Callable[[subprocess.Popen], None]] = None,
+    record: Optional[Callable[..., Any]] = None,
 ) -> Tuple[Optional[str], str, str, float, Optional[int]]:
     """Spawn the agent, stream stdout to a log file, enforce watchdogs.
 
     ``on_spawn`` is handed straight to ``run_agent_cli`` — invoked once with
     the resolved log path, right after spawn. ``on_proc`` likewise receives
     the ``Popen`` itself (the handle a background run's interrupt kills).
+    ``record`` notes a detached run for a gateway that replaces this one.
 
     Returns ``(error_code, log_path, log_text, duration_seconds, returncode)``.
     """
@@ -476,6 +479,7 @@ def _run_and_stream(
         run_timestamp=run_timestamp,
         on_spawn=on_spawn,
         on_proc=on_proc,
+        record=record,
     )
 
 
@@ -558,6 +562,7 @@ def delegate_claude_agent(
     session_id: str | None = None,
     tool_call_id: str | None = None,
     system_prompt_file: str | None = None,
+    record: Optional[Callable[..., Any]] = None,
 ) -> str:
     """Delegate one dev task to the Claude Code CLI.
 
@@ -576,6 +581,10 @@ def delegate_claude_agent(
     The hidden ``session_id``/``tool_call_id`` pair the gateway supplies
     keys the spawn correlation receipt (see ``_spawn_on_spawn``); it is
     otherwise unused and its absence changes nothing.
+
+    ``record`` is for a blocking call on a delegation worker: it names the
+    run on that delegation's row (``async_delegation_handover``). A
+    background run records itself.
     """
     del task_id  # reserved; unused
 
@@ -760,6 +769,7 @@ def delegate_claude_agent(
         goal_brief_path=goal_brief_path,
         on_spawn=on_spawn,
         task_text=str(task),
+        record=record,
     )
 
 
@@ -774,6 +784,7 @@ def _run_claude_agent_sync(
     on_spawn: Optional[Callable[[Path], None]] = None,
     on_proc: Optional[Callable[[subprocess.Popen], None]] = None,
     task_text: str = "",
+    record: Optional[Callable[..., Any]] = None,
 ) -> str:
     """Spawn the CLI, wait for it to exit, and return its result inline.
 
@@ -781,8 +792,8 @@ def _run_claude_agent_sync(
     moment the run's log path is known — the delegated dispatches pass
     the correlation hook so the spawn receipt is durable before the run
     can complete."""
-    try:
-        watchdog_error, log_path, log_text, duration, returncode = _run_and_stream(
+    return _claude_result(
+        lambda: _run_and_stream(
             cmd,
             workdir=workdir,
             timeout_seconds=clamped_timeout,
@@ -790,7 +801,38 @@ def _run_claude_agent_sync(
             run_timestamp=run_timestamp,
             on_spawn=on_spawn or _emit_viewer_progress_notice,
             on_proc=on_proc,
-        )
+            record=record and partial(record, goal_brief_path=goal_brief_path),
+        ),
+        goal_brief_path=goal_brief_path,
+        task_text=task_text,
+    )
+
+
+def resume_claude_run(run: Mapping[str, Any], on_proc: Optional[Callable[[Any], None]] = None) -> str:
+    """The result of a detached *run* whose gateway is gone, as recorded by it (async_delegation_handover)."""
+    return _claude_result(
+        lambda: adopt_agent_cli(
+            run["unit"],
+            Path(run["stdout"]),
+            started_at=run["started_at"],
+            timeout_seconds=_clamp_timeout_seconds(run["timeout_seconds"]),
+            stall_watchdog_seconds=STALL_WATCHDOG_SECONDS,
+            on_proc=on_proc,
+        ),
+        goal_brief_path=run["goal_brief_path"],
+        task_text=run["prompt"],
+    )
+
+
+def _claude_result(
+    stream: Callable[[], Tuple[Optional[str], str, str, float, Optional[int]]],
+    *,
+    goal_brief_path: Optional[str],
+    task_text: str,
+) -> str:
+    """Wait for the run behind *stream* and turn what it left into the tool result."""
+    try:
+        watchdog_error, log_path, log_text, duration, returncode = stream()
     except Exception as exc:
         logger.error("delegate_claude_agent spawn failed: %s", exc, exc_info=True)
         return _make_result(
@@ -824,10 +866,14 @@ def _run_claude_agent_sync(
 
     if returncode != 0:
         tail = log_text.strip()[-2000:] if log_text.strip() else ""
-        error = (
-            f"Claude Code exited with code {returncode}"
-            + (f": {tail}" if tail else "")
+        ending = (
+            "ended without recording an exit code; its outcome is unknown"
+            if returncode is None else f"exited with code {returncode}"
         )
+        error = f"Claude Code {ending}" + (f": {tail}" if tail else "")
+        if returncode is None:
+            # Most likely somebody stopped the whole unit, and wants it to stay stopped.
+            return _make_result(success=False, error=error, stopped=True, **base_fields)
         terminal_status = classify_claude_terminal_status(
             terminal_reason=parsed.get("terminal_reason"),
             texts=[log_text, error],
@@ -936,6 +982,39 @@ def _claude_background_status(payload: Dict[str, Any]) -> str:
     return status
 
 
+def _background_result(sync_json: str, model_name: Optional[str]) -> Dict[str, Any]:
+    """Shape a finished run for the completion rail.
+
+    Same vocabulary `_run_single_child` produces, so the shared completion
+    block renders a claude run exactly like any other delegation; the run
+    artifacts ride along additively.
+    """
+    payload = json.loads(sync_json)
+    status = _claude_background_status(payload)
+    return {
+        "status": status,
+        "summary": payload.get("final_report") or "",
+        "error": payload.get("error"),
+        "duration_seconds": payload.get("duration_seconds"),
+        "model": model_name or None,
+        "log_path": payload.get("log_path"),
+        "terminal_status": payload.get("terminal_status"),
+        "child_session_id": payload.get("session_id"),
+        "cost_usd": payload.get("cost_usd"),
+        "models_used": payload.get("models_used") or [],
+        "warnings": payload.get("warnings") or [],
+        "exit_reason": status if status != "completed" else None,
+    }
+
+
+def resume_claude_background(run: Mapping[str, Any], _goal: str, evidence: Dict[str, Any]) -> Dict[str, Any]:
+    """Finish a background run that outlived the gateway that started it (async_delegation_handover)."""
+    def _on_proc(proc) -> None:
+        evidence.update(process_started_at=run["started_at"], proc=proc)
+
+    return _background_result(resume_claude_run(run, _on_proc), run["model"])
+
+
 def _dispatch_claude_background(
     cmd: List[str],
     *,
@@ -962,6 +1041,7 @@ def _dispatch_claude_background(
         dispatch_background_delegation,
         record_spawn_log_path,
     )
+    from tools.async_delegation_handover import record_detached_run
     from tools import workstart_bridge
 
     # Pre-minted handle: the spawn hook below can merge the run's log path
@@ -1007,26 +1087,12 @@ def _dispatch_claude_background(
             on_spawn=_spawn_with_log_record,
             on_proc=_on_proc,
             task_text=task_text,
+            record=partial(
+                record_detached_run, delegation_id, prompt=task_text,
+                timeout_seconds=clamped_timeout, model=model_name,
+            ),
         )
-        payload = json.loads(out)
-        status = _claude_background_status(payload)
-        # Same vocabulary `_run_single_child` produces, so the shared
-        # completion block renders a claude run exactly like any other
-        # delegation; the run artifacts ride along additively.
-        return {
-            "status": status,
-            "summary": payload.get("final_report") or "",
-            "error": payload.get("error"),
-            "duration_seconds": payload.get("duration_seconds"),
-            "model": model_name or None,
-            "log_path": payload.get("log_path"),
-            "terminal_status": payload.get("terminal_status"),
-            "child_session_id": payload.get("session_id"),
-            "cost_usd": payload.get("cost_usd"),
-            "models_used": payload.get("models_used") or [],
-            "warnings": payload.get("warnings") or [],
-            "exit_reason": status if status != "completed" else None,
-        }
+        return _background_result(out, model_name)
 
     def _interrupt() -> None:
         # Best-effort direct kill on top of the cooperative thread bit: the
@@ -1221,6 +1287,7 @@ def _handle_delegate_claude_agent(args, **kw):
         session_id=kw.get("session_id"),
         tool_call_id=kw.get("tool_call_id"),
         system_prompt_file=args.get("system_prompt_file"),
+        record=kw.get("record"),
     )
 
 
