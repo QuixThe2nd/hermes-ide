@@ -27,7 +27,7 @@ from gateway.run_inbound_unauthorized import (
 from gateway.session import (
     SessionSource, is_shared_multi_user_session, neutralize_untrusted_inline_text
 )
-from gateway.session_route import routed_from, runs_elsewhere
+from gateway.session_route import is_routed, routed_from, runs_elsewhere
 from gateway.turn_lease import TurnLeaseTimeoutError
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -602,11 +602,20 @@ class GatewayInboundMixin:
     def _hm_merge_pending_for_source(
         self, source: SessionSource, _quick_key: str, event: "MessageEvent", *, merge_text: bool = False
     ) -> None:
-        """Merge *event* into the source adapter's pending slot (no-op without an adapter)."""
+        """Merge *event* into the source adapter's pending slot (no-op without an adapter).
+
+        A routed message waiting there is answered in its own chat, so *event* gets in line behind it.
+        """
         from gateway.platforms.base import merge_pending_message_event
-        adapter = self._delivery_adapter_for(source)
-        if adapter:
-            merge_pending_message_event(adapter._pending_messages, _quick_key, event, merge_text=merge_text)
+        adapter = self._adapter_for_source(source)
+        if not adapter:
+            return
+        waiting = adapter._pending_messages.get(_quick_key)
+        if waiting is not None and is_routed(waiting.source):
+            self._queue_or_replace_pending_event(_quick_key, event)
+            return
+        merge_pending_message_event(adapter._pending_messages, _quick_key, event, merge_text=merge_text)
+        event._gateway_processing_deferred = True
 
     async def _hm_busy_slash_or_photo(
         self, event: "MessageEvent", source: SessionSource, _quick_key: str
@@ -1311,7 +1320,6 @@ class GatewayInboundMixin:
             _float_env,
             logger,
         )
-        from gateway.platforms.base import merge_pending_message_event
 
         source = event.source
 
@@ -1863,10 +1871,7 @@ class GatewayInboundMixin:
                     # inside it); cap/IO failure gets the honest drain refusal,
                     # same answer text follow-ups get — never a silent loss.
                     return self._busy_drain_admission(event, _quick_key)
-                adapter = self._adapter_for_source(source)
-                if adapter:
-                    merge_pending_message_event(adapter._pending_messages, _quick_key, event)
-                    event._gateway_processing_deferred = True
+                self._hm_merge_pending_for_source(source, _quick_key, event)
                 return None
 
 
@@ -1893,15 +1898,7 @@ class GatewayInboundMixin:
                 if getattr(event, "internal", False):
                     self._queue_or_replace_pending_event(_quick_key, event)
                     return None
-                adapter = self._adapter_for_source(source)
-                if adapter:
-                    merge_pending_message_event(
-                        adapter._pending_messages,
-                        _quick_key,
-                        event,
-                        merge_text=True,
-                    )
-                    event._gateway_processing_deferred = True
+                self._hm_merge_pending_for_source(source, _quick_key, event, merge_text=True)
                 return None
             if _drain_refuses:
                 return self._busy_drain_admission(event, _quick_key)

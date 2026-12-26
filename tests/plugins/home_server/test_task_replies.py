@@ -99,8 +99,10 @@ class _Gateway:
         source = SessionSource(platform=Platform.DISCORD, chat_id=chat, user_id=user, user_name=f"u{user}",
                                chat_type="thread" if thread else "dm", thread_id=thread,
                                parent_chat_id=_TASKS_CHANNEL_ID if thread else None, **source)
+        photo = file and file.suffix == ".png"
         sent = {} if not file else {
-            "media_urls": [str(file)], "media_types": ["text/plain"], "message_type": MessageType.DOCUMENT}
+            "media_urls": [str(file)], "media_types": ["image/png" if photo else "text/plain"],
+            "message_type": MessageType.PHOTO if photo else MessageType.DOCUMENT}
         await self.bots[bot].handle_message(
             MessageEvent(text=text, source=source, message_id=f"in{self.ids}", **sent))
         if wait:
@@ -399,6 +401,30 @@ async def test_interrupting_the_creating_chat_keeps_a_waiting_reply(gateway, att
     assert [text for chat, text in gateway.bots["default"].sent if "nterrupted" in text] == []
     for message, chat in {"msg-one": task["thread_id"], "msg-now": DM}.items():
         assert len(gateway.model.about(message)) == 1 and gateway.answers(message) == [chat]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("file", [None, "photo.png"])
+async def test_a_message_waiting_for_a_resumed_turn_does_not_join_a_waiting_reply(gateway, tmp_path, file):
+    """A reconnect resumes the session while its next message is admitted; the reply got in line before."""
+    task, origin = await gateway.task()
+    bot, runner = gateway.bots["default"], gateway.runner
+    start = bot.on_processing_start
+
+    async def interrupted(event):
+        bot.on_processing_start = start
+        await gateway.say("msg-reply", chat=task["thread_id"], wait=False)
+        runner.session_store.mark_resume_pending(origin.session_key, reason="restart_interrupted")
+        assert runner._schedule_resume_pending_sessions(platform=Platform.DISCORD) == 1
+
+    bot.on_processing_start = interrupted
+    if file:
+        file = tmp_path / file
+        file.write_bytes(b"\x89PNG\r\n\x1a\n")
+    await gateway.say("msg-dm", file=file)
+
+    assert gateway.answers("msg-reply") == [task["thread_id"]]
+    assert gateway.answers("msg-dm") == [DM]
 
 
 @pytest.mark.asyncio
