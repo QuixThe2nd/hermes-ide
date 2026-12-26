@@ -31,12 +31,20 @@ from pathlib import Path
 
 args = sys.argv[1:]
 session = Path(args[args.index("--session-dir") + 1])
-if "--restore" not in args:
+transcript = session / "transcript.jsonl"
+resumed = args[args.index("--resume") + 1] if "--resume" in args else None
+if resumed is None:
     (session / "name").write_text(args[-1].split()[-1])
-(session / "transcript.jsonl").write_text("{{}}\\n")
+elif resumed != str(transcript):
+    raise SystemExit("not the transcript of this lane: " + resumed)
+transcript.write_text("{{}}\\n")
+subagents = transcript.with_suffix("") / "Scout.jsonl"  # where omp keeps its subagents' transcripts
+subagents.parent.mkdir(exist_ok=True)
+subagents.write_text("{{}}\\n")
+os.utime(subagents, (time.time() + 600,) * 2)
 name, workdir = (session / "name").read_text(), session.parent.parent
 with open(workdir / (name + ".launches"), "a") as launches:
-    launches.write(json.dumps([os.getpid(), args[args.index("--model") + 1], "--restore" in args]) + "\\n")
+    launches.write(json.dumps([os.getpid(), args[args.index("--model") + 1], resumed is not None, time.time()]) + "\\n")
 ending = workdir / (name + ".ending")
 deadline = time.monotonic() + 120
 while not ending.exists():
@@ -94,7 +102,12 @@ class LaneHost:
 
     def launches(self, task: str) -> list[tuple[str, bool]]:
         """``(model, whether it continued an earlier session)`` of every process started for *task*."""
-        return [(model, restored) for _pid, model, restored in self._launched(task.split()[-1])]
+        return [(model, resumed) for _pid, model, resumed, _at in self._launched(task.split()[-1])]
+
+    def resumed_at(self, task: str, count: int) -> float:
+        """When the run of *task* went on for the *count*-th time; waits for it."""
+        _wait_until(lambda: len(self.launches(task)) > count)
+        return self._launched(task.split()[-1])[count][3]
 
     def _launched(self, name: str) -> list[list]:
         path = self.workdir / f"{name}.launches"
@@ -133,13 +146,22 @@ class LaneHost:
         """Leave of the delegation and its process what the previous version recorded."""
         task = json.loads(self._row(delegation_id, "task_json")[0])
         task.pop("detached_run", None)
-        with sqlite3.connect(self.host.home / "state.db") as db:
-            db.execute("UPDATE async_delegations SET task_json=? WHERE delegation_id=?", (json.dumps(task), delegation_id))
+        self._rewrite_task(delegation_id, task)
         entry, = self.host.entries()
         for field in ("output_path", "launcher_pid", "launcher_start_time", "receipt_path"):
             entry.pop(field)
         entry.update(notify_on_complete=True, watcher_interval=5)
         (self.host.home / "processes.json").write_text(json.dumps([entry]))
+
+    def forget_drop(self, delegation_id: str) -> None:
+        """Leave of the run what a gateway recorded that did not know of dropped connections."""
+        task = json.loads(self._row(delegation_id, "task_json")[0])
+        del task["detached_run"]["dropped"]
+        self._rewrite_task(delegation_id, task)
+
+    def _rewrite_task(self, delegation_id: str, task: dict) -> None:
+        with sqlite3.connect(self.host.home / "state.db") as db:
+            db.execute("UPDATE async_delegations SET task_json=? WHERE delegation_id=?", (json.dumps(task), delegation_id))
 
     def _row(self, delegation_id: str, columns: str, home: Path | None = None) -> tuple:
         with sqlite3.connect((home or self.host.home) / "state.db") as db:

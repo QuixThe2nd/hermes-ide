@@ -95,7 +95,7 @@ def _enter_chat(chat: str, profile: str = "main") -> list:
                             session_key=f"agent:{profile}:discord:dm:{chat}")
 
 
-def _dispatch_lane(task: str, workdir: str, chat: str = "123", home: str = "") -> dict:
+def _dispatch_lane(task: str, workdir: str, chat: str = "123", home: str = "", timeout_seconds: int = 0) -> dict:
     """The model's own lane call, in a Discord chat of the default profile or of the one at *home*."""
     from contextlib import nullcontext
 
@@ -111,7 +111,7 @@ def _dispatch_lane(task: str, workdir: str, chat: str = "123", home: str = "") -
     with _profile_runtime_scope(Path(home)) if home else nullcontext():
         tokens = _enter_chat(chat, Path(home).name if home else "main")
         try:
-            return json.loads(delegate_lane("backend_dev", task, workdir))
+            return json.loads(delegate_lane("backend_dev", task, workdir, timeout_seconds=timeout_seconds))
         finally:
             clear_session_vars(tokens)
 
@@ -134,11 +134,13 @@ def _run_inline_harness(argv: list[str], workdir: str, home: str = "") -> None:
     threading.Thread(target=_turn, daemon=True).start()
 
 
-def _serve_chats(log: str, profiles: tuple[str, ...] = (), reviewer_reply: str = "") -> None:
+def _serve_chats(log: str, profiles: tuple[str, ...] = (), reviewer_reply: str = "",
+                 router_return_seconds: float = 1) -> None:
     """Deliver background results from now on, as a gateway does once its platforms are connected.
 
     *log* gets a line for every turn that a result starts and every message sent to a chat. With
-    *profiles* the gateway multiplexes them. *reviewer_reply* stands in for the reviewing model."""
+    *profiles* the gateway multiplexes them. *reviewer_reply* stands in for the reviewing model.
+    A lane waits *router_return_seconds* before it resumes after a dropped connection."""
     import asyncio
     import threading
     from collections import OrderedDict
@@ -148,9 +150,11 @@ def _serve_chats(log: str, profiles: tuple[str, ...] = (), reviewer_reply: str =
     from gateway import run_notifications
     from gateway.config import Platform
     from tests.gateway.restart_test_helpers import RestartTestAdapter, make_restart_runner
+    from tools import delegate_tool_omp
 
     _act_as_service()
     run_notifications._ABANDONED_RUN_LOOK_SECONDS = 0.5
+    delegate_tool_omp._ROUTER_RETURN_SECONDS = router_return_seconds
     if reviewer_reply:
         import agent.auxiliary_client
         import agent.moa_loop
@@ -204,6 +208,12 @@ def _serve_chats(log: str, profiles: tuple[str, ...] = (), reviewer_reply: str =
 def _interrupt_all() -> int:
     from tools.async_delegation import interrupt_all
     return interrupt_all("shutdown")
+
+
+def _interrupt_chat(chat: str) -> int:
+    """What /stop, sent in *chat*, does to its background work."""
+    from tools.async_delegation import interrupt_for_session
+    return interrupt_for_session(session_key=f"agent:main:discord:dm:{chat}", reason="stop_command")
 
 
 def _agent_that_owns(task_id: str):
@@ -291,6 +301,7 @@ _OPS = {
     "run_inline_harness": _run_inline_harness,
     "serve_chats": _serve_chats,
     "interrupt_all": _interrupt_all,
+    "interrupt_chat": _interrupt_chat,
     "stop": _stop,
     "start_multiplexer": _start_multiplexer,
     "hub_state_path": _hub_state_path,

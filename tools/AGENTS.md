@@ -136,7 +136,9 @@ ledger row (`task_json.detached_run`, `async_delegation_handover.py::record_deta
 row's owner process is gone, the gateway serving that profile takes the row over and runs the normal
 lane code again, which waits for the recorded unit instead of launching one
 (`delegate_lane_tool.py::resume_lane`): parsing, resuming, review, receipt and delivery have one
-implementation. Only that row reports the run; its process entry has no watcher.
+implementation. The row also carries what a resume depends on (start time, `restores`, `dropped`): add
+any new such state there and read it with a default, since rows of the previous version lack it. Only
+that row reports the run; its process entry has no watcher.
 `recover_abandoned_delegations` leaves such rows alone, because CLI starts call it too. Goal lanes,
 claude lanes and subagent lanes record no run and still end as "outcome unknown".
 
