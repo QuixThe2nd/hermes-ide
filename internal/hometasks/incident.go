@@ -188,7 +188,7 @@ func (e *Env) pingFaults(task *Task, held []Fault, result *TickResult) error {
 		return faults
 	}
 	delivered, _, err := e.postTogether(task, claims, func(claims []string) string {
-		return FaultMessage(task, causesText(faults(claims)))
+		return e.guided(task, FaultMessage(task, causesText(faults(claims))), Ask{Reply: faultReply}, len(claims))
 	}, func(t *Task, claim string) bool {
 		// A check with other findings since then sees to the ping itself.
 		return t.FaultSequence == task.FaultSequence && t.FaultKey == task.FaultKey &&

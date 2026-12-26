@@ -109,6 +109,6 @@ func workLines(t *Task, at func(stored string) string) string {
 
 // StalledMessage is the ping about late work without a sign of life.
 func StalledMessage(t *Task) string {
-	return fmt.Sprintf("%s⚠️ **%s** may have stalled. I expected to finish it by %s, and there has been no update for an hour.\nReply here and I'll check on it.",
+	return fmt.Sprintf("%s⚠️ **%s** may have stalled. I expected to finish it by %s, and there has been no update for an hour.",
 		OwnerPing(t.OwnerID), t.shortTitle(), shownTime(t.Wake.CheckBy))
 }

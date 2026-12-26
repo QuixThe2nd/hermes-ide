@@ -91,10 +91,13 @@ type Task struct {
 	// down, yet it survives restarts.
 	LateChecks int `json:"late_checks,omitempty"`
 
-	// An unanswered agent request is independent of job health and wakes.
-	NeedsYou     string `json:"needs_you,omitempty"`
-	NeedPinged   bool   `json:"need_pinged,omitempty"`
-	NeedSequence uint64 `json:"need_sequence,omitempty"`
+	// An unanswered agent request is independent of job health and wakes. Its
+	// link and reply are optional and go with it.
+	NeedsYou      string `json:"needs_you,omitempty"`
+	NeedsYouLink  string `json:"needs_you_link,omitempty"`
+	NeedsYouReply string `json:"needs_you_reply,omitempty"`
+	NeedPinged    bool   `json:"need_pinged,omitempty"`
+	NeedSequence  uint64 `json:"need_sequence,omitempty"`
 
 	CreatedAt    string `json:"created_at"`
 	UpdatedAt    string `json:"updated_at"`

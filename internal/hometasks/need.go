@@ -30,7 +30,7 @@ func (t *Task) setNeed(message string) error {
 	if need != t.NeedsYou {
 		t.ReleaseClaim(t.needClaim())
 		t.NeedSequence++
-		t.NeedsYou = need
+		t.NeedsYou, t.NeedsYouLink, t.NeedsYouReply = need, "", ""
 		t.NeedPinged = false
 		t.syncOpenState()
 	}
@@ -52,7 +52,8 @@ func (e *Env) deliverNeed(task *Task) error {
 		return errf("task %s: request saved, waiting for thread", task.ID)
 	}
 	key := task.needClaim()
-	body := OwnerPing(task.OwnerID) + "**Needs you:** " + task.NeedsYou
+	ask := task.question()
+	body := e.guided(task, OwnerPing(task.OwnerID)+"**Needs you:** "+ask.What, ask, 1)
 	status, err := e.postOnce(task, key, body, func(t *Task) bool {
 		return t.NeedSequence == task.NeedSequence && t.needPending() && t.ThreadID == task.ThreadID
 	})

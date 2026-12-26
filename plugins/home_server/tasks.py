@@ -1014,6 +1014,14 @@ _TOOL_SCHEMA: Dict[str, Any] = {
                         "type": "string",
                         "description": "Question to ping the owner once in the task thread. Reuse wording until the need changes; empty string clears it after an answer. Omit to leave unchanged.",
                     },
+                    "needs_you_link": {
+                        "type": "string",
+                        "description": "With needs_you: full http(s) link to where the owner has to act, unless that is the thread.",
+                    },
+                    "needs_you_reply": {
+                        "type": "string",
+                        "description": "With needs_you: what the owner should reply in the thread, in a few words, e.g. \"approved\", or what to change.",
+                    },
                 },
                 "additionalProperties": False,
             },

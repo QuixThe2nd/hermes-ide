@@ -89,6 +89,7 @@ func ReadUpdate(raw []byte) (UpdateInput, error) {
 		"title": &upd.Title, "what": &upd.What, "hear_back": &upd.HearBack, "stop_condition": &upd.StopCondition,
 		"source_link": &upd.SourceLink, "due_at": &upd.DueAt, "repeat_every_seconds": &upd.RepeatEverySeconds,
 		"check_by": &upd.CheckBy, "progress": &upd.Progress, "needs_you": &upd.NeedsYou,
+		"needs_you_link": &upd.NeedsYouLink, "needs_you_reply": &upd.NeedsYouReply,
 	}
 	err := readFields(raw, "updates", into)
 	if err == nil && upd == (UpdateInput{}) {

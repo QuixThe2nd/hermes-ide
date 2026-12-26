@@ -161,7 +161,6 @@ func ReminderMessage(t *Task, instance string, late bool) string {
 		fmt.Fprintf(&b, "(was due %s — posted late after downtime)\n", shownTime(instance))
 	}
 	b.WriteString(t.What)
-	b.WriteString("\nReply here when done, or ask to drop it.")
 	return b.String()
 }
 

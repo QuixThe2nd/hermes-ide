@@ -469,7 +469,8 @@ func (e *Env) checkReminder(task *Task, result *TickResult) {
 	}
 	instanceKey := slotKey(instance)
 	claimKey := current.wakeClaim(claimKey("reminder", instanceKey))
-	status, err := e.postOnce(current, claimKey, ReminderMessage(current, instanceKey, late), func(t *Task) bool {
+	body := e.guided(current, ReminderMessage(current, instanceKey, late), Ask{Link: current.sourceURL(), Reply: reminderReply}, 1)
+	status, err := e.postOnce(current, claimKey, body, func(t *Task) bool {
 		slot, owed := t.owedSlot(now)
 		return t.WakeSequence == current.WakeSequence && owed && slotKey(slot) == instanceKey
 	})
@@ -588,10 +589,11 @@ func (e *Env) checkByDeadline(task *Task, result *TickResult) {
 	if current == nil || current.ThreadID == "" || !CheckByDue(current, e.now()) {
 		return
 	}
-	body, action := NeedsYouMessage(current), "needs you (check-by passed)"
+	body, ask, action := NeedsYouMessage(current), current.checkpoint(), "needs you (check-by passed)"
 	if current.Type == TypeWorking {
-		body, action = StalledMessage(current), "may have stalled"
+		body, ask, action = StalledMessage(current), Ask{Reply: stalledReply}, "may have stalled"
 	}
+	body = e.guided(current, body, ask, 1)
 	claim := current.wakeClaim("checkby")
 	status, err := e.postOnce(current, claim, body, func(t *Task) bool {
 		return t.WakeSequence == current.WakeSequence && CheckByDue(t, e.now())

@@ -212,6 +212,8 @@ type UpdateInput struct {
 	CheckBy            *string `json:"check_by,omitempty"`
 	Progress           *string `json:"progress,omitempty"`
 	NeedsYou           *string `json:"needs_you,omitempty"`
+	NeedsYouLink       *string `json:"needs_you_link,omitempty"`
+	NeedsYouReply      *string `json:"needs_you_reply,omitempty"`
 }
 
 // edit applies the changes to a task's text. Only its source link may be
@@ -309,10 +311,8 @@ func Update(e *Env, ref string, upd UpdateInput) (*Task, error) {
 		if err := t.reportWork(upd, e.now()); err != nil {
 			return false, err
 		}
-		if upd.NeedsYou != nil {
-			if err := t.setNeed(*upd.NeedsYou); err != nil {
-				return false, err
-			}
+		if err := t.setRequest(upd); err != nil {
+			return false, err
 		}
 		t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
 		after = *t
