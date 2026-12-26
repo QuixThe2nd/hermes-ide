@@ -26,6 +26,7 @@ from tests.gateway.overlap_gateway_process import GatewayProcess
 
 pytestmark = pytest.mark.platforms("linux")
 
+_DEAD_PID = 2**22 + 1  # above the kernel's largest pid
 _HARNESS_UNIT = "hermes-harness-overlap-handover-test.service"
 
 
@@ -89,12 +90,26 @@ class Host:
         _wait_until(self.entries)
         return self.entries()[0]["pid"]
 
-    def running_process(self, session_id: str, home: Path | None = None, **fields) -> subprocess.Popen:
-        """A live process the checkpoint already lists, as a gateway that is gone left it."""
+    def _outside_process(self) -> subprocess.Popen:
         proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"], start_new_session=True)
         self._outside.append(proc)
+        return proc
+
+    def running_process(self, session_id: str, home: Path | None = None, **fields) -> subprocess.Popen:
+        """A live process the checkpoint already lists, as a gateway that is gone left it."""
+        proc = self._outside_process()
         self.list_entry(home, session_id=session_id, command="long job", pid=proc.pid, pid_scope="host",
                         host_start_time=get_process_start_time(proc.pid), **fields)
+        return proc
+
+    def running_unit(self, session_id: str = "", home: Path | None = None, unit: str = _HARNESS_UNIT,
+                     pid: int | None = None) -> subprocess.Popen:
+        """The main process of a live *unit*. With a *session_id* the checkpoint lists the unit, but
+        *pid* instead of that process, so only systemd can tell that it still runs."""
+        proc = self._outside_process()
+        (self._units / unit).write_text(str(proc.pid))
+        if session_id:
+            self.list_entry(home, session_id=session_id, command="run", pid=pid, pid_scope="host", systemd_unit=unit)
         return proc
 
     def list_entry(self, home: Path | None = None, **entry) -> None:
@@ -107,6 +122,10 @@ class Host:
 
     def listed(self, home: Path | None = None) -> set[str]:
         return {entry["session_id"] for entry in self.entries(home)}
+
+    def owners(self, home: Path | None = None) -> dict[str, int | None]:
+        """Pid of the gateway each entry is stamped with."""
+        return {entry["session_id"]: entry.get("owner_pid") for entry in self.entries(home)}
 
     def rewrite_entries(self, **fields) -> None:
         entries = [{**entry, **fields} for entry in self.entries()]
@@ -192,7 +211,7 @@ def test_closing_gateway_leaves_what_a_starting_successor_can_still_adopt(host):
 
 def test_successor_in_the_middle_of_recovery_keeps_its_processes(host):
     """Recovery asks systemd about each entry, which can take long enough for the old gateway to close."""
-    host.list_entry(session_id="proc_gone", command="run", pid=2**22 + 1, pid_scope="host", host_start_time=1,
+    host.list_entry(session_id="proc_gone", command="run", pid=_DEAD_PID, pid_scope="host", host_start_time=1,
                     systemd_unit=_HARNESS_UNIT)
     job = host.running_process("proc_job")
     old, new = host.gateway(), host.gateway()

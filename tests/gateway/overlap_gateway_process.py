@@ -53,6 +53,22 @@ def _spawn(command: str, task_id: str = "") -> dict:
     return {"id": session.id, "pid": session.pid}
 
 
+def _register_harness(unit: str, pid: int | None) -> str:
+    """What a coding lane does once *unit* runs; systemd may not have named its main *pid* yet."""
+    from tools.harness_persist import register_surviving_harness
+    return register_surviving_harness(command="run", pid=pid, unit=unit, cwd=os.environ["HOME"])
+
+
+def _write_checkpoint(home: str = "") -> None:
+    """Write this gateway's own checkpoint, or that of the profile it serves from *home*."""
+    from contextlib import nullcontext
+
+    from gateway.run import _profile_runtime_scope
+
+    with _profile_runtime_scope(Path(home), {}) if home else nullcontext():
+        _registry()._write_checkpoint()
+
+
 def _run_lane(workdir: str) -> str:
     """Start a coding run the way a background lane does when the gateway is a systemd service."""
     from tools import async_delegation, delegate_tool_omp
@@ -147,7 +163,8 @@ def _hub_state_path() -> str:
 
 _OPS = {
     "recover": lambda: _registry().recover_from_checkpoint(),
-    "write_checkpoint": lambda: _registry()._write_checkpoint(),
+    "register_harness": _register_harness,
+    "write_checkpoint": _write_checkpoint,
     "running": lambda: sorted(s["session_id"] for s in _registry().list_sessions() if s["status"] == "running"),
     "kill": lambda session_id: _registry().kill_process(session_id)["status"],
     "kill_all": lambda task_id: _registry().kill_all(task_id),
