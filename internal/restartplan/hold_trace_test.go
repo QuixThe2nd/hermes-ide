@@ -2,6 +2,8 @@ package restartplan
 
 import (
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -45,6 +47,39 @@ func TestOneResultNeverHoldsARestartPastItsBound(t *testing.T) {
 					t.Fatalf("%s at 0, refused every %d s: held = %t at %v s after %q, want %t",
 						first, pace, held[i], step.At, step.Event, want)
 				}
+			}
+		}
+	}
+}
+
+// TestOneConcurrentAcceptTakesTheHold offers one result to several consumers
+// at once. A consumer whose adapter refuses the result releases the hold only
+// if it took it, so two that both believe they took it would free the restart
+// while the other one's turn is still owed, and none would leave it unseen.
+func TestOneConcurrentAcceptTakesTheHold(t *testing.T) {
+	const id, consumers, rounds = "deleg_contested", 8, 200
+	for _, returned := range []bool{false, true} {
+		for range rounds {
+			l := NewCompletionHoldLedger()
+			if returned {
+				l.Register(id)
+				l.Settle(id, OutcomeReturned)
+			}
+			var took atomic.Int32
+			var wg sync.WaitGroup
+			for range consumers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					if l.Accept(id) {
+						took.Add(1)
+					}
+				}()
+			}
+			wg.Wait()
+			if got := took.Load(); got != 1 || l.LiveCount() != 1 {
+				t.Fatalf("returned before = %t: %d of %d consumers took the hold, LiveCount = %d, want 1 and 1",
+					returned, got, consumers, l.LiveCount())
 			}
 		}
 	}

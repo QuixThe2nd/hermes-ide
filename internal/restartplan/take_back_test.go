@@ -65,6 +65,22 @@ func TestLiveOwnerKeepsItsResult(t *testing.T) {
 	}
 }
 
+// TestDeadOwnersResultIsFreeOnceItsClaimExpires covers the row a crash leaves
+// behind. Its process never handed it back, so only that process's death
+// frees it, but a consumer that claimed the row may still be alive: the row
+// is free exactly when the ledger would let someone else claim it.
+func TestDeadOwnersResultIsFreeOnceItsClaimExpires(t *testing.T) {
+	if !MayTakeBack(PendingResult{}) {
+		t.Fatal("an unclaimed result of a dead process was left behind")
+	}
+	for age := -5.0; age <= 2*CompletionClaimMaxSeconds; age += 0.5 {
+		row := PendingResult{ClaimAgeSeconds: &age}
+		if got, want := MayTakeBack(row), age > CompletionClaimMaxSeconds; got != want {
+			t.Fatalf("claimed %v s ago: MayTakeBack = %t, want %t", age, got, want)
+		}
+	}
+}
+
 // TestReturnedResultIsTakenBackOnceItsPauseIsOver follows a result through
 // one refusal after the other: every return makes it available again, whether
 // or not its process still runs, but not before that return's pause is over.
