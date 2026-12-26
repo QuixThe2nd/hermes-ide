@@ -156,8 +156,8 @@ def _default_subprocess_env() -> dict:
     sparse-env caller works, and prepend ~/.local/bin so binary resolution
     stays consistent when PATH is minimal. No credentials are injected here —
     wrappers pull them from their own config/secret files at runtime.
-    scrub_secrets=False + inherit_profile_home=False preserves exact legacy
-    os.environ.copy() behavior while routing through the single env factory.
+    scrub_secrets=False + inherit_profile_home=False preserves the exact legacy
+    behavior (a plain copy of the parent env) while routing through the single env factory.
     """
     env = build_subprocess_env(scrub_secrets=False, inherit_profile_home=False)
     if not env.get("HOME"):
