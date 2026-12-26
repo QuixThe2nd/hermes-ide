@@ -937,6 +937,23 @@ def test_restored_result_claimed_elsewhere_stays_queued_once(monkeypatch, isolat
     assert queued.empty()
 
 
+def test_ledger_error_while_batching_hands_back_the_claims_already_taken(monkeypatch, isolated_registry):
+    from tools import async_delegation
+    names, handler, claim = ["first", "second", "third"], AdmittingHandler(), async_delegation.claim_event_delivery
+    for name in names:
+        event = _distinct_async_event(name)
+        _persist_pending_completion(event)
+        isolated_registry.completion_queue.put(event)
+    runner = _runner(SimpleNamespace(handle_message=handler))
+    with monkeypatch.context() as broken:
+        broken.setattr(async_delegation, "claim_event_delivery",
+                       lambda evt, consumer: 1 / 0 if evt["delegation_id"] == "third" else claim(evt, consumer))
+        _watch(broken, runner, time.time())
+    _watch(monkeypatch, runner, time.time())
+    assert all(f"Result for {name}" in handler.await_args.args[0].text for name in names)
+    assert {async_delegation.get_durable_delegation(name)["delivery_state"] for name in names} == {"delivered"}
+
+
 def test_waiting_claim_is_renewed_and_its_handed_back_row_is_retried(monkeypatch, isolated_registry):
     """A result can wait behind a turn longer than the 300s claim. The successor's restored copy
     must neither run beside it nor be forgotten: it runs once the holder hands the row back."""

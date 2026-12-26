@@ -1776,7 +1776,13 @@ class GatewayNotificationsMixin:
         blocks = [primary_text]
         siblings: list[tuple[dict, str]] = []
         for evt, synth_text in deliverable[1:]:
-            claim_id = claim_event_delivery(evt, f"gateway-batch:{id(self)}")
+            try:
+                claim_id = claim_event_delivery(evt, f"gateway-batch:{id(self)}")
+            except Exception:  # the caller requeues the group: a claim kept here would refuse our own retry
+                for sibling, taken in siblings:
+                    if taken:
+                        self._settle_durable_claim("defer", sibling["delegation_id"], taken)
+                raise
             if claim_id is None:
                 # Another consumer owns this row: keep it out of our text so it is never double-injected.
                 continue
