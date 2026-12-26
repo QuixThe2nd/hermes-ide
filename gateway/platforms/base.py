@@ -3237,7 +3237,7 @@ class BasePlatformAdapter(ABC):
         logger.warning("[%s] Healing stale session lock for %s (owner task is done/absent)",
                        self.name, session_key)
         self._active_sessions.pop(session_key, None)
-        self._pending_messages.pop(session_key, None)
+        settle_replay_completion(self._pending_messages.pop(session_key, None), ProcessingOutcome.DEFERRED)
         self._session_tasks.pop(session_key, None)
         return True
 
@@ -3291,7 +3291,7 @@ class BasePlatformAdapter(ABC):
                 logger.debug("[%s] Session cancellation raised while unwinding %s", self.name,
                              session_key, exc_info=True)
         if discard_pending:
-            self._pending_messages.pop(session_key, None)
+            settle_replay_completion(self._pending_messages.pop(session_key, None), ProcessingOutcome.DEFERRED)
         if release_guard:
             self._release_session_guard(session_key)
 
