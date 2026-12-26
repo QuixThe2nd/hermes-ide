@@ -18,8 +18,10 @@ forever while its durable row stays pending for the next boot.
 
 import asyncio
 import concurrent.futures
+import os
 import threading
 import time
+from collections import OrderedDict
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -452,6 +454,67 @@ async def test_restart_waits_for_owned_delegation_and_admits_result_before_stop(
         restart=True, detached_restart=False, service_restart=True
     )
     interrupt_fn.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_retired_predecessor_outlives_its_turn_until_its_delegation_is_delivered(
+    _delegation_state, monkeypatch
+):
+    """After the overlap successor took over, the retiring gateway still owns
+    the delegation its last turn started. That turn ending must not end the
+    process: the child is killed with it, and the successor cannot resume it."""
+    monkeypatch.setattr(gateway_run, "_RESTART_WAIT_RETRY_SLEEP_S", 0.01)
+    runner, adapter = make_restart_runner()
+    runner.stop = AsyncMock()
+    runner._completion_delivery_lock = threading.Lock()
+    runner._completion_deliveries_inflight = set()
+    runner._completion_deliveries_delivered = OrderedDict()
+    runner._completion_delivery_retention = 16
+    adapter.supports_overlap_restart = True
+    # Any live PID: the successor watch respawns a dead one.
+    adapter.spawn_overlap_successor = AsyncMock(return_value=os.getpid())
+
+    parent_session = "agent:main:discord:dm:4242"
+    runner._running_agents[parent_session] = MagicMock()
+    interrupt_fn = MagicMock()
+    release = _dispatch_controlled("deleg_after_handover", interrupt_fn=interrupt_fn)
+
+    try:
+        assert runner.request_restart(detached=False, via_service=True) is True
+        restart = runner._restart_task
+        deadline = time.monotonic() + 5.0
+        while not getattr(runner, "_overlap_authority_released", False):
+            assert time.monotonic() < deadline, "handover never happened"
+            await asyncio.sleep(0.01)
+        assert runner._overlap_restart_successor_started is True
+
+        # The parent turn ends; its delegation is now the only work left.
+        del runner._running_agents[parent_session]
+        done, _ = await asyncio.wait({restart}, timeout=0.5)
+        assert not done, "the retired gateway stopped under its running delegation"
+        interrupt_fn.assert_not_called()
+
+        # The child finishes: its result still has to leave this process.
+        release.set()
+        evt = await asyncio.to_thread(_drain_event_for, "deleg_after_handover")
+        assert evt is not None
+        done, _ = await asyncio.wait({restart}, timeout=0.5)
+        assert not done, "the retired gateway stopped with an undelivered result"
+
+        # The runner's own delivery settles the result and ends the wait.
+        assert await runner._deliver_async_delegation_group([evt]) is True
+        await asyncio.wait_for(restart, timeout=5)
+        runner.stop.assert_awaited_once_with(
+            restart=True, detached_restart=False, service_restart=True
+        )
+        assert ad.get_durable_delegation("deleg_after_handover")["delivery_state"] == "delivered"
+    finally:
+        release.set()
+        tasks = [t for t in (runner._restart_task,
+                             getattr(runner, "_overlap_successor_watch_task", None)) if t]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def test_completion_hold_releases_on_terminal_drop(_delegation_state):
