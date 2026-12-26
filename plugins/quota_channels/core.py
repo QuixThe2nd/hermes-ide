@@ -1418,9 +1418,8 @@ def _anthropic_window(payload: Mapping[str, Any], name: str, now_fn: NowFn) -> O
     used = window.get("utilization_precise", window.get("utilization"))
     if not isinstance(used, (int, float)) or isinstance(used, bool):
         return None
-    # utilization is a 0..1 fraction (a >1 value tolerates a 0..100 scale)
-    frac = float(used) / 100.0 if float(used) > 1.0 else float(used)
-    remaining = max(0, min(100, round((1.0 - frac) * 100)))
+    # utilization is 0..100 percent throughout: 0.5 means half a percent used
+    remaining = max(0, min(100, round(100.0 - float(used))))
     resets_at = window.get("resets_at")
     reset_secs = 0.0
     if isinstance(resets_at, str) and resets_at.strip():

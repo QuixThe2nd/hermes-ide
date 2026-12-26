@@ -353,8 +353,8 @@ class TestHeadlineDiscovery:
                 "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(7 * DAY)},
             }),
             ANTHROPIC_TOKEN_TWO: (200, {
-                "five_hour": {"utilization_precise": 1.0, "resets_at": _iso(3600)},
-                "seven_day": {"utilization_precise": 0.25, "resets_at": _iso(6 * DAY)},
+                "five_hour": {"utilization_precise": 100.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 25.0, "resets_at": _iso(6 * DAY)},
             }),
         }
         world.anthropic_profiles = {
@@ -414,8 +414,8 @@ class TestDegradedSources:
         world = FakeWorld(litellm_status=403)
         world.anthropic_usage = {
             ANTHROPIC_TOKEN_ONE: (200, {
-                "five_hour": {"utilization_precise": 0.5, "resets_at": _iso(3600)},
-                "seven_day": {"utilization_precise": 0.5, "resets_at": _iso(5 * DAY)},
+                "five_hour": {"utilization_precise": 50.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 50.0, "resets_at": _iso(5 * DAY)},
             }),
         }
         world.anthropic_profiles = {ANTHROPIC_TOKEN_ONE: "uuid-one"}
@@ -687,8 +687,8 @@ class TestLegacyFallback:
 class TestAnthropicUsageParsing:
     def test_weekly_window_is_the_score(self):
         text = json.dumps({
-            "five_hour": {"utilization_precise": 0.10, "resets_at": _iso(3600)},
-            "seven_day": {"utilization_precise": 0.50, "resets_at": _iso(5 * DAY)},
+            "five_hour": {"utilization_precise": 10.0, "resets_at": _iso(3600)},
+            "seven_day": {"utilization_precise": 50.0, "resets_at": _iso(5 * DAY)},
         })
         remaining, reset_secs = core.parse_anthropic_usage(text)
         assert remaining == 50
@@ -696,12 +696,32 @@ class TestAnthropicUsageParsing:
 
     def test_five_hour_binding_constraint_wins_the_display(self):
         text = json.dumps({
-            "five_hour": {"utilization_precise": 0.95, "resets_at": _iso(1800)},
-            "seven_day": {"utilization_precise": 0.10, "resets_at": _iso(5 * DAY)},
+            "five_hour": {"utilization_precise": 95.0, "resets_at": _iso(1800)},
+            "seven_day": {"utilization_precise": 10.0, "resets_at": _iso(5 * DAY)},
         })
         remaining, reset_secs = core.parse_anthropic_usage(text)
         assert remaining == 5
         assert reset_secs < 3600
+
+    @pytest.mark.parametrize(
+        ("five_hour", "weekly", "remaining", "weekly_wins"),
+        [
+            (0.5, 26.0, 74, True),  # below 1.0: half a percent, not half the window
+            (1.0, 26.0, 74, True),  # at 1.0: one percent, not an exhausted window
+            (1.9, 26.0, 74, True),
+            (1.9, 0.3, 98, False),  # sub-1% weekly must not outrank the 5h window
+            (26.0, 1.0, 74, False),
+        ],
+    )
+    def test_utilization_is_percent_on_both_sides_of_one(
+        self, five_hour, weekly, remaining, weekly_wins
+    ):
+        text = json.dumps({
+            "five_hour": {"utilization_precise": five_hour, "resets_at": _iso(3600)},
+            "seven_day": {"utilization_precise": weekly, "resets_at": _iso(5 * DAY)},
+        })
+        pct, reset_secs = core.parse_anthropic_usage(text)
+        assert (pct, reset_secs > DAY) == (remaining, weekly_wins)
 
     def test_malformed_payload_raises(self):
         with pytest.raises(core.QuotaChannelsError):
@@ -880,8 +900,8 @@ class TestFullHouseTick:
                 "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(7 * DAY)},
             }),
             ANTHROPIC_TOKEN_TWO: (200, {
-                "five_hour": {"utilization_precise": 0.5, "resets_at": _iso(3600)},
-                "seven_day": {"utilization_precise": 0.25, "resets_at": _iso(6 * DAY)},
+                "five_hour": {"utilization_precise": 50.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 25.0, "resets_at": _iso(6 * DAY)},
             }),
         }
         world.anthropic_profiles = {
@@ -1194,8 +1214,8 @@ class TestPhantomRouteRows:
                 "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(7 * DAY)},
             }),
             ANTHROPIC_TOKEN_TWO: (200, {
-                "five_hour": {"utilization_precise": 0.5, "resets_at": _iso(3600)},
-                "seven_day": {"utilization_precise": 0.25, "resets_at": _iso(6 * DAY)},
+                "five_hour": {"utilization_precise": 50.0, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 25.0, "resets_at": _iso(6 * DAY)},
             }),
         }
         world.anthropic_profiles = {
