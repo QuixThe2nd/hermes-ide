@@ -154,6 +154,30 @@ func TestDispatchCheckQuotaEndpointUsageErrors(t *testing.T) {
 	}
 }
 
+// The adapter's row-label mode: one reset clock with its window in, one label
+// out. A malformed request exits 2 so the adapter keeps the plain countdown.
+func TestDispatchQuotaLabel(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	request := `{"reset_seconds": 7200, "source": "codex", "window": {"limit_window_seconds": 18000}}`
+	if code := dispatch([]string{"-quota-label"}, strings.NewReader(request), &stdout, &stderr); code != 0 {
+		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
+	}
+	var reply struct {
+		Label string `json:"label"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &reply); err != nil {
+		t.Fatalf("stdout is not JSON: %v", err)
+	}
+	if reply.Label != "2h/5h" {
+		t.Fatalf("label = %q, want 2h/5h", reply.Label)
+	}
+
+	stdout.Reset()
+	if code := dispatch([]string{"-quota-label"}, strings.NewReader("{nope"), &stdout, &stderr); code != 2 || stdout.Len() != 0 {
+		t.Fatalf("malformed request: exit = %d, stdout = %q, want 2 and no label", code, stdout.String())
+	}
+}
+
 // Any other argv falls through to the bridge.
 func TestDispatchFallsThroughToBridge(t *testing.T) {
 	raw, _ := json.Marshal(modelaccounts.Inputs{Env: map[string]string{}})

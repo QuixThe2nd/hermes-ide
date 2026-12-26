@@ -46,6 +46,29 @@ func TestCheckQuotaEndpointOK(t *testing.T) {
 	}
 }
 
+// The window length is optional: a proxy that states it and an older one that
+// omits it both satisfy the contract.
+func TestCheckQuotaEndpointWindowLength(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want float64
+	}{
+		{"stated", `{"remaining": 92, "reset_seconds": 3600, "window_seconds": 604800}`, 604800},
+		{"older proxy", `{"remaining": 92, "reset_seconds": 3600}`, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := probeServer(t, 200, tc.body, nil)
+			defer srv.Close()
+			probe := CheckQuotaEndpoint(context.Background(), srv.Client(), srv.URL, "dep-kimi-1", probeTestKey)
+			if probe.Verdict != ProbeOK || probe.WindowSeconds != tc.want {
+				t.Fatalf("probe = %v window %v (%s), want ok window %v", probe.Verdict, probe.WindowSeconds, probe.Detail, tc.want)
+			}
+		})
+	}
+}
+
 func TestCheckQuotaEndpointVerdicts(t *testing.T) {
 	// The 422 row carries the exact body FastAPI 0.136 produced in the live
 	// regression: every request to the mounted endpoint answered with it.

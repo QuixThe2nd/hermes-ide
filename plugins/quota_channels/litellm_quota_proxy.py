@@ -6,7 +6,11 @@ onto the local proxy and names :data:`quota_channels_quota_hook` in
 LiteLLM's ``litellm_settings.callbacks`` — where the deployment keys
 already live. It exposes exactly one route::
 
-    GET /quota/routes/<route_id>  ->  {"remaining": int, "reset_seconds": float}
+    GET /quota/routes/<route_id>  ->  {"remaining": int, "reset_seconds": float,
+                                       "window_seconds": number}
+
+``window_seconds`` is the length of the window being counted down and is left
+out when the upstream response does not state it.
 
 ``route_id`` is the LiteLLM deployment id (``model_info.id``) or, when no id
 is set, the deployment's model name. The allowlist is derived from the
@@ -49,6 +53,13 @@ _PROVIDER_KIMI = "kimi"
 _KIMI_USAGE_HOSTS = frozenset({"api.kimi.com", "api.moonshot.cn", "api.moonshot.ai"})
 _KIMI_USAGE_PATH = "/coding/v1/usages"
 _KIMI_DEFAULT_HOST = "api.kimi.com"
+_KIMI_UNIT_SECONDS = {
+    "TIME_UNIT_SECOND": 1,
+    "TIME_UNIT_MINUTE": 60,
+    "TIME_UNIT_HOUR": 3600,
+    "TIME_UNIT_DAY": 86400,
+    "TIME_UNIT_WEEK": 604800,
+}
 
 HttpGet = Callable[[urllib.request.Request, float], Tuple[int, bytes]]
 NowFn = Callable[[], float]
@@ -179,6 +190,29 @@ def _parse_kimi_usage(text: str, now_fn: NowFn) -> Tuple[int, float]:
     return remaining, reset_secs
 
 
+def _kimi_window_seconds(text: str) -> Optional[float]:
+    """Length of the window ``usage`` reports, None when it is not stated.
+
+    ``usage`` has no length itself; the one ``limits`` entry that resets with
+    it does. Same rule as the Go label reader for direct Kimi reads
+    (``internal/modelaccounts/quota_window.go``).
+    """
+    payload = json.loads(text)
+    try:
+        reset_time = payload["usage"]["resetTime"]
+        matches = [
+            entry["window"]
+            for entry in payload["limits"]
+            if entry["detail"].get("resetTime") == reset_time
+        ]
+        if len(matches) != 1 or isinstance(matches[0]["duration"], (bool, str)):
+            return None
+        length = matches[0]["duration"] * _KIMI_UNIT_SECONDS[matches[0]["timeUnit"]]
+        return length if 0 < length < math.inf else None
+    except (AttributeError, KeyError, TypeError):
+        return None
+
+
 def _kimi_quota(route: Mapping[str, str], http_get: HttpGet, now_fn: NowFn) -> Dict[str, Any]:
     req = urllib.request.Request(
         _kimi_usage_url(str(route.get("api_base") or "")),
@@ -193,7 +227,11 @@ def _kimi_quota(route: Mapping[str, str], http_get: HttpGet, now_fn: NowFn) -> D
         # Sanitized: upstream bodies can echo request material.
         raise QuotaProxyError(f"upstream quota read returned HTTP {status}")
     remaining, reset_secs = _parse_kimi_usage(text, now_fn)
-    return {"remaining": int(remaining), "reset_seconds": float(reset_secs)}
+    body = {"remaining": int(remaining), "reset_seconds": float(reset_secs)}
+    window_seconds = _kimi_window_seconds(text)
+    if window_seconds is not None:
+        body["window_seconds"] = window_seconds
+    return body
 
 
 _QUOTA_READERS = {

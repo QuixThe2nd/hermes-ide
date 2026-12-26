@@ -65,18 +65,22 @@ func (v ProbeVerdict) String() string {
 // QuotaProbe is the sanitized result of one probe. Detail never carries the
 // admin key or the raw response body.
 type QuotaProbe struct {
-	Verdict      ProbeVerdict
-	Remaining    int
-	ResetSeconds float64
-	Detail       string
+	Verdict       ProbeVerdict
+	Remaining     int
+	ResetSeconds  float64
+	WindowSeconds float64 // 0 when the proxy does not state the window's length
+	Detail        string
 }
 
 // quotaBody is the endpoint's 200 contract: a quota reading plus the echoed
-// route id. Pointers distinguish "absent" from zero.
+// route id. Pointers distinguish "absent" from zero. WindowSeconds is optional:
+// proxies deployed before the field existed, and windows of unstated length,
+// leave it out.
 type quotaBody struct {
-	Remaining    *int     `json:"remaining"`
-	ResetSeconds *float64 `json:"reset_seconds"`
-	RouteID      string   `json:"route_id"`
+	Remaining     *int     `json:"remaining"`
+	ResetSeconds  *float64 `json:"reset_seconds"`
+	WindowSeconds float64  `json:"window_seconds"`
+	RouteID       string   `json:"route_id"`
 }
 
 // CheckQuotaEndpoint GETs baseURL + /quota/routes/<routeID> with the admin
@@ -112,7 +116,7 @@ func CheckQuotaEndpoint(ctx context.Context, client *http.Client, baseURL, route
 		if body.RouteID != "" && body.RouteID != routeID {
 			return QuotaProbe{Verdict: ProbeBadPayload, Detail: "200 body echoes a different route id"}
 		}
-		return QuotaProbe{Verdict: ProbeOK, Remaining: *body.Remaining, ResetSeconds: *body.ResetSeconds}
+		return QuotaProbe{Verdict: ProbeOK, Remaining: *body.Remaining, ResetSeconds: *body.ResetSeconds, WindowSeconds: body.WindowSeconds}
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return QuotaProbe{Verdict: ProbeAuthRejected, Detail: fmt.Sprintf("admin credential rejected (HTTP %d)", resp.StatusCode)}
 	case http.StatusNotFound:

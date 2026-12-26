@@ -126,11 +126,11 @@ def _go_binary() -> Optional[str]:
         return _binary_cache
 
 
-def _run_bridge(binary: str, inputs: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
-    """One discovery verdict from the Go owner, or None when it failed."""
+def _run_binary(binary: str, inputs: Mapping[str, Any], *args: str) -> Any:
+    """One JSON reply from the Go owner, or None when it failed."""
     try:
         proc = subprocess.run(
-            [binary],
+            [binary, *args],
             input=json.dumps(inputs),
             capture_output=True,
             text=True,
@@ -143,10 +143,15 @@ def _run_bridge(binary: str, inputs: Mapping[str, Any]) -> Optional[Dict[str, An
         logger.warning("modelaccounts: bridge exit %d: %s", proc.returncode, proc.stderr.strip()[:300])
         return None
     try:
-        verdict = json.loads(proc.stdout)
+        return json.loads(proc.stdout)
     except json.JSONDecodeError:
-        logger.warning("modelaccounts: bridge verdict is not JSON")
+        logger.warning("modelaccounts: bridge reply is not JSON")
         return None
+
+
+def _run_bridge(binary: str, inputs: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """One discovery verdict from the Go owner, or None when it failed."""
+    verdict = _run_binary(binary, inputs)
     if not isinstance(verdict, dict) or not isinstance(verdict.get("accounts"), list):
         return None
     return verdict
@@ -656,7 +661,7 @@ def _route_quota_metrics(
 ) -> Tuple[int, float, Any, Optional[str]]:
     """Quota for a masked LiteLLM deployment via the proxy's read-only
     route endpoint; the upstream key never leaves the LiteLLM process."""
-    from plugins.quota_channels.core import QuotaChannelsError
+    from plugins.quota_channels.core import QuotaChannelsError, WindowedReset
 
     if admin is None:
         raise QuotaChannelsError("litellm admin credential unreadable")
@@ -674,7 +679,8 @@ def _route_quota_metrics(
     try:
         payload = json.loads(text)
         remaining = int(payload["remaining"])
-        reset_secs = float(payload["reset_seconds"])
+        window = {"window_seconds": payload.get("window_seconds")}
+        reset_secs = WindowedReset(payload["reset_seconds"], "route", window)
     except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
         raise QuotaChannelsError("litellm route quota: invalid payload") from exc
     return remaining, reset_secs, None, None
@@ -747,16 +753,33 @@ def _read_account_quota(
 _QUOTA_READERS = frozenset({"anthropic", "kimi", "zai", "codex", "grok"})
 
 
+def _reset_label(binary: str, reset_secs: float) -> str:
+    """The countdown with its window's length, or alone without the Go owner."""
+    from plugins.quota_channels.core import WindowedReset, format_reset_left
+
+    if isinstance(reset_secs, WindowedReset):
+        request = {
+            "reset_seconds": float(reset_secs),
+            "source": reset_secs.source,
+            "window": reset_secs.window,
+        }
+        reply = _run_binary(binary, request, "-quota-label")
+        if isinstance(reply, dict) and reply.get("label"):
+            return str(reply["label"])
+    return format_reset_left(reset_secs)
+
+
 def _format_account_name(
     label: str,
     remaining: int,
     reset_secs: float,
     *,
+    binary: str,
     resets: Any = None,
 ) -> str:
-    from plugins.quota_channels.core import format_reset_left, format_resets_segment
+    from plugins.quota_channels.core import format_resets_segment
 
-    name = f"{label}: {remaining}% \u2022 {format_reset_left(reset_secs)}"
+    name = f"{label}: {remaining}% \u2022 {_reset_label(binary, reset_secs)}"
     if resets is not None and getattr(resets, "count", 0):
         name += f" \u2022 {format_resets_segment(resets)}"
     return name[:_DISCORD_NAME_LIMIT]
@@ -1061,7 +1084,7 @@ def run_accounts_quota(
         channel_id = _ensure_channel(account)
         if channel_id is None:
             continue
-        name = _format_account_name(label, int(remaining), float(reset_secs), resets=resets)
+        name = _format_account_name(label, int(remaining), reset_secs, binary=binary, resets=resets)
         try:
             rename = core.rename_channel(channel_id, name, headers, http_fn=http_fn)
         except Exception as exc:

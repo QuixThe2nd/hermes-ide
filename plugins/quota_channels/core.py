@@ -297,6 +297,25 @@ def http_bin(
     return status, body
 
 
+class WindowedReset(float):
+    """Seconds until one quota window resets, carrying that window.
+
+    A plain float to every reader except the row label, which shows the
+    window's length beside the countdown. ``window`` is the selected window as
+    the response stated it and ``source`` names its shape for the Go label
+    reader (``internal/modelaccounts/quota_window.go``).
+    """
+
+    source: str
+    window: Any
+
+    def __new__(cls, seconds: float, source: str = "", window: Any = None) -> "WindowedReset":
+        self = super().__new__(cls, seconds)
+        self.source = source
+        self.window = window
+        return self
+
+
 def _window_span_seconds(window: Mapping[str, Any]) -> Optional[float]:
     """Numeric limit_window_seconds of a rate-limit window, else None."""
     value = window.get("limit_window_seconds")
@@ -341,7 +360,7 @@ def parse_codex_usage(text: str) -> Tuple[int, float]:
             "codex: invalid primary_window fields in usage payload"
         ) from exc
     remaining = max(0, 100 - used)
-    reset_secs = max(0.0, reset_after)
+    reset_secs = WindowedReset(max(0.0, reset_after), "codex", primary)
     return remaining, reset_secs
 
 
@@ -565,7 +584,8 @@ def parse_kimi_usage(text: str, now_fn: NowFn = time.time) -> Tuple[int, float]:
         reset_secs = max(0.0, (reset_at - now).total_seconds())
     except TypeError as exc:
         raise QuotaChannelsError("kimi: invalid resetTime in usage payload") from exc
-    return remaining, reset_secs
+    window = {"usage": usage, "limits": payload.get("limits")}
+    return remaining, WindowedReset(reset_secs, "kimi", window)
 
 
 def format_kimi_name(remaining: int, reset_secs: float) -> str:
@@ -638,16 +658,21 @@ def _zai_selected_window(limits: Sequence[Mapping[str, Any]]) -> Mapping[str, An
     )
 
 
-def parse_zai_usage(text: str, now_fn: NowFn = time.time) -> Tuple[int, float]:
+def _zai_reading(text: str, now_fn: NowFn) -> Tuple[Mapping[str, Any], int, float]:
+    """(window, remaining, reset_secs) for the window the row represents."""
     limits = _zai_usage_limits(text)
     try:
-        weekly = _zai_selected_window(limits)
-        used = int(weekly.get("percentage", 0))
-        reset_ms = float(weekly.get("nextResetTime") or 0)
+        window = _zai_selected_window(limits)
+        used = int(window.get("percentage", 0))
+        reset_ms = float(window.get("nextResetTime") or 0)
     except (AttributeError, TypeError, ValueError) as exc:
         raise QuotaChannelsError("z.ai: invalid limits fields in usage payload") from exc
-    remaining = max(0, 100 - used)
-    reset_secs = max(0.0, reset_ms / 1000 - now_fn())
+    reset_secs = WindowedReset(max(0.0, reset_ms / 1000 - now_fn()), "zai", window)
+    return window, max(0, 100 - used), reset_secs
+
+
+def parse_zai_usage(text: str, now_fn: NowFn = time.time) -> Tuple[int, float]:
+    _, remaining, reset_secs = _zai_reading(text, now_fn)
     return remaining, reset_secs
 
 
@@ -810,6 +835,15 @@ def grpc_web_unwrap(body: bytes) -> bytes:
     return msg
 
 
+def _pb_timestamp(message: bytes) -> int:
+    """Epoch seconds of a protobuf Timestamp, 0 when unset."""
+    seconds = 0
+    for field, wire, val in pb_fields(message):
+        if field == 1 and wire == 0:
+            seconds = val
+    return seconds
+
+
 def parse_grok_usage(
     body_bytes: bytes, now_fn: NowFn = time.time
 ) -> Tuple[int, float]:
@@ -825,19 +859,24 @@ def parse_grok_usage(
         used_pct = 0.0
         period_end = 0
         usage_period_type = None
+        usage_period = {2: 0, 3: 0}  # start and end timestamps, by field number
         for field, wire, val in pb_fields(config):
             if field == 1 and wire == 5:
                 ratio_present = True
                 used_pct = struct.unpack("<f", val.to_bytes(4, "little"))[0]
             elif field == 5 and wire == 2:
-                for tfield, twire, tval in pb_fields(val):
-                    if tfield == 1 and twire == 0:
-                        period_end = tval
+                period_end = _pb_timestamp(val)
             elif field == 8 and wire == 2:
                 for sfield, swire, sval in pb_fields(val):
                     if sfield == 1 and swire == 0:
                         usage_period_type = sval
-        reset_secs = max(0.0, period_end - now_fn())
+                    elif sfield in usage_period and swire == 2:
+                        usage_period[sfield] = _pb_timestamp(sval)
+        reset_secs = WindowedReset(
+            max(0.0, period_end - now_fn()),
+            "grok",
+            {"start": usage_period[2], "end": usage_period[3], "reset_at": period_end},
+        )
         if ratio_present:
             remaining = round(100 - used_pct)
             return remaining, reset_secs
@@ -1430,7 +1469,7 @@ def _anthropic_window(payload: Mapping[str, Any], name: str, now_fn: NowFn) -> O
             reset_secs = max(0.0, parsed.timestamp() - now_fn())
         except ValueError:
             reset_secs = 0.0
-    return remaining, reset_secs
+    return remaining, WindowedReset(reset_secs, "anthropic", name)
 
 
 def parse_anthropic_usage(
@@ -1491,15 +1530,7 @@ def _zai_quota_metrics(
     status, text = fetch_zai_usage(key, http_fn=http_fn)
     if status != 200:
         raise QuotaChannelsError(f"z.ai usage endpoint returned {status}: {text[:200]}")
-    limits = _zai_usage_limits(text)
-    try:
-        window = _zai_selected_window(limits)
-        used = int(window.get("percentage", 0))
-        reset_ms = float(window.get("nextResetTime") or 0)
-    except (AttributeError, TypeError, ValueError) as exc:
-        raise QuotaChannelsError("z.ai: invalid limits fields in usage payload") from exc
-    remaining = max(0, 100 - used)
-    reset_secs = max(0.0, reset_ms / 1000 - now_fn())
+    window, remaining, reset_secs = _zai_reading(text, now_fn)
     # read-only reset-card lookup against the window the row represents; a
     # failure degrades to None + a redacted error, never a stale quota read
     resets, reset_error = zai_reset_cards(key, window, http_fn=http_fn, now_fn=now_fn)
