@@ -501,12 +501,14 @@ discord:
     timeout_seconds: 3.0      # per-request budget; over budget means deny
     context_messages: 10      # recent same-channel messages sent as evidence
     context_chars: 8000       # total character budget for that evidence block
-    model: jev-1.14.0  # judge model; fixed default, no fallback chain
+    model: jev-preview  # judge model; moving alias (see below), no fallback chain
     # bot_name: Huhn            # optional judge-facing name; default: connected bot identity
     threads_require_membership: true  # threads stay silent until the bot has participated (default)
 ```
 
 **Bot identity.** The optional `bot_name` is a non-empty string used for the judge's assistant identity and its address examples; surrounding whitespace is trimmed. When it is unset or `null`, the gate uses the connected Discord bot's display name, then its username/name, then `assistant`. Automatic identity is refreshed on every Discord READY before message processing resumes, keeping question examples and judge state aligned across reconnects; a configured `bot_name` remains fixed.
+
+**Judge model.** The default, `jev-preview`, is a moving alias: the latest preview when one exists, otherwise the same model as `jev-latest`. Verdicts can therefore shift without a config change or a Hermes update. To pin the gate, set `model` to a versioned ID such as `jev-1.16.0`; use the bare name, because a `typesafe/` prefix is rejected.
 
 **Modes.** `shadow` runs the judge and logs the verdict but never changes behavior — use it to see what the gate *would* have done before trusting it. `enforce` makes the verdict binding: an approved ambient message wakes the bot normally, and every other message in the gated channels stays silent.
 
@@ -550,11 +552,13 @@ discord:
     timeout_seconds: 3.0       # per-request budget; over budget means no reaction
     context_messages: 10       # recent same-channel messages sent as evidence
     context_chars: 8000        # total character budget for that evidence block
-    model: jev-1.14.0  # judge model; fixed default, no fallback chain
+    model: jev-preview  # judge model; moving alias (see below), no fallback chain
     decision_formula: 'abstain < 0.5 or (emoji_count >= 2 and top > 5 * second)'  # the default rule, spelled out
     include_threads: true            # a listed parent channel id also selects its threads (default)
     threads_require_membership: true  # in-scope threads stay silent until the bot has participated (default)
 ```
+
+**Judge model.** `model` defaults to the moving alias `jev-preview` and can be pinned to a versioned ID, exactly as in [`response_gate`](#discordresponse_gate). Each gate has its own `model`, so pin both if both should stay fixed.
 
 **The decision rule.** The judge returns a probability for every offered option. The bot reacts with the highest-probability whitelisted emoji when **either** `P(None) + P(Other)` is **strictly below `0.5`**, **or** the top emoji's probability is **strictly greater than `5`×** the second-highest emoji's (`None` and `Other` are ignored for that ratio; exactly `5`× does not fire). At `0.5` or above it does nothing unless the runaway-winner branch fires; the reaction is still the argmax emoji. An abstention option is allowed to top the distribution on its own under the first branch: with `None = 0.30`, `Other = 0.19` and `👍 = 0.31` the sum is `0.49`, so the bot reacts with 👍. Under the second branch, with `None = 0.74`, `Other = 0.03`, `👍 = 0.20` and `❤️ = 0.03` the sum is `0.77`, yet the bot reacts with 👍 because `0.20 > 5 × 0.03`. An exact tie between emojis resolves to the one listed first in `emojis`.
 

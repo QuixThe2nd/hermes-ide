@@ -15,8 +15,9 @@ import (
 const (
 	// JEVDecisionsURL is the fixed Decisions endpoint used by goal intent.
 	JEVDecisionsURL = "http://192.168.30.21:4000/jev/decisions"
-	// JEVModel is the fixed Jev model used by goal intent.
-	JEVModel                   = "jev-1.14.0"
+	// JEVModel is the moving Jev alias shared with goal intent: the latest
+	// preview when one exists, otherwise the same model as jev-latest.
+	JEVModel                   = "jev-preview"
 	retrospectiveAttempts      = 2
 	retrospectiveBodyLimit     = 1 << 20
 	retrospectiveMessageLimit  = 3000
