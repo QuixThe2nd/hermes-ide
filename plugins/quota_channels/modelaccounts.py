@@ -48,7 +48,6 @@ logger = logging.getLogger(__name__)
 HttpFn = Callable[[urllib.request.Request, float], Tuple[int, bytes]]
 NowFn = Callable[[], float]
 
-_BINARY_SOURCES = ("types.go", "fingerprint.go", "registry.go", "identity.go", "native.go", "litellm.go", "discover.go", "cmd/modelaccounts/main.go")
 _BUILD_TIMEOUT_SECONDS = 180
 _BRIDGE_TIMEOUT_SECONDS = 30
 _MAX_PROBES_PER_TICK = 8
@@ -86,13 +85,10 @@ def _cached_binary_path() -> Path:
     digest = "unavailable"
     if module_dir is not None:
         hasher = hashlib.sha256()
-        for rel in _BINARY_SOURCES:
-            path = module_dir / rel
-            try:
-                hasher.update(rel.encode())
-                hasher.update(path.read_bytes())
-            except OSError:
-                continue
+        sources = [p for p in module_dir.rglob("*.go") if not p.name.endswith("_test.go")]
+        for path in sorted([*sources, module_dir / "go.mod"]):
+            hasher.update(path.relative_to(module_dir).as_posix().encode())
+            hasher.update(path.read_bytes())
         digest = hasher.hexdigest()[:16]
     return _hermes_home() / "cache" / "modelaccounts" / f"modelaccounts-{digest}"
 

@@ -334,6 +334,20 @@ def _litellm_kimi_masked_row():
     }
 
 
+class TestBridgeBinaryCache:
+    def test_every_built_source_keys_the_cached_binary(self, monkeypatch, tmp_path):
+        """A source left out of the key keeps serving the stale binary."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+        module = tmp_path / "module"
+        shutil.copytree(modelaccounts._repo_module_dir(), module)
+        monkeypatch.setattr(modelaccounts, "_repo_module_dir", lambda: module)
+        for source in sorted([*module.rglob("*.go"), module / "go.mod"]):
+            before = modelaccounts._cached_binary_path()
+            source.write_bytes(source.read_bytes() + b"\n// edited\n")
+            rebuilt = modelaccounts._cached_binary_path() != before
+            assert rebuilt == (not source.name.endswith("_test.go")), source.name
+
+
 # ---------------------------------------------------------------------------
 # Headline contract
 # ---------------------------------------------------------------------------
