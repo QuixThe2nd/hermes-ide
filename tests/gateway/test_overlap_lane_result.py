@@ -95,9 +95,10 @@ class LaneHost:
 
     def dispatch(self, gateway: GatewayProcess, task: str, **kwargs) -> str:
         """Id of the delegation *gateway* started for *task*, once its run is going."""
+        before = len(self.launches(task))
         reply = gateway.call("dispatch_lane", task=task, workdir=str(self.workdir), **kwargs)
         assert reply["status"] == "dispatched"
-        _wait_until(lambda: self.launches(task))
+        _wait_until(lambda: len(self.launches(task)) > before)
         return reply["delegation_id"]
 
     def launches(self, task: str) -> list[tuple[str, bool]]:
