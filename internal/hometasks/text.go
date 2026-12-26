@@ -160,20 +160,18 @@ func ReminderMessage(t *Task, instance string, late bool) string {
 	if late {
 		fmt.Fprintf(&b, "(was due %s — posted late after downtime)\n", shownTime(instance))
 	}
-	b.WriteString(t.What)
+	b.WriteString(t.reminder().What)
 	return b.String()
 }
 
 // FaultMessage is the broken-task ping, posted once per distinct fault.
 func FaultMessage(t *Task, cause string) string {
-	return fmt.Sprintf("%s⚠️ **%s** is broken: %s.\nI'll keep watching it; fix the cron job or drop the task.",
-		OwnerPing(t.OwnerID), t.shortTitle(), cause)
+	return fmt.Sprintf("%s⚠️ **%s** is broken: %s", OwnerPing(t.OwnerID), t.shortTitle(), broken(cause).What)
 }
 
 // NeedsYouMessage is the check-by ping, posted once.
 func NeedsYouMessage(t *Task) string {
-	return fmt.Sprintf("%s🔔 **%s** needs you: its check-by time (%s) passed.\n%s",
-		OwnerPing(t.OwnerID), t.shortTitle(), shownTime(t.Wake.CheckBy), t.What)
+	return fmt.Sprintf("%s🔔 **%s** needs you: %s", OwnerPing(t.OwnerID), t.shortTitle(), t.checkpoint(shownTime).What)
 }
 
 // FinishMessage posts the result with an owner ping before the thread closes.

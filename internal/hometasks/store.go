@@ -83,9 +83,11 @@ type Task struct {
 
 	// Working tasks only. Late is saved, not derived from the clock, so that
 	// what was drawn can be compared with it. ReportedAt is the last update.
+	// StallOver says that one came after the ping in CheckByPinged.
 	Progress   string `json:"progress,omitempty"`
 	Late       bool   `json:"late,omitempty"`
 	ReportedAt string `json:"reported_at,omitempty"`
+	StallOver  bool   `json:"stall_over,omitempty"`
 
 	// JobCheckedAt is when the last facts used for this task were read.
 	JobCheckedAt string `json:"job_checked_at,omitempty"`

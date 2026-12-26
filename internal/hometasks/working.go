@@ -48,6 +48,7 @@ func (t *Task) reportWork(upd UpdateInput, now time.Time) error {
 	t.ReleaseClaim(t.wakeClaim("checkby"))
 	t.ReportedAt = now.UTC().Format(time.RFC3339)
 	t.Late = t.pastFinish(now)
+	t.StallOver = t.CheckByPinged // the ping stays recorded, so that it does not repeat
 	return nil
 }
 
@@ -109,6 +110,5 @@ func workLines(t *Task, at func(stored string) string) string {
 
 // StalledMessage is the ping about late work without a sign of life.
 func StalledMessage(t *Task) string {
-	return fmt.Sprintf("%s⚠️ **%s** may have stalled. I expected to finish it by %s, and there has been no update for an hour.",
-		OwnerPing(t.OwnerID), t.shortTitle(), shownTime(t.Wake.CheckBy))
+	return fmt.Sprintf("%s⚠️ **%s** may have stalled. %s", OwnerPing(t.OwnerID), t.shortTitle(), t.stalled(shownTime).What)
 }

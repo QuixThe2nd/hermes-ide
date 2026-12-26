@@ -469,7 +469,7 @@ func (e *Env) checkReminder(task *Task, result *TickResult) {
 	}
 	instanceKey := slotKey(instance)
 	claimKey := current.wakeClaim(claimKey("reminder", instanceKey))
-	body := e.guided(current, ReminderMessage(current, instanceKey, late), Ask{Link: current.sourceURL(), Reply: reminderReply}, 1)
+	body := e.guided(current, ReminderMessage(current, instanceKey, late), current.reminder(), 1)
 	status, err := e.postOnce(current, claimKey, body, func(t *Task) bool {
 		slot, owed := t.owedSlot(now)
 		return t.WakeSequence == current.WakeSequence && owed && slotKey(slot) == instanceKey
@@ -589,9 +589,9 @@ func (e *Env) checkByDeadline(task *Task, result *TickResult) {
 	if current == nil || current.ThreadID == "" || !CheckByDue(current, e.now()) {
 		return
 	}
-	body, ask, action := NeedsYouMessage(current), current.checkpoint(), "needs you (check-by passed)"
+	body, ask, action := NeedsYouMessage(current), current.checkpoint(shownTime), "needs you (check-by passed)"
 	if current.Type == TypeWorking {
-		body, ask, action = StalledMessage(current), Ask{Reply: stalledReply}, "may have stalled"
+		body, ask, action = StalledMessage(current), current.stalled(shownTime), "may have stalled"
 	}
 	body = e.guided(current, body, ask, 1)
 	claim := current.wakeClaim("checkby")
@@ -604,19 +604,21 @@ func (e *Env) checkByDeadline(task *Task, result *TickResult) {
 	if status == skipped {
 		return
 	}
-	e.finalizeCheckBy(current.ID, claim, current.WakeSequence)
+	e.finalizeCheckBy(current, claim)
 	if status == posted {
 		result.Actions = append(result.Actions, fmt.Sprintf("task %s: %s", current.ID, action))
 	}
 }
 
-func (e *Env) finalizeCheckBy(taskID, claim string, sequence uint64) {
+// finalizeCheckBy records the ping about the task as it was when posted.
+func (e *Env) finalizeCheckBy(pinged *Task, claim string) {
 	_ = WithStore(e.Home, func(s *Store) (bool, error) {
-		t := s.FindByID(taskID)
-		if t == nil || !t.Open() || t.WakeSequence != sequence || t.CheckByPinged {
+		t := s.FindByID(pinged.ID)
+		if t == nil || !t.Open() || t.WakeSequence != pinged.WakeSequence || t.CheckByPinged {
 			return false, nil
 		}
 		t.CheckByPinged = true
+		t.StallOver = t.ReportedAt != pinged.ReportedAt // an update came in meanwhile
 		t.syncOpenState()
 		t.UpdatedAt = e.now().UTC().Format(time.RFC3339)
 		t.ReleaseClaim(claim)

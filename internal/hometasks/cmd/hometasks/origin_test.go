@@ -128,13 +128,17 @@ func TestPassedCheckByTimeIsARequest(t *testing.T) {
 		request["link"] != "https://example.com/case" || request["reply"] == "" {
 		t.Errorf("request %v", request)
 	}
-	for name, change := range map[string]map[string]any{
-		"closing":      {"pending_close": "done", "type": "waiting"},
-		"stalled work": {"pending_close": "", "type": "working"},
+	for _, tc := range []struct {
+		name   string
+		change map[string]any
+		asks   bool
+	}{
+		{"stalled work", map[string]any{"type": "working"}, true},
+		{"closing", map[string]any{"pending_close": "done", "type": "waiting"}, false},
 	} {
-		editStore(t, env, func(_, task map[string]any) { maps.Copy(task, change) })
-		if found := inThread(t, env, task["thread_id"], nil); found["task"] == nil || found["request"] != nil {
-			t.Errorf("%s: want the task without a request, got %v", name, found)
+		editStore(t, env, func(_, task map[string]any) { maps.Copy(task, tc.change) })
+		if found := inThread(t, env, task["thread_id"], nil); found["task"] == nil || (found["request"] != nil) != tc.asks {
+			t.Errorf("%s: want the task, with a request = %v, got %v", tc.name, tc.asks, found)
 		}
 	}
 }

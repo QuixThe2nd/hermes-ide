@@ -47,6 +47,20 @@ func (t *Task) recallCauses() {
 	t.FaultSince = cmp.Or(t.FaultSince, t.UpdatedAt)
 }
 
+// pingedCauses names the causes that the owner was pinged about and that still
+// have to be put right.
+func (t *Task) pingedCauses() string {
+	record := *t
+	record.recallCauses()
+	var pinged []Fault
+	for _, kind := range faultKinds {
+		if cause, open := record.FaultCauses[kind.key]; open && record.Faults[kind.key] {
+			pinged = append(pinged, Fault{kind.key, cause})
+		}
+	}
+	return causesText(pinged)
+}
+
 // noteFaults makes the causes that hold now, and those that still have to be
 // put right, what the incident shows and remembers.
 func (t *Task) noteFaults(held []Fault, facts JobFacts, now time.Time) {
@@ -188,7 +202,8 @@ func (e *Env) pingFaults(task *Task, held []Fault, result *TickResult) error {
 		return faults
 	}
 	delivered, _, err := e.postTogether(task, claims, func(claims []string) string {
-		return e.guided(task, FaultMessage(task, causesText(faults(claims))), Ask{Reply: faultReply}, len(claims))
+		causes := causesText(faults(claims))
+		return e.guided(task, FaultMessage(task, causes), broken(causes), len(claims))
 	}, func(t *Task, claim string) bool {
 		// A check with other findings since then sees to the ping itself.
 		return t.FaultSequence == task.FaultSequence && t.FaultKey == task.FaultKey &&

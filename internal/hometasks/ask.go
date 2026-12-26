@@ -30,12 +30,54 @@ const (
 	faultReply    = `"look into it", or "drop it"`
 )
 
+// These say what each ping needs the owner for. The ping and the lookup of its
+// thread both take it from here, so they cannot come to differ. A time in it is
+// written by at, for the one who reads it.
+
 func (t *Task) question() Ask {
 	return Ask{What: t.NeedsYou, Link: t.NeedsYouLink, Reply: cmp.Or(t.NeedsYouReply, "your answer")}
 }
 
-func (t *Task) checkpoint() Ask {
-	return Ask{What: "Its check-by time (" + recordTime(t.Wake.CheckBy) + ") passed.", Link: t.sourceURL(), Reply: checkByReply}
+func (t *Task) reminder() Ask {
+	return Ask{What: t.What, Link: t.sourceURL(), Reply: reminderReply}
+}
+
+func (t *Task) checkpoint(at func(stored string) string) Ask {
+	return Ask{What: "its check-by time (" + at(t.Wake.CheckBy) + ") passed.\n" + t.What, Link: t.sourceURL(), Reply: checkByReply}
+}
+
+func (t *Task) stalled(at func(stored string) string) Ask {
+	return Ask{What: "I expected to finish it by " + at(t.Wake.CheckBy) + ", and there has been no update for an hour.", Reply: stalledReply}
+}
+
+func broken(causes string) Ask {
+	return Ask{What: causes + ".\nI'll keep watching it; fix the cron job or drop the task.", Reply: faultReply}
+}
+
+// request is what the task needs its owner for right now, or nil. A question
+// counts once it is asked, because its ping follows; the rest once pinged. The
+// agent waits for the answer to its question, so that comes first. The others
+// belong to different wakes, and are in the order in which a state shows them.
+func (t *Task) request() *Ask {
+	if !t.Open() || t.PendingClose != "" {
+		return nil
+	}
+	var ask Ask
+	switch causes := t.pingedCauses(); {
+	case t.NeedsYou != "":
+		ask = t.question()
+	case causes != "":
+		ask = broken(causes)
+	case t.CheckByPinged && t.Type != TypeWorking:
+		ask = t.checkpoint(recordTime)
+	case t.CheckByPinged && !t.StallOver:
+		ask = t.stalled(recordTime)
+	case t.LastPostedFor != "" && t.OwedSlot == "": // with an owed slot, it may only mark skipped ones
+		ask = t.reminder()
+	default:
+		return nil
+	}
+	return &ask
 }
 
 // sourceURL is the task's source when that is something to open. It may as
