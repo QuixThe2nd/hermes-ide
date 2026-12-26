@@ -17,8 +17,9 @@ import subprocess
 import tempfile
 import time
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
-from typing import Any, Dict, Iterable, Mapping, Optional
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional
 
 from agent.secret_scope import load_env_file
 from tools.delegate_lane_specs import resolve_lane_path, soul_path
@@ -28,6 +29,7 @@ from tools.harness_persist import (
     caller_killed_service_cgroup,
     finish_surviving_harness,
     launch_detached_service,
+    new_harness_unit,
     recorded_exit_code,
     register_surviving_harness,
     wait_service,
@@ -668,33 +670,45 @@ def _run_in_process(argv, directory: Path, env: dict, timeout_seconds: int):
     return _attach_pid(completed, _PidPopen.latest)
 
 
-def _run_omp_process(argv, directory: Path, env: dict, *, timeout_seconds: int, output_dir: Optional[Path] = None):
+def _run_omp_process(
+    argv, directory: Path, env: dict, *, timeout_seconds: int, output_dir: Optional[Path] = None,
+    record: Optional[Callable[..., bool]] = None,
+):
     """Run omp in-process, or outside the gateway cgroup when a unit stop would kill it.
 
     An outside run writes its output to *output_dir* (default: *directory*), which it must not share
-    with another one: each launch starts these files anew."""
+    with another one: each launch starts these files anew. *record* notes the run for the gateway
+    that replaces this one and tells whether that gateway will report its result."""
     if not caller_killed_service_cgroup():
         return _run_in_process(argv, directory, env, timeout_seconds)
     output_dir = output_dir or directory
     stdout_path = output_dir / ".hermes-harness.stdout"
     stderr_path = output_dir / ".hermes-harness.stderr"
+    run = {"unit": new_harness_unit(), "stdout": str(stdout_path), "launched_at": time.time()}
+    # Before the launch: a gateway that dies during it leaves no run nobody knows of.
+    recorded = record is not None and record(**run)
     launched = launch_detached_service(
-        argv, cwd=str(directory), env=env, stdout_path=stdout_path, stderr_path=stderr_path,
+        argv, cwd=str(directory), env=env, stdout_path=stdout_path, stderr_path=stderr_path, unit=run["unit"],
     )
     wrapper_pid = launched.get("pid")
     descendants = _descendant_pids(wrapper_pid)
+    if recorded:
+        record(**run, pid=wrapper_pid, pids=list(descendants))  # they name omp's own log
     register_surviving_harness(
-        command=" ".join(argv[:8]), pid=wrapper_pid, unit=launched["unit"], cwd=str(directory),
+        command=" ".join(argv[:8]), pid=wrapper_pid, unit=launched["unit"], cwd=str(directory), notify=not recorded,
     )
     return _collect_detached_run(
         launched["unit"], stdout_path, timeout_seconds=timeout_seconds, pid=wrapper_pid, pids=descendants)
 
 
-def _collect_detached_run(unit: str, stdout_path: Path, *, timeout_seconds: int, pid=None, pids=()) -> _Completed:
+def _collect_detached_run(
+    unit: str, stdout_path: Path, *, timeout_seconds: int, elapsed_seconds: float = 0, pid=None, pids=(),
+) -> _Completed:
     """Wait for the omp run in *unit* and read what it left. ``returncode`` is None if it left no exit code."""
     code_path = Path(str(stdout_path) + ".code")
     try:
-        code = wait_service(unit, timeout_seconds=timeout_seconds, code_path=code_path)
+        code = wait_service(
+            unit, timeout_seconds=timeout_seconds, code_path=code_path, elapsed_seconds=elapsed_seconds)
     finally:
         recorded = recorded_exit_code(code_path)
         finish_surviving_harness(unit, recorded)
@@ -772,56 +786,85 @@ def run_omp_lane(
     timeout_seconds: int = 0,
     omp_config: Optional[Mapping[str, Any]] = None,
     startup_evidence: Optional[Dict[str, Any]] = None,
+    resume: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Run one model attempt, resuming the same omp session after an interruption."""
-    started = time.monotonic()
+    """Run one model attempt, resuming the same omp session after an interruption.
+
+    *resume* is a run a previous gateway launched and recorded (async_delegation_handover). It takes
+    the place of the first launch; from there on nothing differs."""
+    started, started_at = time.monotonic(), time.time()
+    if resume is not None:
+        started -= started_at - resume["started_at"]
+        started_at = resume["started_at"]
     base = {"model": model, "success": False, "final_report": ""}
     directory = Path(workdir)
     if not directory.is_absolute() or not directory.is_dir():
         return {**base, "error": f"workdir must be an existing absolute directory: {workdir}"}
-    if startup_evidence is not None and spec.get("goal") is not True:
+    if resume is not None:
+        session_dir = Path(resume["session_dir"])
+    elif startup_evidence is not None and spec.get("goal") is not True:
         # Two sessions can use the same workspace and model. Never sample
         # the shared live.json pointer or a previous run's transcript.
         root = directory / ".hermes-lane"
         root.mkdir(exist_ok=True)
         prefix = re.sub(r"[^A-Za-z0-9._-]+", "_", model)
         session_dir = Path(tempfile.mkdtemp(dir=root, prefix=prefix + "-"))
-        startup_evidence["output_time"] = lambda: _lane_output_time(session_dir)
     else:
         session_dir = _lane_session_dir(directory, model)
-    _write_live(directory, session_dir, model)
+    if startup_evidence is not None and spec.get("goal") is not True:
+        startup_evidence["output_time"] = lambda: _lane_output_time(session_dir)
     base["session_dir"] = str(session_dir)
-    try:
-        # Best-effort: a viewer-notice failure must never fail the lane run.
-        from plugins.omp_viewer.watch import emit_lane_watch_notice
+    if resume is None:
+        _write_live(directory, session_dir, model)
+        try:
+            # Best-effort: a viewer-notice failure must never fail the lane run.
+            from plugins.omp_viewer.watch import emit_lane_watch_notice
 
-        emit_lane_watch_notice(session_dir)
-    except Exception:
-        logger.debug("omp lane watch notice failed", exc_info=True)
+            emit_lane_watch_notice(session_dir)
+        except Exception:
+            logger.debug("omp lane watch notice failed", exc_info=True)
     config = dict(omp_config if omp_config is not None else (_cfg().get("omp") or {}))
     if spec.get("goal") is True:
         return run_omp_goal(
             spec, task, workdir, model,
             timeout_seconds=timeout_seconds, omp_config=config,
         )
+    timeout = int(timeout_seconds) if int(timeout_seconds) > 0 else 0
+    restore_path = None
+    restores = 0
     try:
+        if resume is not None:
+            # Before anything a new launch needs: a finished run must not fail for a missing key.
+            completed = _collect_detached_run(
+                resume["unit"], Path(resume["stdout"]), timeout_seconds=timeout,
+                elapsed_seconds=time.time() - resume["launched_at"], pid=resume.get("pid"), pids=resume.get("pids", ()))
+            result = _result_from_completed(base, completed, started, resume["mcp_path"])
+            restore_path = _restore_from(result, completed, session_dir, resume["restores"])
+            if restore_path is None:
+                return result
+            restores = resume["restores"] + 1
         api_key = _litellm_api_key(config)
         with _soul_file(str(spec.get("soul") or "")) as soul:
             mcp_path = stage_mcp_config(directory, spec.get("mcp"))
             env = build_subprocess_env(extra={"LITELLM_API_KEY": api_key})
             binary = str(config.get("binary") or "omp")
-            timeout = int(timeout_seconds) if int(timeout_seconds) > 0 else 0
-            restore_path = None
-            restores = 0
             while True:
                 argv = build_omp_argv(
                     model, task, binary=binary, soul=soul,
                     tools_allowlist=spec.get("tools_allowlist"),
                     session_dir=session_dir, restore=restore_path,
                 )
+                record = None
+                if startup_evidence is not None:
+                    from tools.async_delegation_handover import record_detached_run
+
+                    record = partial(
+                        record_detached_run, startup_evidence.get("delegation_id", ""),
+                        **startup_evidence.get("detached_run", {}), session_dir=str(session_dir),
+                        started_at=started_at, restores=restores, mcp_path=str(mcp_path) if mcp_path else None)
                 completed = _run_omp_process(
                     argv, directory, env, timeout_seconds=timeout,
-                    output_dir=session_dir if startup_evidence is not None else None)
+                    output_dir=session_dir if startup_evidence is not None else None, record=record)
                 result = _result_from_completed(base, completed, started, mcp_path)
                 restore_path = _restore_from(result, completed, session_dir, restores)
                 if restore_path is None:

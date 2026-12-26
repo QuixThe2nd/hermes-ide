@@ -105,6 +105,8 @@ _MAX_DELIVERY_ATTEMPTS = 8
 # Pending completions older than this are dropped on restart replay instead of
 # re-run as a full-context turn; 48h keeps weekend results deliverable.
 _MAX_COMPLETION_REPLAY_AGE_S = 48 * 3600.0
+# A consumer that claimed a completion and never acknowledged it holds it this long.
+_DELIVERY_CLAIM_SECONDS = 300.0
 _DB_LOCK = threading.Lock()
 
 # ---------------------------------------------------------------------------
@@ -355,13 +357,18 @@ def _recovered_results(task: Dict[str, Any], result_json: Optional[str], error: 
     return [recorded.get(i) or {"task_index": i, "status": "unknown", "summary": None, "error": error} for i in indexes]
 
 
-def recover_abandoned_delegations() -> int:
-    """Classify records whose owning process disappeared as outcome unknown; children a multi-child unit had already
-    recorded (``record_unit_child``) are replayed with their real results."""
+def _owner_alive(pid: Optional[int], started: Optional[int]) -> bool:
+    """Whether the process that owns a ledger row still runs; also True when that cannot be told."""
     try:
         from gateway.status import _pid_exists, get_process_start_time
     except Exception:
-        return 0
+        return True
+    return bool(pid and _pid_exists(int(pid)) and (started is None or get_process_start_time(int(pid)) == int(started)))
+
+
+def recover_abandoned_delegations() -> int:
+    """Classify records whose owning process disappeared as outcome unknown; children a multi-child unit had already
+    recorded (``record_unit_child``) are replayed with their real results."""
     now, recovered = time.time(), 0
     with _DB_LOCK, _transaction() as conn:
         rows = conn.execute("""SELECT delegation_id, origin_session, origin_ui_session_id,
@@ -382,7 +389,11 @@ def recover_abandoned_delegations() -> int:
                 # spurious "outcome unknown" turn at every gateway restart
                 # while the mission is still active.
                 continue
-            if pid and _pid_exists(int(pid)) and (started is None or get_process_start_time(int(pid)) == int(started)):
+            if task.get("detached_run"):
+                # The run outlived its owner and its result is still to come, or on disk. The gateway
+                # that serves this profile takes the row over (async_delegation_handover).
+                continue
+            if _owner_alive(pid, started):
                 continue
             error = "Delegation owner exited before recording a terminal result; outcome unknown."
             recovered_results = _recovered_results(task, result_json, error)
@@ -506,7 +517,7 @@ def claim_completion_delivery(delegation_id: str, claim_id: str) -> bool:
                       delivery_attempts=delivery_attempts+1, updated_at=?
                WHERE delegation_id=? AND delivery_state='pending'
                  AND (delivery_claim IS NULL OR delivery_claimed_at < ?)""",
-            (claim_id, now, now, delegation_id, now - 300))
+            (claim_id, now, now, delegation_id, now - _DELIVERY_CLAIM_SECONDS))
         return cur.rowcount == 1
 
 
@@ -602,7 +613,7 @@ def claim_inline_takeover(delegation_id: str, status: str = "completed") -> bool
                    OR (delivery_state='pending'
                        AND (delivery_claim IS NULL OR delivery_claimed_at < ?))
                )""",
-            (status, now, now, now, claim_id, now, delegation_id, now - 300),
+            (status, now, now, now, claim_id, now, delegation_id, now - _DELIVERY_CLAIM_SECONDS),
         )
         return cur.rowcount == 1
 
@@ -835,14 +846,16 @@ def _dispatch_admitted(
     origin_session_id: str, interrupt_fn: Optional[Callable[[], None]], max_async_children: int,
     progress_fn: Optional[Callable[[], tuple]], capacity_error: Callable[[], str], slot_key: Optional[str] = None,
     task_indexes: Optional[List[int]] = None, tool: str = "", result_kind: str = "",
-    startup_evidence: Optional[Dict[str, Any]] = None,
+    startup_evidence: Optional[Dict[str, Any]] = None, adopted: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Shared dispatch core for single (``goals is None``) and batch units. Capacity check +
     record insert happen under ONE lock hold so concurrent dispatches can't both pass the check
     and exceed the cap. At capacity the dispatch is REJECTED (never queued) so a runaway model
     can't pile up unbounded background work. ``slot_key`` names the pool slot the unit occupies
     (default: its own id); the units of one delegate_task call share the first unit's id so
-    splitting a call into per-group completions never consumes more capacity than the call did."""
+    splitting a call into per-group completions never consumes more capacity than the call did.
+    ``adopted`` holds the record fields of a row that a gateway which is gone already admitted and
+    wrote: the unit is neither refused for capacity nor is its row written again."""
     is_batch = goals is not None
     label = " batch" if is_batch else ""
     classify = _batch_status if is_batch else (lambda r: r.get("status") or "completed")
@@ -889,7 +902,8 @@ def _dispatch_admitted(
         # a forced finalization runs under the dispatcher's so it settles the same state.db.
         "_context": contextvars.copy_context(),
         # Stale-monitor bookkeeping (see _stale_monitor_loop).
-        "_progress_token": None, "_progress_ts": dispatched_at, "_interrupted_at": None}
+        "_progress_token": None, "_progress_ts": dispatched_at, "_interrupted_at": None,
+        **(adopted or {})}
     with _records_lock:
         existing = _records.get(delegation_id)
         if existing is not None and existing.get("status") in (
@@ -900,13 +914,14 @@ def _dispatch_admitted(
             # runner for the same handle.
             return {"status": "duplicate", "delegation_id": delegation_id}
         active_slots = {r.get("slot_key") or r["delegation_id"] for r in _records.values() if r.get("status") in _ACTIVE_STATES}
-        if record["slot_key"] not in active_slots and len(active_slots) >= max_async_children:
+        if adopted is None and record["slot_key"] not in active_slots and len(active_slots) >= max_async_children:
             # Lazily rendered: the owned string is only computed when the
             # refusal is actually returned (the common path pays nothing).
             return {"status": "rejected", "error": capacity_error()}
         _records[delegation_id] = record
         live_units = sum(1 for r in _records.values() if r.get("status") in _LIVE_STATES)
-    _persist_dispatch(record)
+    if adopted is None:
+        _persist_dispatch(record)
     # Units of one call share a slot, so live units can exceed slots: size the pool by units or a
     # unit queues behind a full pool and the stale monitor kills it before its child ever starts.
     executor = _get_executor(max(max_async_children, live_units))
@@ -961,8 +976,9 @@ def _dispatch_admitted(
         retirement.release()
         with _records_lock:
             _records.pop(delegation_id, None)
-        with _DB_LOCK, _transaction() as conn:
-            conn.execute("DELETE FROM async_delegations WHERE delegation_id=?", (delegation_id,))
+        if adopted is None:
+            with _DB_LOCK, _transaction() as conn:
+                conn.execute("DELETE FROM async_delegations WHERE delegation_id=?", (delegation_id,))
         return {"status": "rejected", "error": f"Failed to schedule async delegation{label}: {exc}"}
     if progress_fn is not None:
         _ensure_stale_monitor()

@@ -84,6 +84,119 @@ def _run_lane(workdir: str) -> str:
         goal="lane", context=None, toolsets=None, role="leaf", model=None, session_key="", runner=_runner)["status"]
 
 
+def _act_as_service() -> None:
+    from tools import delegate_tool_omp
+    delegate_tool_omp.caller_killed_service_cgroup = lambda: "/system.slice/gateway.service"
+
+
+def _enter_chat(chat: str, profile: str = "main") -> list:
+    from gateway.session_context import set_session_vars
+    return set_session_vars(platform="discord", chat_type="dm", chat_id=chat, user_id="u1",
+                            session_key=f"agent:{profile}:discord:dm:{chat}")
+
+
+def _dispatch_lane(task: str, workdir: str, chat: str = "123", home: str = "") -> dict:
+    """The model's own lane call, in a Discord chat of the default profile or of the one at *home*."""
+    from contextlib import nullcontext
+
+    from gateway.run import _profile_runtime_scope
+    from gateway.session_context import clear_session_vars
+    from tools import async_delegation, workstart_bridge
+    from tools.delegate_lane_tool import delegate_lane
+
+    _act_as_service()
+    # Go helpers decide this and word the reply. Compiling them into every temporary home takes seconds.
+    async_delegation._omitted_default_delivery_supported = lambda: True
+    workstart_bridge._invoke = lambda *_args: None
+    with _profile_runtime_scope(Path(home)) if home else nullcontext():
+        tokens = _enter_chat(chat, Path(home).name if home else "main")
+        try:
+            return json.loads(delegate_lane("backend_dev", task, workdir))
+        finally:
+            clear_session_vars(tokens)
+
+
+def _run_inline_harness(argv: list[str], workdir: str) -> None:
+    """A coding run no delegation stands for: its caller waits for it inside a turn of chat 123."""
+    import threading
+
+    from tools import delegate_tool_omp
+
+    def _turn() -> None:
+        _enter_chat("123")
+        delegate_tool_omp._run_omp_process(argv, Path(workdir), dict(os.environ), timeout_seconds=0)
+
+    _act_as_service()
+    threading.Thread(target=_turn, daemon=True).start()
+
+
+def _serve_chats(log: str, profiles: tuple[str, ...] = (), reviewer_reply: str = "") -> None:
+    """Deliver background results from now on, as a gateway does once its platforms are connected.
+
+    *log* gets a line for every turn that a result starts and every message sent to a chat. With
+    *profiles* the gateway multiplexes them. *reviewer_reply* stands in for the reviewing model."""
+    import asyncio
+    import threading
+    from collections import OrderedDict
+    from types import SimpleNamespace
+
+    from agent.secret_scope import set_multiplex_active
+    from gateway import run_notifications
+    from gateway.config import Platform
+    from tests.gateway.restart_test_helpers import RestartTestAdapter, make_restart_runner
+
+    _act_as_service()
+    run_notifications._ABANDONED_RUN_LOOK_SECONDS = 0.5
+    if reviewer_reply:
+        import agent.auxiliary_client
+        import agent.moa_loop
+        agent.auxiliary_client.call_llm = lambda **_kwargs: reviewer_reply
+        agent.moa_loop._slot_runtime = lambda slot: {"provider": slot["provider"], "model": slot["model"]}
+        agent.moa_loop._slot_reasoning_config = lambda _slot: None
+        agent.moa_loop._extract_text = lambda response: response
+
+    class _Chats(RestartTestAdapter):
+        def __init__(self, profile: str):
+            super().__init__()
+            self._profile = profile
+
+        def _log(self, kind: str, chat: str, text: str) -> None:
+            line = json.dumps({"gateway": os.getpid(), "profile": self._profile, "kind": kind, "chat": chat, "text": text})
+            with open(log, "a", encoding="utf-8") as out:
+                out.write(line + "\n")
+
+        async def handle_message(self, event) -> None:
+            self._log("turn", event.source.chat_id, event.text)
+            event._gateway_accepted = True
+
+        async def send(self, chat_id, content, reply_to=None, metadata=None):
+            self._log("message", chat_id, content)
+            return await super().send(chat_id, content, reply_to, metadata)
+
+    async def _run() -> None:
+        runner, _adapter = make_restart_runner(_Chats("default"))
+        runner.session_store = SimpleNamespace(_ensure_loaded=lambda: None, _entries={})
+        runner._session_source_cache = {}
+        runner._completion_delivery_lock = threading.Lock()
+        runner._completion_deliveries_inflight = set()
+        runner._completion_deliveries_delivered = OrderedDict()
+        runner._completion_delivery_retention = 2048
+        runner._primary_profile_name = "default"
+        runner.config.multiplex_profiles = bool(profiles)
+        runner._profile_adapters = {name: {Platform.DISCORD: _Chats(name)} for name in profiles}
+        watcher = asyncio.create_task(runner._async_delegation_watcher(interval=0.1))
+        while not watcher.done():
+            recovered, _registry().pending_watchers = _registry().pending_watchers, []
+            for process in recovered:
+                # Checks often, so that a notice too many shows up while the test still looks.
+                watch = runner._run_process_watcher({**process, "check_interval": 0.5})
+                runner._retain_background_task(asyncio.create_task(watch))
+            await asyncio.sleep(0.1)
+
+    set_multiplex_active(bool(profiles))
+    threading.Thread(target=lambda: asyncio.run(_run()), daemon=True).start()
+
+
 def _interrupt_all() -> int:
     from tools.async_delegation import interrupt_all
     return interrupt_all("shutdown")
@@ -170,6 +283,9 @@ _OPS = {
     "kill_all": lambda task_id: _registry().kill_all(task_id),
     "spawn": _spawn,
     "run_lane": _run_lane,
+    "dispatch_lane": _dispatch_lane,
+    "run_inline_harness": _run_inline_harness,
+    "serve_chats": _serve_chats,
     "interrupt_all": _interrupt_all,
     "stop": _stop,
     "start_multiplexer": _start_multiplexer,

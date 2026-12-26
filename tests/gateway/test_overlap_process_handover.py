@@ -55,11 +55,17 @@ class Host:
                 '  show) if [ "$pid" ]; then state="loaded active"; else state="not-found inactive"; fi\n'
                 '    printf "LoadState=%s\\nActiveState=%s\\n" $state\n'
                 '    printf "MainPID=%d\\nExecMainPID=%d\\nExecMainStatus=0\\n" "${pid:-0}" "${pid:-0}" ;;\n'
-                '  stop) [ "$pid" ] || { echo "Unit $2 not loaded." >&2; exit 5; }; kill "$pid" ;;\n'
+                # Like the real one it ends the whole unit, not only its main process.
+                '  stop) [ "$pid" ] || { echo "Unit $2 not loaded." >&2; exit 5; }; kill -- "-$pid" ;;\n'
                 'esac\n'),
             "systemd-run": (
-                'while [ "$1" != -- ]; do case "$1" in --unit=*) unit=${1#--unit=} ;; esac; shift; done; shift\n'
-                'setsid "$@" </dev/null >/dev/null 2>&1 &\n'
+                'out=/dev/null err=/dev/null\n'
+                'while [ "$1" != -- ]; do case "$1" in\n'
+                '  --unit=*) unit=${1#--unit=} ;;\n'
+                '  --property=StandardOutput=file:*) out=${1#*=file:} ;;\n'
+                '  --property=StandardError=file:*) err=${1#*=file:} ;;\n'
+                'esac; shift; done; shift\n'
+                'setsid "$@" </dev/null >>"$out" 2>>"$err" &\n'
                 f'echo $! > "{self._units}/$unit"\n'),
         }
         for name, script in fakes.items():

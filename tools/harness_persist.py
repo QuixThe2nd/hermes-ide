@@ -114,6 +114,10 @@ def recorded_exit_code(code_path: Optional[Path]) -> Optional[int]:
         return 1
 
 
+def new_harness_unit() -> str:
+    return f"hermes-harness-{uuid.uuid4().hex[:12]}.service"
+
+
 def launch_detached_service(
     argv: list[str],
     *,
@@ -124,7 +128,7 @@ def launch_detached_service(
     unit: Optional[str] = None,
 ) -> dict:
     """Start argv in its own system service. The returned pid is not in the caller cgroup."""
-    unit_name = unit or f"hermes-harness-{uuid.uuid4().hex[:12]}.service"
+    unit_name = unit or new_harness_unit()
     stdout_path.parent.mkdir(parents=True, exist_ok=True)
     stdout_path.write_text("", encoding="utf-8")
     stderr_path.write_text("", encoding="utf-8")
@@ -195,12 +199,15 @@ def launch_detached_service(
     }
 
 
-def wait_service(unit: str, timeout_seconds: float = 0, code_path: Optional[Path] = None) -> int:
-    """Block until unit leaves the running state. Stop it if timeout_seconds elapses.
+def wait_service(
+    unit: str, timeout_seconds: float = 0, code_path: Optional[Path] = None, elapsed_seconds: float = 0,
+) -> int:
+    """Block until unit leaves the running state. Stop it once it has run for timeout_seconds.
 
-    An exit code recorded at ``code_path`` proves the end even while no manager answers.
+    ``elapsed_seconds`` is how long it had been running before this call. An exit code recorded at
+    ``code_path`` proves the end even while no manager answers.
     """
-    deadline = time.monotonic() + timeout_seconds if timeout_seconds else None
+    deadline = time.monotonic() + timeout_seconds - elapsed_seconds if timeout_seconds else None
     while True:
         code = recorded_exit_code(code_path)
         if code is not None:
@@ -224,8 +231,10 @@ def wait_service(unit: str, timeout_seconds: float = 0, code_path: Optional[Path
         time.sleep(0.5)
 
 
-def register_surviving_harness(*, command: str, pid: int, unit: str, cwd: str) -> str:
-    """Checkpoint the service pid so gateway startup adopts it instead of losing the tool call."""
+def register_surviving_harness(*, command: str, pid: int, unit: str, cwd: str, notify: bool = True) -> str:
+    """Checkpoint the service pid so gateway startup adopts it instead of losing the tool call.
+
+    *notify* has an adopting gateway announce the exit. Pass False when it reports the result otherwise."""
     from gateway.session_context import get_session_env
     from tools.process_registry import process_registry
     from tools.session_context import get_current_session_key
@@ -237,8 +246,9 @@ def register_surviving_harness(*, command: str, pid: int, unit: str, cwd: str) -
     session.pid = pid
     session.host_start_time = process_registry._safe_host_start_time(pid)
     session.systemd_unit = unit
-    session.notify_on_complete = True
-    session.watcher_interval = 5
+    if notify:
+        session.notify_on_complete = True
+        session.watcher_interval = 5
     session.pid_scope = "host"
     _stamp_gateway_routing(session, get_session_env)
     with process_registry._lock:

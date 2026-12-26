@@ -130,6 +130,16 @@ write only ever keeps such an entry, never adds it back: if it is missing, it be
 profile's file or a successor settled it. The file is per profile: a multiplexer does
 both for every served profile too (`gateway/run_profile_reconcile.py::run_in_secondary_profiles`).
 
+**A detached lane run is finished by the next gateway.** A coding lane's omp runs in its own systemd
+unit, so it outlives the gateway that waits for it. Before each launch the lane names the run on its
+ledger row (`task_json.detached_run`, `async_delegation_handover.py::record_detached_run`). Once the
+row's owner process is gone, the gateway serving that profile takes the row over and runs the normal
+lane code again, which waits for the recorded unit instead of launching one
+(`delegate_lane_tool.py::resume_lane`): parsing, resuming, review, receipt and delivery have one
+implementation. Only that row reports the run; its process entry has no watcher.
+`recover_abandoned_delegations` leaves such rows alone, because CLI starts call it too. Goal lanes,
+claude lanes and subagent lanes record no run and still end as "outcome unknown".
+
 ## Delegation (`tools/delegate_tool.py`)
 
 Spawns a subagent with isolated context + terminal session; the parent waits for the summary unless
