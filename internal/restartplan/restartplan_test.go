@@ -1224,7 +1224,7 @@ func TestCompletionHoldLedgerExpiryForgetsOnlyThePin(t *testing.T) {
 
 // TestCompletionHoldLedgerReregisterRestartsTheWindow pins the overwrite
 // semantics of a repeated publication for the same id: the pin's age
-// restarts, matching _register_completion_hold's overwrite.
+// restarts, matching the overwrite in the Python twin's enqueue_held.
 func TestCompletionHoldLedgerReregisterRestartsTheWindow(t *testing.T) {
 	l, setNow := holdTestLedger()
 	const id = "deleg_republish"

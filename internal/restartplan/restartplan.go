@@ -623,7 +623,7 @@ func newCompletionHoldLedger(clock func() float64) *CompletionHoldLedger {
 // UNDER the mutex — the sample cannot straddle a concurrent sweep. An
 // empty id pins nothing, mirroring the Python twin's guard (a legacy
 // event without a delegation id takes no hold). Re-registering the same
-// id restarts its window, matching _register_completion_hold's overwrite.
+// id restarts its window, matching the overwrite in enqueue_held.
 func (l *CompletionHoldLedger) Register(id string) {
 	if id == "" {
 		return

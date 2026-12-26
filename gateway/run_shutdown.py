@@ -166,26 +166,10 @@ class GatewayShutdownMixin:
         )
 
     def _active_delegation_count(self, *, strict: bool = False) -> int:
-        """Count of async delegations whose live runner or finished result
-        this process still owns.
+        """Async delegations this process still runs, plus finished results it has not delivered.
 
-        Two sources (``tools.async_delegation_restart``), one total:
-        ``owned_active_count()`` — records in a live state
-        (running/stalling/finalizing) that are NOT external, i.e. a child
-        agent this process is still executing; interrupting them on
-        restart would silently kill the user's background work. External
-        records (a mission waiting on a human, an inline wait) have no
-        runner here and never count. Plus
-        ``completion_delivery_hold_count()`` — completions this process
-        published but has not yet settled (delivered or terminally
-        dropped), so a restart cannot stop() while a result sits between
-        queue and chat delivery; that hold is bounded so an undeliverable
-        completion cannot pin the process forever.
-
-        ``strict=True`` re-raises instead of degrading to 0 — see
-        ``_active_cron_job_count``: a probe the restart cannot read is work
-        it cannot prove absent, so the authoritative count must fail closed.
-        """
+        ``strict=True`` re-raises instead of degrading to 0 (see ``_active_cron_job_count``): a
+        probe the restart cannot read is work it cannot prove absent."""
         try:
             from tools.async_delegation_restart import (
                 completion_delivery_hold_count,

@@ -67,6 +67,7 @@ the foreground ``delegate_assistant`` mission wait).
 from __future__ import annotations
 
 import contextvars
+import functools
 import json
 import logging
 import os
@@ -466,18 +467,28 @@ def _update_delivery(sql: str, params: tuple) -> bool:
         return conn.execute(sql, params).rowcount == 1
 
 
+def _settles_hold(settle: Callable[..., bool]) -> Callable[..., bool]:
+    """Settling a row for good also ends its hold on a restart; losing the row keeps the hold."""
+    @functools.wraps(settle)
+    def wrapper(delegation_id: str, *args, **kwargs) -> bool:
+        settled = settle(delegation_id, *args, **kwargs)
+        if settled:
+            from tools.async_delegation_restart import _release_completion_hold
+            _release_completion_hold(delegation_id)
+        return settled
+    return wrapper
+
+
+@_settles_hold
 def mark_completion_delivered(delegation_id: str) -> bool:
     """Atomically acknowledge successful injection of a durable completion."""
     now = time.time()
-    updated = _update_delivery(
+    return _update_delivery(
         """UPDATE async_delegations SET delivery_state='delivered', delivered_at=?, updated_at=?
            WHERE delegation_id=? AND delivery_state!='delivered'""", (now, now, delegation_id))
-    if updated:
-        from tools.async_delegation_restart import _release_completion_hold
-        _release_completion_hold(delegation_id)
-    return updated
 
 
+@_settles_hold
 def finalize_inline_delivery(delegation_id: str, status: str) -> bool:
     """Retire a durable row whose outcome was delivered INLINE, not on the rail.
 
@@ -496,13 +507,7 @@ def finalize_inline_delivery(delegation_id: str, status: str) -> bool:
                WHERE delegation_id=? AND state IN ('running','finalizing')""",
             (status, now, now, now, delegation_id),
         )
-        settled = cur.rowcount == 1
-    if settled:
-        # Terminal settle: the row is delivered, so a completion hold this
-        # process took for the id is settled too.
-        from tools.async_delegation_restart import _release_completion_hold
-        _release_completion_hold(delegation_id)
-    return settled
+        return cur.rowcount == 1
 
 
 def claim_completion_delivery(delegation_id: str, claim_id: str) -> bool:
@@ -521,6 +526,7 @@ def claim_completion_delivery(delegation_id: str, claim_id: str) -> bool:
         return cur.rowcount == 1
 
 
+@_settles_hold
 def claim_inline_takeover(delegation_id: str, status: str = "completed") -> bool:
     """Atomically let an INLINE reader own one terminal delivery.
 
@@ -564,7 +570,6 @@ def claim_inline_takeover(delegation_id: str, status: str = "completed") -> bool
     claim_id = (
         f"inline-takeover:{__import__('os').getpid()}:{uuid.uuid4().hex}"
     )
-    won = False
     with _DB_LOCK, _transaction() as conn:
         row = conn.execute(
             "SELECT delivery_state FROM async_delegations WHERE delegation_id=?",
@@ -586,47 +591,37 @@ def claim_inline_takeover(delegation_id: str, status: str = "completed") -> bool
                 (delegation_id, status, now, now, now, now, claim_id, now,
                  json.dumps({"external": True})),
             )
-            won = cur.rowcount == 1
-            if not won:
-                row = conn.execute(
-                    "SELECT delivery_state FROM async_delegations WHERE delegation_id=?",
-                    (delegation_id,),
-                ).fetchone()
-                if row is None:
-                    # Ignored yet still absent (the concurrent row vanished
-                    # again): nothing durable exists to replay either way.
-                    won = True
-        if not won and row is not None:
-            state = row[0]
-            if state == "delivered":
-                won = False
-            elif state == "dropped":
-                won = True
-            else:
-                cur = conn.execute(
-                    """UPDATE async_delegations
-                       SET state=CASE WHEN state IN ('running','finalizing') THEN ?
-                                      ELSE state END,
-                           completed_at=COALESCE(completed_at, ?),
-                           delivery_state='delivered', delivered_at=?, updated_at=?,
-                           delivery_claim=?, delivery_claimed_at=?
-                       WHERE delegation_id=? AND (
-                           state IN ('running','finalizing')
-                           OR delivery_state IS NULL
-                           OR (delivery_state='pending'
-                               AND (delivery_claim IS NULL OR delivery_claimed_at < ?))
-                       )""",
-                    (status, now, now, now, claim_id, now, delegation_id, now - 300),
-                )
-                won = cur.rowcount == 1
-    if won:
-        # A won takeover leaves the row terminal (delivered tombstone,
-        # already-dropped, or acknowledged delivered): settle any completion
-        # hold this process took for the id. A LOST takeover (a live rail
-        # consumer owns the row) keeps the hold exactly as before.
-        from tools.async_delegation_restart import _release_completion_hold
-        _release_completion_hold(delegation_id)
-    return won
+            if cur.rowcount == 1:
+                return True
+            row = conn.execute(
+                "SELECT delivery_state FROM async_delegations WHERE delegation_id=?",
+                (delegation_id,),
+            ).fetchone()
+            if row is None:
+                # Ignored yet still absent (the concurrent row vanished
+                # again): nothing durable exists to replay either way.
+                return True
+        state = row[0]
+        if state == "delivered":
+            return False
+        if state == "dropped":
+            return True
+        cur = conn.execute(
+            """UPDATE async_delegations
+               SET state=CASE WHEN state IN ('running','finalizing') THEN ?
+                              ELSE state END,
+                   completed_at=COALESCE(completed_at, ?),
+                   delivery_state='delivered', delivered_at=?, updated_at=?,
+                   delivery_claim=?, delivery_claimed_at=?
+               WHERE delegation_id=? AND (
+                   state IN ('running','finalizing')
+                   OR delivery_state IS NULL
+                   OR (delivery_state='pending'
+                       AND (delivery_claim IS NULL OR delivery_claimed_at < ?))
+               )""",
+            (status, now, now, now, claim_id, now, delegation_id, now - 300),
+        )
+        return cur.rowcount == 1
 
 def is_interim_delegation_event(evt: Dict[str, Any]) -> bool:
     """An early per-task notice for a batch that is still running. It shares the batch's
@@ -657,26 +652,18 @@ def release_completion_delivery(delegation_id: str, claim_id: str) -> bool:
                WHERE delegation_id=? AND delivery_state='pending'
                  AND delivery_claim=? AND delivery_attempts>=?""",
             (now, delegation_id, claim_id, _MAX_DELIVERY_ATTEMPTS))
-        if capped.rowcount == 1:
-            dropped = True
-            released = True
-        else:
-            dropped = False
+        if capped.rowcount != 1:
             cur = conn.execute("""UPDATE async_delegations SET delivery_claim=NULL,
                           delivery_claimed_at=NULL, updated_at=?
-                       WHERE delegation_id=? AND delivery_state='pending'
-                         AND delivery_claim=?""", (now, delegation_id, claim_id))
-            released = cur.rowcount == 1
-    if dropped:
-        logger.warning("Async delegation %s exhausted its %d delivery attempts; "
-                       "marking terminally dropped (result remains queryable).",
-                       delegation_id, _MAX_DELIVERY_ATTEMPTS)
-        # Terminal settle: the row is dropped, so the completion hold this
-        # process took for it is settled too. An ordinary release returns the
-        # row to pending for a retry and must KEEP the hold.
-        from tools.async_delegation_restart import _release_completion_hold
-        _release_completion_hold(delegation_id)
-    return released
+                   WHERE delegation_id=? AND delivery_state='pending'
+                     AND delivery_claim=?""", (now, delegation_id, claim_id))
+            return cur.rowcount == 1
+    logger.warning("Async delegation %s exhausted its %d delivery attempts; "
+                   "marking terminally dropped (result remains queryable).",
+                   delegation_id, _MAX_DELIVERY_ATTEMPTS)
+    from tools.async_delegation_restart import _release_completion_hold
+    _release_completion_hold(delegation_id)
+    return True
 
 
 def defer_completion_delivery(delegation_id: str, claim_id: str) -> bool:
@@ -711,34 +698,28 @@ def completion_claimed(delegation_id: str) -> bool:
             (delegation_id, time.time() - 300)).fetchone() is not None
 
 
+@_settles_hold
 def drop_completion_delivery(delegation_id: str, claim_id: str) -> bool:
     """Terminally drop a claimed completion whose target is permanently gone (the
     spawning session ended at an explicit user boundary such as /new or reset).
     ``dropped`` — not ``delivered`` — keeps the ack honest; not ``pending`` keeps
     restart recovery from replaying it into a fail-closed drop forever."""
-    updated = _update_delivery("""UPDATE async_delegations SET delivery_state='dropped',
+    return _update_delivery("""UPDATE async_delegations SET delivery_state='dropped',
                   updated_at=?, delivery_claim=NULL,
                   delivery_claimed_at=NULL
            WHERE delegation_id=? AND delivery_state='pending'
              AND delivery_claim=?""", (time.time(), delegation_id, claim_id))
-    if updated:
-        from tools.async_delegation_restart import _release_completion_hold
-        _release_completion_hold(delegation_id)
-    return updated
 
 
+@_settles_hold
 def complete_completion_delivery(delegation_id: str, claim_id: str) -> bool:
     """Acknowledge acceptance for the consumer holding this claim."""
     now = time.time()
-    updated = _update_delivery("""UPDATE async_delegations SET delivery_state='delivered',
+    return _update_delivery("""UPDATE async_delegations SET delivery_state='delivered',
                   delivered_at=?, updated_at=?, delivery_claim=NULL,
                   delivery_claimed_at=NULL
            WHERE delegation_id=? AND delivery_state='pending'
              AND delivery_claim=?""", (now, now, delegation_id, claim_id))
-    if updated:
-        from tools.async_delegation_restart import _release_completion_hold
-        _release_completion_hold(delegation_id)
-    return updated
 
 
 def complete_event_delivery(evt: Dict[str, Any], claim_id: str) -> None:
@@ -1169,31 +1150,10 @@ def publish_terminal_event(evt: Dict[str, Any], result: Dict[str, Any]) -> bool:
             return False
 
     _persist_completion(evt, result)
+    from tools.async_delegation_restart import enqueue_held
     try:
-        from tools.process_registry import process_registry
+        enqueue_held(evt)
     except Exception as exc:  # pragma: no cover
-        logger.error(
-            "Async delegation %s finished but process_registry import failed; "
-            "result lost: %s",
-            delegation_id, exc,
-        )
-        return False
-    # Only a completion whose runner lived in THIS process may pin its
-    # restart; external records' results survive on their durable row.
-    # Register BEFORE the put: a consumer can pop and settle the delivery
-    # while the put is still executing, and a late registration would leave
-    # a stale hold pinning the restart for the full bound.
-    from tools.async_delegation_restart import (
-        _register_completion_hold_if_owned,
-        _release_completion_hold,
-    )
-    _register_completion_hold_if_owned(delegation_id)
-    try:
-        process_registry.completion_queue.put(evt)
-    except Exception as exc:  # pragma: no cover
-        # Nothing was queued, so nothing is mid-delivery: drop the pin. The
-        # durable row stays pending for the next boot's replay.
-        _release_completion_hold(delegation_id)
         logger.error(
             "Async delegation %s: failed to enqueue completion event; "
             "result lost: %s",
@@ -1210,12 +1170,6 @@ def _push_completion_event(record: Dict[str, Any], result: Dict[str, Any], statu
     must not crash the worker, but it WOULD mean a silently-lost result, so we log loudly."""
     is_batch = bool(record.get("is_batch"))
     label = " batch" if is_batch else ""
-    try:
-        from tools.process_registry import process_registry
-    except Exception as exc:  # pragma: no cover
-        logger.error(f"Async delegation{label} %s finished but process_registry import failed; "
-                     "result lost: %s", record.get("delegation_id"), exc)
-        return
     dispatched_at = record.get("dispatched_at") or time.time()
     completed_at = record.get("completed_at") or time.time()
     if is_batch:
@@ -1255,25 +1209,10 @@ def _push_completion_event(record: Dict[str, Any], result: Dict[str, Any], statu
     except Exception as exc:  # noqa: BLE001 — a lost durable row is recoverable; a lost result + leaked slot is not
         logger.error(f"Async delegation{label} %s: durable completion write failed; delivering in-memory "
                      "only (a restart may report this unit as unknown): %s", record.get("delegation_id"), exc)
-    # Owned by construction: this publisher runs only from _finalize,
-    # which external records never reach. The hold keeps a gateway
-    # restart waiting until the watcher settles the delivery (or the
-    # bound lapses). Register BEFORE the put: a consumer can pop and
-    # settle the delivery while the put is still executing, and a late
-    # registration would leave a stale hold pinning the restart for the
-    # full bound.
-    delegation_id = str(evt.get("delegation_id") or "")
-    from tools.async_delegation_restart import (
-        _register_completion_hold,
-        _release_completion_hold,
-    )
-    _register_completion_hold(delegation_id)
+    from tools.async_delegation_restart import enqueue_held
     try:
-        process_registry.completion_queue.put(evt)
+        enqueue_held(evt)
     except Exception as exc:  # pragma: no cover
-        # Nothing was queued, so nothing is mid-delivery: drop the pin. The
-        # durable row stays pending for the next boot's replay.
-        _release_completion_hold(delegation_id)
         logger.error(f"Async delegation{label} %s: failed to enqueue completion event; "
                      "result lost: %s", record.get("delegation_id"), exc)
 
@@ -2318,10 +2257,10 @@ def _reset_for_tests() -> None:
         thread, _monitor_thread = _monitor_thread, None
     if thread is not None and thread.is_alive():
         thread.join(timeout=2)
+    from tools.async_delegation_restart import _completion_holds
     with _records_lock:
         _records.clear()
-    from tools.async_delegation_restart import _clear_completion_holds
-    _clear_completion_holds()
+        _completion_holds.clear()
 
 
 # ---- BEGIN PLUGIN-COMPAT (revert-scheduled; see COMPAT_MANIFEST.md) ----

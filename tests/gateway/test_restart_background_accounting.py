@@ -399,7 +399,7 @@ async def test_result_cancelled_before_its_turn_is_handed_back(_delegation_state
     setattr(adapter, waits_in, lambda *_args, **_kwargs: asyncio.Event().wait())
     _dispatch_controlled("deleg_a").set()
     event = await asyncio.to_thread(_drain_event_for, "deleg_a")
-    adr._clear_completion_holds()  # as after a restore: only the acceptance can hold it
+    adr._completion_holds.clear()  # as after a restore: only the acceptance can hold it
     assert await runner._deliver_async_delegation_group([event]) is True
     await asyncio.sleep(0.05)
     assert adr.completion_delivery_hold_count() == 1

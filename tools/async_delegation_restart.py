@@ -1,51 +1,23 @@
 """Restart accounting for async delegations: owned units + completion-delivery holds.
 
-A gateway restart must never interrupt background work THIS process is
-still running, and must not strand a finished result between queue and
-chat delivery. Two figures feed the restart's active-work counts
-(``gateway`` folds them in via ``_active_delegation_count``):
+A gateway restart must not interrupt background work this process is still running, nor strand a
+finished result between the queue and its chat. ``owned_active_count()`` counts the first and
+``completion_delivery_hold_count()`` the second: a hold lasts from publication until the delivery
+settles, but at most ``_COMPLETION_HOLD_MAX_SECONDS``. A result that outlives its hold stays
+``pending`` on its row and is replayed by the next start.
 
-- ``owned_active_count()``: live records whose runner lives in THIS
-  process (status running/stalling/finalizing and NOT external).
-  External records — ``register_background_delegation`` (a mission
-  waiting on a human) and ``register_inline_wait`` records — have no
-  runner here and must never block: a restart could otherwise wait
-  forever on a person.
-- ``completion_delivery_hold_count()``: completions this process
-  published onto the completion queue but has not yet settled
-  (delivered or terminally dropped). The hold spans the whole delivery
-  — queued AND popped mid-delivery by the watcher — so a restart
-  cannot stop() in the gap where only the durable row would carry the
-  result to the next boot. The hold is BOUNDED by
-  ``_COMPLETION_HOLD_MAX_SECONDS``: an undeliverable completion
-  (missing adapter, exhausted retries) ages out instead of pinning the
-  process forever, and its durable row is left ``pending`` — never
-  marked delivered — so the next boot replays it.
-
-Neither figure touches ``active_count()``: capacity and scale-to-zero
-keep their existing meaning (every live record, external included).
-
-This sibling shares the facade's registry and lock discipline: holds are
-counted against the same ``_records`` state under the same
-``_records_lock``, so registering and settling a hold always linearizes
-with the record transitions it is counted against. The facade
-late-imports these functions at its publish/settle call sites; external
-callers (``gateway/run_shutdown.py``) import them from here directly.
+``active_count()`` keeps its meaning (every live record, external included).
 """
 
 import time
-from typing import Dict
+from typing import Any, Dict
 
 from tools.async_delegation import _LIVE_STATES, _records, _records_lock
 
-# Bound on the completion-delivery hold. The watcher polls every 2s and
-# the durable claim machinery converges an unroutable row to terminal
-# ``dropped`` after _MAX_DELIVERY_ATTEMPTS claims (~16s of polls); 300s
-# covers slow adapter admissions and reconnect flaps with a wide margin
-# while never pinning a restart meaningfully.
+# The watcher polls every 2s and drops an unroutable row after _MAX_DELIVERY_ATTEMPTS claims
+# (~16s); 300s also covers slow adapters and reconnects.
 _COMPLETION_HOLD_MAX_SECONDS = 300.0
-# delegation_id -> _hold_clock() timestamp of the queue publication.
-# Guarded by _records_lock.
+# delegation_id -> _hold_clock() at publication or acceptance. Guarded by _records_lock.
 _completion_holds: Dict[str, float] = {}
 
 
@@ -76,29 +48,22 @@ def _hold_clock() -> float:
     return time.monotonic()
 
 
-def _register_completion_hold(delegation_id: str) -> None:
-    if not delegation_id:
-        return
+def enqueue_held(evt: Dict[str, Any]) -> None:
+    """Queue a finished completion, holding the restart until it is settled if its runner lived here.
+
+    An external record, or one already gone, survives a restart on its durable row and takes no hold.
+    The hold goes first: a consumer can settle the delivery while the put is still running. A failed
+    put leaves only the pending row."""
+    from tools.process_registry import process_registry
+    delegation_id = str(evt.get("delegation_id") or "")
     with _records_lock:
-        _completion_holds[delegation_id] = _hold_clock()
-
-
-def _register_completion_hold_if_owned(delegation_id: str) -> None:
-    """Hold a rail-published completion only when its runner lived here.
-
-    ``publish_terminal_event`` also serves EXTERNAL records (a mission
-    terminalizing from whatever process serves it); those completions
-    already survive a restart on their durable row, so they never pin the
-    process. A record that is already gone (a re-published parked inline
-    result) cannot prove ownership and takes no hold either.
-    """
-    if not delegation_id:
-        return
-    with _records_lock:
-        record = _records.get(delegation_id)
-        if record is None or record.get("external"):
-            return
-        _completion_holds[delegation_id] = _hold_clock()
+        if not _records.get(delegation_id, {"external": True}).get("external"):
+            _completion_holds[delegation_id] = _hold_clock()
+    try:
+        process_registry.completion_queue.put(evt)
+    except BaseException:
+        _release_completion_hold(delegation_id)
+        raise
 
 
 def hold_accepted_completion(delegation_id: str) -> bool:
@@ -116,16 +81,9 @@ def _release_completion_hold(delegation_id: str) -> None:
 
 
 def completion_delivery_hold_count() -> int:
-    """Owned completions still inside their (bounded) delivery window.
-
-    Expired holds are forgotten here — the in-memory pin is all that
-    lapses; the durable row is deliberately untouched (still ``pending``),
-    so the next boot replays the completion instead of losing it.
-
-    ``now`` is sampled UNDER ``_records_lock``: a sample taken before the
-    lock can be older than a hold a worker registers in the gap, and the
-    resulting negative age would prune that new, unsettled hold.
-    """
+    """Owned completions still inside their bounded delivery window. Expired holds are forgotten;
+    their rows stay pending. The clock is read under the lock: an earlier sample could be older
+    than a hold a worker registers meanwhile, and its negative age would drop that new hold."""
     with _records_lock:
         now = _hold_clock()
         expired = [
@@ -135,10 +93,3 @@ def completion_delivery_hold_count() -> int:
         for rid in expired:
             _completion_holds.pop(rid, None)
         return len(_completion_holds)
-
-
-def _clear_completion_holds() -> None:
-    """Drop every hold (test reset only; the records lock orders it with
-    registrations and counts exactly like a release does)."""
-    with _records_lock:
-        _completion_holds.clear()
