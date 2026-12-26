@@ -8015,6 +8015,12 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             await self.handle_message(event)
         return True
 
+    def _text_batch_key(self, event: MessageEvent) -> str:
+        """People who share a thread's session are still not one author: only the chunks of
+        one person's message belong together."""
+        key = super()._text_batch_key(event)
+        return key if event.source.chat_type == "dm" else f"{key}:{event.source.user_id}"
+
     def _text_batch_delay_for(self, pending: Optional[MessageEvent]) -> float:
         """A bot handoff's continuation chunks arrive at Discord's send rate (~1/s), so a
         batch opened by a bot tag waits the split delay regardless of chunk length."""
