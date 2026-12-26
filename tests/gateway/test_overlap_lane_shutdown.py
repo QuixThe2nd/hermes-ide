@@ -37,6 +37,24 @@ def test_gateway_stopped_while_it_waits_for_the_router_leaves_the_resume_to_the_
     assert lane.launches("widget") == [("provider/model", False), ("provider/model", True)]
 
 
+def test_run_outlives_every_gateway_that_closes_before_its_successor_starts(lane):
+    gateway = lane.gateway()
+    delegation = lane.dispatch(gateway, "Build the widget")
+    _wait_until(lane.host.entries)
+    for _restart in range(2):
+        gateway.call("stop")
+        gateway.die()
+        gateway = lane.gateway()
+        _wait_until(lambda: lane.owner(delegation) == gateway.pid)
+    lane.end("Build the widget", "Built the widget.")
+
+    delivered = lane.only_delivery()
+    assert delivered["gateway"] == gateway.pid
+    assert "Built the widget." in delivered["text"]
+    assert lane.launches("widget") == [("provider/model", False)]
+    assert lane.host.entries() == []
+
+
 def test_run_resumed_by_a_closing_gateway_is_reported_by_its_successor(lane):
     old = lane.gateway()
     delegation = lane.dispatch(old, "Build the widget")

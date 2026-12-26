@@ -146,9 +146,12 @@ class ProcessCheckpointMixin:
         A process belongs to a successor that claimed its checkpoint entry. *starting* names live
         successors, as ``(pid, start time)``, that are still booting: until one of them has claimed
         something here it has yet to read the file, and will adopt whatever is recoverable in it.
+        The run of a delegation the next gateway takes over is left alone even if none is there yet.
         """
+        from tools.async_delegation_handover import units_left_running
         from utils import atomic_json_write
 
+        delegated = units_left_running()
         released, entries = [], []
         with _locked_checkpoint() as (path, listed):
             owners = [self._live_owner(entry) for entry in listed]
@@ -159,7 +162,7 @@ class ProcessCheckpointMixin:
                 if entry.get("session_id") in tracked:
                     if owner and owner[0] != os.getpid():
                         released.append(entry["session_id"])
-                    elif will_read and self._is_recoverable(entry):
+                    elif (will_read or entry.get("systemd_unit") in delegated) and self._is_recoverable(entry):
                         released.append(entry["session_id"])
                         # Left with this gateway's stamp, its next write would drop the entry.
                         entry = {k: v for k, v in entry.items() if k not in _OWNER_FIELDS}

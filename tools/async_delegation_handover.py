@@ -14,7 +14,7 @@ import logging
 import os
 import time
 from functools import partial
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Set, Tuple
 
 from gateway.status import get_process_start_time
 from hermes_state_common import _sql_json_extract
@@ -45,8 +45,15 @@ def record_detached_run(delegation_id: str, **run: Any) -> bool:
         return False
     with _ad._records_lock:
         if recorded and delegation_id in _ad._records:
-            _ad._records[delegation_id]["_outlives_gateway"] = True
+            _ad._records[delegation_id]["_outlives_gateway"] = run["unit"]
     return recorded
+
+
+def units_left_running() -> Set[str]:
+    """The units of the runs that the gateway after this one takes over."""
+    with _ad._records_lock:
+        return {record["_outlives_gateway"] for record in _ad._records.values()
+                if record.get("_outlives_gateway") and record.get("status") in _ad._ACTIVE_STATES}
 
 
 def abandoned_runs() -> List[Dict[str, Any]]:
@@ -109,7 +116,7 @@ def _take_over(row: Dict[str, Any]) -> None:
         result_kind=task.get("result_kind") or "", interrupt_fn=None, progress_fn=None, startup_evidence=evidence,
         runner=partial(resume, task["detached_run"], task["goal"], evidence),
         max_async_children=_get_max_async_children(), capacity_error=str,
-        adopted={"dispatched_at": row["dispatched_at"], "_outlives_gateway": True,
+        adopted={"dispatched_at": row["dispatched_at"], "_outlives_gateway": task["detached_run"]["unit"],
                  **{key: task[key] for key in ("goal_id", *_ad._ROUTING_KEYS) if key in task}})
     if dispatch["status"] == "dispatched":
         logger.info("Took over async delegation %s; waiting for its run %s", delegation_id, task["detached_run"]["unit"])
