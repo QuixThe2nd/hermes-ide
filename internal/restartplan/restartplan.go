@@ -582,13 +582,20 @@ func SettleAcceptedResult(turn TurnOutcome, eventEnded bool) DeliveryOutcome {
 // restart accounting so stop() cannot strand a result between queue and
 // chat delivery.
 //
+// A result holds a restart for at most CompletionHoldMaxSeconds counted from
+// its publication, or from its first acceptance if it was restored; returning
+// and re-accepting it resumes that clock and never restarts it. The start is
+// therefore remembered after the pin aged out or was returned, until the row
+// is terminal. Otherwise a result that is refused over and over would buy the
+// restart a fresh window with every acceptance.
+//
 // The registry is guarded by a mutex for the same reason the Python twin
 // takes _records_lock: a completion is published on a worker thread while
 // the watcher settles deliveries and the restart accounting counts, all
-// concurrently. And like the Python twin, every stamp and every sweep
+// concurrently. And like the Python twin, every stamp and every count's
 // sample is taken UNDER that mutex: a count whose clock sample predates
 // its lock can be older than a hold registered in the gap, and the
-// resulting negative age would prune that new, unsettled pin.
+// resulting negative age would leave that new, unsettled pin out.
 //
 // ORDERING CONTRACT (the defect this pins): Register MUST run before the
 // event is handed to any consumer (the queue put). A consumer fast enough
@@ -600,10 +607,21 @@ func SettleAcceptedResult(turn TurnOutcome, eventEnded bool) DeliveryOutcome {
 // order is the whole contract.
 type CompletionHoldLedger struct {
 	mu    sync.Mutex
-	holds map[string]float64
-	// clock stamps registrations and sweeps; read ONLY while mu is held,
+	holds map[string]completionHold
+	// clock stamps registrations and counts; read ONLY while mu is held,
 	// mirroring the Python twin's _hold_clock() under _records_lock.
 	clock func() float64
+}
+
+// completionHold is one result's window: when it opened, and whether this
+// process still owes the delivery. Only an owed result pins the restart.
+type completionHold struct {
+	since float64
+	owed  bool
+}
+
+func (h completionHold) live(now float64) bool {
+	return h.owed && CompletionHoldLive(now-h.since, CompletionHoldMaxSeconds)
 }
 
 // monotonicStart anchors the default ledger clock: seconds on a
@@ -624,21 +642,22 @@ func NewCompletionHoldLedger() *CompletionHoldLedger {
 // newCompletionHoldLedger returns an empty ledger stamped by clock — the
 // seam tests use to pin exact hold ages.
 func newCompletionHoldLedger(clock func() float64) *CompletionHoldLedger {
-	return &CompletionHoldLedger{holds: map[string]float64{}, clock: clock}
+	return &CompletionHoldLedger{holds: map[string]completionHold{}, clock: clock}
 }
 
 // Register pins one published completion, stamped by the ledger clock
-// UNDER the mutex — the sample cannot straddle a concurrent sweep. An
+// UNDER the mutex — the sample cannot straddle a concurrent count. An
 // empty id pins nothing, mirroring the Python twin's guard (a legacy
-// event without a delegation id takes no hold). Re-registering the same
-// id restarts its window, matching the overwrite in enqueue_held.
+// event without a delegation id takes no hold). Registering the same id
+// again is a new publication and opens a new window, matching the
+// overwrite in enqueue_held.
 func (l *CompletionHoldLedger) Register(id string) {
 	if id == "" {
 		return
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.holds[id] = l.clock()
+	l.holds[id] = completionHold{since: l.clock(), owed: true}
 }
 
 // Accept pins a completion an adapter is about to accept unless a pin
@@ -646,52 +665,65 @@ func (l *CompletionHoldLedger) Register(id string) {
 // tools/async_delegation_restart.py::hold_accepted_completion.
 //
 // A completion restored from an earlier process has no pin from
-// publication. An existing pin keeps its age: acceptance must not restart
-// the bound, or a result accepted over and over could hold a restart
-// forever. The caller releases only a pin it took itself.
+// publication, so its window opens here. A known one, returned or not,
+// keeps its start: acceptance must not restart the bound, or a result
+// accepted over and over could hold a restart forever. The caller releases
+// only a pin it took itself.
 func (l *CompletionHoldLedger) Accept(id string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if _, held := l.holds[id]; held || id == "" {
+	hold, known := l.holds[id]
+	if hold.owed || id == "" {
 		return false
 	}
-	l.holds[id] = l.clock()
+	if !known {
+		hold.since = l.clock()
+	}
+	hold.owed = true
+	l.holds[id] = hold
 	return true
 }
 
 // Settle records one delivery outcome against the pin for id and reports
-// whether a live pin was released. Only terminal outcomes release (see
-// OutcomeReleasesHold); settling an id with no pin is a no-op, which is
-// what makes the register-before-put ordering safe against a consumer
-// settling inside the put.
+// whether a live pin was released. Only outcomes that end this process's
+// part release (see OutcomeReleasesHold); settling an id with no pin is a
+// no-op, which is what makes the register-before-put ordering safe against
+// a consumer settling inside the put. A returned result can come back, so
+// its window is kept for the next Accept; a terminal one is forgotten.
 func (l *CompletionHoldLedger) Settle(id string, outcome DeliveryOutcome) bool {
 	if !OutcomeReleasesHold(outcome) {
 		return false
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if _, ok := l.holds[id]; !ok {
+	hold, known := l.holds[id]
+	if !known {
 		return false
 	}
-	delete(l.holds, id)
-	return true
+	released := hold.live(l.clock())
+	if outcome == OutcomeReturned {
+		hold.owed = false
+		l.holds[id] = hold
+	} else {
+		delete(l.holds, id)
+	}
+	return released
 }
 
-// LiveCount reports how many pins still block a restart, forgetting the
-// ones whose bound lapsed. Twin of
+// LiveCount reports how many pins still block a restart. Twin of
 // tools/async_delegation_restart.py::completion_delivery_hold_count: the
 // clock is sampled UNDER the mutex, so a registration can never land
-// between the sample and the sweep and be pruned by a stale now; and
-// expiry drops only the in-memory pin — the durable row stays pending,
-// so the next boot replays the completion instead of losing it.
+// between the sample and the count and be missed because of a stale now.
+// An aged-out pin only stops counting — the durable row stays pending, so
+// a running gateway delivers the completion instead of losing it.
 func (l *CompletionHoldLedger) LiveCount() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	now := l.clock()
-	for id, publishedAt := range l.holds {
-		if !CompletionHoldLive(now-publishedAt, CompletionHoldMaxSeconds) {
-			delete(l.holds, id)
+	now, live := l.clock(), 0
+	for _, hold := range l.holds {
+		if hold.live(now) {
+			live++
 		}
 	}
-	return len(l.holds)
+	return live
 }

@@ -699,8 +699,8 @@ def return_completion_delivery(delegation_id: str, claim_id: str) -> bool:
     """Hand back an accepted completion whose turn never started. This process keeps no copy; the
     count tells every running gateway that nobody else does. The hold goes first: a locked ledger
     must not keep a restart waiting for it."""
-    from tools.async_delegation_restart import _release_completion_hold
-    _release_completion_hold(delegation_id)
+    from tools.async_delegation_restart import pause_completion_hold
+    pause_completion_hold(delegation_id)
     return defer_completion_delivery(delegation_id, claim_id, returned=True)
 
 

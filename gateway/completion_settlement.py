@@ -65,9 +65,9 @@ class CompletionSettlement:
         if self._open.pop(id(self), None) is None:
             return False
         self._apply(operation)
-        from tools.async_delegation_restart import _release_completion_hold
+        from tools.async_delegation_restart import pause_completion_hold
         for delegation_id in self._holds:
-            _release_completion_hold(delegation_id)
+            pause_completion_hold(delegation_id)
         with self._runner._completion_delivery_lock:
             if operation == "complete":
                 self._runner._mark_completions_delivered_locked(self._identities)

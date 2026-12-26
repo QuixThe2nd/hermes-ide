@@ -94,6 +94,12 @@
 //	  → prints {"pause_seconds": float}: how long a result refused this often
 //	  waits before it is offered again (RetryPause).
 //
+//	{"op": "hold_trace", "steps": [{"at": float, "event": "published" |
+//	 "accepted" | "waiting" | "delivered" | "dropped" | "returned" | "retry" |
+//	 "deferred" | "takeover_lost"}]}
+//	  → prints {"holds": [bool]}: whether one result still holds a restart
+//	  after each step of its life (TraceHold). An unknown event exits 2.
+//
 //	{"op": "stopping_ping", ...the stopping_notify inputs...}
 //	  → prints {"keep_pinging": bool}: must the stopping gateway keep sending
 //	  systemd WATCHDOG=1 until the stop has finished (KeepPingingOnAction)?
@@ -172,6 +178,8 @@ func main() {
 		ClaimAgeSeconds *float64 `json:"claim_age_seconds"`
 		IdleSeconds     float64  `json:"idle_seconds"`
 		Refusals        int      `json:"refusals"`
+
+		Steps []restartplan.HoldStep `json:"steps"`
 
 		Status     string  `json:"status"`
 		External   bool    `json:"external"`
@@ -273,6 +281,15 @@ func main() {
 		emit(struct {
 			PauseSeconds float64 `json:"pause_seconds"`
 		}{restartplan.RetryPause(request.Refusals)})
+	case "hold_trace":
+		holds, err := restartplan.TraceHold(request.Steps)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		emit(struct {
+			Holds []bool `json:"holds"`
+		}{holds})
 	case "stopping_ping":
 		emit(struct {
 			KeepPinging bool `json:"keep_pinging"`

@@ -96,7 +96,9 @@ restart; a draining one takes nothing. `may_take_back` picks the rows: handed ba
 live process (CLI, TUI), so never queue it here. A copy refused by the ledger or an adapter stays
 queued with `_retry_at` (`postpone_retry`) and costs no query until then. No notice goes to the chat
 for a result that is offered again. Code that takes an event out of the queue must run it, queue it
-again or settle it. A launched run is not proof that the model or the final outbound reply
+again or settle it. A result holds a restart for at most 300 s from its publication (from its first
+acceptance if it was restored): a return ends the hold but keeps that start for the next acceptance
+(`async_delegation_restart.py`). A launched run is not proof that the model or the final outbound reply
 completed. Internal events never interrupt, steer, merge or answer a prompt. API-server
 async completions remain durable delivery rows, never autonomous new model turns. Require the
 `admit_internal_event` receipt for completion/watch injection: a handler returning None is not

@@ -79,6 +79,7 @@ type sharedCase struct {
 	ExpectKeepPinging *bool `json:"expect_keep_pinging"`
 	watchdogCase
 	takeBackCase
+	holdTraceCase
 }
 
 // heldExpectation is the held_adapter wire answer.
@@ -207,6 +208,8 @@ func TestSharedTable(t *testing.T) {
 				checkPlannedExitCase(t, tc)
 			case "take_back", "retry_pause":
 				checkTakeBackCase(t, tc)
+			case "hold_trace":
+				checkHoldTraceCase(t, tc)
 			default:
 				t.Fatalf("unknown op %q", tc.Op)
 			}
@@ -602,7 +605,7 @@ func TestSharedTableNamesEveryOp(t *testing.T) {
 		"mainpid_datagram": false, "feed_start": false, "watchdog_tick": false,
 		"planned_exit_pass": false,
 		"delegation_block":  false, "completion_hold": false, "accepted_result": false,
-		"take_back": false, "retry_pause": false,
+		"take_back": false, "retry_pause": false, "hold_trace": false,
 	}
 	for _, tc := range loadSharedCases(t) {
 		if _, known := ops[tc.Op]; !known {
@@ -1206,10 +1209,11 @@ func TestAcceptNeverExtendsTheBound(t *testing.T) {
 	}
 }
 
-// TestReturnedResultIsHeldAgainWhenReaccepted follows a result whose turn was
-// refused back onto the queue. The return frees the restart; accepting the
-// result again must hold the restart for the new turn, with a bound of its own.
-func TestReturnedResultIsHeldAgainWhenReaccepted(t *testing.T) {
+// TestReturnedResultResumesItsClockWhenReaccepted follows a result whose turn
+// was refused back onto the queue. The return frees the restart; accepting the
+// result again holds the restart for the new turn, but only for what is left
+// of the first window, and not at all once that is over.
+func TestReturnedResultResumesItsClockWhenReaccepted(t *testing.T) {
 	l, setNow := holdTestLedger()
 	setNow(1000.0)
 	l.Register("deleg_refused")
@@ -1220,20 +1224,23 @@ func TestReturnedResultIsHeldAgainWhenReaccepted(t *testing.T) {
 	if !l.Accept("deleg_refused") {
 		t.Fatal("Accept took no pin — the retried turn would be invisible to the restart")
 	}
-	setNow(1000.0 + CompletionHoldMaxSeconds)
 	if got := l.LiveCount(); got != 1 {
-		t.Fatalf("LiveCount at the first publication's bound = %d, want 1 — the new pin has its own", got)
+		t.Fatalf("LiveCount inside the first window = %d, want 1 — the retried turn is owed", got)
 	}
-	setNow(1000.0 + 2*CompletionHoldMaxSeconds - 1)
+	setNow(1000.0 + CompletionHoldMaxSeconds)
 	if got := l.LiveCount(); got != 0 {
-		t.Fatalf("LiveCount at the new pin's bound = %d, want 0", got)
+		t.Fatalf("LiveCount at the publication's bound = %d, want 0 — acceptance must not restart the clock", got)
+	}
+	l.Settle("deleg_refused", OutcomeReturned)
+	if l.Accept("deleg_refused"); l.LiveCount() != 0 {
+		t.Fatal("a result accepted after its window must not hold the restart again")
 	}
 }
 
 // TestCompletionHoldLedgerExpiryForgetsOnlyThePin pins the bounded-hold
-// contract: an undeliverable completion ages out of the count — and the
-// expiry is what forgets it, so a late settle afterwards is a no-op (the
-// durable row stays pending in the Python twin and replays next boot).
+// contract: an undeliverable completion ages out of the count, so a late
+// settle afterwards frees nothing (the durable row stays pending in the
+// Python twin until a gateway delivers it).
 func TestCompletionHoldLedgerExpiryForgetsOnlyThePin(t *testing.T) {
 	l, setNow := holdTestLedger()
 	setNow(1000.0)
@@ -1242,15 +1249,15 @@ func TestCompletionHoldLedgerExpiryForgetsOnlyThePin(t *testing.T) {
 	l.Register("deleg_fresh")
 	setNow(1000.0 + CompletionHoldMaxSeconds)
 	if got := l.LiveCount(); got != 1 {
-		t.Fatalf("LiveCount at bound = %d, want 1 — only the fresh pin survives the sweep", got)
+		t.Fatalf("LiveCount at bound = %d, want 1 — only the fresh pin still counts", got)
 	}
-	// The expired pin is forgotten, so a late settle of it releases nothing;
-	// the fresh pin is untouched by the sweep.
+	// The expired pin holds nothing, so a late settle of it releases nothing;
+	// the fresh pin is untouched by the expiry.
 	if l.Settle("deleg_old", OutcomeDelivered) {
-		t.Fatal("late settle of an expired pin released — expiry already forgot it")
+		t.Fatal("late settle of an expired pin released — it held nothing any more")
 	}
 	if !l.Settle("deleg_fresh", OutcomeDelivered) {
-		t.Fatal("settle of the fresh pin did not release — the sweep must not eat live pins")
+		t.Fatal("settle of the fresh pin did not release — expiry must not eat live pins")
 	}
 	if got := l.LiveCount(); got != 0 {
 		t.Fatalf("LiveCount = %d, want 0", got)

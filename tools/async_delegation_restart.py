@@ -1,13 +1,14 @@
 """Restart accounting for async delegations: owned units + completion-delivery holds.
 
 A restart must not interrupt work this process still runs (``owned_active_count()``), nor strand a
-finished result before it reaches its chat (``completion_delivery_hold_count()``). A hold lasts from
-publication until the delivery settles, at most ``_COMPLETION_HOLD_MAX_SECONDS``; a result that
-outlives it stays ``pending`` on its row for a running gateway to take back (``may_take_back``).
+finished result before it reaches its chat (``completion_delivery_hold_count()``). A result holds a
+restart for at most ``_COMPLETION_HOLD_MAX_SECONDS`` counted from its publication, or from its first
+acceptance if it was restored; returning and re-accepting it resumes that clock and never restarts
+it. One that outlives it stays ``pending`` on its row for a running gateway (``may_take_back``).
 """
 
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from tools.async_delegation import _LIVE_STATES, _records, _records_lock
 
@@ -16,8 +17,10 @@ from tools.async_delegation import _LIVE_STATES, _records, _records_lock
 _COMPLETION_HOLD_MAX_SECONDS = 300.0
 # The distance between two offers of a refused result stops growing here.
 _RETRY_PAUSE_MAX_SECONDS = 30.0
-# delegation_id -> _hold_clock() at publication or acceptance. Guarded by _records_lock.
-_completion_holds: Dict[str, float] = {}
+# delegation_id -> (_hold_clock() when its window opened, whether this process still owes the delivery).
+# An entry outlives its hold until the result is settled here, so a later acceptance finds the clock.
+# Guarded by _records_lock.
+_completion_holds: Dict[str, Tuple[float, bool]] = {}
 
 
 def unit_blocks_restart(status: str, external: bool, finalizing_seconds: float = 0.0) -> bool:
@@ -67,7 +70,7 @@ def enqueue_held(evt: Dict[str, Any]) -> None:
     delegation_id = str(evt.get("delegation_id") or "")
     with _records_lock:
         if not _records.get(delegation_id, {"external": True}).get("external"):
-            _completion_holds[delegation_id] = _hold_clock()
+            _completion_holds[delegation_id] = (_hold_clock(), True)
     try:
         process_registry.completion_queue.put(evt)
     except BaseException:
@@ -78,9 +81,16 @@ def enqueue_held(evt: Dict[str, Any]) -> None:
 def hold_accepted_completion(delegation_id: str) -> bool:
     """Hold a completion an adapter is about to accept; True if nothing held it yet."""
     with _records_lock:
-        fresh = delegation_id not in _completion_holds
-        _completion_holds.setdefault(delegation_id, _hold_clock())
-    return fresh
+        since, owed = _completion_holds.get(delegation_id, (_hold_clock(), False))
+        _completion_holds[delegation_id] = (since, True)
+    return not owed
+
+
+def pause_completion_hold(delegation_id: str) -> None:
+    """Stop holding for a result that was handed back, but keep its clock for the next acceptance."""
+    with _records_lock:
+        if delegation_id in _completion_holds:
+            _completion_holds[delegation_id] = (_completion_holds[delegation_id][0], False)
 
 
 def _release_completion_hold(delegation_id: str) -> None:
@@ -90,9 +100,7 @@ def _release_completion_hold(delegation_id: str) -> None:
 
 def completion_delivery_hold_count() -> int:
     """Results still inside their bounded delivery window. The clock is read under the lock: an
-    earlier sample could predate a hold a worker registers meanwhile, and would drop that hold."""
+    earlier sample could predate a hold a worker registers meanwhile, and would miss that hold."""
     with _records_lock:
         now = _hold_clock()
-        for rid in [rid for rid, ts in _completion_holds.items() if not completion_hold_live(now - ts)]:
-            del _completion_holds[rid]
-        return len(_completion_holds)
+        return sum(owed and completion_hold_live(now - since) for since, owed in _completion_holds.values())

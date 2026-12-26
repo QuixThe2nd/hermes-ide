@@ -762,6 +762,60 @@
       "expect_pause_seconds": 30
     },
     {
+      "name": "hold_trace_undelivered_result_holds_300s",
+      "op": "hold_trace",
+      "steps": [
+        {"at": 0, "event": "published"},
+        {"at": 299, "event": "waiting"},
+        {"at": 300, "event": "waiting"}
+      ],
+      "expect_holds": [true, true, false]
+    },
+    {
+      "name": "hold_trace_expired_hold_does_not_restart_on_acceptance",
+      "op": "hold_trace",
+      "steps": [
+        {"at": 0, "event": "published"},
+        {"at": 301, "event": "waiting"},
+        {"at": 301, "event": "returned"},
+        {"at": 301, "event": "accepted"},
+        {"at": 600, "event": "waiting"}
+      ],
+      "expect_holds": [true, false, false, false, false]
+    },
+    {
+      "name": "hold_trace_reaccepted_result_resumes_its_clock",
+      "op": "hold_trace",
+      "steps": [
+        {"at": 0, "event": "published"},
+        {"at": 1, "event": "returned"},
+        {"at": 299, "event": "accepted"},
+        {"at": 300, "event": "waiting"}
+      ],
+      "expect_holds": [true, false, true, false]
+    },
+    {
+      "name": "hold_trace_restored_result_counts_from_its_first_acceptance",
+      "op": "hold_trace",
+      "steps": [
+        {"at": 50, "event": "accepted"},
+        {"at": 150, "event": "returned"},
+        {"at": 250, "event": "accepted"},
+        {"at": 349, "event": "waiting"},
+        {"at": 350, "event": "waiting"}
+      ],
+      "expect_holds": [true, false, true, true, false]
+    },
+    {
+      "name": "hold_trace_delivery_ends_the_hold",
+      "op": "hold_trace",
+      "steps": [
+        {"at": 0, "event": "published"},
+        {"at": 5, "event": "delivered"}
+      ],
+      "expect_holds": [true, false]
+    },
+    {
       "name": "stopping_ping_live_managed_successor_keeps_pinging",
       "op": "stopping_ping",
       "successor_identity": "live",

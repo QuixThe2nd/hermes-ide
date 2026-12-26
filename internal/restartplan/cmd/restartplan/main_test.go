@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os/exec"
 	"path/filepath"
 	"reflect"
@@ -614,6 +615,28 @@ func TestBinaryTakeBackWireContract(t *testing.T) {
 		`{"op": "retry_pause"}`:                                                                                `{"pause_seconds": 0}`,
 	} {
 		assertJSONOutput(t, bin, stdin, want)
+	}
+}
+
+// TestBinaryHoldTraceWireContract pins the hold_trace op. A trace nobody can
+// play must fail loudly: an answer for part of it would read as agreement
+// between the twins about steps neither of them took.
+func TestBinaryHoldTraceWireContract(t *testing.T) {
+	bin := buildBinary(t)
+	assertJSONOutput(t, bin, `{"op": "hold_trace", "steps": [{"at": 0, "event": "published"},
+		{"at": 1, "event": "returned"}, {"at": 299, "event": "accepted"}, {"at": 300, "event": "waiting"}]}`,
+		`{"holds": [true, false, true, false]}`)
+	assertJSONOutput(t, bin, `{"op": "hold_trace"}`, `{"holds": []}`)
+
+	cmd := exec.Command(bin)
+	cmd.Stdin = strings.NewReader(`{"op": "hold_trace", "steps": [{"at": 0, "event": "published"}, {"at": 1}]}`)
+	out, err := cmd.Output()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 || len(out) > 0 {
+		t.Fatalf("a step without an event answered %q, %v, want exit 2 and no answer", out, err)
+	}
+	if !strings.Contains(string(exitErr.Stderr), "unknown hold event") {
+		t.Fatalf("stderr = %q does not name the problem", exitErr.Stderr)
 	}
 }
 
