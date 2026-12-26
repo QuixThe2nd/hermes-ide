@@ -418,7 +418,7 @@ def _is_discord_transport_error(exc: BaseException) -> bool:
     )
 
 
-from gateway.config import Platform, PlatformConfig, ReactionGateConfig
+from gateway.config import Platform, PlatformConfig, ReactionGateConfig, ResponseGateConfig
 
 from gateway.platforms.helpers import (
     MessageDeduplicator, ThreadParticipationTracker, compile_mention_patterns,
@@ -1083,7 +1083,6 @@ from plugins.platforms.discord.response_gate import (
     CONTINUES_THREAD_KEY,
     JOINS_BOT_THREAD_KEY,
     NOISE_KEY,
-    ChannelContextBuffer,
     GateDecision,
     GateRuntime,
     JevDecisionClient,
@@ -1095,7 +1094,7 @@ from plugins.platforms.discord.reaction_gate import (
     split_reaction_clusters,
 )
 from plugins.platforms.discord.reaction_gate_reload import (
-    start_reaction_gate_reload_watcher,
+    start_gate_reload_watcher,
 )
 from gateway import auto_thread_errors
 from gateway import bot_allowlist
@@ -1174,12 +1173,10 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         # hold another profile's first-writer-wins values, so the payload is
         # authoritative and os.environ is never consulted (#86905 class).
         self._hub_gate_env: Optional[Dict[str, str]] = None
-        self._response_gate_buffer: Optional[ChannelContextBuffer] = None
         # Message ids this adapter's gate enforce-approved, waiting for _handle_message's own
         # mention check. One-shot entries, bounded: approval never outlives the dispatch.
         self._response_gate_admitted_ids: "OrderedDict[str, None]" = OrderedDict()
         self._response_gate_echoed_ids: "OrderedDict[str, None]" = OrderedDict()
-        self._response_gate_warned: set = set()
         # Opt-in emoji reaction gate (discord.reaction_gate). Independent of the speaking
         # gate above: its own scope, judge, evidence and once-only registry. The runtime
         # reuses the SAME credential captured at connect() (this profile's own key), so
@@ -1194,19 +1191,22 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         self._reaction_gate_inflight: set = set()
         # In-flight consultation tasks; cancelled and awaited in disconnect().
         self._reaction_gate_tasks: set = set()
-        # Live reload of the reaction gate's config block (discord.reaction_gate): the
-        # watcher task, the config file it polls, the managed-scope directory whose
-        # overlay is part of the effective config, and the values of that overlay's
-        # ${VAR} refs. Direct connects capture these in their profile scope; a hub
-        # adapter receives the owning gateway's snapshot at attach. The watcher runs
-        # outside any scope and only ever uses the captured paths/values — never
-        # HERMES_HOME, HERMES_MANAGED_DIR or os.environ.
+        # Live reload of both gates' config blocks (discord.response_gate and
+        # discord.reaction_gate): the one watcher task, the config file it polls, the
+        # managed-scope directory whose overlay is part of the effective config, and the
+        # values of that overlay's ${VAR} refs. Direct connects capture these in their
+        # profile scope; a hub adapter receives the owning gateway's snapshot at attach.
+        # The watcher runs outside any scope and only ever uses the captured paths/values,
+        # never HERMES_HOME, HERMES_MANAGED_DIR or os.environ.
         self._reaction_gate_reload_task: Optional[asyncio.Task] = None
         self._reaction_gate_config_path: Optional[_Path] = None
         self._reaction_gate_managed_dir: Optional[_Path] = None
         self._reaction_gate_managed_env: Optional[Dict[str, str]] = None
         self._reaction_gate_profile_name: str = "default"
         self._hub_reaction_gate_reload_scope: Optional[Dict[str, Any]] = None
+        # False ⇒ the watched file may belong to another profile, so it never touches the
+        # response gate (see _reaction_gate_start_reload_watcher).
+        self._response_gate_reloadable = True
         self.gateway_runner = None  # Set by gateway/run.py for cross-platform delivery
         self._vault_prompt_bindings: Dict[str, Any] = {}
         self._vault_prompt_requests: Dict[str, Any] = {}
@@ -1426,9 +1426,9 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             # The reaction gate shares that captured judge credential (same profile scope,
             # same capture discipline); it never re-reads any secret at event time.
             self._reaction_gate_init()
-            # Its config block live-reloads: watch this profile's config.yaml (path
-            # captured here, inside the same scope) so a reaction_gate edit takes
-            # effect without a gateway restart or adapter reconnect.
+            # Both gates' config blocks live-reload: watch this profile's config.yaml
+            # (path captured here, inside the same scope) so an edit takes effect
+            # without a gateway restart or adapter reconnect.
             self._reaction_gate_start_reload_watcher()
             self._allowed_user_ids = self._get_allowed_users()
             # DISCORD_ALLOWED_ROLES: comma-separated role IDs; ANY match grants access.
@@ -1621,9 +1621,14 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             self._response_gate_credential = _scoped_gate_env("LITELLM_API_KEY") or None
 
     def _response_gate_init(self) -> None:
-        """Build the gate from validated config plus the credential captured at startup."""
+        """Build the gate from validated config plus the credential captured at startup.
+
+        Also the rebuild for a live reload and every Discord READY: a gate that stays on
+        keeps the running gate's recent messages, so follow-ups are still recognised.
+        """
+        previous = self._response_gate
         gate_cfg = getattr(self.config, "response_gate", None)
-        if gate_cfg is None or not gate_cfg.enabled:
+        if gate_cfg is None or not gate_cfg.active:
             self._response_gate = None
             return
         bot_name = getattr(gate_cfg, "bot_name", None)
@@ -1638,11 +1643,14 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                 "assistant",
             )
         self._response_gate_bot_name = bot_name
-        self._response_gate = GateRuntime.build(
+        gate = GateRuntime.build(
             gate_cfg, self._response_gate_credential,
             bot_name=self._response_gate_bot_name, logger=logger,
         )
-        if self._response_gate.client is None:
+        if previous is not None:
+            gate.buffer.adopt(previous.buffer)
+        self._response_gate = gate
+        if gate.client is None:
             # Enforce mode with no credential denies every ambient message; say so once,
             # loudly, instead of looking like a quiet disable.
             logger.error(
@@ -2079,7 +2087,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             )
 
     def _reaction_gate_start_reload_watcher(self) -> None:
-        """Watch the owning profile's config.yaml so gate edits apply live.
+        """Watch the owning profile's config.yaml so edits to either gate apply live.
 
         The file path, managed-scope directory and managed ``${VAR}`` values are
         immutable connect-time captures. A hub-created adapter receives them from
@@ -2119,99 +2127,78 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                 self._reaction_gate_profile_name = get_active_profile_name() or "default"
             except Exception:
                 self._reaction_gate_profile_name = "default"
-        self._reaction_gate_reload_task = start_reaction_gate_reload_watcher(
+        # An older gateway attaches to the hub without naming its config file, which leaves
+        # this watcher on the hub process's own profile. That file must never replace the
+        # response gate the attaching profile configured.
+        self._response_gate_reloadable = hub_scope is not None or self._hub_gate_credential is None
+        self._reaction_gate_reload_task = start_gate_reload_watcher(
             config_path=self._reaction_gate_config_path,
-            apply=self._reaction_gate_reload,
+            gates={"response_gate": self._response_gate_reload, "reaction_gate": self._reaction_gate_reload},
             logger=logger,
             name=self.name,
             managed_dir=self._reaction_gate_managed_dir,
             managed_env=self._reaction_gate_managed_env,
         )
 
-    def _reaction_gate_reload(self, block: Any) -> bool:
-        """Build and swap the reaction gate from one re-read ``reaction_gate`` block.
+    def _response_gate_reload(self, block: Any) -> None:
+        if self._response_gate_reloadable:
+            self._gate_reload("response_gate", ResponseGateConfig, block, lambda cfg: (
+                f"mode={cfg.mode}, {len({*cfg.channels, *cfg.echo_channels})} channel(s)"))
 
-        Called once at watcher start (boot reconcile against the current file) and
-        then whenever the extracted block changes. The block is validated exactly
-        like startup; a valid block (or a deliberate off) replaces
-        ``self._reaction_gate`` in a single assignment — the whole runtime contract for
-        a reload, since every consumer reads the attribute fresh. An invalid block
-        returns ``False`` and changes nothing: the previously active gate keeps running.
-        The judge credential is never re-read (the connect-time capture is reused).
+    def _reaction_gate_reload(self, block: Any) -> None:
+        self._gate_reload("reaction_gate", ReactionGateConfig, block, lambda cfg: (
+            f"{len(cfg.emojis)} emoji entries, {len(cfg.channels)} channel(s)"))
+
+    def _gate_reload(self, gate: str, config_type: Any, block: Any, describe: Callable[[Any], str]) -> None:
+        """Apply one gate's re-read config block, leaving the other gate alone.
+
+        Called once at watcher start (boot reconcile against the current file) and then
+        whenever that gate's block changes. The block is validated exactly like startup;
+        a valid block (or a deliberate off) replaces the runtime in a single assignment,
+        so a decision in flight finishes on the gate it started with. An invalid block
+        changes nothing: the running gate stays, and so does any boot-time refusal, which
+        still describes it. The judge credential is the connect-time capture, never re-read.
         """
-        if block is None:
-            if self._reaction_gate is not None:
-                logger.info("[%s] reaction_gate disabled by config reload (fail closed)", self.name)
-            self._reaction_gate = None
-            self._reaction_gate_repair_boot_warning()
-            return True
         try:
-            reaction_cfg = ReactionGateConfig.from_dict(block)
+            config = config_type.from_dict(block)
         except ValueError as exc:
-            # The invalid block is NOT installed: the previously active gate keeps
-            # running, so no status warning is added (the gate is not off) and any
-            # boot-time refusal stays as-is (it still describes the effective config).
+            # Validation errors quote the rejected value, and file contents never reach
+            # the log: name only the schema fields the error is about.
+            fields = set(re.findall(r"\w+", str(exc))).intersection(config_type.__dataclass_fields__)
             logger.warning(
-                "[%s] reaction_gate reload kept the previous config (invalid block): %s",
-                self.name, exc,
+                "[%s] %s reload kept the previous config (invalid block, check: %s)",
+                self.name, gate, ", ".join(sorted(fields)) or gate,
             )
-            return False
-        if not reaction_cfg.active:
-            if self._reaction_gate is not None:
-                logger.info("[%s] reaction_gate disabled by config reload (fail closed)", self.name)
-            self._reaction_gate = None
-            self._reaction_gate_repair_boot_warning()
-            return True
-        current = self._reaction_gate
-        if current is not None and current.config == reaction_cfg:
-            # The running gate already matches — the watcher's boot reconcile with
-            # an unchanged file lands here, as does a rewrite of the in-force
-            # block. One validation, no rebuild, no log line. The boot-diagnostic
-            # repair still runs: this is exactly the boot-reconcile path where a
-            # stale "gate stayed off" refusal would otherwise survive a now-valid
-            # config (it only touches the reaction_gate warning, not response_gate's).
-            self._reaction_gate_repair_boot_warning()
-            return True
-        self._reaction_gate = ReactionGateRuntime.build(
-            reaction_cfg, self._response_gate_credential, logger=logger,
-        )
-        if self._reaction_gate.client is None:
-            # Same rule as startup, for the same reason: enabled with no captured
-            # credential fails closed (no reactions) and must not look like a disable.
-            logger.error(
-                "[%s] reaction_gate reload has no LITELLM_API_KEY captured at connect: "
-                "no automatic reactions will be added",
-                self.name,
-            )
-        logger.info(
-            "[%s] reaction_gate reloaded: %d emoji entries, %d channel(s)",
-            self.name, len(reaction_cfg.emojis), len(reaction_cfg.channels),
-        )
-        self._reaction_gate_repair_boot_warning()
-        return True
+            return
+        running = getattr(self, f"_{gate}")
+        # READY rebuilds a gate from self.config, so the accepted block has to live there.
+        setattr(self.config, gate, config)
+        if (running.config if running is not None else None) != (config if config.active else None):
+            getattr(self, f"_{gate}_init")()
+            if config.active:
+                logger.info("[%s] %s reloaded: %s", self.name, gate, describe(config))
+            else:
+                logger.info("[%s] %s disabled by config reload", self.name, gate)
+        self._gate_repair_boot_warning(gate)
 
-    def _reaction_gate_repair_boot_warning(self) -> None:
-        """Drop this adapter's stale boot-time reaction_gate refusal at its owner.
+    def _gate_repair_boot_warning(self, gate: str) -> None:
+        """Drop this adapter's stale boot-time refusal for one gate at its owner.
 
-        Only called after an ACCEPTED reload: the effective config is now valid (or a
-        deliberate off), so a boot-time "gate stayed off" refusal would be a lie. The
-        runner owns the warning accumulator that every boot/reconcile status write
-        re-stamps, so the repair goes through it; pruning only the disk record would
-        be resurrected by the next served-profiles write. The profile identity was
-        captured at connect, and a sibling response_gate refusal is kept.
+        Only called after an ACCEPTED reload, including one that changed nothing: the
+        effective config is now valid (or a deliberate off), so a boot-time "gate stayed
+        off" refusal would be a lie. The runner owns the warning accumulator that every
+        boot/reconcile status write re-stamps, so the repair goes through it; pruning only
+        the disk record would be resurrected by the next served-profiles write. The profile
+        identity was captured at connect, and the other gate's refusal is kept.
         """
         clear = getattr(self.gateway_runner, "clear_gate_config_warning", None)
         if clear is None:
             return
         try:
             platform_value = getattr(getattr(self, "platform", None), "value", "discord")
-            clear(
-                profile=self._reaction_gate_profile_name,
-                platform=platform_value,
-                gate="reaction_gate",
-            )
+            clear(profile=self._reaction_gate_profile_name, platform=platform_value, gate=gate)
         except Exception:
-            logger.debug("[%s] reaction_gate boot-warning repair failed", self.name, exc_info=True)
+            logger.debug("[%s] %s boot-warning repair failed", self.name, gate, exc_info=True)
 
     def _reaction_gate_candidate(self, message: Any) -> Optional[Dict[str, Any]]:
         """Build the payload for one reaction candidate, or None when never consultable.
