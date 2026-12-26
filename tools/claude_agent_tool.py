@@ -43,7 +43,7 @@ earlier spill runs are overwritten as before.
 
 Log format
 ----------
-Stdout is streamed to ``<HERMES_HOME>/claude-runs/<timestamp>-<pid>.jsonl``.
+Stdout is streamed to ``<HERMES_HOME>/claude-runs/<timestamp>-<number>.jsonl``.
 With ``--output-format stream-json --verbose`` the CLI emits one JSON event
 per line *as the run happens* — session init, tool calls, assistant turns,
 retries — so the log file doubles as a live progress feed for tailers.

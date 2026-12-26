@@ -7,7 +7,8 @@ executor's attempt runner — so behavior (timeouts, stall detection,
 process-group cleanup) cannot drift between callers.
 
 The runner owns: subprocess spawn in a new session, a reader thread teeing
-stdout to a JSONL log, a monitor loop with interrupt + optional wall-clock
+stdout to a JSONL log (a run in its own system service writes that log itself),
+a monitor loop with interrupt + optional wall-clock
 timeout + opt-in stall watchdog, and process-group termination. Callers own:
 binary resolution, argv construction, environment construction, and log
 parsing.
@@ -21,6 +22,7 @@ import signal
 import subprocess
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Callable, List, Mapping, Optional, Tuple
 
@@ -165,33 +167,14 @@ def _default_subprocess_env() -> dict:
     return env
 
 
-
-class _ServiceStdout:
-    """Blocking binary tail. An empty read means ``proc`` was seen to end, not that the file is idle."""
-
-    def __init__(self, path: Path, proc: "_ServiceProc") -> None:
-        self._fh = open(path, "rb")
-        self._proc = proc
-
-    def read1(self, size: int = -1) -> bytes:
-        size = size if size and size > 0 else 4096
-        while True:
-            ended = self._proc.returncode is not None
-            chunk = self._fh.read(size)
-            if chunk or ended:
-                return chunk
-            time.sleep(0.1)
-
-    def close(self) -> None:
-        self._fh.close()
-
-
 class _ServiceProc:
     """Popen-shaped handle for a harness that lives outside the caller cgroup.
 
-    ``poll`` alone decides that the run ended, and the stdout tail follows ``returncode``. A
-    state query that fails leaves the run alive: the next poll asks again.
+    ``poll`` alone decides that the run ended. A state query that fails leaves the run alive: the
+    next poll asks again.
     """
+
+    stdout = None  # the service writes its output file itself
 
     # Short, because the caller checks its timeout and interrupt between polls.
     _POLL_BUDGET_SECONDS = 2.0
@@ -201,7 +184,6 @@ class _ServiceProc:
         self.unit = unit
         self.returncode = None
         self._code_path = Path(str(stdout_path) + ".code")
-        self.stdout = _ServiceStdout(stdout_path, self)
 
     def terminate(self) -> None:
         self.kill()
@@ -237,20 +219,23 @@ class _ServiceProc:
             self.returncode = -15
 
 
-def _spawn_agent_cli(cmd, *, workdir, env, log_path):
-    """Spawn in-cgroup unless a unit stop would kill the tool call."""
+def _spawn_agent_cli(cmd, *, workdir, env, log_path_for):
+    """Spawn in-cgroup unless a unit stop would kill the tool call. Returns the process and its log path,
+    ``log_path_for`` the number that ends the log's name."""
     from tools.harness_persist import caller_killed_service_cgroup, launch_detached_service
     if not caller_killed_service_cgroup():
-        return subprocess.Popen(
+        proc = subprocess.Popen(
             cmd, cwd=workdir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, start_new_session=True, env=env,
         )
-    out = Path(log_path) if log_path else Path(workdir) / ".hermes-agent-cli.out"
-    err = out.with_suffix(out.suffix + ".err")
+        return proc, log_path_for(proc.pid)
+    # The service opens the log before the run has a pid.
+    log_path = log_path_for(int(uuid.uuid4().hex[:12], 16))
     launched = launch_detached_service(
-        list(cmd), cwd=str(workdir), env=env, stdout_path=out, stderr_path=err,
+        list(cmd), cwd=str(workdir), env=env, stdout_path=log_path,
+        stderr_path=log_path.with_name(log_path.name + ".err"),
     )
-    return _ServiceProc(launched["pid"], launched["unit"], out)
+    return _ServiceProc(launched["pid"], launched["unit"], log_path), log_path
 
 
 def run_agent_cli(
@@ -276,7 +261,8 @@ def run_agent_cli(
 
     The log path is either explicit (``log_path`` — used by the dev-pipeline
     executor, which needs a known path to tail mid-run) or computed as
-    ``log_dir / f"{run_timestamp}-{pid}.jsonl"`` (the delegate tools' scheme).
+    ``log_dir / f"{run_timestamp}-{number}.jsonl"`` (the delegate tools' scheme),
+    where the number is the pid, or a random one for a run in its own system service.
 
     ``env=None`` uses the legacy interactive default (see
     ``_default_subprocess_env``); an explicit mapping is used as-is (the
@@ -297,17 +283,19 @@ def run_agent_cli(
     Returns ``(error_code, log_path, log_text, duration_seconds, returncode)``.
     """
     start_mono = time.monotonic()
-    last_byte_mono = start_mono
 
     if env is None:
         env = _default_subprocess_env()
 
-    proc = _spawn_agent_cli(cmd, workdir=workdir, env=dict(env), log_path=log_path)
+    def log_path_for(number: int) -> Path:
+        if log_path is not None:
+            return Path(log_path)
+        assert log_dir is not None and run_timestamp is not None, (
+            "run_agent_cli needs either log_path or log_dir + run_timestamp"
+        )
+        return log_dir / f"{run_timestamp}-{number}.jsonl"
 
-    try:
-        pgid = os.getpgid(proc.pid) if proc.pid else None
-    except (OSError, ProcessLookupError, TypeError):
-        pgid = None
+    proc, log_path = _spawn_agent_cli(cmd, workdir=workdir, env=dict(env), log_path_for=log_path_for)
 
     if on_proc is not None:
         try:
@@ -315,11 +303,6 @@ def run_agent_cli(
         except Exception:
             logger.debug("on_proc callback failed for pid %s", proc.pid, exc_info=True)
 
-    if log_path is None:
-        assert log_dir is not None and run_timestamp is not None, (
-            "run_agent_cli needs either log_path or log_dir + run_timestamp"
-        )
-        log_path = log_dir / f"{run_timestamp}-{proc.pid}.jsonl"
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
     if on_spawn is not None:
@@ -328,33 +311,71 @@ def run_agent_cli(
         except Exception:
             logger.debug("on_spawn callback failed for %s", log_path, exc_info=True)
 
-    reader_done = threading.Event()
+    return _watch_agent_cli(
+        proc, log_path, start_mono=start_mono, timeout_seconds=timeout_seconds,
+        stall_watchdog_seconds=stall_watchdog_seconds,
+    )
 
-    def _reader() -> None:
-        nonlocal last_byte_mono
+
+class _OutputReader(threading.Thread):
+    """Copies the output of a child of this process to its log."""
+
+    def __init__(self, proc: subprocess.Popen, log_path: Path) -> None:
+        super().__init__(daemon=True)
+        self._proc = proc
+        self._log_path = log_path
+        self.last_byte_mono = time.monotonic()
+
+    def run(self) -> None:
         try:
-            assert proc.stdout is not None
-            with open(log_path, "wb") as log_file:
+            assert self._proc.stdout is not None
+            with open(self._log_path, "wb") as log_file:
                 while True:
                     try:
-                        chunk = proc.stdout.read1(4096)
+                        chunk = self._proc.stdout.read1(4096)
                     except (OSError, ValueError):
                         break
                     if not chunk:
                         break
                     log_file.write(chunk)
                     log_file.flush()
-                    last_byte_mono = time.monotonic()
+                    self.last_byte_mono = time.monotonic()
         finally:
             try:
-                if proc.stdout is not None:
-                    proc.stdout.close()
+                if self._proc.stdout is not None:
+                    self._proc.stdout.close()
             except Exception:
                 pass
-            reader_done.set()
 
-    reader_thread = threading.Thread(target=_reader, daemon=True)
-    reader_thread.start()
+
+def _seconds_since_write(path: Path) -> float:
+    try:
+        return time.time() - path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _watch_agent_cli(
+    proc,
+    log_path: Path,
+    *,
+    start_mono: float,
+    timeout_seconds: int,
+    stall_watchdog_seconds: float,
+) -> Tuple[Optional[str], str, str, float, Optional[int]]:
+    """Wait for *proc* to end, or end it for one of the watchdogs; see ``run_agent_cli``."""
+    try:
+        pgid = os.getpgid(proc.pid) if proc.pid else None
+    except (OSError, ProcessLookupError, TypeError):
+        pgid = None
+
+    reader = None
+    if proc.stdout is not None:
+        reader = _OutputReader(proc, log_path)
+        reader.start()
+
+    def silent_seconds() -> float:
+        return time.monotonic() - reader.last_byte_mono if reader else _seconds_since_write(log_path)
 
     error_code: Optional[str] = None
     while proc.poll() is None:
@@ -362,12 +383,10 @@ def run_agent_cli(
             error_code = "interrupted"
             break
 
-        now = time.monotonic()
-        elapsed = now - start_mono
-        if timeout_seconds > 0 and elapsed >= timeout_seconds:
+        if timeout_seconds > 0 and time.monotonic() - start_mono >= timeout_seconds:
             error_code = "timeout"
             break
-        if stall_watchdog_seconds > 0 and now - last_byte_mono >= stall_watchdog_seconds:
+        if stall_watchdog_seconds > 0 and silent_seconds() >= stall_watchdog_seconds:
             error_code = "stalled"
             break
         time.sleep(_MONITOR_POLL_SECONDS)
@@ -375,10 +394,11 @@ def run_agent_cli(
     if error_code is not None:
         _terminate_process(proc, pgid)
 
-    reader_thread.join(timeout=_TERMINATE_GRACE_SECONDS + 1.0)
+    if reader is not None:
+        reader.join(timeout=_TERMINATE_GRACE_SECONDS + 1.0)
     duration = time.monotonic() - start_mono
 
-    if reader_thread.is_alive():
+    if reader is not None and reader.is_alive():
         _terminate_process(proc, pgid)
         return (
             "incomplete_output",

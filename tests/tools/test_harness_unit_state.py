@@ -400,24 +400,38 @@ def _run_cli(tmp_path, on_proc, **kwargs):
     return error, text, code
 
 
-def _emit(tmp_path, text):
-    with open(tmp_path / ".hermes-agent-cli.out", "a") as out:
+def _emit(systemd, unit, text):
+    with open(systemd.outputs[unit], "a") as out:
         out.write(text)
 
 
-def _finish_cli(systemd, tmp_path, code):
-    _emit(tmp_path, "last\n")
-    (tmp_path / ".hermes-agent-cli.out.code").write_text(str(code))
-    systemd.units["system"].clear()
+def _finish_cli(systemd, unit, code):
+    _emit(systemd, unit, "last\n")
+    output = systemd.outputs[unit]
+    output.with_name(output.name + ".code").write_text(str(code))
+    del systemd.units["system"][unit]
+
+
+def test_two_agent_runs_in_one_directory_each_get_their_own_output(systemd, tmp_path):
+    results = {}
+
+    def while_the_first_runs(first):
+        _emit(systemd, first.unit, "first\n")
+        results["second"] = _run_cli(tmp_path, lambda second: _finish_cli(systemd, second.unit, 3))
+        _finish_cli(systemd, first.unit, 0)
+
+    results["first"] = _run_cli(tmp_path, while_the_first_runs)
+
+    assert results == {"first": (None, "first\nlast\n", 0), "second": (None, "last\n", 3)}
 
 
 @pytest.mark.parametrize("failure", FAILURES)
 @pytest.mark.parametrize("code", [0, 3])
 def test_agent_run_survives_failed_queries(systemd, tmp_path, failure, code):
     def on_proc(proc):
-        _emit(tmp_path, "first\n")
-        systemd.failures["system"] = [failure] * 8  # monitor loop and output reader both hit some
-        systemd.then = lambda: _finish_cli(systemd, tmp_path, code)
+        _emit(systemd, proc.unit, "first\n")
+        systemd.failures["system"] = [failure] * 8
+        systemd.then = lambda: _finish_cli(systemd, proc.unit, code)
 
     assert _run_cli(tmp_path, on_proc) == (None, "first\nlast\n", code)
 
@@ -425,7 +439,7 @@ def test_agent_run_survives_failed_queries(systemd, tmp_path, failure, code):
 def test_finished_agent_run_is_complete_while_the_managers_stay_silent(systemd, tmp_path):
     def on_proc(proc):
         systemd.down = {"system": "timeout", "user": "timeout"}
-        threading.Timer(0.5, _finish_cli, (systemd, tmp_path, 0)).start()
+        threading.Timer(0.5, _finish_cli, (systemd, proc.unit, 0)).start()
 
     assert _run_cli(tmp_path, on_proc) == (None, "last\n", 0)
 
@@ -458,7 +472,7 @@ def test_agent_run_can_be_ended_while_its_state_is_unknown(systemd, tmp_path, mo
     monkeypatch.setattr(runner, "_check_interrupted", lambda: reason == "interrupted")
 
     def on_proc(proc):
-        _emit(tmp_path, "first\n")
+        _emit(systemd, proc.unit, "first\n")
         systemd.down = {"system": "timeout", "user": "timeout"}
 
     started = time.monotonic()
