@@ -100,9 +100,9 @@ TUI), so never queue it here.
 A restored copy that is refused, and any copy whose row another process claimed first, stays queued
 with `_retry_at` (`postpone_retry`) and costs no query until then; a result that finished in this
 process and is refused by its adapter is offered again on every watcher tick. A turn that ends
-before its agent run, or is refused when it claims its session slot, sends no notice for a result;
-the early cap check and the drain refusal still send theirs. Code that takes an event out of the
-queue must run it, queue it again or settle it.
+before its agent run, or is refused by the session cap or a drain, sends no notice for a result that
+will be offered again. Code that takes an event out of the queue must run it, queue it again or
+settle it.
 `_clear_conversation_scope` hands back the results a reset drops, and the next
 pre-flight decides by the parent session's end reason: `/new`, `/resume` and the reset after an
 exhausted compression end the result, an idle or daily reset leaves it to the chat's new session.

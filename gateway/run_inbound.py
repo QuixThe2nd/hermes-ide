@@ -1422,7 +1422,7 @@ class GatewayInboundMixin:
                     "Rejecting new active session %s: max_concurrent_sessions reached",
                     _quick_key,
                 )
-                return _early_limit_message
+                return None if awaits_turn(event) else _early_limit_message  # a result is offered again
         # Auto-goal intent: classify off-path (this schedules retained,
         # profile-scoped work; no classification/HTTP/DB/JSONL work runs
         # inline with the reply) so the decision is ready at the turn boundary.
@@ -1867,7 +1867,7 @@ class GatewayInboundMixin:
                 logger.info("HARD STOP (pending) for session %s — sentinel cleared", _quick_key)
                 return EphemeralReply("⚡ Force-stopped. The agent was still starting — session unlocked.")
             if _drain_refuses:
-                return self._busy_drain_admission(event, _quick_key)
+                return None if awaits_turn(event) else self._busy_drain_admission(event, _quick_key)
             # Queue what arrives before the agent is ready. An internal event (resume wake,
             # background result) also waits for a live turn, as in _handle_active_session_busy_message:
             # an interrupt or steer would pass on its text and leave the event behind.
@@ -2066,7 +2066,7 @@ class GatewayInboundMixin:
             # message (user contract, Nov 2026) — the hub hands NEW messages
             # to the successor, and a non-hub platform's user re-sends after
             # the bounce. Slash commands keep the notice too.
-            return _cold_drain_notice
+            return None if awaits_turn(event) else _cold_drain_notice
 
         plain_handler = self._gateway_plain_command_handlers().get(canonical)
         if plain_handler is not None:

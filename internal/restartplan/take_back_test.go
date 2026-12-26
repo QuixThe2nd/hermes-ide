@@ -103,3 +103,38 @@ func TestReturnedResultIsTakenBackOnceItsPauseIsOver(t *testing.T) {
 		}
 	}
 }
+
+// TestRefusedResultIsOfferedUntilASessionSlotIsFree plays a full session cap
+// for up to an hour, on the ticks of the watcher that offers the result. The
+// chat is not told about a refusal, so nobody will ask for the result: the
+// offers must neither stop nor flood the gateway, each refusal must leave a
+// restart free to go ahead, and a freed slot must be used within one pause.
+func TestRefusedResultIsOfferedUntilASessionSlotIsFree(t *testing.T) {
+	const tick = 2.0
+	for freedAt := 0.0; freedAt <= 3600; freedAt += 10 {
+		latest := freedAt + retryPauseMaxSeconds + tick
+		row, returnedAt := PendingResult{Returns: 1, OwnerAlive: true}, 0.0
+		offers, delivered := 0, false
+		for now := tick; now <= latest && !delivered; now += tick {
+			row.IdleSeconds = now - returnedAt
+			if !MayTakeBack(row) {
+				continue
+			}
+			offers++
+			if now >= freedAt {
+				delivered = SettleAcceptedResult(TurnStarted, false) == OutcomeDelivered
+				continue
+			}
+			if refusal := SettleAcceptedResult(TurnRefused, true); !OutcomeReleasesHold(refusal) {
+				t.Fatalf("a refusal after %v s ended as %q and holds the restart", now, refusal)
+			}
+			row.Returns, returnedAt = row.Returns+1, now
+		}
+		if !delivered {
+			t.Fatalf("slot free after %v s: still undelivered at %v s, %d offers", freedAt, latest, offers)
+		}
+		if most := 6 + freedAt/retryPauseMaxSeconds; float64(offers) > most {
+			t.Fatalf("slot free after %v s: %d offers, want at most %v", freedAt, offers, most)
+		}
+	}
+}

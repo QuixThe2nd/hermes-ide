@@ -293,7 +293,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.helpers import fence_state_after
 from gateway.platforms.event import (
-    MessageEvent, MessageType, ProcessingOutcome, settle_finished_event, settle_replay_completion)
+    MessageEvent, MessageType, ProcessingOutcome, awaits_turn, settle_finished_event, settle_replay_completion)
 from gateway.warning_notifications import diagnostic_wake_muted
 from gateway.session import SessionSource, build_session_key
 from gateway.session_transcript import TranscriptReadError
@@ -3758,8 +3758,9 @@ class BasePlatformAdapter(ABC):
                 if diagnostic_wake_muted(event):
                     response = None
             is_ephemeral_response = isinstance(response, EphemeralReply)
-            refused = isinstance(response, DeferredReply)
-            is_deferred_response = refused or getattr(event, "_gateway_processing_deferred", False)
+            requeued = getattr(event, "_gateway_processing_deferred", False)
+            refused = isinstance(response, DeferredReply) or (awaits_turn(event) and not requeued)
+            is_deferred_response = refused or requeued
             # Unwrap EphemeralReply for downstream text processing; TTL applies after send.
             response, _ephemeral_ttl = self._unwrap_ephemeral(response)
             # None/empty is normal (streamed/queued). Suppress a stale response after an interrupt.

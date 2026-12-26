@@ -23,7 +23,7 @@ import pytest
 
 import gateway.run as gateway_run
 from gateway.completion_settlement import unsettled_completions
-from gateway.platforms.event import MessageEvent, MessageType
+from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.session import SessionStore
 from gateway.session_transcript import TranscriptReadError
 from hermes_state import AsyncSessionDB
@@ -472,6 +472,35 @@ async def test_result_refused_by_the_session_cap_is_retried_at_a_growing_distanc
     await _watch(runner, until=lambda: _delivery_state() == "delivered")
     assert await _turns_when_idle(runner, adapter) == ["result"]
     assert ad.get_durable_delegation("deleg_a")["delivery_attempts"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state, notice", [
+    ("session_cap", "active session limit"), ("idle_drain", "not accepting new work"),
+    ("busy_drain", "not accepting another turn")])
+async def test_only_a_user_is_told_of_a_refusal(_delegation_state, monkeypatch, tmp_path, state, notice):
+    """A refused result is offered again, so the chat sees neither a notice nor the mark of a finished turn."""
+    runner, adapter = _turn_runner(monkeypatch, tmp_path)
+    adapter.on_processing_complete = AsyncMock()
+    if state == "session_cap":
+        runner.config.max_concurrent_sessions = 1
+        runner._running_agents["another chat"] = MagicMock()
+    elif state == "busy_drain":  # a reconnect replaced the adapter under a live turn
+        await _start_live_turn(runner, adapter)
+        adapter._active_sessions.clear()
+    adapter.supports_overlap_restart = runner._draining = state != "session_cap"
+    await _accept_result(runner)
+    while unsettled_completions(runner) or adapter._active_sessions:
+        await asyncio.sleep(0.01)
+    row, (_event, outcome) = ad.get_durable_delegation("deleg_a"), adapter.on_processing_complete.await_args.args
+    assert (adapter.sent, row["delivery_state"], row["delivery_attempts"]) == ([], "pending", 0)
+    assert outcome is ProcessingOutcome.DEFERRED
+    await adapter.handle_message(MessageEvent(text="user", source=make_restart_source("4242"), message_id="2"))
+    while adapter._active_sessions:
+        await asyncio.sleep(0.01)
+    assert len(adapter.sent) == 1 and notice in adapter.sent[0]
+    runner._running_agents.pop("another chat", None)
+    assert await _turns_when_idle(runner, adapter) == ["first"] * (state == "busy_drain")
 
 
 @pytest.mark.asyncio
