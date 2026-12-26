@@ -139,8 +139,7 @@ _ENDINGS = {
 
 
 @pytest.mark.parametrize("taken_over", [False, True], ids=["first-gateway", "successor"])
-def test_only_the_conversation_that_started_the_run_sees_and_stops_it(claude_lane, taken_over):
-    claude = claude_lane
+def test_only_the_conversation_that_started_the_run_sees_and_stops_it(claude, taken_over):
     gateway = claude.gateway()
     delegation = claude.dispatch(gateway, "Build the widget")
     if taken_over:

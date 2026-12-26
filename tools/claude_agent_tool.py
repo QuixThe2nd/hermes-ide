@@ -1124,10 +1124,13 @@ def _dispatch_claude_background(
         if get_current_session_key is not None:
             session_key = get_current_session_key(default="")
         from gateway.session_context import get_session_env
+        from tools.agent_dispatch_context import get_agent_dispatch_context
 
         # The spawning session's durable id routes the completion back to
-        # the right conversation when the platform session key rotates.
-        parent_session_id = get_session_env("HERMES_SESSION_ID", "") or None
+        # the right conversation when the platform session key rotates. The variable
+        # is empty in a gateway turn whose agent was built in an earlier one.
+        parent_session_id = (str(getattr(get_agent_dispatch_context(), "session_id", "") or "")
+                             or get_session_env("HERMES_SESSION_ID", "") or None)
     except Exception:
         parent_session_id = None
 
