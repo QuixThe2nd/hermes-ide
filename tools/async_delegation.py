@@ -242,6 +242,8 @@ def _persist_dispatch(record: Dict[str, Any], *, replace: bool = True) -> None:
         )
         if key in record
     }
+    # Pruned first: the insert is the last write, so a locked ledger leaves no row behind.
+    _prune_durable_records()
     with _DB_LOCK, _transaction() as conn:
         # ``replace``=False keeps an already-written row intact: a delegation
         # registered at accept time (``register_background_delegation``)
@@ -258,7 +260,6 @@ def _persist_dispatch(record: Dict[str, Any], *, replace: bool = True) -> None:
             (record["delegation_id"], record.get("session_key", ""), record.get("origin_ui_session_id", ""),
              record.get("parent_session_id"), record["dispatched_at"], now, os.getpid(), owner_started_at,
              json.dumps(task_payload), record.get("origin_session_id", "")))
-    _prune_durable_records()
 
 
 def _prune_durable_records() -> None:
@@ -945,15 +946,15 @@ def _dispatch_admitted(
             return {"status": "rejected", "error": capacity_error()}
         _records[delegation_id] = record
         live_units = sum(1 for r in _records.values() if r.get("status") in _LIVE_STATES)
-    _persist_dispatch(record)
-    # Units of one call share a slot, so live units can exceed slots: size the pool by units or a
-    # unit queues behind a full pool and the stale monitor kills it before its child ever starts.
-    executor = _get_executor(max(max_async_children, live_units))
+    launched = threading.Event()  # set once the ledger row is committed, or the dispatch is withdrawn
 
     def _worker() -> None:
         from tools.interrupt import clear_current_thread_interrupt
 
         result: Dict[str, Any] = {}
+        launched.wait()
+        if record["status"] == "withdrawn":
+            return
         status = "error"
         with _records_lock:
             rec = _records.get(delegation_id)
@@ -993,16 +994,26 @@ def _dispatch_admitted(
     # The outer dispatch reservation prevents a freeze during this handoff. Retain a worker
     # reservation too: the stall monitor may finalize its registry record before it really exits.
     retirement.acquire()
+    future = None
     try:
+        # Units of one call share a slot, so live units can exceed slots: size the pool by units or a
+        # unit queues behind a full pool and the stale monitor kills it before its child ever starts.
+        executor = _get_executor(max(max_async_children, live_units))
         future = executor.submit(propagate_context_to_thread(_worker))
         future.add_done_callback(lambda _: retirement.release())
-    except Exception as exc:  # pragma: no cover — pool submit failure is rare
-        retirement.release()
+        # Last, so every failure before the runner starts leaves no row to delete from a locked ledger.
+        _persist_dispatch(record)
+    except BaseException as exc:
         with _records_lock:
+            record["status"] = "withdrawn"
             _records.pop(delegation_id, None)
-        with _DB_LOCK, _transaction() as conn:
-            conn.execute("DELETE FROM async_delegations WHERE delegation_id=?", (delegation_id,))
-        return {"status": "rejected", "error": f"Failed to schedule async delegation{label}: {exc}"}
+        if future is None:
+            retirement.release()
+            if isinstance(exc, Exception):
+                return {"status": "rejected", "error": f"Failed to schedule async delegation{label}: {exc}"}
+        raise
+    finally:
+        launched.set()
     if progress_fn is not None:
         _ensure_stale_monitor()
     return {"status": "dispatched", "delegation_id": delegation_id}
