@@ -85,18 +85,25 @@ required. Notify-off drains these without waking. Transport failures are retried
 durable completion owners/transports do not spend delivery attempts. Profile-namespaced process
 events keep their owning adapter, including raw progress/final notices. Adapter acceptance only
 schedules a turn, so it never acknowledges a durable result. The event carries its settlement
-(`completion_settlement.py`) as `_gateway_replay_completion`. Only two places deliver the row: the
+(`completion_settlement.py`) as `_gateway_replay_completion`. Only three places deliver the row: the
 launch of the agent run that receives the text (`run_turn_runner.py`, or the proxy's accepted
-request) and a confirmed handoff. A result still unsettled when its event's processing ends
-(`settle_finished_event`) reached no agent: its row returns to pending, so an early return needs no
-settlement of its own. `take_back_completions` reads such rows on every tick of the async-delegation
-watcher, for the launch profile and each served one, so a running gateway delivers them without a
-restart; a draining one takes nothing. `may_take_back` picks the rows: handed back by a gateway
-(`delivery_returns`), or stored by a process that is gone. Any other pending row is still queued in a
-live process (CLI, TUI), so never queue it here. A copy refused by the ledger or an adapter stays
-queued with `_retry_at` (`postpone_retry`) and costs no query until then. No notice goes to the chat
-for a result that is offered again. Code that takes an event out of the queue must run it, queue it
-again or settle it. `_clear_conversation_scope` hands back the results a reset drops, and the next
+request), a confirmed handoff, and the stored transcript row of an API session. A result still
+unsettled when its event's processing ends (`settle_finished_event`) reached no agent: its row
+returns to pending, so an early return needs no settlement of its own.
+`take_back_completions` reads such rows on every tick of the async-delegation watcher, for the
+launch profile and each served one, so a running gateway delivers them without a restart; a draining
+one takes nothing. A row whose source names no profile (rebuilt from an `agent:main` key, or a raw
+API session) counts as the launch profile's: in the ledger of a profile served only as a secondary
+it stays pending. `may_take_back` picks the rows: handed back by a gateway (`delivery_returns`), or
+stored by a process that is gone. Any other pending row is still queued in a live process (CLI,
+TUI), so never queue it here.
+A restored copy that is refused, and any copy whose row another process claimed first, stays queued
+with `_retry_at` (`postpone_retry`) and costs no query until then; a result that finished in this
+process and is refused by its adapter is offered again on every watcher tick. A turn that ends
+before its agent run, or is refused when it claims its session slot, sends no notice for a result;
+the early cap check and the drain refusal still send theirs. Code that takes an event out of the
+queue must run it, queue it again or settle it.
+`_clear_conversation_scope` hands back the results a reset drops, and the next
 pre-flight decides by the parent session's end reason: `/new`, `/resume` and the reset after an
 exhausted compression end the result, an idle or daily reset leaves it to the chat's new session.
 A result holds a restart for at most 300 s from its publication (from its first acceptance if it was
