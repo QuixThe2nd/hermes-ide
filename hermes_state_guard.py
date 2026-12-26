@@ -1,5 +1,5 @@
 """Live-DB test-isolation guard and the per-process "last init error" record.
-Every SessionDB construction resolves its path through _ensure_test_isolation
+SessionDB and the ledgers that open state.db directly pass their path through _ensure_test_isolation
 so a pytest-context process (env OR ancestry) can never open a production
 state.db; env-based so subprocess children are protected too."""
 

@@ -178,9 +178,10 @@ def _connect() -> sqlite3.Connection:
     # Same state.db as hermes_state.SessionDB -- reuse its owner-only (0600)
     # hardening so this writer doesn't create/leave the file (and its WAL
     # sidecars) at the process umask. See hermes_state._secure_state_db_files.
-    from hermes_state import _secure_state_db_files
+    from hermes_state import _ensure_test_isolation, _secure_state_db_files
 
     path = _db_path()
+    _ensure_test_isolation(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     _secure_state_db_files(path, create_main=True)
     # wal=False: SessionDB owns state.db's journal mode (_initialize_schema applies the barriers).
