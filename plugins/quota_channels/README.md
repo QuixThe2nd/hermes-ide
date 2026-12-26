@@ -99,7 +99,7 @@ quota_channels:
     grok: true
 ```
 
-`enabled_providers` may also be a list, e.g. `["codex", "kimi"]`.
+`enabled_providers` may also be a list, e.g. `["codex", "kimi"]`. Home server setup creates no channel for a provider that is off here. A channel it already has is left as it is and used again when the provider is turned back on.
 
 **Upgrade note:** a config that still carries a `channel_ids.openrouter` entry (the retired virtual row) keeps validating and running unchanged; the leftover key activates nothing and can be deleted whenever convenient.
 

@@ -51,7 +51,7 @@ def main(argv: list | None = None) -> int:
 
     try:
         if args.force:
-            result = reconcile()
+            result = reconcile(restore_tasks=False)
         else:
             result = sync_if_due()
     except HomeServerError as exc:

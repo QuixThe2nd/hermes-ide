@@ -1,5 +1,7 @@
 """Core home_server logic — Discord Home Server provisioning and wiring.
 
+
+
 A user sets a HOME SERVER once (``/sethomeserver``) and this module provisions
 and keeps in sync the whole structure:
 
@@ -27,14 +29,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import tempfile
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+logger = logging.getLogger(__name__)
 
 HttpFn = Callable[[urllib.request.Request, float], Tuple[int, bytes]]
 SleepFn = Callable[[float], None]
@@ -47,6 +53,20 @@ DISCORD_USER_AGENT = "DiscordBot (https://github.com/hermes-agent, 1.0)"
 CHANNEL_TYPE_TEXT = 0
 CHANNEL_TYPE_VOICE = 2
 CHANNEL_TYPE_CATEGORY = 4
+CHANNEL_TYPE_FORUM = 15
+
+# Tag names the tasks forum channel must offer. Keep in sync with
+# ForumTagNames in internal/hometasks/spec.go — the Go side resolves these
+# names to ids from the channel_meta the reconcile records.
+TASKS_FORUM_TAGS: Tuple[str, ...] = (
+    "Reminder",
+    "Waiting on someone",
+    "Working",
+    "Needs you",
+    "Broken",
+)
+# Discord refuses a forum with more tags than this, the ones it has included.
+_MAX_FORUM_TAGS = 20
 
 STATE_DIRNAME = "home_server"
 STATE_FILENAME = "state.json"
@@ -74,8 +94,16 @@ DISCORD_TOKEN_ENV_KEY = "DISCORD_BOT_TOKEN"
 
 
 class HomeServerError(Exception):
-    """Raised instead of sys.exit, mirroring quota_channels."""
+    """Raised instead of sys.exit, mirroring quota_channels.
 
+    ``status`` carries the Discord HTTP status when the error came from a
+    Discord response, so callers can distinguish a retryable/expected status
+    (400 on an unsupported forum create) from auth and server failures.
+    """
+
+    def __init__(self, message: str, status: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 # ---------------------------------------------------------------------------
 # Canonical template
@@ -89,6 +117,14 @@ class ChannelSpec:
     ``key`` is the wiring slug used by the consumers we hand the channel to
     (quota provider key or speeds downloader key); it is only
     a lookup key, never a Discord ID.
+
+    ``fallback_kinds`` lists acceptable older channel types, tried in order
+    when Discord refuses the preferred kind with a 400 (forum channels on a
+    guild without the feature). Matching accepts any listed kind — the kind
+    is recorded at creation and reused ever after, never flipped back.
+    ``forum_tags`` are the tag names a forum channel must offer; reconcile
+    creates the channel with them and merges missing ones in place (user
+    tags are never removed).
     """
 
     name: str
@@ -96,6 +132,8 @@ class ChannelSpec:
     key: str = ""
     # Extra name prefixes treated as the same channel (dynamic labels).
     alias_prefixes: Tuple[str, ...] = ()
+    fallback_kinds: Tuple[int, ...] = ()
+    forum_tags: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -148,6 +186,16 @@ TEMPLATE: Dict[str, ModuleSpec] = {
         channels=(
             ChannelSpec("inbox", CHANNEL_TYPE_TEXT, "inbox"),
             ChannelSpec("outbox", CHANNEL_TYPE_TEXT, "outbox"),
+            # Tracked tasks live here — one thread per task. Forum preferred
+            # (state shows as tags); guilds without forums get a text
+            # channel whose starter messages carry the state instead.
+            ChannelSpec(
+                "tasks",
+                CHANNEL_TYPE_FORUM,
+                "tasks",
+                fallback_kinds=(CHANNEL_TYPE_TEXT,),
+                forum_tags=TASKS_FORUM_TAGS,
+            ),
         ),
         legacy_categories=("Chat",),
         embed_title="💬 Lounges",
@@ -239,6 +287,8 @@ def template_fingerprint() -> str:
                     "kind": channel.kind,
                     "key": channel.key,
                     "alias_prefixes": list(channel.alias_prefixes),
+                    "fallback_kinds": list(channel.fallback_kinds),
+                    "forum_tags": list(channel.forum_tags),
                 }
                 for channel in spec.channels
             ],
@@ -291,6 +341,28 @@ def _env_path() -> Path:
     return _hermes_home() / ".env"
 
 
+def state_lock():
+    """Serialize Discord discovery through state commit, including across gateways."""
+    # Lock a stable sibling: save_state replaces the JSON inode.
+    return file_lock(state_path().with_suffix(".lock"))
+
+
+@contextmanager
+def file_lock(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        yield  # closing the handle releases the lock, including on exceptions
+
+
 def load_state() -> Dict[str, Any]:
     try:
         data = json.loads(state_path().read_text(encoding="utf-8-sig"))
@@ -332,6 +404,22 @@ def _normalize_modules(raw: Any) -> Dict[str, bool]:
     raise HomeServerError("discord_home_server.modules must be a mapping")
 
 
+def _disabled_quota_channels(raw: Any) -> frozenset[str]:
+    """Models channels whose provider ``quota_channels.enabled_providers`` turns off.
+
+    Reads it as the quota display does: only an explicit ``false`` turns a provider
+    off, or being left out of a legacy list.
+    """
+    if isinstance(raw, Mapping):
+        off = {str(key).strip().lower() for key, value in raw.items() if value is False}
+    elif isinstance(raw, list):
+        off = {spec.key for spec in TEMPLATE["quotas"].channels}
+        off -= {str(key).strip().lower() for key in raw}
+    else:
+        off = set()
+    return frozenset(spec.name for spec in TEMPLATE["quotas"].channels if spec.key in off)
+
+
 def load_home_server_config(
     config_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
@@ -350,11 +438,17 @@ def load_home_server_config(
         except Exception as exc:
             raise HomeServerError(f"cannot parse {config_path}: {exc}") from exc
 
-    section = raw.get("discord_home_server") if isinstance(raw, Mapping) else None
-    section = section if isinstance(section, Mapping) else {}
+    def section(name: str) -> Mapping[str, Any]:
+        value = raw.get(name) if isinstance(raw, Mapping) else None
+        return value if isinstance(value, Mapping) else {}
+
+    home = section("discord_home_server")
     return {
-        "guild_id": str(section.get("guild_id") or "").strip(),
-        "modules": _normalize_modules(section.get("modules")),
+        "guild_id": str(home.get("guild_id") or "").strip(),
+        "modules": _normalize_modules(home.get("modules")),
+        "disabled_channels": {
+            "quotas": _disabled_quota_channels(section("quota_channels").get("enabled_providers")),
+        },
     }
 
 
@@ -437,17 +531,20 @@ class DiscordClient:
         if status == 403:
             raise HomeServerError(
                 f"discord returned 403 for {method} {path} — the bot is missing "
-                "the Manage Channels / Manage Webhooks permissions in that guild"
+                "the Manage Channels / Manage Webhooks permissions in that guild",
+                status=403,
             )
         if status == 401:
             # Deliberately does not echo the body: it can contain token hints.
             raise HomeServerError(
                 "discord rejected the bot token (401) — check "
-                "DISCORD_BOT_TOKEN in HERMES_HOME/secrets/discord.env"
+                "DISCORD_BOT_TOKEN in HERMES_HOME/secrets/discord.env",
+                status=401,
             )
         if status not in (200, 201, 204):
             raise HomeServerError(
-                f"discord {method} {path} returned {status}: {text[:200]}"
+                f"discord {method} {path} returned {status}: {text[:200]}",
+                status=status,
             )
         if not text.strip():
             return {}
@@ -472,16 +569,54 @@ class DiscordClient:
         kind: int,
         parent_id: Optional[str] = None,
         position: Optional[int] = None,
+        available_tags: Sequence[str] = (),
     ) -> Dict[str, Any]:
         body: Dict[str, Any] = {"name": name, "type": kind}
         if parent_id:
             body["parent_id"] = parent_id
         if position is not None:
             body["position"] = int(position)
+        if available_tags:
+            body["available_tags"] = [{"name": tag} for tag in available_tags]
         payload = self._request("POST", f"/guilds/{guild_id}/channels", body)
         if not isinstance(payload, dict) or not payload.get("id"):
             raise HomeServerError(f"discord channel create for {name!r} returned no id")
         return payload
+
+    def get_channel(self, channel_id: str) -> Dict[str, Any]:
+        """Full channel object (forum tags, parent, kind)."""
+        payload = self._request("GET", f"/channels/{channel_id}")
+        if not isinstance(payload, dict):
+            raise HomeServerError(f"discord channel {channel_id} response was not an object")
+        return payload
+
+    def ensure_forum_tags(
+        self, channel_id: str, wanted: Sequence[str]
+    ) -> Dict[str, str]:
+        """Ensure a forum channel offers every wanted tag; return name→id.
+
+        Missing tags are merged in — tags the user added are never removed.
+        What does not fit beside them is left out: threads then lack that tag.
+        """
+        channel = self.get_channel(channel_id)
+        existing = list(channel.get("available_tags") or [])
+        names = {str(tag.get("name")) for tag in existing}
+        missing = [name for name in wanted if name not in names]
+        room = max(_MAX_FORUM_TAGS - len(existing), 0)
+        if len(missing) > room:
+            logger.warning("Forum %s has no room for the tags: %s", channel_id, ", ".join(missing[room:]))
+            missing = missing[:room]
+        if missing:
+            merged = existing + [{"name": name} for name in missing]
+            channel = self._request(
+                "PATCH", f"/channels/{channel_id}", {"available_tags": merged}
+            )
+            existing = list(channel.get("available_tags") or [])
+        return {
+            str(tag.get("name")): str(tag.get("id"))
+            for tag in existing
+            if tag.get("name") and tag.get("id")
+        }
 
     def create_webhook(self, channel_id: str, *, name: str) -> Dict[str, Any]:
         payload = self._request(
@@ -492,9 +627,8 @@ class DiscordClient:
         return payload
 
     def post_embed(self, channel_id: str, embed: Mapping[str, Any]) -> str:
-        payload = self._request(
-            "POST", f"/channels/{channel_id}/messages", {"embeds": [dict(embed)]}
-        )
+        payload = self._request("POST", f"/channels/{channel_id}/messages",
+                                {"embeds": [dict(embed)], "allowed_mentions": {"parse": []}})
         return str(payload.get("id") or "")
 
     def channel_name(self, channel_id: str) -> str:
@@ -912,6 +1046,8 @@ def _reconcile_module(
     report: Dict[str, Any],
     prior_channels: Optional[Mapping[str, Any]] = None,
     category_position: int = 0,
+    preserve_tasks_id: str = "",
+    disabled_channels: frozenset[str] = frozenset(),
 ) -> Dict[str, Any]:
     """Ensure one category and its channels exist. Mutates ``channels`` so
     later modules see what earlier ones created.
@@ -923,7 +1059,9 @@ def _reconcile_module(
     performs is the declared legacy-category migration (Quotas -> Models,
     Chat -> Lounges, Honcho Memory/Memories -> Memories), which patches the
     category name in place. Nothing is
-    ever deleted.
+    ever deleted. ``disabled_channels`` are left alone: neither created nor
+    moved. A saved ID stays recorded, so switching one on again finds the same
+    channel instead of searching by name.
     """
     category_id = _find_channel(
         channels, name=spec.category, kind=CHANNEL_TYPE_CATEGORY, parent_id=None
@@ -993,11 +1131,22 @@ def _reconcile_module(
     }
 
     resolved: Dict[str, str] = {}
+    channel_meta: Dict[str, Dict[str, Any]] = {}
     prior = dict(prior_channels or {})
     known_ids = {str(c.get("id")) for c in channels}
     for index, channel_spec in enumerate(spec.channels):
-        channel_id = None
         stored = str(prior.get(channel_spec.name) or "").strip()
+        if channel_spec.name in disabled_channels:
+            if stored:
+                resolved[channel_spec.name] = stored
+            continue
+        channel_id = None
+        if channel_spec.name == "tasks" and preserve_tasks_id:
+            stored = preserve_tasks_id
+            if stored not in known_ids:
+                # Preserve the deletion across syncs, including template changes.
+                resolved[channel_spec.name] = stored
+                continue
         if stored and stored in known_ids:
             channel_id = stored
         if channel_id is None:
@@ -1007,6 +1156,18 @@ def _reconcile_module(
                 kind=channel_spec.kind,
                 parent_id=category_id,
             )
+        if channel_id is None and channel_spec.fallback_kinds:
+            # A guild where the preferred kind failed earlier keeps the
+            # fallback forever — match it by name under our category.
+            for fallback_kind in channel_spec.fallback_kinds:
+                channel_id = _find_channel(
+                    channels,
+                    name=channel_spec.name,
+                    kind=fallback_kind,
+                    parent_id=category_id,
+                )
+                if channel_id is not None:
+                    break
         adopted_now = False
         if channel_id is None and channel_spec.kind != CHANNEL_TYPE_CATEGORY:
             # Exact name elsewhere in the guild → adopt it under our category.
@@ -1069,23 +1230,73 @@ def _reconcile_module(
                     break
             report["adopted"].append(f"channel:{channel_spec.name}")
         if channel_id is None:
-            created = client.create_channel(
-                guild_id,
-                name=channel_spec.name,
-                kind=channel_spec.kind,
-                parent_id=category_id,
-                position=index,
-            )
+            created = None
+            kinds_to_try = (channel_spec.kind, *channel_spec.fallback_kinds)
+            for kind_index, kind in enumerate(kinds_to_try):
+                try:
+                    created = client.create_channel(
+                        guild_id,
+                        name=channel_spec.name,
+                        kind=kind,
+                        parent_id=category_id,
+                        position=index,
+                        available_tags=(
+                            channel_spec.forum_tags
+                            if kind == CHANNEL_TYPE_FORUM
+                            else ()
+                        ),
+                    )
+                    break
+                except HomeServerError as exc:
+                    # Only a 400 means "this guild can't do that kind" —
+                    # 401/403/429/5xx and network failures must NOT fall
+                    # back (they would also fail the fallback, and hiding
+                    # auth errors behind a text channel is wrong).
+                    if exc.status == 400 and kind_index + 1 < len(kinds_to_try):
+                        report["renamed"].append(
+                            f"channel-kind:{channel_spec.name}:{kind}->{kinds_to_try[kind_index + 1]}"
+                        )
+                        continue
+                    raise
+            if created is None:  # pragma: no cover - loop always raises or breaks
+                raise HomeServerError(
+                    f"could not create channel {channel_spec.name!r}"
+                )
             channel_id = str(created["id"])
             channels.append(created)
             report["created"].append(f"channel:{channel_spec.name}")
         else:
             claimed.add(channel_id)
         resolved[channel_spec.name] = channel_id
+        if channel_spec.fallback_kinds or channel_spec.forum_tags:
+            actual_kind = next(
+                (
+                    int(c.get("type") or 0)
+                    for c in channels
+                    if str(c.get("id")) == channel_id
+                ),
+                channel_spec.kind,
+            )
+            tags: Dict[str, str] = {}
+            if actual_kind == CHANNEL_TYPE_FORUM and channel_spec.forum_tags:
+                all_tags = client.ensure_forum_tags(channel_id, channel_spec.forum_tags)
+                # Record only the managed tag names — user-added tags stay on
+                # the channel but are not part of the recorded contract.
+                tags = {
+                    name: all_tags[name]
+                    for name in channel_spec.forum_tags
+                    if name in all_tags
+                }
+            channel_meta[channel_spec.name] = {
+                "id": channel_id,
+                "kind": actual_kind,
+                "tags": tags,
+            }
 
     return {
         "category_id": category_id,
         "channels": resolved,
+        "channel_meta": channel_meta,
     }
 
 
@@ -1111,6 +1322,7 @@ def _apply_positions(
     modules: Mapping[str, bool],
     state: Mapping[str, Any],
     report: Dict[str, Any],
+    disabled_channels: Mapping[str, frozenset[str]],
 ) -> None:
     """Seat the managed categories and their channels in template order.
 
@@ -1121,7 +1333,7 @@ def _apply_positions(
     positions untouched (Discord may shift them around ours — that is fine, we
     just never write to them). A channel whose current position already equals
     the desired one is skipped, so a second reconcile against an in-order
-    guild issues no mutating calls at all.
+    guild issues no mutating calls at all. ``disabled_channels`` have no seat.
     """
     def seat(channel_id: str, position: int, label: str) -> None:
         if not channel_id:
@@ -1149,6 +1361,8 @@ def _apply_positions(
         )
         module_channels = state["channels"].get(key) or {}
         for index, channel_spec in enumerate(spec.channels):
+            if channel_spec.name in disabled_channels.get(key, ()):
+                continue
             seat(
                 str(module_channels.get(channel_spec.name) or ""),
                 index,
@@ -1162,6 +1376,7 @@ def reconcile(
     http_fn: HttpFn = default_http,
     sleep_fn: SleepFn = time.sleep,
     now_fn: NowFn = time.time,
+    restore_tasks: bool = True,
 ) -> Dict[str, Any]:
     """Bring the guild in line with the canonical template. Idempotent.
 
@@ -1169,6 +1384,14 @@ def reconcile(
     no embeds.
     """
     config = load_home_server_config(config_path)
+    if not config["guild_id"]:
+        return _reconcile(config, http_fn, sleep_fn, now_fn)
+    with state_lock():
+        return _reconcile(config, http_fn, sleep_fn, now_fn, restore_tasks)
+
+
+def _reconcile(config, http_fn: HttpFn, sleep_fn: SleepFn, now_fn: NowFn,
+               restore_tasks: bool = True) -> Dict[str, Any]:
     guild_id = config["guild_id"]
     modules = config["modules"]
 
@@ -1200,7 +1423,23 @@ def reconcile(
         "categories": dict(prior.get("categories") or {}),
         "channels": dict(prior.get("channels") or {}),
         "welcome_embeds": dict(prior.get("welcome_embeds") or {}),
+        # Carried through verbatim: the tasks channel's recorded kind/tags
+        # (and any future per-channel meta) survive every reconcile.
+        "channel_meta": dict(prior.get("channel_meta") or {}),
     }
+    if prior.get("task_incident"):
+        state["task_incident"] = prior["task_incident"]
+    recorded = (state["channel_meta"].get("tasks") or {}).get("id") or (
+        state["channels"].get("chat") or {}).get("tasks")
+    # Hide the saved channel of a switched-off entry, so that nothing below can
+    # claim or move it by name. One that an enabled entry saved too stays visible.
+    disabled = config["disabled_channels"]
+    active, idle = set(), set()
+    for key, saved in state["channels"].items():
+        for name, channel_id in (saved or {}).items():
+            (idle if name in disabled.get(key, ()) else active).add(str(channel_id))
+    hidden = idle - active
+    channels = [c for c in channels if str(c.get("id")) not in hidden]
 
     category_positions = _enabled_module_positions(modules)
     for key in MODULE_KEYS:
@@ -1215,9 +1454,13 @@ def reconcile(
             report,
             prior_channels=(prior.get("channels") or {}).get(key) or {},
             category_position=category_positions[key],
+            preserve_tasks_id="" if restore_tasks else str(recorded or ""),
+            disabled_channels=disabled.get(key, frozenset()),
         )
         state["categories"][key] = outcome["category_id"]
         state["channels"][key] = outcome["channels"]
+        for channel_name, meta in outcome.get("channel_meta", {}).items():
+            state["channel_meta"][channel_name] = meta
 
         if key not in state["welcome_embeds"]:
             # Voice channels are display-only (the name IS the UI). Posting
@@ -1242,7 +1485,7 @@ def reconcile(
 
     # Every module is resolved now — seat the managed categories and channels
     # in template order (Notifications at the top of the managed block).
-    _apply_positions(client, channels, modules, state, report)
+    _apply_positions(client, channels, modules, state, report, disabled)
 
     # Persist before wiring: the hermes_starts hook discovers the shared inbox
     # by reading this state file, so it must exist on the very first run too.
@@ -1320,7 +1563,8 @@ def sync_if_due(
         return {"success": True, "enabled": True, "synced": False, "reason": "debounced"}
 
     report = reconcile(
-        config_path=config_path, http_fn=http_fn, sleep_fn=sleep_fn, now_fn=now_fn
+        config_path=config_path, http_fn=http_fn, sleep_fn=sleep_fn, now_fn=now_fn,
+        restore_tasks=False,
     )
     report["synced"] = True
     return report

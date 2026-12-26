@@ -1028,7 +1028,8 @@ class PluginContext:
         position: str = "after_memory", max_chars: int = DEFAULT_SYSTEM_PROMPT_SECTION_MAX_CHARS,
     ) -> PluginRegistration:
         """Register bounded context frozen into each new session prompt. Callables receive a
-        read-only session-info mapping; the rendered prompt is persisted by core verbatim."""
+        read-only session-info mapping (including ``tool_names``, the tools this session offers);
+        the rendered prompt is persisted by core verbatim."""
         if not is_valid_system_prompt_section_id(id):
             raise ValueError("system prompt section id must be 1-128 lowercase characters "
                              "using letters, numbers, '.', '_', or '-'")

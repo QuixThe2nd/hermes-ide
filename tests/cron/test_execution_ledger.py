@@ -7,7 +7,10 @@ import os
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
+
+import pytest
 
 
 def _point_ledger(monkeypatch, tmp_path):
@@ -195,6 +198,79 @@ def test_recently_finished_long_running_execution_survives_retention(
     assert finished["status"] == "completed"
     assert executions.get_execution(long_running["id"])["status"] == "completed"
     assert executions.get_execution(newer["id"]) is None
+
+
+def test_retention_keeps_the_last_delivery_of_a_job_with_newer_runs(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    monkeypatch.setattr(executions, "MAX_TERMINAL_EXECUTIONS", 3)
+
+    def run(job_id, outcome):
+        row = executions.create_execution(job_id, source="builtin")
+        executions.finish_execution(row["id"], success=True, delivery_outcome=outcome)
+        return row["id"]
+
+    first, last = run("quiet", "delivered"), run("quiet", "delivered")
+    for _ in range(6):
+        run("quiet", "suppressed")
+    assert executions.get_execution(first) is None and executions.get_execution(last) is not None
+    assert len(executions.list_executions()) == 4
+    sent = executions.list_executions(job_id="quiet", delivery_outcome="delivered")
+    assert [row["id"] for row in sent] == [last]
+
+    # Nothing stays of a job whose runs have all aged out, or the ledger would grow with every job.
+    for index in range(6):
+        run(f"once-{index}", "delivered")
+    assert {row["job_id"] for row in executions.list_executions()} == {"once-3", "once-4", "once-5"}
+
+
+@pytest.mark.parametrize("outcome", ["suppressed", "not_configured", None, "failed"])
+def test_retention_trims_a_job_that_never_delivered(monkeypatch, tmp_path, outcome):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    monkeypatch.setattr(executions, "MAX_TERMINAL_EXECUTIONS", 3)
+    done = []
+    for _ in range(8):
+        done.append(executions.create_execution("quiet", source="builtin")["id"])
+        executions.finish_execution(done[-1], success=True, delivery_outcome=outcome)
+
+    assert [row["id"] for row in executions.list_executions()] == done[:-4:-1]
+
+
+def test_retention_of_mixed_jobs_keeps_only_the_last_delivery_and_open_attempts(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    monkeypatch.setattr(executions, "MAX_TERMINAL_EXECUTIONS", 5)
+    claimed = executions.create_execution("suppressed", source="builtin")["id"]
+    running = executions.create_execution("failed", source="builtin")["id"]
+    executions.mark_execution_running(running)
+
+    done = []
+    quiet = [("suppressed", "suppressed"), ("not configured", "not_configured"), ("no outcome", None),
+             ("failed", "failed"), ("sent before", "suppressed")]
+    for job_id, outcome in [("sent before", "delivered")] * 2 + quiet * 4:
+        done.append(executions.create_execution(job_id, source="builtin")["id"])
+        executions.finish_execution(done[-1], success=True, delivery_outcome=outcome)
+
+    kept = [row["id"] for row in executions.list_executions()]
+    assert kept == [*done[:-6:-1], done[1], running, claimed]
+
+
+def test_next_prune_quickly_removes_rows_that_piled_up(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    monkeypatch.setattr(executions, "MAX_TERMINAL_EXECUTIONS", 3)
+    current = executions.create_execution("quiet", source="builtin")["id"]
+    with executions._transaction() as conn:
+        conn.executemany(
+            "INSERT INTO executions (id, job_id, source, process_id, pid, status, claimed_at,"
+            " finished_at, delivery_outcome) VALUES (?, 'quiet', 'builtin', 'x', 1, 'completed', ?, ?, ?)",
+            ((f"old-{n:05}", f"2020-01-01T{n:05}", f"2020-01-01T{n:05}",
+              ("suppressed", "not_configured", None, "failed")[n % 4]) for n in range(10_000)))
+
+    started = time.monotonic()
+    executions.finish_execution(current, success=True, delivery_outcome="suppressed")
+    elapsed = time.monotonic() - started
+
+    assert [row["id"] for row in executions.list_executions()] == [current, "old-09999", "old-09998"]
+    # Looking for a delivery through the whole job once per old row takes far longer than this.
+    assert elapsed < 5
 
 
 def test_corrupt_store_fails_closed_without_overwrite(monkeypatch, tmp_path):
@@ -515,3 +591,38 @@ def test_job_listing_exposes_latest_execution(monkeypatch, tmp_path):
     listed = jobs.list_jobs(include_disabled=True)
     assert listed[0]["latest_execution"]["id"] == record["id"]
     assert listed[0]["latest_execution"]["status"] == "running"
+
+
+def test_unstarted_attempts_can_be_left_out(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    ran = executions.create_execution("job", source="builtin")
+    executions.mark_execution_running(ran["id"])
+    executions.finish_execution(ran["id"], success=False, error="boom")
+    for _ in range(3):
+        skipped = executions.create_execution("job", source="builtin")
+        executions.finish_execution(skipped["id"], success=False, error="Fire claim was not acquired")
+    waiting = executions.create_execution("job", source="builtin")
+
+    runs = executions.list_executions(job_id="job", limit=2, include_unstarted=False)
+    assert [row["id"] for row in runs] == [waiting["id"], ran["id"]]
+    assert len(executions.list_executions(job_id="job")) == 5
+
+
+def test_attempts_lost_before_they_started_can_be_left_out(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    ran = executions.create_execution("job", source="builtin")
+    executions.mark_execution_running(ran["id"])
+    recovered = executions.create_execution("job", source="builtin")
+    monkeypatch.setattr(executions, "_PROCESS_ID", "the next gateway")
+    monkeypatch.setattr(executions, "_owner_is_live", lambda pid, started: False)
+    assert executions.recover_interrupted_executions() == 2
+    waiting = executions.create_execution("job", source="builtin")
+    monkeypatch.setattr(executions, "_PROCESS_ID", "the one after")
+
+    def ids(**kwargs):
+        return [row["id"] for row in executions.list_executions(job_id="job", **kwargs)]
+
+    assert ids(include_unstarted=False) == [ran["id"]]
+    assert ids() == [waiting["id"], recovered["id"], ran["id"]]
+    monkeypatch.setattr(executions, "_owner_is_live", lambda pid, started: True)
+    assert ids(include_unstarted=False) == [waiting["id"], ran["id"]]

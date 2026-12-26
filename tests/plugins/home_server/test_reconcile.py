@@ -1,10 +1,15 @@
 """Behavior contracts for the home_server reconcile engine.
 
+
+
 Idempotency is asserted by *mutating-call counts*, not snapshots: a second
 reconcile must issue zero creates and zero message posts.
 """
 
 from __future__ import annotations
+
+import pytest
+import yaml
 
 from plugins.home_server.core import (
     CHANNEL_TYPE_CATEGORY,
@@ -14,8 +19,9 @@ from plugins.home_server.core import (
     template_fingerprint,
 )
 
-# 5 categories + 2 chat + 4 memory + 3 notifications + 4 model voices + 3 speeds.
-FIRST_RUN_CREATES = 5 + 2 + 4 + 3 + 4 + 3
+# 5 categories + 3 chat (inbox, outbox, tasks) + 4 memory + 3 notifications
+# + 4 model voices + 3 speeds.
+FIRST_RUN_CREATES = 5 + 3 + 4 + 3 + 4 + 3
 
 
 def test_first_run_creates_the_whole_template(hermes, guild, make_discord):
@@ -80,11 +86,11 @@ def test_template_order_puts_notifications_first():
         "gateway-restarts",
         "other",
     ]
-    # Lounges is inbox/outbox only — no #home chat in the template. The
+    # Lounges is inbox/outbox/tasks — no #home chat in the template. The
     # module key stays `chat` (internal slug); "Chat" is its legacy category.
     assert TEMPLATE["chat"].category == "Lounges"
     assert TEMPLATE["chat"].legacy_categories == ("Chat",)
-    assert [c.name for c in TEMPLATE["chat"].channels] == ["inbox", "outbox"]
+    assert [c.name for c in TEMPLATE["chat"].channels] == ["inbox", "outbox", "tasks"]
 
 
 def test_fresh_provision_seats_notifications_at_the_top(hermes, make_discord, state):
@@ -620,6 +626,182 @@ def test_quota_and_speeds_config_are_written_and_unrelated_keys_kept(
         config["quota_channels"]["channel_ids"]["codex"]
         == state()["channels"]["quotas"]["Codex"]
     )
+
+
+@pytest.mark.parametrize("enabled", [
+    {"zai": False, "grok": False}, {"codex": True, "kimi": None, "zai": False, "grok": False}, ["Codex", "kimi"],
+], ids=["only the disabled ones named", "every one named", "legacy list"])
+def test_disabled_quota_providers_get_no_channel(hermes, make_discord, read_config, state, enabled):
+    discord = make_discord()
+    reconcile(http_fn=discord)
+    saved = state()["channels"]["quotas"]
+    config = read_config()
+    before = config["quota_channels"]["channel_ids"]
+    config["quota_channels"]["enabled_providers"] = enabled
+    (hermes / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    for name in ("z.ai", "Grok"):
+        del discord.channels[saved[name]]
+    own = discord.add_channel(id=77, name="Grok talk", type=2)
+    discord.mutations.clear()
+
+    report = reconcile(http_fn=discord)
+
+    assert (report["created"], report["adopted"], discord.mutations) == ([], [], [])
+    assert own["parent_id"] is None
+    assert state()["channels"]["quotas"] == saved
+    assert read_config()["quota_channels"]["channel_ids"] == before
+
+    # Turned on again, they come back.
+    config["quota_channels"]["enabled_providers"] = {"zai": True}
+    (hermes / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    assert "channel:z.ai" in reconcile(http_fn=discord)["created"]
+
+
+@pytest.fixture
+def set_providers(hermes, read_config):
+    def _set(enabled) -> None:
+        config = read_config()
+        config.setdefault("quota_channels", {})["enabled_providers"] = enabled
+        (hermes / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    return _set
+
+
+grok_off_then_on = pytest.mark.parametrize("off, on", [
+    ({"grok": False}, {"grok": True}),
+    (["codex", "kimi", "zai"], ["codex", "kimi", "zai", "grok"]),
+], ids=["mapping", "legacy list"])
+
+
+@grok_off_then_on
+@pytest.mark.parametrize("name, other, in_models", [
+    ("My Grok plan", None, False),
+    ("Grok: 98%", "Grok talk", False),
+    ("Grok 2: 98%", "Grok 1: 40%", True),
+], ids=["renamed by hand", "own channel listed first", "another row listed first"])
+def test_quota_provider_gets_its_saved_channel_back(
+    make_discord, read_config, state, set_providers, name, other, in_models, off, on
+):
+    discord = make_discord()
+    reconcile(http_fn=discord)
+    saved = state()["channels"]["quotas"]
+    wired = read_config()["quota_channels"]["channel_ids"]
+    # Moved and renamed by the user, so anything that seats it would show.
+    grok = discord.channels[saved["Grok"]]
+    grok.update(name=name, parent_id=None, position=40)
+    if other:
+        parent = state()["categories"]["quotas"] if in_models else None
+        own = discord.add_channel(id=77, name=other, type=2, parent_id=parent, position=50)
+        discord.channels = {"77": own, **discord.channels}
+    layout = {cid: dict(channel) for cid, channel in discord.channels.items()}
+    discord.mutations.clear()
+
+    set_providers(off)
+    for _ in range(2):
+        reconcile(http_fn=discord)
+        assert discord.mutations == []
+        assert state()["channels"]["quotas"] == saved
+        assert read_config()["quota_channels"]["channel_ids"] == wired
+
+    set_providers(on)
+    report = reconcile(http_fn=discord)
+
+    assert (report["created"], report["adopted"]) == ([], [])
+    assert state()["channels"]["quotas"] == saved
+    assert read_config()["quota_channels"]["channel_ids"] == wired
+    # Seated in the template order again, like any other enabled row.
+    layout[saved["Grok"]]["position"] = grok["position"]
+    assert discord.channels == layout
+
+
+@grok_off_then_on
+@pytest.mark.parametrize("own_name, outcome", [
+    ("Notes", "created"), ("Grok", "adopted"),
+], ids=["nothing to find", "one to find"])
+def test_quota_channel_deleted_while_off_is_replaced_when_on(
+    make_discord, read_config, state, set_providers, own_name, outcome, off, on
+):
+    discord = make_discord()
+    reconcile(http_fn=discord)
+    saved = state()["channels"]["quotas"]
+    del discord.channels[saved["Grok"]]
+    own = discord.add_channel(id=77, name=own_name, type=2)
+    discord.mutations.clear()
+
+    set_providers(off)
+    reconcile(http_fn=discord)
+    assert discord.mutations == []
+    assert own["parent_id"] is None
+    assert state()["channels"]["quotas"] == saved
+
+    set_providers(on)
+    assert reconcile(http_fn=discord)[outcome] == ["channel:Grok"]
+    now = state()["channels"]["quotas"]["Grok"]
+    assert now in discord.channels
+    assert (now == "77") == (outcome == "adopted")
+    assert read_config()["quota_channels"]["channel_ids"]["grok"] == now
+
+
+@pytest.mark.parametrize("off", [{"grok": False}, ["codex", "kimi", "zai"]], ids=["mapping", "legacy list"])
+def test_quota_provider_never_on_gets_no_channel_and_no_record(
+    make_discord, read_config, state, set_providers, off
+):
+    discord = make_discord()
+    own = discord.add_channel(id=77, name="Grok talk", type=2)
+    set_providers(off)
+    for _ in range(2):
+        reconcile(http_fn=discord)
+        assert set(state()["channels"]["quotas"]) == {"Codex", "Kimi", "z.ai"}
+        assert "grok" not in read_config()["quota_channels"]["channel_ids"]
+    assert own["parent_id"] is None
+    assert "Grok" not in [channel["name"] for channel in discord.channels.values()]
+
+
+@pytest.mark.parametrize("name, module, wanted", [
+    ("Kimi", "quotas", "Kimi"), ("Kimi spare", "quotas", "Kimi"), ("slskd", "speeds", "slskd"),
+], ids=["name of another provider", "looks like another provider", "name in another category"])
+def test_saved_channel_of_a_disabled_provider_is_never_claimed(
+    make_discord, state, set_providers, name, module, wanted
+):
+    """The entry that lost its own channel gets a new one instead."""
+    discord = make_discord()
+    reconcile(http_fn=discord)
+    before = state()["channels"]
+    grok = discord.channels[before["quotas"]["Grok"]]
+    grok.update(name=name, parent_id=None, position=40)
+    untouched = dict(grok)
+    del discord.channels[before[module][wanted]]
+
+    set_providers({"grok": False})
+    report = reconcile(http_fn=discord)
+
+    assert (report["created"], report["adopted"]) == ([f"channel:{wanted}"], [])
+    assert grok == untouched
+    after = state()["channels"]
+    assert after["quotas"]["Grok"] == grok["id"]
+    assert after[module][wanted] not in (grok["id"], before[module][wanted])
+
+
+def test_enabled_provider_keeps_a_channel_it_shares_with_a_disabled_one(
+    make_discord, state, set_providers
+):
+    """Both can hold one ID: the user deletes Kimi's channel and names Grok's "Kimi"."""
+    discord = make_discord()
+    reconcile(http_fn=discord)
+    first = state()["channels"]["quotas"]
+    del discord.channels[first["Kimi"]]
+    discord.channels[first["Grok"]]["name"] = "Kimi"
+    reconcile(http_fn=discord)
+    shared = state()["channels"]["quotas"]
+    assert shared["Kimi"] == shared["Grok"] == first["Grok"]
+
+    set_providers({"grok": False})
+    assert reconcile(http_fn=discord)["created"] == []
+    assert state()["channels"]["quotas"] == shared
+    # Seated once, as Kimi. Grok's place in the order must not pull it back.
+    discord.mutations.clear()
+    reconcile(http_fn=discord)
+    assert discord.mutations == []
 
 
 def test_disabled_feature_is_a_noop(hermes, make_discord, write_config):
