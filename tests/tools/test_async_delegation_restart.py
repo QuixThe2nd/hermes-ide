@@ -87,6 +87,16 @@ def test_failed_dispatch_pins_nothing_and_is_not_lost_work(monkeypatch, failure)
     assert ad.get_durable_delegation("d1") is None
 
 
+def test_failed_mission_registration_can_be_retried(monkeypatch):
+    """A mission whose row cannot be stored leaves no phantom running unit that refuses the retry."""
+    with monkeypatch.context() as broken:
+        broken.setattr(ad, "_persist_dispatch", lambda _record: 1 / 0)
+        with pytest.raises(ZeroDivisionError):
+            ad.register_background_delegation(delegation_id="m1")
+    assert ad.active_count() == 0
+    assert ad.register_background_delegation(delegation_id="m1")["status"] == "dispatched"
+
+
 def test_returned_completion_frees_the_restart_on_a_locked_ledger(monkeypatch):
     """A result whose turn was refused stops holding the restart even when its row cannot be written."""
     open_db = sqlite_util.open_db
