@@ -192,8 +192,7 @@ def settle_replay_completion(event: Optional[MessageEvent], outcome: ProcessingO
     try:
         return callback(outcome) is not False
     except Exception:
-        # A failed settlement must not replace the turn's real outcome; the durable claim
-        # is resumed by a later replay pass.
+        # A failed settlement must not replace the turn's real outcome: a later replay resumes the claim.
         logger.error("Replay completion failed", exc_info=True)
         return True
 

@@ -166,15 +166,10 @@ class GatewayShutdownMixin:
         )
 
     def _active_delegation_count(self, *, strict: bool = False) -> int:
-        """Async delegations this process still runs, plus finished results it has not delivered.
-
-        ``strict=True`` re-raises instead of degrading to 0 (see ``_active_cron_job_count``): a
-        probe the restart cannot read is work it cannot prove absent."""
+        """Async delegations this process still runs, plus finished results no turn has received.
+        ``strict`` as in ``_active_cron_job_count``."""
         try:
-            from tools.async_delegation_restart import (
-                completion_delivery_hold_count,
-                owned_active_count,
-            )
+            from tools.async_delegation_restart import completion_delivery_hold_count, owned_active_count
             return owned_active_count() + completion_delivery_hold_count()
         except Exception:
             if strict:

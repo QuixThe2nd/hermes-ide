@@ -619,9 +619,8 @@ class DiscordHubClientAdapter(HubOverlapClientMixin, BasePlatformAdapter):
                 return
             owner = registration.get("owner")
             if owner != self._generation_id:
-                # A replay's completion callback is process-local and never crosses
-                # the hub: the routing receipt settles the original here. Without one
-                # the event is declined and its durable owner keeps the claim.
+                # A replay's completion callback never crosses the hub: the routing receipt settles
+                # it here. Without one the event is declined and its durable owner keeps the claim.
                 if owner:
                     record = serialize_drain_event(session_key, event)
                     generation = await self._call("route", {

@@ -1771,7 +1771,8 @@ class GatewayNotificationsMixin:
         for evt, synth_text in deliverable[1:]:
             claim_id = claim_event_delivery(evt, f"gateway-batch:{id(self)}")
             if claim_id is None:
-                continue  # Another consumer owns this row: keep it out of our text so it is never double-injected.
+                # Another consumer owns this row: keep it out of our text so it is never double-injected.
+                continue
             siblings.append((evt, claim_id))
             blocks.append(synth_text)
         if not siblings:

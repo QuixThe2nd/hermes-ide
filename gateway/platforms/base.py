@@ -3746,11 +3746,7 @@ class BasePlatformAdapter(ABC):
         try:
             # A new turn starts: stop any post-turn delegation typing supervisor
             # left running for this session before per-turn typing takes over.
-            await self._stop_delegation_typing(
-                session_key,
-                event.source.chat_id,
-                metadata=_thread_metadata,
-            )
+            await self._stop_delegation_typing(session_key, event.source.chat_id, metadata=_thread_metadata)
             typing_task = self._start_typing_refresh(event, interrupt_event, _thread_metadata)
             await self._run_processing_hook("on_processing_start", event)
             if getattr(event, "_gateway_replay_completion", None):

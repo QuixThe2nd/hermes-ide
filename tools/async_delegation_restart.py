@@ -1,12 +1,9 @@
 """Restart accounting for async delegations: owned units + completion-delivery holds.
 
-A gateway restart must not interrupt background work this process is still running, nor strand a
-finished result between the queue and its chat. ``owned_active_count()`` counts the first and
-``completion_delivery_hold_count()`` the second: a hold lasts from publication until the delivery
-settles, but at most ``_COMPLETION_HOLD_MAX_SECONDS``. A result that outlives its hold stays
-``pending`` on its row and is replayed by the next start.
-
-``active_count()`` keeps its meaning (every live record, external included).
+A restart must not interrupt work this process still runs (``owned_active_count()``), nor strand a
+finished result before it reaches its chat (``completion_delivery_hold_count()``). A hold lasts from
+publication until the delivery settles, at most ``_COMPLETION_HOLD_MAX_SECONDS``; a result that
+outlives it stays ``pending`` on its row and is replayed by the next start.
 """
 
 import time
@@ -22,9 +19,8 @@ _completion_holds: Dict[str, float] = {}
 
 
 def unit_blocks_restart(status: str, external: bool, finalizing_seconds: float = 0.0) -> bool:
-    """Whether ONE delegation record may pin a gateway restart: a live state whose runner this
-    process owns. External records (a mission waiting on a human, an inline wait) have none.
-    A record whose result could not be stored stays ``finalizing``, so that state is bounded."""
+    """Whether ONE delegation record may pin a gateway restart: a live state whose runner this process
+    owns. A record whose result could not be stored stays ``finalizing``, so that state is bounded."""
     if external or status not in _LIVE_STATES:
         return False
     return status != "finalizing" or completion_hold_live(finalizing_seconds)
@@ -49,11 +45,9 @@ def _hold_clock() -> float:
 
 
 def enqueue_held(evt: Dict[str, Any]) -> None:
-    """Queue a finished completion, holding the restart until it is settled if its runner lived here.
-
-    An external record, or one already gone, survives a restart on its durable row and takes no hold.
-    The hold goes first: a consumer can settle the delivery while the put is still running. A failed
-    put leaves only the pending row."""
+    """Queue a finished completion. If its runner lived here, it holds the restart until settled; an
+    external record, or one already gone, survives a restart on its durable row. The hold goes
+    first: a consumer can settle the delivery while the put is still running."""
     from tools.process_registry import process_registry
     delegation_id = str(evt.get("delegation_id") or "")
     with _records_lock:
@@ -69,10 +63,9 @@ def enqueue_held(evt: Dict[str, Any]) -> None:
 def hold_accepted_completion(delegation_id: str) -> bool:
     """Hold a completion an adapter is about to accept; True if nothing held it yet."""
     with _records_lock:
-        if delegation_id in _completion_holds:
-            return False
-        _completion_holds[delegation_id] = _hold_clock()
-        return True
+        fresh = delegation_id not in _completion_holds
+        _completion_holds.setdefault(delegation_id, _hold_clock())
+    return fresh
 
 
 def _release_completion_hold(delegation_id: str) -> None:
@@ -81,15 +74,10 @@ def _release_completion_hold(delegation_id: str) -> None:
 
 
 def completion_delivery_hold_count() -> int:
-    """Owned completions still inside their bounded delivery window. Expired holds are forgotten;
-    their rows stay pending. The clock is read under the lock: an earlier sample could be older
-    than a hold a worker registers meanwhile, and its negative age would drop that new hold."""
+    """Results still inside their bounded delivery window. The clock is read under the lock: an
+    earlier sample could predate a hold a worker registers meanwhile, and would drop that hold."""
     with _records_lock:
         now = _hold_clock()
-        expired = [
-            rid for rid, ts in _completion_holds.items()
-            if not completion_hold_live(now - ts)
-        ]
-        for rid in expired:
-            _completion_holds.pop(rid, None)
+        for rid in [rid for rid, ts in _completion_holds.items() if not completion_hold_live(now - ts)]:
+            del _completion_holds[rid]
         return len(_completion_holds)

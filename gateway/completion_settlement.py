@@ -1,8 +1,7 @@
 """Settles a background result by the turn that receives it, not by its acceptance.
 
-An adapter accepts a result by scheduling a task or queueing the event. Until an agent run gets
-its text, the ledger row stays claimed and its hold keeps a restart waiting.
-``internal/restartplan`` states the rule (``SettleAcceptedResult``).
+An adapter accepts a result by scheduling a task or queueing the event. Until an agent run gets its
+text, its row stays claimed and a restart waits (``SettleAcceptedResult`` in ``internal/restartplan``).
 """
 
 import contextvars
@@ -15,8 +14,7 @@ _CLAIM_RENEW_SECONDS = 60.0
 
 
 def settlement_operation(outcome: ProcessingOutcome) -> str:
-    """The agent run that gets the result, or the successor's confirmation, delivers it. Any other
-    end hands the row back for the next start to replay."""
+    """Only the agent run that gets the result, or the successor's confirmation, delivers it."""
     return "complete" if outcome is ProcessingOutcome.SUCCESS else "return"
 
 
@@ -27,10 +25,9 @@ class CompletionSettlement:
 
     def __init__(self, runner):
         self.claims, self._identities, self._holds = [], [], []
-        self._runner = runner
+        self._runner, self._renewed_at = runner, time.time()
         # The turn settles outside the profile scope that resolves these claims' ledger.
         self._scope = contextvars.copy_context()
-        self._renewed_at = time.time()
         self._open = runner.__dict__.setdefault("_unsettled_completions", {})
         self._open[id(self)] = self
 
@@ -41,18 +38,16 @@ class CompletionSettlement:
     def own_identity(self, evt: dict) -> bool:
         """False when another delivery of the same completion is under way or done."""
         identity = self._runner._completion_delivery_identity(evt)
-        if identity is None:
-            return True
-        if self._runner._completion_identity_seen(identity, claim=True):
-            return False
-        self._identities.append(identity)
+        if identity is not None:
+            if self._runner._completion_identity_seen(identity, claim=True):
+                return False
+            self._identities.append(identity)
         return True
 
     def hold_restart(self) -> None:
         """A result restored from an earlier process has no hold of its own yet."""
         from tools.async_delegation_restart import hold_accepted_completion
-        self._holds = [delegation_id for delegation_id, _claim_id in self.claims
-                       if hold_accepted_completion(delegation_id)]
+        self._holds = [unit for unit, _claim_id in self.claims if hold_accepted_completion(unit)]
 
     def __call__(self, outcome: ProcessingOutcome) -> bool:
         return self.close(settlement_operation(outcome))

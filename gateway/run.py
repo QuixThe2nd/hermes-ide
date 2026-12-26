@@ -6643,10 +6643,10 @@ class GatewayRunner(
         """Fail-closed total for the restart's destructive boundary.
 
         Same classes of work as ``_active_work_count()`` — plus the pending
-        background tasks — but the cron/API/delegation probes run STRICT:
-        any exception propagates to the caller instead of degrading to
-        zero. Callers at a stop()/no-stop decision must treat a raised
-        probe as "busy and retryable", never as permission to proceed.
+        background tasks — but the cron/API/delegation probes run STRICT: any exception
+        propagates to the caller instead of degrading to zero. Callers at a
+        stop()/no-stop decision must treat a raised probe as "busy and
+        retryable", never as permission to proceed.
         """
         return (
             self._running_agent_count()
@@ -6663,16 +6663,16 @@ class GatewayRunner(
 
         Returns None when a probe failed: the drain loop treats None as
         "still busy" and keeps waiting (the probe is retried every loop
-        iteration), so an unreadable cron/api/delegation state can never
-        satisfy the wait and can never crash it either.
+        iteration), so an unreadable cron/api/delegation state can never satisfy the
+        wait and can never crash it either.
         """
         try:
             return self._authoritative_active_work_count()
         except Exception as exc:
             logger.warning(
-                "Active-work probe failed (cron/api/delegation state "
-                "unreadable: %s); treating the gateway as busy until "
-                "every probe answers again",
+                "Active-work probe failed (cron/api/delegation state unreadable: %s); "
+                "treating the gateway as busy until every probe answers "
+                "again",
                 exc,
             )
             return None
