@@ -14,7 +14,8 @@ import pytest
 from tools import omp_goal_driver
 from tools.omp_goal_driver import drive_goal
 
-# Sends the frames given as its argument; a number ends it with that exit code. Then it waits, as omp does.
+# Sends the frames given as its argument; a number ends it with that exit code, and a string is raw output
+# (latin-1) that arrives alone. Then it waits, as omp does.
 _OMP = """
 import json, sys, time
 print(json.dumps({"type": "ready"}), flush=True)
@@ -24,6 +25,11 @@ print(json.dumps({"id": command["id"], "type": "response", "success": True,
 for step in json.loads(sys.argv[1]):
     if isinstance(step, int):
         raise SystemExit(step)
+    if isinstance(step, str):
+        sys.stdout.buffer.write(step.encode("latin-1"))
+        sys.stdout.flush()
+        time.sleep(0.5)
+        continue
     print(json.dumps(step), flush=True)
 time.sleep(60)
 """
@@ -101,3 +107,11 @@ def test_error_before_the_goal_completed_still_fails_the_run():
     error = {"type": "error", "error": {"message": "model gone"}}
     state = _drive([error, *_COMPLETED, *_turn("The report."), _agent_end(True)], timeout_seconds=30)
     assert (state["error"], state["final_report"]) == ("model gone", "The report.")
+
+
+def test_character_that_arrives_in_two_reads_stays_whole():
+    turn_start, turn_end = _turn("Größe: 42")
+    line = (json.dumps(turn_end, ensure_ascii=False) + "\n").encode()
+    middle = line.index("ö".encode()) + 1
+    steps = [*_COMPLETED, turn_start, line[:middle].decode("latin-1"), line[middle:].decode("latin-1"), _agent_end(True)]
+    assert _drive(steps, timeout_seconds=30)["final_report"] == "Größe: 42"

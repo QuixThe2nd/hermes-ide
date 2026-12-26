@@ -90,7 +90,7 @@ def _goal_session(process: subprocess.Popen, task: str, deadline, state: dict, o
     command_id = 1
     selector = selectors.DefaultSelector()
     selector.register(process.stdout, selectors.EVENT_READ)
-    buffer = ""
+    buffer = b""  # a read may end in the middle of a character, a line does not
     while True:
         if deadline is not None:
             remaining = deadline - time.monotonic()
@@ -110,10 +110,10 @@ def _goal_session(process: subprocess.Popen, task: str, deadline, state: dict, o
                 ending = "closed its output"
             _fail(state, f"OMP {ending} before the goal completed")
             return
-        buffer += chunk.decode("utf-8", errors="replace")
-        while "\n" in buffer:
-            line, buffer = buffer.split("\n", 1)
-            line = line.strip()
+        buffer += chunk
+        while b"\n" in buffer:
+            raw, buffer = buffer.split(b"\n", 1)
+            line = raw.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
             try:
