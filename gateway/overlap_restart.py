@@ -715,6 +715,8 @@ async def handoff_overlap_event(
         if await handoff(event, session_key, target_pid=target_pid) is True:
             event._gateway_processing_deferred = True
             event._goal_intent_held = None
+            from gateway.platforms.event import ProcessingOutcome, settle_replay_completion
+            settle_replay_completion(event, ProcessingOutcome.SUCCESS)
             return True
         event._gateway_accepted = False
         if not require_successor_ready:

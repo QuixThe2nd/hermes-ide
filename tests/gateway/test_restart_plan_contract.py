@@ -44,6 +44,8 @@ from gateway.restart import (
     resolve_planned_restart_exit_code,
     restart_transport_plan,
 )
+from gateway.completion_settlement import settlement_operation
+from gateway.platforms.event import ProcessingOutcome
 from gateway.run_shutdown import GatewayShutdownMixin
 from gateway.systemd_notify import SystemdWatchdog, handover_main_pid
 
@@ -140,6 +142,10 @@ def _completion_hold(case):
 
     return completion_hold_live(case["age_seconds"], case["max_seconds"])
 
+def _accepted_result(case):
+    """The Python twin of SettleAcceptedResult, as the ledger operation it runs."""
+    return settlement_operation(ProcessingOutcome(case["turn"]))
+
 def _keep_pinging(case):
     """Drive the runtime stop head itself: does it leave the watchdog running?"""
     runner = SimpleNamespace(_systemd_watchdog=AsyncMock())
@@ -230,6 +236,7 @@ class _Op(NamedTuple):
 
 
 _ACTION = _Op(_hard_exit_action, itemgetter("action"), itemgetter("expect_action"))
+_SETTLEMENTS = {"delivered": "complete", "returned": "return"}
 _OPS = {
     "decide": _Op(_decide, dict, itemgetter("expect")),
     "exit_code": _Op(_exit_code, lambda go: go["code"] if go["special"] else None,
@@ -241,6 +248,8 @@ _OPS = {
     "stopping_notify": _Op(_stopping_notify, itemgetter("notify"), itemgetter("expect_notify")),
     "delegation_block": _Op(_delegation_block, itemgetter("blocks"), itemgetter("expect_blocks")),
     "completion_hold": _Op(_completion_hold, itemgetter("live"), itemgetter("expect_live")),
+    "accepted_result": _Op(_accepted_result, lambda go: _SETTLEMENTS[go["settlement"]],
+                           lambda case: _SETTLEMENTS[case["expect_settlement"]]),
     "stopping_ping": _Op(_keep_pinging, itemgetter("keep_pinging"), itemgetter("expect_keep_pinging")),
     "held_adapter": _Op(_held_adapter, dict, itemgetter("expect_held")),
     "mainpid_datagram": _Op(_mainpid_datagram, itemgetter("datagram"), itemgetter("expect_datagram")),

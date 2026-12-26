@@ -75,7 +75,10 @@ def _flush_value(flush_dir: Path, kind: str, session_key: str, value: Any,
     process drains for a requested restart can prove — at recovery, in the
     successor process — that the restart completed.
     """
+    from gateway.platforms.event import MessageEvent
     try:
+        if isinstance(value, MessageEvent) and callable(value._gateway_replay_completion) and not value.media_urls:
+            return False  # its ledger row replays it; a copy would repeat it. Media is a user's, merged in.
         serialised = _serialise_value(value)
         if serialised is None:
             return False

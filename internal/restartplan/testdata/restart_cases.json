@@ -601,6 +601,30 @@
       "expect_live": false
     },
     {
+      "name": "accepted_result_started_turn_delivers",
+      "op": "accepted_result",
+      "turn": "success",
+      "expect_settlement": "delivered"
+    },
+    {
+      "name": "accepted_result_failed_before_turn_is_returned",
+      "op": "accepted_result",
+      "turn": "failure",
+      "expect_settlement": "returned"
+    },
+    {
+      "name": "accepted_result_cancelled_before_turn_is_returned",
+      "op": "accepted_result",
+      "turn": "cancelled",
+      "expect_settlement": "returned"
+    },
+    {
+      "name": "accepted_result_refused_turn_is_returned",
+      "op": "accepted_result",
+      "turn": "deferred",
+      "expect_settlement": "returned"
+    },
+    {
       "name": "stopping_ping_live_managed_successor_keeps_pinging",
       "op": "stopping_ping",
       "successor_identity": "live",

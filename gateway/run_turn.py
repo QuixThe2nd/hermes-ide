@@ -24,7 +24,7 @@ from gateway.config import Platform
 from gateway.context_injection_labels import tag_turn_note
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome
-from gateway.platforms.event import MessageEvent
+from gateway.platforms.event import MessageEvent, settle_replay_completion
 from gateway.response_filters import display_kind_for_event, is_machinery_display_kind
 from gateway.warning_notifications import diagnostic_metadata, diagnostic_turn_muted, diagnostic_wake_muted
 from gateway.session import (
@@ -6327,6 +6327,7 @@ class GatewayTurnMixin:
                 "Discarding pending follow-up for session %s during gateway %s",
                 session_key or "?", self._status_action_label(),
             )
+            settle_replay_completion(pending_event, ProcessingOutcome.DEFERRED)
             pending_event = None
             pending = None
         return pending_event, pending
@@ -6467,6 +6468,7 @@ class GatewayTurnMixin:
                 event=pending_event, source=next_source, history=updated_history, session_key=next_session_key,
             )
             if next_message is None:
+                settle_replay_completion(pending_event, ProcessingOutcome.SUCCESS)
                 return result
             from gateway.run_inbound import strip_discord_triggering_note
             next_persist_message = strip_discord_triggering_note(pending_event, next_message)
@@ -8046,6 +8048,7 @@ class GatewayTurnMixin:
                     session_key or "?",
                     self._status_action_label(),
                 )
+                settle_replay_completion(pending_event, ProcessingOutcome.DEFERRED)
                 pending_event = None
                 pending = None
 
@@ -8216,6 +8219,8 @@ class GatewayTurnMixin:
                         session_key=next_session_key,
                     )
                     if next_message is None:
+                        # Answered with the policy notice, as on the idle path.
+                        settle_replay_completion(pending_event, ProcessingOutcome.SUCCESS)
                         return result
                     next_message_id = self._reply_anchor_for_event(pending_event)
                     next_channel_prompt = getattr(pending_event, "channel_prompt", None)

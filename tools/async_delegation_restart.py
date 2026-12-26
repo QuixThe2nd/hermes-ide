@@ -100,6 +100,15 @@ def _register_completion_hold_if_owned(delegation_id: str) -> None:
         _completion_holds[delegation_id] = _hold_clock()
 
 
+def hold_accepted_completion(delegation_id: str) -> bool:
+    """Hold a completion an adapter is about to accept; True if nothing held it yet."""
+    with _records_lock:
+        if delegation_id in _completion_holds:
+            return False
+        _completion_holds[delegation_id] = _hold_clock()
+        return True
+
+
 def _release_completion_hold(delegation_id: str) -> None:
     with _records_lock:
         _completion_holds.pop(delegation_id, None)

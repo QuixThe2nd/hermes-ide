@@ -64,6 +64,9 @@ type sharedCase struct {
 	AgeSeconds float64 `json:"age_seconds"`
 	MaxSeconds float64 `json:"max_seconds"`
 	ExpectLive *bool   `json:"expect_live"`
+	// accepted_result inputs: what became of an accepted result's turn.
+	Turn             TurnOutcome     `json:"turn"`
+	ExpectSettlement DeliveryOutcome `json:"expect_settlement"`
 	// held_adapter inputs (RestartRequested is shared) and the full answer.
 	Draining     bool             `json:"draining"`
 	ShuttingDown bool             `json:"shutting_down"`
@@ -184,6 +187,10 @@ func TestSharedTable(t *testing.T) {
 				if got != *tc.ExpectLive {
 					t.Fatalf("CompletionHoldLive(age=%v, max=%v) = %t, want %t",
 						tc.AgeSeconds, tc.MaxSeconds, got, *tc.ExpectLive)
+				}
+			case "accepted_result":
+				if got := SettleAcceptedResult(tc.Turn); got != tc.ExpectSettlement {
+					t.Fatalf("SettleAcceptedResult(%q) = %q, want %q", tc.Turn, got, tc.ExpectSettlement)
 				}
 			case "held_adapter":
 				checkHeldAdapterCase(t, tc)
@@ -587,7 +594,7 @@ func TestSharedTableNamesEveryOp(t *testing.T) {
 		"held_adapter":     false,
 		"mainpid_datagram": false, "feed_start": false, "watchdog_tick": false,
 		"planned_exit_pass": false,
-		"delegation_block":  false, "completion_hold": false,
+		"delegation_block":  false, "completion_hold": false, "accepted_result": false,
 	}
 	for _, tc := range loadSharedCases(t) {
 		if _, known := ops[tc.Op]; !known {
@@ -1009,8 +1016,8 @@ func TestDelegationBlocksRestartLiveStatesAreThePythonContract(t *testing.T) {
 }
 
 // TestOutcomeReleasesHoldFullSpace pins the settle contract for every named
-// outcome plus the fail-safe default: only a terminal row frees the
-// restart. Each non-releasing row names the delivery it still owes.
+// outcome plus the fail-safe default: only a row this process is done with
+// frees the restart. Each non-releasing row names the delivery it still owes.
 func TestOutcomeReleasesHoldFullSpace(t *testing.T) {
 	for _, tc := range []struct {
 		outcome  DeliveryOutcome
@@ -1018,6 +1025,7 @@ func TestOutcomeReleasesHoldFullSpace(t *testing.T) {
 	}{
 		{OutcomeDelivered, true},     // rail ack / inline settle — row terminal
 		{OutcomeDropped, true},       // gone target / attempt cap — row terminal
+		{OutcomeReturned, true},      // the turn never started — the next start replays it
 		{OutcomeRetry, false},        // pending again: delivery still owed
 		{OutcomeDeferred, false},     // pending again: delivery still owed
 		{OutcomeTakeoverLost, false}, // a live rail consumer still owes it
@@ -1126,6 +1134,50 @@ func TestCompletionHoldLedgerEmptyIdPinsNothing(t *testing.T) {
 	}
 	if got := l.LiveCount(); got != 1 {
 		t.Fatalf("LiveCount = %d, want 1 — settling an empty id must not touch real pins", got)
+	}
+}
+
+// TestAcceptedResultHoldsUntilItsTurnIsKnown walks one accepted completion
+// through every end its turn can have: the pin must outlive the acceptance,
+// and every end must free the restart, delivered or not.
+func TestAcceptedResultHoldsUntilItsTurnIsKnown(t *testing.T) {
+	for _, turn := range []TurnOutcome{TurnStarted, TurnFailed, TurnCancelled, TurnRefused, "from_the_future"} {
+		l, setNow := holdTestLedger()
+		setNow(1000.0)
+		// Restored from an earlier process: nothing was published here.
+		if !l.Accept("deleg_restored") {
+			t.Fatal("Accept took no pin — a restored result would be invisible to the restart")
+		}
+		if got := l.LiveCount(); got != 1 {
+			t.Fatalf("accepted, turn unknown: LiveCount = %d, want 1", got)
+		}
+		settlement := SettleAcceptedResult(turn)
+		if delivered := settlement == OutcomeDelivered; delivered != (turn == TurnStarted) {
+			t.Fatalf("SettleAcceptedResult(%q) = %q — only a started turn delivers the result", turn, settlement)
+		}
+		if !l.Settle("deleg_restored", settlement) || l.LiveCount() != 0 {
+			t.Fatalf("turn %q settled as %q but still holds the restart", turn, settlement)
+		}
+	}
+}
+
+// TestAcceptNeverExtendsTheBound pins the 300s limit across acceptance: a
+// result published long ago and accepted late still ages out on its
+// publication time, and repeated acceptance cannot push the bound back.
+func TestAcceptNeverExtendsTheBound(t *testing.T) {
+	l, setNow := holdTestLedger()
+	setNow(1000.0)
+	l.Register("deleg_late")
+	setNow(1000.0 + CompletionHoldMaxSeconds - 1)
+	if l.Accept("deleg_late") {
+		t.Fatal("Accept replaced the publication pin — its age, and so the bound, would restart")
+	}
+	setNow(1000.0 + CompletionHoldMaxSeconds)
+	if got := l.LiveCount(); got != 0 {
+		t.Fatalf("LiveCount at the publication bound = %d, want 0", got)
+	}
+	if l.Accept("") || l.LiveCount() != 0 {
+		t.Fatal("an empty id must not pin the restart")
 	}
 }
 

@@ -71,6 +71,13 @@
 //	  undeliverable completion age out instead of holding the process
 //	  forever; its durable row stays pending for the next boot.
 //
+//	{"op": "accepted_result",
+//	 "turn": "success" | "failure" | "cancelled" | "deferred"}
+//	  → prints {"settlement": "delivered" | "returned", "releases_hold": bool}:
+//	  what the ledger records for a background result an adapter accepted,
+//	  given what became of its turn (SettleAcceptedResult), and whether a
+//	  restart may stop waiting for it (OutcomeReleasesHold).
+//
 //	{"op": "stopping_ping", ...the stopping_notify inputs...}
 //	  → prints {"keep_pinging": bool}: must the stopping gateway keep sending
 //	  systemd WATCHDOG=1 until the stop has finished (KeepPingingOnAction)?
@@ -148,6 +155,7 @@ func main() {
 		External   bool    `json:"external"`
 		AgeSeconds float64 `json:"age_seconds"`
 		MaxSeconds float64 `json:"max_seconds"`
+		Turn       string  `json:"turn"`
 	}
 	if err := json.NewDecoder(os.Stdin).Decode(&request); err != nil {
 		fmt.Fprintf(os.Stderr, "restartplan: unreadable request: %v\n", err)
@@ -222,6 +230,12 @@ func main() {
 		emit(struct {
 			Live bool `json:"live"`
 		}{restartplan.CompletionHoldLive(request.AgeSeconds, request.MaxSeconds)})
+	case "accepted_result":
+		settlement := restartplan.SettleAcceptedResult(restartplan.TurnOutcome(request.Turn))
+		emit(struct {
+			Settlement   restartplan.DeliveryOutcome `json:"settlement"`
+			ReleasesHold bool                        `json:"releases_hold"`
+		}{settlement, restartplan.OutcomeReleasesHold(settlement)})
 	case "stopping_ping":
 		emit(struct {
 			KeepPinging bool `json:"keep_pinging"`

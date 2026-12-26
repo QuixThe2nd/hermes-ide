@@ -562,6 +562,20 @@ func TestBinaryCompletionHoldWireContract(t *testing.T) {
 	}
 }
 
+// TestBinaryAcceptedResultWireContract pins the accepted_result op, including
+// a request without a turn: a result nobody can account for is returned.
+func TestBinaryAcceptedResultWireContract(t *testing.T) {
+	bin := buildBinary(t)
+	for stdin, want := range map[string]string{
+		`{"op": "accepted_result", "turn": "success"}`:   `{"settlement": "delivered", "releases_hold": true}`,
+		`{"op": "accepted_result", "turn": "deferred"}`:  `{"settlement": "returned", "releases_hold": true}`,
+		`{"op": "accepted_result", "turn": "cancelled"}`: `{"settlement": "returned", "releases_hold": true}`,
+		`{"op": "accepted_result"}`:                      `{"settlement": "returned", "releases_hold": true}`,
+	} {
+		assertJSONOutput(t, bin, stdin, want)
+	}
+}
+
 // TestBinaryHeldAdapterWireContract pins the held-adapter request fields and
 // the flat answer object, including the fail-safe for a missing connect state.
 func TestBinaryHeldAdapterWireContract(t *testing.T) {

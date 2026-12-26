@@ -83,8 +83,12 @@ receipt (the agent's next turn is the report) unless the launching turn is still
 The idle completion watcher also drains `watch_match` / `watch_disabled`; no user follow-up is
 required. Notify-off drains these without waking. Transport failures are retried; unavailable
 durable completion owners/transports do not spend delivery attempts. Profile-namespaced process
-events keep their owning adapter, including raw progress/final notices. Adapter acceptance is
-at-least-once admission, not proof that a model turn or final outbound reply completed. API-server
+events keep their owning adapter, including raw progress/final notices. Adapter acceptance only
+schedules a turn, so it never acknowledges a durable result. The event carries its settlement
+(`completion_settlement.py`) as `_gateway_replay_completion`; whoever starts, hands off or refuses
+that turn calls `settle_replay_completion`. A started turn or a confirmed handoff delivers the
+row; anything else returns it to pending for the next start. New refusal paths must settle too. A
+started turn is not proof that the model or the final outbound reply completed. API-server
 async completions remain durable delivery rows, never autonomous new model turns. Require the
 `admit_internal_event` receipt for completion/watch injection: a handler returning None is not
 acceptance. Refused admission refunds every claimed batch sibling without spending an attempt;

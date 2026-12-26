@@ -18,7 +18,7 @@ import time
 from contextlib import suppress
 from gateway.config import Platform
 from gateway.platforms.base import DeferredReply, EphemeralReply
-from gateway.platforms.event import MessageEvent, MessageType
+from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, settle_replay_completion
 from gateway.run_common import _UNSET
 from gateway.run_inbound_unauthorized import (
     PAIRING_RATE_LIMITED_REPLY, UnauthorizedOwnerNotifier, pairing_code_reply, pairing_profile_arg,
@@ -1883,7 +1883,7 @@ class GatewayInboundMixin:
                 # into the human head slot, whose text-merge semantics would
                 # collapse a wake into the next user message.
                 if getattr(event, "internal", False):
-                    self._queue_or_replace_pending_event(_quick_key, event)
+                    self._queue_accepted_event(_quick_key, event)
                     return None
                 adapter = self._adapter_for_source(source)
                 if adapter:
@@ -1921,7 +1921,7 @@ class GatewayInboundMixin:
                 return None
             if outcome.effective_mode == "queue":
                 logger.debug("PRIORITY queue follow-up for session %s", _quick_key)
-                self._queue_or_replace_pending_event(_quick_key, event)
+                self._queue_accepted_event(_quick_key, event)
                 return None
             logger.debug("PRIORITY interrupt for session %s", _quick_key)
             _interrupt_text = event.text
@@ -1931,7 +1931,7 @@ class GatewayInboundMixin:
             if not interrupt_if_capable(running_agent, _interrupt_text):
                 # Placeholder object in the slot: nothing to interrupt, keep the
                 # follow-up queued rather than killing the turn with AttributeError.
-                self._queue_or_replace_pending_event(_quick_key, event)
+                self._queue_accepted_event(_quick_key, event)
             # NOTE: self._pending_messages was write-only (never consumed).
             # The actual interrupt message is delivered via adapter._pending_messages
             # which is read by _run_agent. Removed to prevent unbounded growth.
@@ -2584,6 +2584,7 @@ class GatewayInboundMixin:
                 "Rejecting new active session %s: max_concurrent_sessions reached",
                 _quick_key,
             )
+            settle_replay_completion(event, ProcessingOutcome.DEFERRED)
             return _limit_message
 
         self._release_held_goal_intent(event)
@@ -3413,7 +3414,9 @@ class GatewayInboundMixin:
                 session_key,
                 exc,
             )
-            return False
+            token = None
+        # Counted as active work from here on, so a background result it carries is delivered.
+        settle_replay_completion(event, ProcessingOutcome.SUCCESS)
         if not token:
             return False
         # Private event attributes are process-local ownership state.  Keep the

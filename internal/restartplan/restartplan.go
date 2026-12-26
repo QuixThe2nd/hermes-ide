@@ -498,27 +498,65 @@ const (
 	// holds a fresh claim on the row, so its delivery — and this process's
 	// hold — continues exactly as before.
 	OutcomeTakeoverLost DeliveryOutcome = "takeover_lost"
+	// OutcomeReturned hands an accepted completion back because its turn
+	// never started (return_completion_delivery). The row is pending again
+	// and the attempt is refunded, but this process will not retry it: it is
+	// the next start's to replay, so this restart owes it nothing more.
+	OutcomeReturned DeliveryOutcome = "returned"
 )
 
 // OutcomeReleasesHold decides whether one delivery outcome settles this
 // process's completion-delivery hold. Twin of the release call sites in
 // tools/async_delegation.py.
 //
-// The hold spans queue publication until the row is TERMINAL: only the
-// delivered and dropped outcomes release it. Retry, defer, and a lost
-// takeover all leave the row pending — the completion is still owed a
-// delivery, so the restart must keep waiting. An unrecognized outcome
-// keeps the hold: a settle string from the future must not silently free
-// a restart that may still be carrying an undelivered result; the bound
-// (CompletionHoldMaxSeconds) is the only other release valve, and it
-// leaves the durable row pending for the next boot.
+// The hold spans queue publication until this process is done with the row:
+// delivered and dropped make it terminal, returned leaves it to the next
+// start. Retry, defer, and a lost takeover leave the row pending with this
+// process (or a live consumer) still owing the delivery, so the restart
+// must keep waiting. An unrecognized outcome keeps the hold: a settle
+// string from the future must not silently free a restart that may still
+// be carrying an undelivered result; the bound (CompletionHoldMaxSeconds)
+// is the only other release valve, and it leaves the durable row pending
+// for the next boot.
 func OutcomeReleasesHold(outcome DeliveryOutcome) bool {
 	switch outcome {
-	case OutcomeDelivered, OutcomeDropped:
+	case OutcomeDelivered, OutcomeDropped, OutcomeReturned:
 		return true
 	default:
 		return false
 	}
+}
+
+// TurnOutcome names what became of the turn an accepted completion asked
+// for. Twin of gateway/platforms/event.py::ProcessingOutcome.
+type TurnOutcome string
+
+const (
+	// TurnStarted: the agent turn began, so it now counts as active work of
+	// its own, or the hub confirmed that the successor took the event.
+	TurnStarted TurnOutcome = "success"
+	// TurnFailed: an error ended the event before its turn began.
+	TurnFailed TurnOutcome = "failure"
+	// TurnCancelled: stop() or an adapter replacement cancelled the task.
+	TurnCancelled TurnOutcome = "cancelled"
+	// TurnRefused: the drain gate, a session cap or a full queue declined it.
+	TurnRefused TurnOutcome = "deferred"
+)
+
+// SettleAcceptedResult decides what the ledger records for a completion an
+// adapter accepted. Twin of
+// gateway/completion_settlement.py::settlement_operation.
+//
+// Acceptance only schedules a task or queues the event, so it settles
+// nothing: a row marked delivered there is lost when the restart cancels
+// the task. Only a started turn delivers. Every other end, a future outcome
+// included, returns the row, because replaying a result is recoverable and
+// losing it is not.
+func SettleAcceptedResult(turn TurnOutcome) DeliveryOutcome {
+	if turn == TurnStarted {
+		return OutcomeDelivered
+	}
+	return OutcomeReturned
 }
 
 // CompletionHoldLedger is the twin of the _completion_holds registry in
@@ -584,6 +622,24 @@ func (l *CompletionHoldLedger) Register(id string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.holds[id] = l.clock()
+}
+
+// Accept pins a completion an adapter is about to accept unless a pin
+// already exists, and reports whether it took one. Twin of
+// tools/async_delegation_restart.py::hold_accepted_completion.
+//
+// A completion restored from an earlier process has no pin from
+// publication. An existing pin keeps its age: acceptance must not restart
+// the bound, or a result accepted over and over could hold a restart
+// forever. The caller releases only a pin it took itself.
+func (l *CompletionHoldLedger) Accept(id string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, held := l.holds[id]; held || id == "" {
+		return false
+	}
+	l.holds[id] = l.clock()
+	return true
 }
 
 // Settle records one delivery outcome against the pin for id and reports

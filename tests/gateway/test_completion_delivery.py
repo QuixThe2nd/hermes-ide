@@ -17,18 +17,19 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from gateway.config import Platform
-from gateway.platforms.event import ProcessingOutcome
+from gateway.platforms.event import ProcessingOutcome, settle_replay_completion
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
 from tools.process_registry import ProcessRegistry, ProcessSession
 
 
 class AdmittingHandler(AsyncMock):
-    """Fake transport whose successful insertion issues the production receipt."""
+    """Fake transport whose accepted event is admitted and its turn started at once."""
 
     async def _execute_mock_call(self, event, *args, **kwargs):
         result = await super()._execute_mock_call(event, *args, **kwargs)
         event._gateway_accepted = True
+        settle_replay_completion(event, ProcessingOutcome.SUCCESS)
         return result
 
 

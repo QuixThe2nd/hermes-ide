@@ -292,7 +292,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.helpers import fence_state_after
-from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
+from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, settle_replay_completion
 from gateway.warning_notifications import diagnostic_wake_muted
 from gateway.session import SessionSource, build_session_key
 from gateway.session_transcript import TranscriptReadError
@@ -3737,30 +3737,23 @@ class BasePlatformAdapter(ABC):
                 delivery_attempted = True
                 delivery_succeeded = delivery_succeeded or bool(getattr(result, "success", False))
 
-        def _complete_replay(outcome):
-            callback = getattr(event, "_gateway_replay_completion", None)
-            if not callable(callback):
-                return
-            try:
-                callback(outcome)
-            except Exception:
-                # Settlement failure must not replace the turn's real outcome; the
-                # claim remains durable and is resumed by a later replay pass.
-                logger.error("[%s] Drain replay completion failed", self.name, exc_info=True)
         # Reuse the interrupt event handle_message() installed; new Event only if removed externally.
         interrupt_event = self._active_sessions.get(session_key) or asyncio.Event()
         self._active_sessions[session_key] = interrupt_event
         _thread_metadata = _thread_metadata_for_event(event)
-        # A new turn starts: stop any post-turn delegation typing supervisor
-        # left running for this session before per-turn typing takes over.
-        await self._stop_delegation_typing(
-            session_key,
-            event.source.chat_id,
-            metadata=_thread_metadata,
-        )
-        typing_task = self._start_typing_refresh(event, interrupt_event, _thread_metadata)
+        typing_task = None
         try:
+            # A new turn starts: stop any post-turn delegation typing supervisor
+            # left running for this session before per-turn typing takes over.
+            await self._stop_delegation_typing(
+                session_key,
+                event.source.chat_id,
+                metadata=_thread_metadata,
+            )
+            typing_task = self._start_typing_refresh(event, interrupt_event, _thread_metadata)
             await self._run_processing_hook("on_processing_start", event)
+            if getattr(event, "_gateway_replay_completion", None):
+                event._gateway_processing_deferred = False  # from an earlier queueing; set again if this pass requeues
             response = await self._message_handler(event)
             # A muted diagnostic wake ran for the session; its reply is not presented. The
             # policy read binds the routed profile; delivery itself stays in the launch scope.
@@ -3768,10 +3761,8 @@ class BasePlatformAdapter(ABC):
                 if diagnostic_wake_muted(event):
                     response = None
             is_ephemeral_response = isinstance(response, EphemeralReply)
-            is_deferred_response = (
-                isinstance(response, DeferredReply)
-                or getattr(event, "_gateway_processing_deferred", False)
-            )
+            refused = isinstance(response, DeferredReply)
+            is_deferred_response = refused or getattr(event, "_gateway_processing_deferred", False)
             # Unwrap EphemeralReply for downstream text processing; TTL applies after send.
             response, _ephemeral_ttl = self._unwrap_ephemeral(response)
             # None/empty is normal (streamed/queued). Suppress a stale response after an interrupt.
@@ -3804,7 +3795,8 @@ class BasePlatformAdapter(ABC):
                 else ProcessingOutcome.FAILURE
             )
             await self._run_processing_hook("on_processing_complete", event, outcome)
-            _complete_replay(outcome)
+            if refused or not is_deferred_response:  # a requeued event settles with its own turn
+                settle_replay_completion(event, outcome)
             # Clear the Event BEFORE the stop-typing await so concurrent inbound sees a live guard.
             if session_key in self._pending_messages:
                 pending_event = self._pending_messages.pop(session_key)
@@ -3817,11 +3809,11 @@ class BasePlatformAdapter(ABC):
             expected = asyncio.current_task() in self._expected_cancelled_tasks
             outcome = ProcessingOutcome.CANCELLED if expected else ProcessingOutcome.FAILURE
             await self._run_processing_hook("on_processing_complete", event, outcome)
-            _complete_replay(outcome)
+            settle_replay_completion(event, outcome)
             raise
         except BaseException as e:
             await self._run_processing_hook("on_processing_complete", event, ProcessingOutcome.FAILURE)
-            _complete_replay(ProcessingOutcome.FAILURE)
+            settle_replay_completion(event, ProcessingOutcome.FAILURE)
             logger.error("[%s] Error handling message: %s", self.name, e, exc_info=True)
             _thread_metadata = (await self._notify_turn_error(event, e)) or _thread_metadata
             # SystemExit/KeyboardInterrupt propagate; other BaseExceptions are contained.

@@ -688,6 +688,29 @@ def defer_completion_delivery(delegation_id: str, claim_id: str) -> bool:
         (time.time(), delegation_id, claim_id))
 
 
+def return_completion_delivery(delegation_id: str, claim_id: str) -> bool:
+    """Hand back an accepted completion whose turn never started, for the next start to replay.
+    The hold goes first: a locked ledger must not keep a restart waiting for it."""
+    from tools.async_delegation_restart import _release_completion_hold
+    _release_completion_hold(delegation_id)
+    return defer_completion_delivery(delegation_id, claim_id)
+
+
+def renew_completion_claim(delegation_id: str, claim_id: str) -> bool:
+    """Keep the claim of an accepted completion whose turn is still waiting to start."""
+    return _update_delivery("""UPDATE async_delegations SET delivery_claimed_at=?
+           WHERE delegation_id=? AND delivery_state='pending' AND delivery_claim=?""",
+        (time.time(), delegation_id, claim_id))
+
+
+def completion_claimed(delegation_id: str) -> bool:
+    """Whether a consumer holds this pending row right now and may still hand it back."""
+    with _DB_LOCK, _transaction() as conn:
+        return conn.execute("""SELECT 1 FROM async_delegations WHERE delegation_id=?
+               AND delivery_state='pending' AND delivery_claimed_at >= ?""",
+            (delegation_id, time.time() - 300)).fetchone() is not None
+
+
 def drop_completion_delivery(delegation_id: str, claim_id: str) -> bool:
     """Terminally drop a claimed completion whose target is permanently gone (the
     spawning session ended at an explicit user boundary such as /new or reset).

@@ -20,7 +20,7 @@ from agent.i18n import t
 from agent.session_activity import format_iteration_progress
 from gateway.config import Platform
 from gateway.platforms.base import EphemeralReply
-from gateway.platforms.event import MessageEvent, MessageType
+from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, settle_replay_completion
 from gateway.session import SessionSource
 from gateway.whatsapp_identity import canonical_whatsapp_identifier
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -652,6 +652,11 @@ class GatewayBusySessionMixin:
             return None
 
         return self._enqueue_fifo(session_key, event, adapter)
+
+    def _queue_accepted_event(self, session_key: str, event: MessageEvent) -> None:
+        """Queue an event its adapter already accepted; a full queue hands a background result back."""
+        if self._queue_or_replace_pending_event(session_key, event) is None:
+            settle_replay_completion(event, ProcessingOutcome.DEFERRED)
 
     def _steer_text_with_origin(self, text: str, event: MessageEvent) -> str:
         """Keep event origin in this injection, never in the cached system prompt."""

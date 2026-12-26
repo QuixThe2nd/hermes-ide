@@ -4,12 +4,15 @@ A leaf module: adapters, helpers and the runner import it, so it must not import
 gateway.platforms.*.
 """
 
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
 from gateway.session import SessionSource
+
+logger = logging.getLogger(__name__)
 
 
 class MessageType(Enum):
@@ -95,8 +98,8 @@ class MessageEvent:
     _goal_intent_held: Optional[str] = field(default=None, init=False, repr=False, compare=False)
     # (text, task) of this event's Goal Intent; a merged follow-up changes the text and is classified anew.
     _goal_intent_task: Any = field(default=None, init=False, repr=False, compare=False)
-    # Process-local replay settlement hook. The drain queue binds its record/claim
-    # identity before enqueue; base processing invokes it with the real outcome.
+    # Process-local replay settlement hook: the owner of a durable record binds it before
+    # enqueue; ``settle_replay_completion`` reports what became of the turn.
     _gateway_replay_completion: Any = field(default=None, init=False, repr=False, compare=False)
     # Original durable inbound ids absorbed by replay dedup/media merges. These move
     # with the completion callback so platform hooks can settle every accepted row.
@@ -169,6 +172,20 @@ def transfer_replay_completion(
     consumer._gateway_replay_completion = combined
     incoming._gateway_replay_completion = None
     return consumer
+
+
+def settle_replay_completion(event: Optional[MessageEvent], outcome: ProcessingOutcome) -> None:
+    """Report the event's outcome to its replay owner, once: the first caller wins."""
+    callback = getattr(event, "_gateway_replay_completion", None)
+    if not callable(callback):
+        return
+    event._gateway_replay_completion = None
+    try:
+        callback(outcome)
+    except Exception:
+        # A failed settlement must not replace the turn's real outcome; the durable claim
+        # is resumed by a later replay pass.
+        logger.error("Replay completion failed", exc_info=True)
 
 
 def inbound_platform_message_id(event: MessageEvent) -> Optional[str]:
