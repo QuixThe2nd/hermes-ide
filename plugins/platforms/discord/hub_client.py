@@ -19,6 +19,7 @@ from typing import Any, Dict, Optional
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, ProcessingOutcome
+from gateway.session_route import is_routed
 from hermes_constants import get_default_hermes_root, get_hermes_home
 from plugins.platforms.discord.hub import default_socket_path
 
@@ -93,6 +94,7 @@ class HubOverlapClientMixin:
             # keys on it so a stale session-version cache cannot wedge routing.
             event._hub_version = int(version) if version is not None else None
             event._hub_delivered = True
+            event._hub_session_key = session_key
             event._hub_handoffs = list(record.get(self._hub_version_handoff_field) or [])
             # Restart-resume (router-set, owner-change turn only): the gateway
             # turns this into an ephemeral per-turn system note.
@@ -118,6 +120,39 @@ class HubOverlapClientMixin:
     def _decorate_hub_event(self, event: MessageEvent, record: Dict[str, Any]) -> None:
         """Stamp platform-specific metadata onto a hub-delivered event."""
 
+    async def _route_event(self, event: MessageEvent) -> bool:
+        """Tell the hub which session a routed event runs in.
+
+        The hub delivers by the chat of an event, so it cannot know that. Claiming the session makes
+        every chat of it meet in the gateway that runs it: an event that landed elsewhere goes there.
+        """
+        delivered = getattr(event, "_hub_session_key", "") or self._event_session_key(event)
+        await super()._route_event(event)
+        session_key = self._event_session_key(event)
+        if not is_routed(event.source) or session_key == delivered:
+            return True
+        try:
+            claim = await self._call("register", {"session_key": session_key})
+        except (ConnectionError, OSError, RuntimeError) as exc:
+            # Still ours to run: the session's lease keeps a second gateway out.
+            logger.warning("[%s] %s did not register %s: %s", self.name, self._hub_label, session_key, exc)
+            return True
+        owner = claim["owner"]
+        if owner == self._generation_id:
+            self._session_versions[session_key] = int(claim["version"])
+        elif callable(getattr(event, "_gateway_replay_completion", None)):
+            return False  # process-local: its durable owner keeps the claim
+        # An owner that already handed the event on is closing; the lease makes this turn wait for it.
+        elif owner not in (getattr(event, "_hub_handoffs", None) or ()) and await self.handoff_event(event, delivered):
+            return False
+        self._release_if_idle(delivered)
+        return True
+
+    def _release_if_idle(self, session_key: str) -> None:
+        if not any(session_key in held for held in (
+                self._active_sessions, self._pending_messages, self._session_tasks)):
+            self._schedule_ownership_release(session_key)
+
     def _schedule_ownership_release(self, session_key: str) -> None:
         version = self._session_versions.get(session_key, 0)
         task = asyncio.create_task(self._release_ownership(session_key, version))
@@ -126,24 +161,14 @@ class HubOverlapClientMixin:
 
     def _cleanup_finished_session_task(self, session_key: str, interrupt_event) -> None:
         super()._cleanup_finished_session_task(session_key, interrupt_event)
-        if (
-            session_key not in self._active_sessions
-            and session_key not in self._pending_messages
-            and session_key not in self._session_tasks
-        ):
-            self._schedule_ownership_release(session_key)
+        self._release_if_idle(session_key)
 
     async def cancel_session_processing(self, session_key: str, *, release_guard: bool = True,
                                         discard_pending: bool = True) -> None:
         await super().cancel_session_processing(
             session_key, release_guard=release_guard, discard_pending=discard_pending,
         )
-        if (
-            session_key not in self._active_sessions
-            and session_key not in self._pending_messages
-            and session_key not in self._session_tasks
-        ):
-            self._schedule_ownership_release(session_key)
+        self._release_if_idle(session_key)
 
     def _heal_stale_session_lock(self, session_key: str) -> bool:
         healed = super()._heal_stale_session_lock(session_key)
@@ -153,12 +178,7 @@ class HubOverlapClientMixin:
 
     async def _drain_pending_after_session_command(self, session_key: str, command_guard) -> None:
         await super()._drain_pending_after_session_command(session_key, command_guard)
-        if (
-            session_key not in self._active_sessions
-            and session_key not in self._pending_messages
-            and session_key not in self._session_tasks
-        ):
-            self._schedule_ownership_release(session_key)
+        self._release_if_idle(session_key)
 
     async def _release_ownership(self, session_key: str, version: int) -> None:
         try:
@@ -178,6 +198,8 @@ class HubOverlapClientMixin:
         from gateway.run_drain_queue import serialize_drain_event
 
         try:
+            # The hub knows the event by the key it delivered it under, not by the session it runs in.
+            session_key = getattr(event, "_hub_session_key", "") or session_key
             record = serialize_drain_event(session_key, event)
             handoffs = list(getattr(event, "_hub_handoffs", None) or [])
             if handoffs:
