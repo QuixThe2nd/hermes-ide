@@ -28,6 +28,11 @@ def _isolated_active_session_registry(tmp_path, monkeypatch):
 def _install_live_lease(
     session_key: str, holder_pid: int, monkeypatch, *, surface: str = "gateway:discord",
 ) -> None:
+    """Lease ``session_key`` to a fake live process; both liveness probes are faked for
+    ``holder_pid``, so a real process that happens to have that id changes nothing."""
+    from hermes_cli import active_sessions
+
+    holder_start = 1.0
     real_pid_exists = __import__("gateway.status", fromlist=["_pid_exists"])._pid_exists
 
     def pid_exists(pid: int) -> bool:
@@ -35,7 +40,13 @@ def _install_live_lease(
             return True
         return bool(real_pid_exists(pid))
 
+    real_start_time = active_sessions._process_start_time
+
+    def process_start_time(pid: int) -> float | None:
+        return holder_start if pid == holder_pid else real_start_time(pid)
+
     monkeypatch.setattr("gateway.status._pid_exists", pid_exists)
+    monkeypatch.setattr(active_sessions, "_process_start_time", process_start_time)
 
     lease, refused = try_acquire_active_session(
         session_id=session_key,
@@ -54,7 +65,7 @@ def _install_live_lease(
     for entry in entries:
         if str(entry.get("session_id") or "") == session_key:
             entry["pid"] = holder_pid
-            entry["process_start_time"] = 1.0
+            entry["process_start_time"] = holder_start
             entry["surface"] = surface
     _write_entries(_state_path(), entries)
 
