@@ -50,6 +50,7 @@ func trimGap(lines []string) []string {
 type Card struct {
 	Buffer
 	Bubbles [][]string
+	Writes  int // sends and edits so far; platforms rate-limit both
 
 	limit int
 	open  bool // the last bubble is ours to edit
@@ -69,6 +70,7 @@ func (c *Card) Deliver() {
 	if len(groups) == 0 {
 		return
 	}
+	c.Writes += len(groups)
 	for _, group := range groups {
 		if c.open {
 			c.Bubbles[len(c.Bubbles)-1] = group
@@ -84,6 +86,23 @@ func (c *Card) Deliver() {
 			c.Rows = c.Rows[:len(c.Rows)-1]
 		}
 	}
+}
+
+// RenameLive puts line, naming the model that really served call, in place of
+// call's live line, and reports whether it did. It is the text of an existing
+// line and nothing else: once rows, a newer call or a close took the live line
+// away the correction is dropped, and so is a name so long that showing it
+// would open another bubble. Repeat counting and the batch gap are untouched.
+func (c *Card) RenameLive(line string, call int) bool {
+	if c.Live == "" || c.Live == line || call == 0 || c.call != call {
+		return false
+	}
+	renamed := append(slices.Clone(c.Rows), line)
+	if len(Split(renamed, c.limit)) > len(Split(c.Lines(), c.limit)) {
+		return false
+	}
+	c.Live = line
+	return true
 }
 
 // Close ends the bubble because other output lands below it. The write that

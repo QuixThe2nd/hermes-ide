@@ -13,12 +13,42 @@ from __future__ import annotations
 GAP = ""
 
 
-class LiveLine(str):
+class _CallLine(str):
+    """A provider request's line; ``call`` is the request's id, 0 when unknown."""
+
+    def __new__(cls, text: str, call: int = 0):
+        line = super().__new__(cls, text)
+        line.call = call
+        return line
+
+
+class LiveLine(_CallLine):
     """Queued "request is out right now" line; rows of its response replace it."""
+
+    # The line was already delivered and only its model name is new, so if the
+    # edit fails there is nothing worth a message of its own.
+    correction = False
+
+
+class ServedLine(_CallLine):
+    """Queued new text for the live line of the same call. Never a row."""
 
 
 def place_live(st, line: LiveLine) -> None:
     st.live_line, st.new_batch = line, True
+
+
+def rename_live(st, line: ServedLine, split) -> bool:
+    """Twin of ``Card.RenameLive``: retitle the call's live line in place, or drop
+    the correction when that line is gone or the new text needs another bubble."""
+    live = st.live_line
+    if not live or live == line or not line.call or live.call != line.call:
+        return False
+    if len(split(st.progress_lines + [line])) > len(split(card_lines(st))):
+        return False
+    st.live_line = LiveLine(line, line.call)
+    st.live_line.correction = live.correction
+    return True
 
 
 def open_row(st) -> None:
