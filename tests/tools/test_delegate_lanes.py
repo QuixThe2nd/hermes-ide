@@ -218,7 +218,7 @@ def _write_fake_omp(tmp_path: Path) -> Path:
 
     Objective markers pick the transcript: ``REFUSE`` answers the create with
     a failed response, ``BUDGET`` ends the goal ``budget-limited`` after the
-    turns, ``EXIT`` quits right after an accepted create, ``NOISY`` first fills
+    turns, ``EXIT`` closes its output and quits with code 3 after them, ``NOISY`` first fills
     a stderr pipe nobody reads; anything else plays
     ready + accepted create + two assistant turns + goal ``complete`` and then
     idles until terminated (as the real RPC server does).
@@ -279,7 +279,9 @@ for line in sys.stdin:
     emit({"type": "turn_end",
           "message": {"role": "assistant", "content": [{"text": "final analysis complete"}]}})
     if "EXIT" in objective:
-        sys.exit(0)
+        os.close(1)
+        time.sleep(0.5)
+        os._exit(3)
     if "BUDGET" in objective:
         emit({"type": "goal_updated",
               "goal": {"id": "g1", "objective": objective, "status": "budget-limited"}})
@@ -395,7 +397,7 @@ def test_goal_lane_process_exit_before_completion_is_not_success(
         spec, "Analyze and then EXIT", str(workdir), "provider/model", omp_config=config,
     )
     assert result["success"] is False
-    assert "before the goal completed" in result["error"]
+    assert "exited with code 3 before the goal completed" in result["error"]
 
 
 def test_goal_lane_goes_on_whatever_omp_writes_to_stderr(monkeypatch, tmp_path, workdir):

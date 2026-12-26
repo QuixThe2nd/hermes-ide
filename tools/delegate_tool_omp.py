@@ -394,11 +394,11 @@ def _goal_session(process: subprocess.Popen, task: str, deadline, state: dict) -
             continue
         chunk = os.read(process.stdout.fileno(), 65536)
         if not chunk:
-            state["error"] = state["error"] or (
-                "OMP exited before the goal completed"
-                if process.poll() is None else
-                f"OMP exited with code {process.returncode} before the goal completed"
-            )
+            try:
+                ending = f"exited with code {process.wait(timeout=5)}"  # a little after its output closed
+            except subprocess.TimeoutExpired:
+                ending = "closed its output"
+            state["error"] = state["error"] or f"OMP {ending} before the goal completed"
             return
         buffer += chunk.decode("utf-8", errors="replace")
         while "\n" in buffer:
