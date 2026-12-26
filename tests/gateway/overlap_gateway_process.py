@@ -83,6 +83,36 @@ def _agent_that_owns(task_id: str):
     return agent
 
 
+def _start_multiplexer() -> list[str]:
+    """Run a multiplexer's real startup until it has recovered its processes; returns those it tracks."""
+    import asyncio
+    import tempfile
+    from unittest.mock import AsyncMock
+
+    import hermes_cli.plugins
+    from agent.secret_scope import set_multiplex_active
+    from tests.gateway.test_startup_restart_race import make_startup_runner
+
+    class _Recovered(Exception):
+        pass
+
+    async def _run() -> None:
+        runner = make_startup_runner(Path(tempfile.mkdtemp(dir=os.environ["HOME"])))
+        runner.config.multiplex_profiles = True
+        set_multiplex_active(True)
+        # Sessions of the previous run are the next thing startup recovers.
+        runner._recover_previous_run_sessions = AsyncMock(side_effect=_Recovered)
+        try:
+            await runner.start()
+        except _Recovered:
+            return
+        raise AssertionError("startup ended before it recovered anything")
+
+    hermes_cli.plugins.discover_plugins = lambda: None
+    asyncio.run(_run())
+    return _OPS["running"]()
+
+
 def _stop(phased: bool = False, drain_times_out: bool = False, idle_agent_task: str = "",
           multiplex: bool = False) -> None:
     """Run the gateway's whole stop, exactly as its shutdown does."""
@@ -125,6 +155,7 @@ _OPS = {
     "run_lane": _run_lane,
     "interrupt_all": _interrupt_all,
     "stop": _stop,
+    "start_multiplexer": _start_multiplexer,
     "hub_state_path": _hub_state_path,
 }
 

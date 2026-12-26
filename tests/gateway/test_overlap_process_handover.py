@@ -345,3 +345,29 @@ def test_explicit_kills_still_reach_a_process_the_successor_adopted(host):
     assert _alive(by_user, by_task) == [False, True]
     assert old.call("kill_all", task_id="t2") == 1
     assert _alive(by_task) == [False]
+
+
+@pytest.mark.parametrize("successor", ["adopted", "still-starting"])
+@pytest.mark.parametrize("phased", [False, True], ids=["live", "phased"])
+def test_closing_multiplexer_leaves_a_served_profiles_processes_to_its_successor(host, phased, successor):
+    """Every served profile has a checkpoint of its own, listing what its conversations started."""
+    alpha = host.home / "profiles" / "alpha"
+    alpha.mkdir(parents=True)
+    (alpha / "config.yaml").write_text("{}\n")
+    job = host.running_process("proc_alpha", home=alpha)
+    old, new = host.gateway(), host.gateway()
+    assert old.call("start_multiplexer") == ["proc_alpha"]
+    if successor == "adopted":
+        assert new.call("start_multiplexer") == ["proc_alpha"]
+    else:
+        host.record_successor(new, attached=False)
+
+    old.call("stop", phased=phased, multiplex=True)
+
+    assert _alive(job) == [True]
+    if successor == "still-starting":
+        assert new.call("start_multiplexer") == ["proc_alpha"]
+    assert new.call("running") == ["proc_alpha"]
+
+    new.call("stop", phased=phased, multiplex=True)
+    assert _alive(job) == [False]

@@ -124,7 +124,8 @@ py` stamps each entry with the process tracking it and merges every write under
 `processes.json.lock`: never overwrite the file, and never drop another live owner's entry. A starting
 gateway claims the entries before it recovers them. A closing one calls `release_to_successor`
 before anything that kills processes, so whatever the successor owns or can still adopt survives;
-without a live successor everything is killed as before.
+without a live successor everything is killed as before. The file is per profile: a multiplexer does
+both for every served profile too (`gateway/run_profile_reconcile.py::run_in_secondary_profiles`).
 
 ## Delegation (`tools/delegate_tool.py`)
 

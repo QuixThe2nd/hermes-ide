@@ -2425,7 +2425,15 @@ class GatewayShutdownMixin:
             if not process_registry.has_any_active():
                 return
             from gateway.overlap_registry import starting_successors
-            released = process_registry.release_to_successor(starting_successors())
+            from gateway.run_profile_reconcile import run_in_secondary_profiles
+            starting = starting_successors()  # compares homes, so ask before entering another profile's scope
+
+            def _release() -> int:
+                return process_registry.release_to_successor(starting)
+
+            released = _release()
+            released += run_in_secondary_profiles(
+                getattr(self, "config", None), "Process handover to a successor gateway", _release)
             if released:
                 logger.info("Shutdown: left %s background process(es) to the successor gateway", released)
 
