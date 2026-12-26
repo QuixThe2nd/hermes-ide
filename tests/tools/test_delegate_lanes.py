@@ -1138,6 +1138,211 @@ def test_omp_lane_never_resumes_an_earlier_runs_session(monkeypatch, tmp_path, w
     assert len(launches()) == 2
 
 
+# The router is back 18-30 seconds after a restart drops its connections.
+_ROUTER_RETURN_SECONDS = 30
+
+_DROPPED = (
+    "ECONNRESET: The socket connection was closed unexpectedly. For more information, "
+    "pass `verbose: true` in the second argument to fetch()"
+)
+_REFUSED = (
+    "Couldn't connect to 192.168.30.21:4000 (connection refused). "
+    "Check that the server is running and reachable."
+)
+_COOLDOWN = (
+    '429 {"type":"error","error":{"type":"rate_limit_error","message":"No deployments available '
+    'for selected model. All deployments for selected model are in cooldown."}}'
+)
+
+
+def _failed(text, **status):
+    """A failed model request: print mode reports it on the assistant message only."""
+    message = {
+        "role": "assistant", "provider": "litellm", "model": "backend_dev",
+        "stopReason": "error", "errorMessage": text, "content": [], **status,
+    }
+    return [
+        {"type": "turn_end", "message": message, "toolResults": []},
+        {"type": "agent_end", "messages": [message], "isTerminal": True, "yielded": True},
+    ]
+
+
+def _retried(text):
+    """The same failure when omp retries the request itself instead of exiting."""
+    return [_failed(text)[0], {
+        "type": "auto_retry_start", "attempt": 1, "maxAttempts": 10, "delayMs": 500, "errorMessage": text,
+    }]
+
+
+class _Clock:
+    """Stands in for the runner's ``time`` module: sleeping only moves it forward."""
+
+    def __init__(self):
+        self.now = 1000.0
+        self.slept = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+        self.slept += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    fake = _Clock()
+    monkeypatch.setattr(omp, "time", fake)
+    return fake
+
+
+@pytest.mark.parametrize("interrupted", [
+    [_failed(_DROPPED)],
+    [_failed(_DROPPED), _failed(_REFUSED)],
+    [_retried(_DROPPED) + _failed(_REFUSED)],
+], ids=["dropped", "dropped-then-refused", "dropped-then-refused-in-one-launch"])
+def test_omp_lane_resumes_the_session_once_a_lost_router_is_back(
+    monkeypatch, tmp_path, workdir, clock, interrupted,
+):
+    spec, config, launches = _print_mode_omp(
+        monkeypatch, tmp_path,
+        *({"events": events, "code": 1} for events in interrupted),
+        {"events": [_done("panel aligned")], "code": 0},
+    )
+    result = omp.run_omp_lane(spec, "Align the panel", str(workdir), "provider/model", omp_config=config)
+    assert result["success"] is True, result
+    assert result["final_report"] == "panel aligned"
+    assert len(launches()) == len(interrupted) + 1
+    _assert_one_session(result, launches())
+    assert clock.slept >= _ROUTER_RETURN_SECONDS * len(interrupted)
+
+
+def test_omp_lane_reports_the_drop_when_restores_run_out(monkeypatch, tmp_path, workdir, clock):
+    spec, config, launches = _print_mode_omp(
+        monkeypatch, tmp_path, {"events": _failed(_DROPPED), "code": 1},
+    )
+    result = omp.run_omp_lane(spec, "Align the panel", str(workdir), "provider/model", omp_config=config)
+    assert result["success"] is False
+    assert result["error"] == _DROPPED
+    assert result["quota"] is False
+    assert len(launches()) == _MAX_OMP_SPAWNS
+    _assert_one_session(result, launches())
+
+
+@pytest.mark.parametrize("events", [
+    _failed(_REFUSED),
+    _retried(_REFUSED) + _failed(_REFUSED),
+    _retried(_DROPPED) + _failed("401 invalid api key", errorStatus=401),
+], ids=["refused", "refused-throughout", "auth-after-a-drop"])
+def test_omp_lane_reports_failures_a_resume_cannot_fix(monkeypatch, tmp_path, workdir, clock, events):
+    spec, config, launches = _print_mode_omp(monkeypatch, tmp_path, {"events": events, "code": 1})
+    result = omp.run_omp_lane(spec, "Align the panel", str(workdir), "provider/model", omp_config=config)
+    assert result["success"] is False
+    assert result["error"] == events[-1]["messages"][0]["errorMessage"]
+    assert result["quota"] is False
+    assert len(launches()) == 1
+    assert clock.slept == 0
+
+
+def test_omp_quota_error_on_the_assistant_message_advances_the_model_chain(
+    monkeypatch, tmp_path, workdir, clock,
+):
+    spec, config, launches = _print_mode_omp(
+        monkeypatch, tmp_path,
+        {"events": _failed(_COOLDOWN, errorStatus=429), "code": 1},
+        {"events": [_done("UI updated")], "code": 0},
+    )
+    _configure(monkeypatch, {"ui_dev": {
+        "models": ["provider/limited", "provider/winner"], "soul": spec["soul"], "mcp": None,
+    }}, omp_config=config)
+    result = json.loads(registry.dispatch(
+        "delegate_ui_dev", {"task": "Align the panel", "workdir": str(workdir)},
+    ))
+    assert result["success"] is True, result
+    assert result["model"] == "provider/winner"
+    assert result["attempts"][0]["quota"] is True
+    assert result["attempts"][0]["error"] == _COOLDOWN
+    assert [argv[argv.index("--model") + 1] for argv in launches()] == ["provider/limited", "provider/winner"]
+    assert clock.slept == 0
+
+
+@pytest.mark.parametrize("error", [_DROPPED, _COOLDOWN], ids=["dropped", "cooldown"])
+def test_omp_lane_succeeds_when_omp_recovered_by_itself(monkeypatch, tmp_path, workdir, clock, error):
+    spec, config, launches = _print_mode_omp(monkeypatch, tmp_path, {
+        "events": [
+            *_retried(error), _done("panel aligned"),
+            {"type": "auto_retry_end", "success": True, "attempt": 1},
+        ],
+        "code": 0,
+    })
+    result = omp.run_omp_lane(spec, "Align the panel", str(workdir), "provider/model", omp_config=config)
+    assert result["success"] is True, result
+    assert result["error"] is None
+    assert result["quota"] is False
+    assert len(launches()) == 1
+
+
+def test_omp_lane_timeout_covers_the_wait_and_every_resume(monkeypatch, tmp_path, workdir, clock):
+    spec, config, launches = _print_mode_omp(
+        monkeypatch, tmp_path, {"events": _failed(_DROPPED), "code": 1},
+    )
+    real_run = subprocess.run
+    windows = []
+
+    def _run(argv, **kwargs):
+        if argv[0] == config["binary"]:
+            windows.append((clock.now, kwargs["timeout"]))
+            clock.now += 200
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(omp.subprocess, "run", _run)
+    started = clock.now
+    result = omp.run_omp_lane(
+        spec, "Align the panel", str(workdir), "provider/model", omp_config=config, timeout_seconds=420,
+    )
+    assert result["error"] == _DROPPED
+    assert len(windows) == 2, "a third launch would start after the deadline"
+    assert windows[0] == (started, 420)
+    assert all(timeout > 0 and at + timeout <= started + 420 for at, timeout in windows)
+
+
+def test_omp_lane_does_not_wait_past_its_timeout(monkeypatch, tmp_path, workdir, clock):
+    spec, config, launches = _print_mode_omp(
+        monkeypatch, tmp_path, {"events": _failed(_DROPPED), "code": 1},
+    )
+    result = omp.run_omp_lane(
+        spec, "Align the panel", str(workdir), "provider/model", omp_config=config, timeout_seconds=20,
+    )
+    assert result["error"] == _DROPPED
+    assert len(launches()) == 1
+    assert clock.slept == 0
+
+
+def test_omp_lane_cancelled_while_waiting_does_not_resume(monkeypatch, tmp_path, workdir, clock):
+    from tools.interrupt import set_interrupt
+
+    spec, config, launches = _print_mode_omp(
+        monkeypatch, tmp_path, {"events": _failed(_DROPPED), "code": 1},
+    )
+    sleep = clock.sleep
+
+    def _cancelled_during(seconds):
+        sleep(seconds)
+        set_interrupt(True)
+
+    clock.sleep = _cancelled_during
+    try:
+        result = omp.run_omp_lane(
+            spec, "Align the panel", str(workdir), "provider/model", omp_config=config,
+        )
+    finally:
+        set_interrupt(False)
+    assert result["success"] is False
+    assert result["error"] == _DROPPED
+    assert len(launches()) == 1
+    assert 0 < clock.slept < _ROUTER_RETURN_SECONDS
+
+
 def test_omp_lane_writes_live_session_before_spawn_on_success_and_failure(monkeypatch, tmp_path, workdir):
     spec, config = _lane_secrets(tmp_path)
     monkeypatch.setattr(omp, "caller_killed_service_cgroup", lambda: None)
@@ -1169,7 +1374,7 @@ def test_omp_lane_writes_live_session_before_spawn_on_success_and_failure(monkey
     assert failure["quota"] is False
 
 
-def test_omp_lane_restores_session_when_log_reports_connection_closed(monkeypatch, tmp_path, workdir):
+def test_omp_lane_restores_session_when_log_reports_connection_closed(monkeypatch, tmp_path, workdir, clock):
     spec, config = _lane_secrets(tmp_path)
     monkeypatch.setattr(omp, "caller_killed_service_cgroup", lambda: None)
     pid = 424242101
@@ -1274,7 +1479,7 @@ def test_omp_cooldown_log_does_not_restore_and_still_advances_model_chain(monkey
     assert result["attempts"][0]["quota"] is True
 
 
-def test_omp_lane_caps_restores_at_two(monkeypatch, tmp_path, workdir):
+def test_omp_lane_caps_restores_at_two(monkeypatch, tmp_path, workdir, clock):
     spec, config = _lane_secrets(tmp_path)
     monkeypatch.setattr(omp, "caller_killed_service_cgroup", lambda: None)
     calls = []

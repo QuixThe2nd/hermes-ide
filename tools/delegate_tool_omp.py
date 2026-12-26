@@ -30,6 +30,7 @@ from tools.harness_persist import (
     register_surviving_harness,
     wait_service,
 )
+from tools.interrupt import is_interrupted
 
 logger = logging.getLogger(__name__)
 
@@ -84,11 +85,22 @@ def _event_error(event: Mapping[str, Any]) -> tuple[Optional[str], Optional[int]
     return message, status
 
 
+def _message_error(message: Mapping[str, Any]) -> tuple[Optional[str], Optional[int]]:
+    """A failed model request; print mode reports it on the assistant message alone."""
+    if message.get("stopReason") != "error":
+        return None, None
+    text = str(message.get("errorMessage") or "OMP model request failed")
+    return text, _integer_status(message.get("errorStatus"))
+
+
 def parse_omp_events(stdout: str) -> Dict[str, Any]:
     """Read OMP JSONL, taking the last ``turn_end`` assistant text and error."""
     final_parts: list[str] = []
     error: Optional[str] = None
     status: Optional[int] = None
+    request_error: Optional[str] = None
+    request_status: Optional[int] = None
+    dropped = False
     for line in (stdout or "").splitlines():
         try:
             event = json.loads(line)
@@ -104,6 +116,9 @@ def parse_omp_events(stdout: str) -> Dict[str, Any]:
         message = event.get("message")
         if not isinstance(message, Mapping):
             continue
+        # omp retries failed requests itself, so only the last message's error stands.
+        request_error, request_status = _message_error(message)
+        dropped = dropped or _mentions(request_error, _DROP_MARKERS)
         content = message.get("content")
         if not isinstance(content, list):
             continue
@@ -114,7 +129,11 @@ def parse_omp_events(stdout: str) -> Dict[str, Any]:
         ]
         if texts:
             final_parts = texts
-    result: Dict[str, Any] = {"final_report": "".join(final_parts), "error": error}
+    if error is None:
+        error, status = request_error, request_status
+    result: Dict[str, Any] = {
+        "final_report": "".join(final_parts), "error": error, "dropped": dropped,
+    }
     if status is not None:
         result["errorStatus"] = status
     result["quota"] = bool(error) and is_quota_error(result)
@@ -122,29 +141,51 @@ def parse_omp_events(stdout: str) -> Dict[str, Any]:
 
 
 _MAX_RESTORES = 2
+# A restarting model router refuses connections for 18-30 seconds after dropping
+# them; resuming any sooner spends the restores on refused connections.
+_ROUTER_RETURN_SECONDS = 45
 _NON_RECOVERABLE_MARKERS = (
     "in cooldown",
-    "connection refused",
     "invalid api key",
     "invalid_api_key",
 )
-_RECOVERABLE_MARKERS = (
+_REFUSED_MARKERS = ("connection refused", "econnrefused")
+_DROP_MARKERS = (
     "connection closed",
     "timeout on reading data from socket",
+    "econnreset",
+    "connection reset",
+    "socket connection was closed",
+    "socket hang up",
+    "other side closed",
+    "stream ended before message_stop",
 )
 _STATUS_TOKEN = re.compile(r"(?<!\d)(401|429)(?!\d)")
 _LOG_NAME = re.compile(r"^omp\..+\.(\d+)\.log$")
 _MISSING_FINAL = "no final assistant text"
-_LOG_SIGNALS = _RECOVERABLE_MARKERS + _NON_RECOVERABLE_MARKERS + ("429", "401", "error")
+_LOG_SIGNALS = _DROP_MARKERS + _REFUSED_MARKERS + _NON_RECOVERABLE_MARKERS + ("429", "401", "error")
 
 
-def recoverable_lane_failure(error: Any, returncode: Optional[int], session_exists: bool) -> bool:
-    """Interruptions can resume; quota, auth, and refused connections cannot."""
+def _mentions(error: Any, markers: Iterable[str]) -> bool:
+    lowered = str(error or "").lower()
+    return any(marker in lowered for marker in markers)
+
+
+def recoverable_lane_failure(
+    error: Any, returncode: Optional[int], session_exists: bool, *, dropped: bool = False,
+) -> bool:
+    """Interruptions can resume; quota and auth failures cannot.
+
+    A refused connection is a router still restarting when the run ``dropped``
+    one before, and a router that is not there when it did not.
+    """
     text = "" if error is None else str(error)
     lowered = text.lower()
-    if _STATUS_TOKEN.search(lowered) or any(marker in lowered for marker in _NON_RECOVERABLE_MARKERS):
+    if _STATUS_TOKEN.search(lowered) or _mentions(text, _NON_RECOVERABLE_MARKERS):
         return False
-    if any(marker in lowered for marker in _RECOVERABLE_MARKERS):
+    if _mentions(text, _REFUSED_MARKERS):
+        return dropped
+    if _mentions(text, _DROP_MARKERS):
         return True
     if not session_exists:
         return False
@@ -697,11 +738,21 @@ def _run_omp_process(argv, directory: Path, env: dict, *, timeout_seconds: int):
     )
 
 
-def _result_from_completed(base, completed, started, mcp_path) -> Dict[str, Any]:
+def _cancelled_while_waiting(seconds: float) -> bool:
+    """Sleep in short steps, so that cancelling the lane ends the wait at once."""
+    deadline = time.monotonic() + seconds
+    while not is_interrupted():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(remaining, 0.5))
+    return True
+
+
+def _result_from_completed(base, completed, parsed, started, mcp_path) -> Dict[str, Any]:
     stdout = completed.stdout or ""
     stderr = completed.stderr or ""
     code = completed.returncode
-    parsed = parse_omp_events(stdout)
     error = parsed.get("error")
     if not stdout.strip() and not stderr.strip() and code in (0, None) and not error:
         log_error = _log_error_for_pids(_child_pids(completed))
@@ -749,7 +800,10 @@ def run_omp_lane(
     omp_config: Optional[Mapping[str, Any]] = None,
     startup_evidence: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Run one model attempt, resuming the same omp session after an interruption."""
+    """Run one model attempt, resuming the same omp session after an interruption.
+
+    ``timeout_seconds`` bounds the whole attempt: every resume and wait included.
+    """
     started = time.monotonic()
     base = {"model": model, "success": False, "final_report": ""}
     directory = Path(workdir)
@@ -786,11 +840,13 @@ def run_omp_lane(
             mcp_path = stage_mcp_config(directory, spec.get("mcp"))
             env = build_subprocess_env(extra={"LITELLM_API_KEY": api_key})
             binary = str(config.get("binary") or "omp")
-            timeout = int(timeout_seconds) if int(timeout_seconds) > 0 else 0
+            budget = max(int(timeout_seconds), 0)
+            timeout = budget
             # Runs of the same model share a directory; never resume another run's session.
             earlier = _session_transcripts(session_dir)
             restore_path = None
             restores = 0
+            dropped = False
             while True:
                 argv = build_omp_argv(
                     model, task, binary=binary, soul=soul,
@@ -798,7 +854,10 @@ def run_omp_lane(
                     session_dir=session_dir, restore=restore_path,
                 )
                 completed = _run_omp_process(argv, directory, env, timeout_seconds=timeout)
-                result = _result_from_completed(base, completed, started, mcp_path)
+                parsed = parse_omp_events(completed.stdout or "")
+                result = _result_from_completed(base, completed, parsed, started, mcp_path)
+                error = result["error"]
+                dropped = dropped or parsed["dropped"] or _mentions(error, _DROP_MARKERS)
                 transcript = max(
                     _session_transcripts(session_dir) - earlier,
                     key=lambda path: path.stat().st_mtime, default=None,
@@ -807,8 +866,17 @@ def run_omp_lane(
                     result["success"]
                     or restores >= _MAX_RESTORES
                     or transcript is None
-                    or not recoverable_lane_failure(result.get("error"), completed.returncode, True)
+                    or not recoverable_lane_failure(error, completed.returncode, True, dropped=dropped)
                 ):
+                    return result
+                lost_router = _mentions(error, _DROP_MARKERS + _REFUSED_MARKERS)
+                wait = _ROUTER_RETURN_SECONDS if lost_router else 0
+                if budget:
+                    timeout = int(started + budget - time.monotonic() - wait)
+                    if timeout <= 0:
+                        return result
+                logger.info("omp lane interrupted (%s); resuming %s in %ss", error, transcript, wait)
+                if _cancelled_while_waiting(wait):
                     return result
                 restores += 1
                 restore_path = transcript
