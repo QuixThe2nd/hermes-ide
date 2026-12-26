@@ -696,6 +696,7 @@ def _run_omp_process(
         record(**run, pid=wrapper_pid, pids=list(descendants))  # they name omp's own log
     register_surviving_harness(
         command=" ".join(argv[:8]), pid=wrapper_pid, unit=launched["unit"], cwd=str(directory), notify=not recorded,
+        output_path=str(stdout_path),
     )
     return _collect_detached_run(
         launched["unit"], stdout_path, timeout_seconds=timeout_seconds, pid=wrapper_pid, pids=descendants)

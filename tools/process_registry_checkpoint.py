@@ -178,6 +178,7 @@ class ProcessCheckpointMixin:
             ProcessSession, _CHECKPOINT_FIELDS, _checkpoint_path,
             _CHECKPOINT_DEFAULTS, _WATCHER_ROUTE_KEYS, _stop_systemd_unit,
         )
+        from tools.harness_persist import recorded_result
 
         self._is_gateway = True
         if not _checkpoint_path().exists():
@@ -236,18 +237,22 @@ class ProcessCheckpointMixin:
                             "retaining checkpoint entry for the next startup",
                             systemd_unit, pid)
                         unresolved.add(entry.get("session_id"))
-                    continue
+                        continue
+                    if not entry.get("watcher_interval") or (
+                            recorded_result(entry.get("output_path", ""), 0)[0] is None):
+                        continue
+                    # It ended between two gateways. Its watcher reports what it recorded.
             fields = {f: entry.get(f, _CHECKPOINT_DEFAULTS[f]) for f in _CHECKPOINT_FIELDS}
             fields.update(
                 command=entry.get("command", "unknown"),
                 owner_task_id=entry.get("owner_task_id", "") or entry.get("task_id", ""),
                 started_at=entry.get("started_at", time.time()))
-            # detached: can't read output, but can report status + kill
+            # detached: can report status + kill, and what the run recorded once it ended
             session = ProcessSession(id=entry["session_id"], detached=True, _checkpointed=True, **fields)
             with self._lock:
                 self._running[session.id] = session
             recovered += 1
-            logger.info("Recovered detached process: %s (pid=%d)", session.command[:60], pid)
+            logger.info("Recovered detached process: %s (pid=%s)", session.command[:60], pid)
             # Re-enqueue watcher so gateway can resume notifications
             if session.watcher_interval > 0:
                 self.pending_watchers.append({

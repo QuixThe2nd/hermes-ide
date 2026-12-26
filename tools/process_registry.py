@@ -534,6 +534,10 @@ class ProcessSession:
     detached: bool = False                      # Recovered from checkpoint (no pipe)
     pid_scope: str = "host"                     # "host" for local/PTY PIDs, "sandbox" for env-local PIDs
     systemd_unit: str = ""                      # transient scope unit name when spawned under systemd-run
+    output_path: str = ""                       # file a run in its own service writes to; "<path>.code" gets its exit code
+    launcher_pid: Optional[int] = None          # gateway that launched that run and waits for it in a turn
+    launcher_start_time: Optional[int] = None   # its kernel start ticks, as host_start_time
+    receipt_path: str = ""                      # file that exists once the launcher has the run's result
     handoff_note: str = ""                      # why a subagent handed this process to its parent (rides the notice)
     # Watcher/notification routing (persisted for crash recovery)
     # systemd_unit: str = ""                      # transient scope unit name when spawned under systemd-run
@@ -586,7 +590,8 @@ _WATCHER_ROUTE_KEYS = ("platform", "chat_id", "user_id", "user_name", "thread_id
 # Session fields persisted verbatim in the crash-recovery checkpoint (plus
 # ``session_id``; ``command`` is redacted and ``owner_task_id`` defaulted on write).
 _CHECKPOINT_FIELDS = (
-    "command", "pid", "pid_scope", "host_start_time", "systemd_unit", "cwd",
+    "command", "pid", "pid_scope", "host_start_time", "systemd_unit", "output_path",
+    "launcher_pid", "launcher_start_time", "receipt_path", "cwd",
     "started_at", "task_id", "owner_task_id", "session_key",
     *(f"watcher_{k}" for k in _WATCHER_ROUTE_KEYS), "watcher_interval",
     "parent_session_id", "notify_on_complete", "watch_patterns")
@@ -846,11 +851,25 @@ class ProcessRegistry(ProcessCheckpointMixin):
         # later kill() can never tree-kill the stranger.
         if self._host_pid_is_ours(session.pid, session.host_start_time):
             return session
+        # A gateway that launched a run waits for it in a turn and reports it there, unless it closes
+        # first. Only its receipt tells. It may write that and exit between these two looks at it.
+        may_report = self._host_pid_is_ours(session.launcher_pid, session.launcher_start_time)
+        reported = bool(session.receipt_path) and os.path.exists(session.receipt_path)
+        if may_report and not reported:
+            return session
+        # No waitable handle survives recovery: without a recorded exit code the real one is unknown.
+        code, output = None, ""
+        if session.output_path:
+            from tools.harness_persist import recorded_result
+            code, output = recorded_result(session.output_path, session.max_output_chars)
         with session._lock:
             if session.exited:
                 return session
-            # No waitable handle survives recovery, so the real exit code is unknown.
-            session.exited, session.exit_code = True, None
+            session.exited, session.exit_code = True, code
+            session.output_buffer = output or session.output_buffer
+            if reported:
+                session.notify_on_complete = False
+                self._completion_consumed.add(session.id)
         self._move_to_finished(session)
         return session
 
@@ -1810,7 +1829,9 @@ class ProcessRegistry(ProcessCheckpointMixin):
             # autonomous delivery turn. See __init__.
             self._poll_observed.add(session_id)
         if session.detached:
-            result.update(detached=True, note="Process recovered after restart -- output history unavailable")
+            result["detached"] = True
+            if not output_preview:
+                result["note"] = "Process recovered after restart -- output history unavailable"
         return result
 
     def read_log(self, session_id: str, offset: int | None = None, limit: int = 200) -> dict:

@@ -25,9 +25,17 @@ _RESULT_FIELDS = (
 )
 
 
+def _results_directory():
+    return get_hermes_home() / "logs" / "process-results"
+
+
+def result_path(session_id: str):
+    return _results_directory() / f"{session_id}.json"
+
+
 def _result_paths():
     """Prune by completion time, not start time (jobs can take days)."""
-    directory = get_hermes_home() / "logs" / "process-results"
+    directory = _results_directory()
     cutoff = time.time() - RESULT_RETENTION_SECONDS
     retained = []
     for path in directory.glob("proc_*.json"):
@@ -55,12 +63,12 @@ def save_completed_result(session) -> None:
     # Live-output opt-out must not persist raw credentials in durable receipts.
     record["output"] = redact_terminal_output(record["output"], record["command"], force=True)
     record["command"] = redact_sensitive_text(record["command"], code_file=True, force=True)
-    directory = get_hermes_home() / "logs" / "process-results"
+    path = result_path(session.id)
     try:
         from hermes_constants import assert_named_profile_home_live
-        assert_named_profile_home_live(directory)
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        atomic_json_write(directory / f"{session.id}.json", record, mode=0o600)
+        assert_named_profile_home_live(path.parent)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        atomic_json_write(path, record, mode=0o600)
         _result_paths()
     except OSError:
         # Preserve live delivery on disk failure, but never silently claim durability.

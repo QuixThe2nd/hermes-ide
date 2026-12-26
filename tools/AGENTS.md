@@ -140,6 +140,12 @@ implementation. Only that row reports the run; its process entry has no watcher.
 `recover_abandoned_delegations` leaves such rows alone, because CLI starts call it too. Goal lanes,
 claude lanes and subagent lanes record no run and still end as "outcome unknown".
 
+**A recovered process reports only what it recorded.** Nobody can wait for a process another gateway
+started. A harness service writes its exit code next to its output (`ProcessSession.output_path`), and
+the exit notice reads both. Without such a record the exit code stays None: never fill in 0. The
+gateway that launched the run waits for it in a turn. If it got the result (`receipt_path` exists), no
+other gateway reports it. While it lives without a receipt, the others keep the run listed and wait.
+
 ## Delegation (`tools/delegate_tool.py`)
 
 Spawns a subagent with isolated context + terminal session; the parent waits for the summary unless

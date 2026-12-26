@@ -15,7 +15,7 @@ import subprocess
 import time
 import uuid
 from pathlib import Path
-from typing import Mapping, Optional
+from typing import Mapping, Optional, Tuple
 
 
 def caller_killed_service_cgroup() -> Optional[str]:
@@ -112,6 +112,19 @@ def recorded_exit_code(code_path: Optional[Path]) -> Optional[int]:
         return int(raw) if raw else None
     except ValueError:
         return 1
+
+
+def recorded_result(stdout_path: str, max_chars: int) -> Tuple[Optional[int], str]:
+    """What a detached run left on disk: its exit code, None if it recorded none, and the end of its output."""
+    if not stdout_path:
+        return None, ""
+    try:
+        with open(stdout_path, "rb") as log:
+            log.seek(max(0, os.fstat(log.fileno()).st_size - 4 * max_chars))  # a character has at most 4 bytes
+            output = log.read(4 * max_chars).decode("utf-8", errors="replace")[-max_chars:]
+    except OSError:
+        output = ""
+    return recorded_exit_code(Path(stdout_path + ".code")), output
 
 
 def new_harness_unit() -> str:
@@ -231,12 +244,16 @@ def wait_service(
         time.sleep(0.5)
 
 
-def register_surviving_harness(*, command: str, pid: int, unit: str, cwd: str, notify: bool = True) -> str:
+def register_surviving_harness(
+    *, command: str, pid: int, unit: str, cwd: str, notify: bool = True, output_path: str = "",
+) -> str:
     """Checkpoint the service pid so gateway startup adopts it instead of losing the tool call.
 
-    *notify* has an adopting gateway announce the exit. Pass False when it reports the result otherwise."""
+    *notify* has an adopting gateway announce the exit, with what the run left at *output_path*, unless
+    this process got the result itself. Pass False when the adopting gateway reports it otherwise."""
     from gateway.session_context import get_session_env
     from tools.process_registry import process_registry
+    from tools.process_registry_results import result_path
     from tools.session_context import get_current_session_key
     from tools.terminal_tool_background import _stamp_gateway_routing
 
@@ -246,6 +263,10 @@ def register_surviving_harness(*, command: str, pid: int, unit: str, cwd: str, n
     session.pid = pid
     session.host_start_time = process_registry._safe_host_start_time(pid)
     session.systemd_unit = unit
+    session.output_path = output_path
+    session.launcher_pid = os.getpid()
+    session.launcher_start_time = process_registry._safe_host_start_time(os.getpid())
+    session.receipt_path = str(result_path(session.id))
     if notify:
         session.notify_on_complete = True
         session.watcher_interval = 5

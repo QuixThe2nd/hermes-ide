@@ -116,15 +116,19 @@ def _dispatch_lane(task: str, workdir: str, chat: str = "123", home: str = "") -
             clear_session_vars(tokens)
 
 
-def _run_inline_harness(argv: list[str], workdir: str) -> None:
-    """A coding run no delegation stands for: its caller waits for it inside a turn of chat 123."""
+def _run_inline_harness(argv: list[str], workdir: str, home: str = "") -> None:
+    """A coding run no delegation stands for: its caller waits for it inside a turn of chat 123, in the
+    default profile or in the one at *home*."""
     import threading
+    from contextlib import nullcontext
 
+    from gateway.run import _profile_runtime_scope
     from tools import delegate_tool_omp
 
     def _turn() -> None:
-        _enter_chat("123")
-        delegate_tool_omp._run_omp_process(argv, Path(workdir), dict(os.environ), timeout_seconds=0)
+        with _profile_runtime_scope(Path(home)) if home else nullcontext():
+            _enter_chat("123", Path(home).name if home else "main")
+            delegate_tool_omp._run_omp_process(argv, Path(workdir), dict(os.environ), timeout_seconds=0)
 
     _act_as_service()
     threading.Thread(target=_turn, daemon=True).start()

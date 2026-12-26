@@ -136,7 +136,8 @@ class LaneHost:
         with sqlite3.connect(self.host.home / "state.db") as db:
             db.execute("UPDATE async_delegations SET task_json=? WHERE delegation_id=?", (json.dumps(task), delegation_id))
         entry, = self.host.entries()
-        entry.pop("output_path", None)
+        for field in ("output_path", "launcher_pid", "launcher_start_time", "receipt_path"):
+            entry.pop(field)
         entry.update(notify_on_complete=True, watcher_interval=5)
         (self.host.home / "processes.json").write_text(json.dumps([entry]))
 
