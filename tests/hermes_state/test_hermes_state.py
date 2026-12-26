@@ -1987,7 +1987,7 @@ class TestAsyncDelegationsSchemaAgreement:
 
         conn = sqlite3.connect(db_path)
         try:
-            conn.executescript(SCHEMA_SQL)
+            conn.executescript(re.sub(r"--[^\n]*", "", SCHEMA_SQL))  # older SQLite cannot drop a column that follows a comment
             for column in ("origin_session_id", "delivery_returns"):
                 conn.execute(f"ALTER TABLE async_delegations DROP COLUMN {column}")
             conn.execute(
