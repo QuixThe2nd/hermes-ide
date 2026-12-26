@@ -49,11 +49,13 @@ _COMPLETION_HOLD_MAX_SECONDS = 300.0
 _completion_holds: Dict[str, float] = {}
 
 
-def unit_blocks_restart(status: str, external: bool) -> bool:
-    """Whether ONE delegation record may pin a gateway restart: a live state
-    whose runner this process owns. External records (a mission waiting on a
-    human, a foreground inline wait) have no runner here and never block."""
-    return status in _LIVE_STATES and not external
+def unit_blocks_restart(status: str, external: bool, finalizing_seconds: float = 0.0) -> bool:
+    """Whether ONE delegation record may pin a gateway restart: a live state whose runner this
+    process owns. External records (a mission waiting on a human, an inline wait) have none.
+    A record whose result could not be stored stays ``finalizing``, so that state is bounded."""
+    if external or status not in _LIVE_STATES:
+        return False
+    return status != "finalizing" or completion_hold_live(finalizing_seconds)
 
 
 def completion_hold_live(age_seconds: float, max_seconds: float = _COMPLETION_HOLD_MAX_SECONDS) -> bool:
@@ -64,10 +66,9 @@ def completion_hold_live(age_seconds: float, max_seconds: float = _COMPLETION_HO
 def owned_active_count() -> int:
     """Live delegation units whose runner this process owns (restart-blocking)."""
     with _records_lock:
-        return sum(
-            1 for r in _records.values()
-            if unit_blocks_restart(r.get("status"), bool(r.get("external")))
-        )
+        now = _hold_clock()
+        return sum(unit_blocks_restart(r.get("status"), bool(r.get("external")), now - r.get("_finalizing_since", now))
+                   for r in _records.values())
 
 
 def _hold_clock() -> float:

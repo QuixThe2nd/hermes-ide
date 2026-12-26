@@ -446,8 +446,17 @@ var liveDelegationStates = map[string]bool{
 // statuses fall to "does not block" deliberately — a status string from
 // the future must not be able to wedge the restart machinery, and the
 // producer side only ever writes the known states.
-func DelegationBlocksRestart(status string, external bool) bool {
-	return liveDelegationStates[status] && !external
+//
+// finalizingSeconds is how long a "finalizing" record has been storing and
+// publishing its result. That takes milliseconds, but a write that failed
+// leaves the record in this state for the life of the process, so it stops
+// blocking at CompletionHoldMaxSeconds like the delivery hold it precedes.
+// Other statuses ignore it: a running child may take as long as it needs.
+func DelegationBlocksRestart(status string, external bool, finalizingSeconds float64) bool {
+	if external || !liveDelegationStates[status] {
+		return false
+	}
+	return status != "finalizing" || CompletionHoldLive(finalizingSeconds, CompletionHoldMaxSeconds)
 }
 
 // CompletionHoldLive decides whether a completion-delivery hold of this

@@ -451,6 +451,11 @@ func TestBinaryDelegationBlockWireContract(t *testing.T) {
 			`{"blocks": true}`,
 		},
 		{
+			"child stuck finalizing stops blocking at the bound",
+			`{"op": "delegation_block", "status": "finalizing", "external": false, "age_seconds": 300}`,
+			`{"blocks": false}`,
+		},
+		{
 			"external record never blocks even while live",
 			`{"op": "delegation_block", "status": "running", "external": true}`,
 			`{"blocks": false}`,

@@ -134,7 +134,7 @@ def _delegation_block(case):
     """The Python twin of DelegationBlocksRestart (the per-record restart pin)."""
     from tools.async_delegation_restart import unit_blocks_restart
 
-    return unit_blocks_restart(case["status"], case["external"])
+    return unit_blocks_restart(case["status"], case["external"], case.get("age_seconds", 0))
 
 def _completion_hold(case):
     """The Python twin of CompletionHoldLive (the bounded delivery hold)."""

@@ -517,6 +517,30 @@
       "expect_blocks": true
     },
     {
+      "name": "delegation_block_finalizing_inside_bound_blocks",
+      "op": "delegation_block",
+      "status": "finalizing",
+      "external": false,
+      "age_seconds": 299,
+      "expect_blocks": true
+    },
+    {
+      "name": "delegation_block_finalizing_at_bound_stops_blocking",
+      "op": "delegation_block",
+      "status": "finalizing",
+      "external": false,
+      "age_seconds": 300,
+      "expect_blocks": false
+    },
+    {
+      "name": "delegation_block_running_has_no_time_bound",
+      "op": "delegation_block",
+      "status": "running",
+      "external": false,
+      "age_seconds": 86400,
+      "expect_blocks": true
+    },
+    {
       "name": "delegation_block_running_external_never_blocks",
       "op": "delegation_block",
       "status": "running",

@@ -1114,11 +1114,13 @@ def _finalize(delegation_id: str, result: Any, status: str) -> None:
     stays active ("finalizing") until durable persistence and queue publication finish; otherwise
     process shutdown can kill this daemon worker after status flips but before SQLite commits.
     A second call for the same id (late runner return after a forced stall) is a no-op."""
+    from tools.async_delegation_restart import _hold_clock
     with _records_lock:
         record = _records.get(delegation_id)
         if record is None or record.get("status") not in _ACTIVE_STATES:
             return
         record["status"] = "finalizing"
+        record["_finalizing_since"] = _hold_clock()
         record["goal_result_pending"] = True
         record["completed_at"] = time.time()
         record["interrupt_fn"] = None  # drop the closure; child is done

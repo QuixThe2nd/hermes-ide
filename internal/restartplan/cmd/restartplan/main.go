@@ -58,12 +58,15 @@
 //	  managed/handover bits mirror the hard_exit request shape; they never
 //	  change the answer — both of their outcomes stay silent.
 //
-//	{"op": "delegation_block", "status": string, "external": bool}
+//	{"op": "delegation_block", "status": string, "external": bool,
+//	 "age_seconds": float}
 //	  → prints {"blocks": bool}: may ONE async-delegation record in this
 //	  status pin a gateway restart (DelegationBlocksRestart)? Live statuses
 //	  (running/stalling/finalizing) block unless the record is external —
 //	  externally-driven records (a mission waiting on a human, an inline
-//	  wait) have no runner in this process and never pin it.
+//	  wait) have no runner in this process and never pin it. age_seconds is
+//	  how long a finalizing record has been finalizing (absent: just now);
+//	  it stops blocking at the completion-hold bound.
 //
 //	{"op": "completion_hold", "age_seconds": float, "max_seconds": float}
 //	  → prints {"live": bool}: does a completion-delivery hold of this age
@@ -225,7 +228,7 @@ func main() {
 	case "delegation_block":
 		emit(struct {
 			Blocks bool `json:"blocks"`
-		}{restartplan.DelegationBlocksRestart(request.Status, request.External)})
+		}{restartplan.DelegationBlocksRestart(request.Status, request.External, request.AgeSeconds)})
 	case "completion_hold":
 		emit(struct {
 			Live bool `json:"live"`
