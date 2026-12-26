@@ -60,12 +60,14 @@ def read_event_error(event: Mapping[str, Any]) -> tuple[Optional[str], Optional[
 
 def drive_goal(
     argv: List[str], objective: str, *, timeout_seconds: int = 0,
-    on_state: Callable[[Dict[str, Any]], None] = lambda state: None, **popen: Any,
+    on_state: Callable[[Dict[str, Any]], None] = lambda state: None,
+    interrupted: Optional[Callable[[], bool]] = None, **popen: Any,
 ) -> Dict[str, Any]:
     """Run OMP until it is done with the goal, then end it. Returns the state: ``final_report``, ``error``,
     ``completed``, ``active`` and ``report``, the texts of the turns after the one that completed the goal.
 
-    ``timeout_seconds`` > 0 bounds the run. ``on_state`` sees the state after each frame."""
+    ``timeout_seconds`` > 0 bounds the run. ``on_state`` sees the state after each frame. The run is ended once
+    *interrupted* says so; unless the goal was complete by then, the state gets ``stopped``."""
     process = subprocess.Popen(
         argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         text=True, encoding="utf-8", errors="replace", bufsize=1, **popen,
@@ -73,13 +75,13 @@ def drive_goal(
     state = {"final_report": "", "error": None, "completed": False, "active": False, "report": None}
     try:
         deadline = time.monotonic() + int(timeout_seconds) if int(timeout_seconds) > 0 else None
-        _goal_session(process, objective, deadline, state, on_state)
+        _goal_session(process, objective, deadline, state, on_state, interrupted)
     finally:
         _terminate(process)
     return state
 
 
-def _goal_session(process: subprocess.Popen, task: str, deadline, state: dict, on_state) -> None:
+def _goal_session(process: subprocess.Popen, task: str, deadline, state: dict, on_state, interrupted) -> None:
     """Speak JSONL with the RPC child until it is done with the goal.
 
     Mutates ``state``. One command is sent — ``goal create`` with the objective — after the ready frame, and
@@ -92,15 +94,17 @@ def _goal_session(process: subprocess.Popen, task: str, deadline, state: dict, o
     selector.register(process.stdout, selectors.EVENT_READ)
     buffer = b""  # a read may end in the middle of a character, a line does not
     while True:
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                _fail(state, "OMP goal run exceeded timeout_seconds")
-                return
-            events = selector.select(remaining)
-        else:
-            events = selector.select()
-        if not events:
+        if interrupted is not None and interrupted():
+            if state["error"] or not state["completed"]:
+                state.update(completed=False, stopped=True, error="interrupted")
+            return
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            _fail(state, "OMP goal run exceeded timeout_seconds")
+            return
+        if interrupted is not None:
+            remaining = 0.5 if remaining is None else min(remaining, 0.5)
+        if not selector.select(remaining):
             continue
         chunk = os.read(process.stdout.fileno(), 65536)
         if not chunk:

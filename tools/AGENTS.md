@@ -191,6 +191,7 @@ idle paths, TUI `session.interrupt`, ACP `cancel`, CLI `/stop` via `interrupt_al
 interrupted entry's `summary` is the child's last real assistant text (`_build_result_entry`). `delegate_agent`
 `action="list"`/`"stop"` also reaches the live background runs of `async_delegation.CODING_RUN_KINDS`
 (`delegate_claude_agent` and the lanes) of the calling conversation by their `deleg_*` id; none of them can be steered.
+A stop sets the interrupt bit of the delegation's worker thread: whatever waits there for a run has to poll it.
 API: see the subagent-lifecycle developer guide.
 
 ## Tests

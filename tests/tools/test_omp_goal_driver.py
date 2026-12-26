@@ -115,3 +115,18 @@ def test_character_that_arrives_in_two_reads_stays_whole():
     middle = line.index("ö".encode()) + 1
     steps = [*_COMPLETED, turn_start, line[:middle].decode("latin-1"), line[middle:].decode("latin-1"), _agent_end(True)]
     assert _drive(steps, timeout_seconds=30)["final_report"] == "Größe: 42"
+
+
+@pytest.mark.parametrize("steps,ending", [
+    (_turn("Half of it is mapped."), (False, "interrupted", True, "Half of it is mapped.")),
+    ([*_COMPLETED, *_turn("The report.")], (True, None, None, "The report.")),
+], ids=["before-the-goal-completed", "after-it"])
+def test_run_that_is_told_to_stop_ends_with_what_it_has(steps, ending):
+    told = []
+
+    def on_state(state):
+        if state["final_report"] == ending[-1]:
+            told.append(True)
+
+    state = _drive(steps, timeout_seconds=30, on_state=on_state, interrupted=lambda: bool(told))
+    assert (state["completed"], state["error"], state.get("stopped"), state["final_report"]) == ending

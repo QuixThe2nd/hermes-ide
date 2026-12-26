@@ -305,6 +305,7 @@ def _run_omp_goal_process(
         with _soul_file(soul_text) as soul:
             return drive_goal(
                 build_argv(soul=soul), task, timeout_seconds=timeout_seconds,
+                interrupted=None if startup_evidence is None else is_interrupted,
                 cwd=str(directory), env=env, stderr=subprocess.DEVNULL), mcp_path
     from tools.async_delegation_handover import record_detached_run
 
@@ -447,14 +448,6 @@ class _Completed:
         self.pids = tuple(pids)
 
 
-class _PidPopen(subprocess.Popen):
-    latest: Optional[int] = None
-
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        type(self).latest = self.pid
-
-
 def omp_log_dir() -> Path:
     """Directory omp writes ``omp.<date>.<pid>.log`` into. Date is not fixed."""
     config_name = os.environ.get("PI_CONFIG_DIR") or ".omp"
@@ -595,34 +588,35 @@ def _log_error_for_pids(pids) -> Optional[str]:
     return _diagnostic_line(chosen)
 
 
-def _attach_pid(completed, pid: Optional[int], pids=()):
-    try:
-        if getattr(completed, "pid", None) is None and pid:
-            completed.pid = pid
-        if pids and not getattr(completed, "pids", None):
-            completed.pids = tuple(pids)
-        return completed
-    except Exception:
-        wrapped = _Completed(completed.returncode, completed.stdout, completed.stderr, pid=pid, pids=pids)
-        return wrapped
-
-
-def _run_in_process(argv, directory: Path, env: dict, timeout_seconds: int):
-    runner = subprocess.run
-    kwargs = dict(
-        cwd=str(directory), env=env, capture_output=True, text=True,
-        encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
-        timeout=timeout_seconds or None, check=False,
-    )
-    if getattr(runner, "__module__", "") != "subprocess":
-        return runner(argv, **kwargs)
-    original = subprocess.Popen
-    subprocess.Popen = _PidPopen
-    try:
-        completed = runner(argv, **kwargs)
-    finally:
-        subprocess.Popen = original
-    return _attach_pid(completed, _PidPopen.latest)
+def _run_in_process(argv, directory: Path, env: dict, timeout_seconds: int, interrupted: Callable[[], bool]):
+    """Run omp as a child of this process. It is ended once *interrupted* says so."""
+    options = dict(
+        cwd=str(directory), env=env, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
+    if getattr(subprocess.run, "__module__", "") != "subprocess":
+        return subprocess.run(argv, capture_output=True, timeout=timeout_seconds or None, check=False, **options)
+    deadline = time.monotonic() + timeout_seconds if timeout_seconds else None
+    with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options) as process:
+        try:
+            while True:
+                try:
+                    stdout, stderr = process.communicate(timeout=0.5)
+                    return _Completed(process.returncode, stdout, stderr, pid=process.pid)
+                except subprocess.TimeoutExpired:
+                    if interrupted():
+                        break
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(argv, timeout_seconds) from None
+            process.terminate()
+            try:
+                stdout, stderr = process.communicate(timeout=10)
+            except subprocess.TimeoutExpired as running:  # omp, or a child of it that holds its output
+                stdout, stderr = (
+                    (printed or b"").decode("utf-8", "replace") for printed in (running.output, running.stderr))
+        finally:
+            process.kill()
+    completed = _Completed(process.returncode, stdout, stderr, pid=process.pid)
+    completed.stopped = completed.interrupted = True
+    return completed
 
 
 def _run_omp_process(
@@ -633,9 +627,11 @@ def _run_omp_process(
 
     An outside run writes its output to *output_dir* (default: *directory*), which it must not share
     with another one: each launch starts these files anew. *record* notes the run for the gateway
-    that replaces this one and tells whether that gateway will report its result."""
+    that replaces this one and tells whether that gateway will report its result. Only a background
+    delegation has one; it ends an in-process run when it is told to stop."""
     if not caller_killed_service_cgroup():
-        return _run_in_process(argv, directory, env, timeout_seconds)
+        return _run_in_process(
+            argv, directory, env, timeout_seconds, (lambda: False) if record is None else is_interrupted)
     return _run_detached(
         argv, directory, env, output_dir or directory, timeout_seconds=timeout_seconds, record=record)
 
