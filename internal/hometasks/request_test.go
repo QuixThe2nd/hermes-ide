@@ -228,6 +228,46 @@ func TestOwedReminderIsNoRequestYet(t *testing.T) {
 	says(t, "posted", asked(t, e, task), "nightly build")
 }
 
+// The owner answers a repeating reminder long before it is due again. The
+// answer ends that request only: the task stays open and later slots still ping.
+func TestAnsweredReminderAsksAgainAtTheNextSlot(t *testing.T) {
+	eachMode(t, func(t *testing.T, kind int) {
+		f, e, task := conditions["repeating reminder"].arrange(t, kind)
+		answer := func() Task { return updateOK(t, e, task.ID, UpdateInput{NeedsYou: ptr("")}) }
+		pinged := func(step string, want int) {
+			t.Helper()
+			if pings := ownerPings(f, e, task.ThreadID); len(pings) != want {
+				t.Fatalf("%s: want %d pings, got %q", step, want, pings)
+			}
+		}
+		answer()
+		tickAt(t, e, 0)
+		says(t, "an early clear answers nothing", asked(t, e, task), "nightly build")
+
+		posted := loadTask(t, e.Home, task.ID).LastPostedFor
+		if after := answer(); !after.Open() || after.LastPostedFor != posted {
+			t.Fatalf("the answer changed the schedule: %+v", after)
+		}
+		nothingAsked(t, "answered", asked(t, e, task))
+		tickAt(t, e, 0.5)
+		pinged("same slot", 1)
+		nothingAsked(t, "same slot", asked(t, e, task))
+
+		tickAt(t, e, 1)
+		pinged("next slot", 2)
+		says(t, "next slot", asked(t, e, task), "nightly build")
+
+		answer()
+		e.Now = testNow.Add(150 * time.Minute)
+		hourly := int64(3600)
+		updateOK(t, e, task.ID, UpdateInput{RepeatEverySeconds: &hourly})
+		nothingAsked(t, "a new interval asks for nothing yet", asked(t, e, task))
+		tickAt(t, e, 3)
+		pinged("new interval", 3)
+		says(t, "new interval", asked(t, e, task), "nightly build")
+	})
+}
+
 // An update can arrive while the ping about silent work is on its way.
 func TestUpdateDuringTheStallPing(t *testing.T) {
 	f, e, task := startWork(t, ChannelKindForum)

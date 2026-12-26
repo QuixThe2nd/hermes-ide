@@ -27,6 +27,9 @@ func (t *Task) setNeed(message string) error {
 	if message != "" && need == "" {
 		return errf("needs_you requires a question or an empty string to clear it")
 	}
+	if need == "" && t.NeedsYou == "" && t.reminded() {
+		t.ReminderAnswered = true // no question to clear, so it answers the reminder
+	}
 	if need != t.NeedsYou {
 		t.ReleaseClaim(t.needClaim())
 		t.NeedSequence++

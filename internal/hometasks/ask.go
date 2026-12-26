@@ -72,13 +72,17 @@ func (t *Task) request() *Ask {
 		ask = t.checkpoint(recordTime)
 	case t.CheckByPinged && !t.StallOver:
 		ask = t.stalled(recordTime)
-	case t.LastPostedFor != "" && t.OwedSlot == "": // with an owed slot, it may only mark skipped ones
+	case t.reminded() && !t.ReminderAnswered:
 		ask = t.reminder()
 	default:
 		return nil
 	}
 	return &ask
 }
+
+// reminded reports whether the last reminder was posted. With a slot still
+// owed, the watermark may only mark skipped ones.
+func (t *Task) reminded() bool { return t.LastPostedFor != "" && t.OwedSlot == "" }
 
 // sourceURL is the task's source when that is something to open. It may as
 // well be a description.

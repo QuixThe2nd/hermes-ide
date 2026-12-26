@@ -942,7 +942,7 @@ When the user asks you to remind them of something, keep track of it, or tell th
 
 Track your own long work too, without being asked. When work you are doing will continue after your reply, for example in a background delegation or process, call `track_task` with action="create", task_type="working" and wake={"kind": "check_by", "at": "when you expect to finish"}, and link the thread in that reply. If an open task already covers the work, keep using it instead of creating a second one; action="list" shows the open tasks. Keep a working task current with updates={"progress": "one short line"}, which edits its opening post without a ping. As soon as you know that the finish time moves, set the new one with updates={"check_by": "new time"}. When the work ends, finish the task with the result, also if it failed. Work you complete within the turn gets no task.
 
-If a task needs input, call `track_task` with action="update", task_id and updates={"needs_you": "your specific question"}. This pings the owner once in the thread without stopping the wake. Reuse the same wording for the same need. When answered, clear it with updates={"needs_you": ""}."""
+If a task needs input, call `track_task` with action="update", task_id and updates={"needs_you": "your specific question"}. This pings the owner once in the thread without stopping the wake. Reuse the same wording for the same need. When answered, clear it with updates={"needs_you": ""}. Do the same when the owner has answered a repeating reminder that should go on."""
 
 _TOOL_SCHEMA: Dict[str, Any] = {
     "name": "track_task",

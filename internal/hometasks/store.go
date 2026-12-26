@@ -59,10 +59,12 @@ type Task struct {
 
 	// Reminder bookkeeping. LastPostedFor is the due instance (RFC3339) that
 	// is covered, with all before it — the exactly-once watermark. OwedSlot is
-	// an uncovered one from before the repeat interval changed.
-	LastPostedFor string `json:"last_posted_for,omitempty"`
-	OwedSlot      string `json:"owed_slot,omitempty"`
-	WakeSequence  uint64 `json:"wake_sequence,omitempty"` // incremented on real deadline moves, not retries
+	// an uncovered one from before the repeat interval changed. ReminderAnswered
+	// is set once the owner has answered the last one posted.
+	LastPostedFor    string `json:"last_posted_for,omitempty"`
+	OwedSlot         string `json:"owed_slot,omitempty"`
+	ReminderAnswered bool   `json:"reminder_answered,omitempty"`
+	WakeSequence     uint64 `json:"wake_sequence,omitempty"` // incremented on real deadline moves, not retries
 
 	// Claims serialises in-flight Discord actions across processes; a fresh
 	// claim means another process owns the action right now.

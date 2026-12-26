@@ -501,7 +501,7 @@ func (e *Env) finalizeReminder(taskID, claim, instanceKey string, sequence uint6
 		if t.WakeSequence != sequence {
 			return true, nil
 		}
-		t.LastPostedFor = max(t.LastPostedFor, instanceKey)
+		t.LastPostedFor, t.ReminderAnswered = max(t.LastPostedFor, instanceKey), false
 		if t.OwedSlot <= instanceKey {
 			t.OwedSlot = ""
 		}
