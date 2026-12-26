@@ -21,6 +21,13 @@ func retrospectiveRequest() RetrospectiveRequest {
 	}
 }
 
+// The Decisions endpoint rejects vendor-prefixed model names.
+func TestJEVModelIsBareName(t *testing.T) {
+	if JEVModel == "" || strings.Contains(JEVModel, "/") {
+		t.Errorf("JEVModel = %q, want a non-empty name without a vendor prefix", JEVModel)
+	}
+}
+
 func TestRetrospectiveClassificationSendsExchangeAndInitialDecision(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -35,7 +42,7 @@ func TestRetrospectiveClassificationSendsExchangeAndInitialDecision(t *testing.T
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			t.Fatalf("request JSON: %v", err)
 		}
-		if payload["model"] != "jev-preview" {
+		if payload["model"] != JEVModel {
 			t.Errorf("model = %#v", payload["model"])
 		}
 		state, ok := payload["state"].(map[string]any)

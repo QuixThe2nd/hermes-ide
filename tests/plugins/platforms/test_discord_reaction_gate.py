@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from gateway.config import (
+    DEFAULT_JEV_MODEL,
     DEFAULT_REACTION_EMOJIS,
     Platform,
     PlatformConfig,
@@ -55,7 +56,7 @@ BASE_DISTRIBUTION = {"👍": 0.50, "❤️": 0.30, "😂": 0.00, NONE_OPTION: 0.
 def _choice_client(*, emojis=EMOJIS, criteria=None) -> JevChoiceClient:
     """A real client; only its transport is ever stubbed, never its validation."""
     return JevChoiceClient(
-        credential="test-credential", model="jev-preview", timeout_seconds=3.0,
+        credential="test-credential", model="test-judge-model", timeout_seconds=3.0,
         emojis=emojis, criteria=build_reaction_criteria(emojis, criteria),
         instructions=build_reaction_instructions(),
     )
@@ -104,7 +105,7 @@ class TestJevLitellmContract:
         (ResponseGateConfig, partial(GateRuntime.build, bot_name="Winnie")),
         (ReactionGateConfig, ReactionGateRuntime.build),
     ])
-    @pytest.mark.parametrize("block, sent", [({}, "jev-preview"), ({"model": "jev-1.14.0"}, "jev-1.14.0")])
+    @pytest.mark.parametrize("block, sent", [({}, DEFAULT_JEV_MODEL), ({"model": "pinned-model"}, "pinned-model")])
     async def test_request_body_carries_default_or_pinned_model(self, monkeypatch, config_type, build, block, sent):
         models = []
 
@@ -423,7 +424,7 @@ class TestReactionGateConfigFromDict:
         assert config.include_threads is True
         assert config.emojis == DEFAULT_REACTION_EMOJIS
         assert config.criteria == {}
-        assert config.model == "jev-preview"
+        assert config.model == DEFAULT_JEV_MODEL
         assert config.timeout_seconds == 3.0
         assert config.context_messages == 10
         assert config.context_chars == 8000

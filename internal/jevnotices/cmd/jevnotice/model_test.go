@@ -15,11 +15,10 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// TestRunSendsPreviewModelOnEveryAttempt drives both classifying operations
-// through the production client. The Decisions endpoint rejects unknown or
-// vendor-prefixed model names, so the literal wire value is the contract, on
-// the first attempt and on the retry.
-func TestRunSendsPreviewModelOnEveryAttempt(t *testing.T) {
+// TestRunSendsJEVModelOnEveryAttempt drives both classifying operations
+// through the production client: the first attempt and the retry must both
+// carry the configured model.
+func TestRunSendsJEVModelOnEveryAttempt(t *testing.T) {
 	tests := []struct {
 		name   string
 		input  string
@@ -71,8 +70,8 @@ func TestRunSendsPreviewModelOnEveryAttempt(t *testing.T) {
 			if code := run(strings.NewReader(test.input), &stdout, &stderr); code != 0 {
 				t.Fatalf("exit = %d, stderr = %q", code, stderr.String())
 			}
-			if len(models) != 2 || models[0] != "jev-preview" || models[1] != "jev-preview" {
-				t.Errorf("models sent = %q, want jev-preview on both attempts", models)
+			if len(models) != 2 || models[0] != jevnotices.JEVModel || models[1] != jevnotices.JEVModel {
+				t.Errorf("models sent = %q, want %q on both attempts", models, jevnotices.JEVModel)
 			}
 			if !strings.Contains(stdout.String(), test.output) {
 				t.Errorf("result = %q, want %s from the retry", stdout.String(), test.output)
