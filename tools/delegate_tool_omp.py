@@ -381,7 +381,31 @@ def stage_mcp_config(workdir: Path, mcp: Any) -> Optional[Path]:
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source, target)
     os.chmod(target, 0o600)
+    _allow_slow_mcp_calls(target)
     return target
+
+
+# OMP gives up on a call after 30 s; ten minutes let a disassembler finish analysing or decompiling a large
+# binary. OMP starts, takes its first turn and exits without waiting this long for a dead server, but a call
+# to that server does wait.
+_MCP_TIMEOUT_MS = 600_000
+
+
+def _allow_slow_mcp_calls(staged: Path) -> None:
+    """Give each server in the *staged* copy that sets no ``timeout`` of its own a long one."""
+    try:
+        config = json.loads(staged.read_bytes())
+    except ValueError:  # OMP ignores such a file
+        return
+    servers = config.get("mcpServers") if isinstance(config, dict) else None
+    if not isinstance(servers, dict):
+        return
+    # 0 is a choice: it disables the limit. OMP reads null as unset.
+    unset = [server for server in servers.values() if isinstance(server, dict) and server.get("timeout") is None]
+    for server in unset:
+        server["timeout"] = _MCP_TIMEOUT_MS
+    if unset:
+        staged.write_text(json.dumps(config, indent=2), encoding="utf-8")
 
 
 def _litellm_api_key(omp_config: Mapping[str, Any]) -> str:

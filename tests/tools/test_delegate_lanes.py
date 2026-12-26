@@ -199,6 +199,54 @@ def test_omp_run_loads_secret_and_stages_only_declared_mcp(monkeypatch, tmp_path
     assert all("test-key" not in str(argument) for argument in argv)
 
 
+def test_staged_mcp_calls_may_take_longer_than_omp_allows_by_itself():
+    assert omp._MCP_TIMEOUT_MS > 30_000
+
+
+@pytest.mark.parametrize("server,timeout", [
+    ({"command": "ida-mcp", "env": {"KEY": "env-secret"}}, omp._MCP_TIMEOUT_MS),
+    ({"url": "https://analysis.test/mcp", "timeout": None}, omp._MCP_TIMEOUT_MS),
+    ({"command": "ida-mcp", "timeout": 45_000}, 45_000),
+    ({"command": "ida-mcp", "timeout": 0}, 0),
+], ids=["absent", "null", "own", "disabled"])
+def test_staged_mcp_server_gets_time_for_a_slow_call_unless_it_sets_its_own(tmp_path, workdir, server, timeout):
+    source = tmp_path / "analysis.json"
+    source.write_text(json.dumps({"mcpServers": {"ida": server, "fast": {"command": "x", "timeout": 1}}, "extra": 1}))
+    original = source.read_bytes()
+    target = omp.stage_mcp_config(workdir, {"source": str(source)})
+    assert json.loads(target.read_text()) == {
+        "mcpServers": {"ida": {**server, "timeout": timeout}, "fast": {"command": "x", "timeout": 1}}, "extra": 1}
+    assert target.stat().st_mode & 0o777 == 0o600
+    assert source.read_bytes() == original
+
+
+@pytest.mark.parametrize("content", [
+    '{"mcpServers": {"ida": {"command": "x", "env": {"KEY": "env-secret"}}}',
+    '{"mcpServers": ["env-secret"]}',
+    '{"mcpServers": {"ida": "env-secret"}}',
+    '["env-secret"]',
+], ids=["cut-off", "server-list", "server-string", "list"])
+def test_mcp_source_omp_cannot_use_is_staged_as_it_is_and_never_quoted(tmp_path, workdir, caplog, content):
+    caplog.set_level("DEBUG")
+    source = tmp_path / "analysis.json"
+    source.write_text(content)
+    target = omp.stage_mcp_config(workdir, str(source))
+    assert target.read_text() == source.read_text() == content
+    assert target.stat().st_mode & 0o777 == 0o600
+    assert "env-secret" not in caplog.text
+
+
+def test_mcp_source_that_is_the_staged_file_itself_is_not_overwritten(workdir):
+    source = workdir / ".omp" / "mcp.json"
+    source.parent.mkdir()
+    source.write_text('{"mcpServers": {"ida": {"command": "x", "env": {"KEY": "env-secret"}}}}')
+    original = source.read_bytes()
+    with pytest.raises(OSError) as refused:
+        omp.stage_mcp_config(workdir, str(source))
+    assert "env-secret" not in str(refused.value)
+    assert source.read_bytes() == original
+
+
 def test_omp_jsonl_extracts_turn_end_text_and_quota_status():
     lines = [
         {"type": "turn_end", "message": {"content": [{"text": "first"}, {"text": " report"}]}},
