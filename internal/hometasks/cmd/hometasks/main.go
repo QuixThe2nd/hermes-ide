@@ -4,9 +4,9 @@
 // and errors are written so the token is never logged.
 //
 // Ops: read_args, create, link_job, watchers, watcher_error, activated,
-// job_prompts, removals, removed, unregistered, registered, list, update,
-// finish, drop, tick. Exit codes: 0 — response delivered (check "ok" for
-// business failures); 2 — malformed request.
+// job_prompts, removals, removed, unregistered, registered, list, thread_task,
+// update, finish, drop, tick. Exit codes: 0 — response delivered (check "ok"
+// for business failures); 2 — malformed request.
 package main
 
 import (
@@ -30,6 +30,11 @@ type request struct {
 	Now     string `json:"now,omitempty"` // RFC3339 override (tests)
 
 	Channel hometasks.ChannelMeta `json:"channel,omitempty"`
+
+	// Who is calling. These come from the gateway, never from the model.
+	Origin  *hometasks.Origin `json:"origin,omitempty"`
+	UserID  string            `json:"user_id,omitempty"`
+	Profile string            `json:"profile,omitempty"`
 
 	Args          json.RawMessage               `json:"args,omitempty"` // the track_task tool's own arguments
 	TaskID        string                        `json:"task_id,omitempty"`
@@ -86,7 +91,7 @@ func run(stdin io.Reader, stdout, stderr io.Writer) int {
 func (r *request) env() (*hometasks.Env, error) {
 	env := &hometasks.Env{
 		Home: r.Home, Token: r.Token, APIBase: r.APIBase,
-		GuildID: r.GuildID, OwnerID: r.OwnerID, Channel: r.Channel,
+		GuildID: r.GuildID, OwnerID: r.OwnerID, Channel: r.Channel, Origin: r.Origin,
 	}
 	if r.Now != "" {
 		parsed, err := hometasks.ParseTime(r.Now)
@@ -101,7 +106,7 @@ func (r *request) env() (*hometasks.Env, error) {
 func dispatch(req *request) (map[string]any, error) {
 	switch req.Op {
 	case "read_args", "create", "link_job", "watchers", "watcher_error", "activated", "job_prompts", "removals", "removed",
-		"unregistered", "registered", "list", "update", "finish", "drop", "tick":
+		"unregistered", "registered", "list", "thread_task", "update", "finish", "drop", "tick":
 	default:
 		return nil, fmt.Errorf("hometasks: unknown op %q", req.Op)
 	}
@@ -147,6 +152,9 @@ func dispatch(req *request) (map[string]any, error) {
 			return nil, err
 		}
 		return map[string]any{"ok": true, "tasks": tasks}, nil
+	case "thread_task":
+		found, err := hometasks.ThreadTask(env, req.ThreadID, req.UserID, req.Profile)
+		return map[string]any{"ok": true, "found": found}, err
 	case "update":
 		upd, err := hometasks.ReadUpdate(req.Update)
 		if err != nil {

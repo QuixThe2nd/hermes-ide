@@ -23,6 +23,7 @@ type Env struct {
 	GuildID string
 	OwnerID string
 	Channel ChannelMeta
+	Origin  *Origin // the conversation that creates a task, if any
 	Now     time.Time
 
 	client *Client
@@ -132,6 +133,7 @@ func Create(e *Env, in CreateInput) (*CreateResult, error) {
 			return false, errf("task id %q already exists", task.ID)
 		}
 		s.Tasks = append(s.Tasks, task)
+		s.keepOrigin(task.ID, e.Origin)
 		return true, nil
 	})
 	if err != nil {
