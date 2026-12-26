@@ -68,7 +68,7 @@ display:
       tool_progress: compact
 ```
 
-Tool-progress groups always render as one fenced code box per group (not configurable); normal commentary, finals, and status notices stay standalone plain messages. On platforms that can edit messages, a grouped box shows at most one `📤 Sending to LLM provider (model)` line, always last. When that response's tool calls arrive, a blank line takes its place, so calls made together stay together.
+Tool-progress groups always render as one fenced code box per group (not configurable); normal commentary, finals, and status notices stay standalone plain messages. On platforms that can edit messages, a grouped box shows at most one `📤 Sending to gpt-5.2` line, always last. When that response's tool calls arrive, a blank line takes its place, so calls made together stay together. Behind a routing proxy, where you configure an alias, the line shows the model that last answered on that alias, or the alias itself the first time. If the proxy then reports a different model, the line is corrected in place.
 
 Large tool results are paged instead of filling the context. The agent sees the first page and one line naming the next, such as `[chars 1-2,000 of 51,538. Next page: read_file(path="...", char_offset=2001)]`, and opens more only when it needs them. Nothing appears in chat unless it does. `tool_budget.preview_chars` sets the size of the first page; `tool_budget.result_size_chars` sets when paging starts and the most a later page may take. Models with a small context get shorter pages, and pages read in the same turn share that turn's limit. In a container or on a remote machine, files over 200 MB can only be read by line.
 

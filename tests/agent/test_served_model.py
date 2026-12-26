@@ -284,3 +284,22 @@ def test_codex_stream_captures_fresh_effort_over_prior_value():
     run_codex_stream(agent, {"model": "hermes", "input": "Say Yes."}, client=client)
 
     assert served_reasoning_effort(agent) == "low"
+
+
+def test_anthropic_request_client_captures_the_served_model(monkeypatch):
+    """The Messages route sends through its own SDK client; it reads the header like the OpenAI one."""
+    from run_agent import AIAgent
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda _self, request: httpx.Response(
+        200, request=request, headers={"x-litellm-model-name": "anthropic/claude-opus-5-6"}, json={
+            "id": "m", "type": "message", "role": "assistant", "model": "hermes", "stop_reason": "end_turn",
+            "content": [], "usage": {"input_tokens": 1, "output_tokens": 1}}))
+    agent = AIAgent.__new__(AIAgent)
+    agent.provider, agent.model, agent.api_mode = "custom", "hermes", "anthropic_messages"
+    agent._anthropic_api_key, agent._anthropic_base_url = "test-key", "http://proxy.test"
+    agent._oauth_1m_beta_disabled = False
+
+    client = agent._create_request_anthropic_client(reason="test")
+    client.messages.create(model="hermes", max_tokens=1, messages=[{"role": "user", "content": "hi"}])
+
+    assert agent.last_served_model == "anthropic/claude-opus-5-6"

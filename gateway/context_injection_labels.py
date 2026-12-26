@@ -18,6 +18,8 @@ from __future__ import annotations
 import re
 from typing import Any, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from agent.context_injection_cards import display_model_name
+
 # Injection kinds the display layer knows a specific heading for. Anything
 # else (or ``None``) renders the generic heading.
 CONTEXT_INJECTION_KIND_LABELS = {
@@ -60,19 +62,18 @@ KIND_MEMORY = "memory"
 CONTEXT_INJECTION_RECALL_START_LABEL = "🧠 Initiating memory recall"
 
 # Per-call LLM progress line: one row per real model API call (each
-# iteration, each retry). Twin of LLMCallLabel in internal/injectionlabels.
+# iteration, each retry). This is the form without a model name. Twin of
+# LLMCallLabel in internal/injectionlabels.
 LLM_CALL_LABEL = "📤 Sending to LLM provider"
 
 
 def llm_call_heading(model: Any, attempt: Any) -> str:
-    """Twin of ``LLMCallHeading``: model when known, ``retry N`` from the
-    second attempt on; an empty model never leaves empty parentheses."""
-    details: List[str] = []
-    if isinstance(model, str) and model:
-        details.append(model)
-    if isinstance(attempt, int) and not isinstance(attempt, bool) and attempt > 1:
-        details.append(f"retry {attempt}")
-    return f"{LLM_CALL_LABEL} ({', '.join(details)})" if details else LLM_CALL_LABEL
+    """Twin of ``LLMCallHeading``: the model without its vendor prefix when
+    known, ``retry N`` from the second attempt on."""
+    name = display_model_name(model) if isinstance(model, str) else ""
+    line = f"📤 Sending to {name}" if name else LLM_CALL_LABEL
+    retry = isinstance(attempt, int) and not isinstance(attempt, bool) and attempt > 1
+    return f"{line} (retry {attempt})" if retry else line
 
 
 def llm_call_gate(tool_progress: Any, run_current: Any, interrupted: Any) -> bool:
