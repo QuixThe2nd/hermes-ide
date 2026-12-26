@@ -18,7 +18,7 @@ import time
 from contextlib import suppress
 from gateway.config import Platform
 from gateway.platforms.base import DeferredReply, EphemeralReply
-from gateway.platforms.event import MessageEvent, MessageType
+from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, awaits_turn, settle_replay_completion
 from gateway.run_common import _UNSET
 from gateway.run_inbound_unauthorized import (
     PAIRING_RATE_LIMITED_REPLY, UnauthorizedOwnerNotifier, pairing_code_reply, pairing_profile_arg,
@@ -1198,8 +1198,8 @@ class GatewayInboundMixin:
         self, event: "MessageEvent", source: SessionSource, _quick_key: str
     ) -> Optional[str]:
         """Replies owned by in-flight work: pending /update prompt, clarify, slash-confirm.
-        Only events that may control the gateway (``allow_gateway_control``) can answer them."""
-        if not event.allow_gateway_control:
+        Only the user can answer them (``answers_prompts``)."""
+        if not event.answers_prompts():
             return None
         _reply = self._hm_update_prompt_reply(event, _quick_key)
         if _reply is None:
@@ -1310,7 +1310,6 @@ class GatewayInboundMixin:
             _float_env,
             logger,
         )
-        from gateway.platforms.base import merge_pending_message_event
 
         source = event.source
 
@@ -1428,7 +1427,7 @@ class GatewayInboundMixin:
         # profile-scoped work; no classification/HTTP/DB/JSONL work runs
         # inline with the reply) so the decision is ready at the turn boundary.
         self._schedule_auto_goal_intent(event, _quick_key)
-        allow_gateway_control = event.allow_gateway_control
+        allow_gateway_control = event.answers_prompts()
         _up_state = self._peek_session_state(_quick_key)
         if (
             allow_gateway_control
@@ -1855,48 +1854,26 @@ class GatewayInboundMixin:
                     # inside it); cap/IO failure gets the honest drain refusal,
                     # same answer text follow-ups get — never a silent loss.
                     return self._busy_drain_admission(event, _quick_key)
-                adapter = self._adapter_for_source(source)
-                if adapter:
-                    merge_pending_message_event(adapter._pending_messages, _quick_key, event)
-                    event._gateway_processing_deferred = True
+                self._merge_accepted_event(_quick_key, event)
                 return None
 
 
             _ra_state = self._peek_session_state(_quick_key)
             running_agent = _ra_state.turn.agent if _ra_state else None
-            if running_agent is _AGENT_PENDING_SENTINEL:
+            if running_agent is _AGENT_PENDING_SENTINEL and event.get_command() == "stop":
                 # Agent is being set up but not ready yet.
-                if event.get_command() == "stop":
-                    # Force-clean the sentinel so the session is unlocked.
-                    self._release_running_agent_state(_quick_key)
-                    logger.info("HARD STOP (pending) for session %s — sentinel cleared", _quick_key)
-                    return EphemeralReply("⚡ Force-stopped. The agent was still starting — session unlocked.")
-                if _drain_refuses:
-                    # The sentinel window's in-memory merge dies with the
-                    # process bounce — same durable admission as every other
-                    # busy follow-up. (/stop above stays reachable: it is the
-                    # in-flight-work lifecycle the drain itself depends on.)
-                    return self._busy_drain_admission(event, _quick_key)
-                # Queue the message so it will be picked up after the
-                # agent starts. Internal events (resume wakes, background
-                # completions) ride the FIFO as their own turn — never merged
-                # into the human head slot, whose text-merge semantics would
-                # collapse a wake into the next user message.
-                if getattr(event, "internal", False):
-                    self._queue_or_replace_pending_event(_quick_key, event)
-                    return None
-                adapter = self._adapter_for_source(source)
-                if adapter:
-                    merge_pending_message_event(
-                        adapter._pending_messages,
-                        _quick_key,
-                        event,
-                        merge_text=True,
-                    )
-                    event._gateway_processing_deferred = True
-                return None
+                # Force-clean the sentinel so the session is unlocked.
+                self._release_running_agent_state(_quick_key)
+                logger.info("HARD STOP (pending) for session %s — sentinel cleared", _quick_key)
+                return EphemeralReply("⚡ Force-stopped. The agent was still starting — session unlocked.")
             if _drain_refuses:
                 return self._busy_drain_admission(event, _quick_key)
+            # Queue what arrives before the agent is ready. An internal event (resume wake,
+            # background result) also waits for a live turn, as in _handle_active_session_busy_message:
+            # an interrupt or steer would pass on its text and leave the event behind.
+            if running_agent is _AGENT_PENDING_SENTINEL or event.internal:
+                self._merge_accepted_event(_quick_key, event, merge_text=True)
+                return None
             # Redirect/demotion resolution is shared with the adapter busy
             # handler (_handle_active_session_busy_message): one resolver
             # applies the interrupt->queue demotions (#30170 subagents,
@@ -1921,7 +1898,7 @@ class GatewayInboundMixin:
                 return None
             if outcome.effective_mode == "queue":
                 logger.debug("PRIORITY queue follow-up for session %s", _quick_key)
-                self._queue_or_replace_pending_event(_quick_key, event)
+                self._queue_accepted_event(_quick_key, event)
                 return None
             logger.debug("PRIORITY interrupt for session %s", _quick_key)
             _interrupt_text = event.text
@@ -1931,7 +1908,7 @@ class GatewayInboundMixin:
             if not interrupt_if_capable(running_agent, _interrupt_text):
                 # Placeholder object in the slot: nothing to interrupt, keep the
                 # follow-up queued rather than killing the turn with AttributeError.
-                self._queue_or_replace_pending_event(_quick_key, event)
+                self._queue_accepted_event(_quick_key, event)
             # NOTE: self._pending_messages was write-only (never consumed).
             # The actual interrupt message is delivered via adapter._pending_messages
             # which is read by _run_agent. Removed to prevent unbounded growth.
@@ -2584,6 +2561,7 @@ class GatewayInboundMixin:
                 "Rejecting new active session %s: max_concurrent_sessions reached",
                 _quick_key,
             )
+            settle_replay_completion(event, ProcessingOutcome.DEFERRED)
             return _limit_message
 
         self._release_held_goal_intent(event)
@@ -2674,6 +2652,8 @@ class GatewayInboundMixin:
                 logger.debug("post-turn hook failed: %s", _goal_exc)
             return _agent_result
         finally:
+            if awaits_turn(event):  # base cannot see a rescued event, only the one it dispatched
+                settle_replay_completion(event, ProcessingOutcome.DEFERRED)
             self._restore_pending_one_turn_model_override(_quick_key, run_generation=_run_generation)
             # Normal completion/exception/interrupt owns and clears this exact
             # durable marker.  SIGKILL/OOM skips finally, leaving the marker for

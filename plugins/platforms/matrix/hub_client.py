@@ -16,7 +16,7 @@ from typing import Any, Dict, Optional
 from gateway.config import Platform, PlatformConfig
 from gateway.overlap_restart import overlap_attachment
 from gateway.platforms.base import SendResult
-from gateway.platforms.event import MessageEvent
+from gateway.platforms.event import MessageEvent, ProcessingOutcome, settle_replay_completion
 from hermes_constants import get_hermes_home
 from plugins.platforms.discord.hub import default_socket_path
 from plugins.platforms.discord.hub_client import (
@@ -250,7 +250,7 @@ class MatrixHubClientAdapter(HubControlClientMixin, MatrixAdapter):
                     logger.exception("[%s] Could not report Matrix hub disconnect", self.name)
 
     async def handle_message(self, event: MessageEvent) -> None:
-        """Claim locally-started turns without losing process-local replay callbacks."""
+        """Claim locally-started turns; the hub's receipt settles a result it routes elsewhere."""
         if getattr(event, "_hub_delivered", False) is True:
             await super().handle_message(event)
             return
@@ -264,13 +264,15 @@ class MatrixHubClientAdapter(HubControlClientMixin, MatrixAdapter):
                 return
             owner = registration.get("owner")
             if owner != self._generation_id:
-                if owner and not callable(getattr(event, "_gateway_replay_completion", None)):
+                if owner:
                     record = serialize_drain_event(session_key, event)
                     generation = await self._call("route", {
                         "session_key": session_key,
                         "record": record,
                     })
                     event._gateway_accepted = generation is not None
+                    if event._gateway_accepted:
+                        settle_replay_completion(event, ProcessingOutcome.SUCCESS)
                 return
             version = registration.get("version")
             if version is None:

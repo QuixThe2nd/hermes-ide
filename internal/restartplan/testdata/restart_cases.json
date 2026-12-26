@@ -496,6 +496,166 @@
       "expect_notify": false
     },
     {
+      "name": "delegation_block_running_owned_blocks",
+      "op": "delegation_block",
+      "status": "running",
+      "external": false,
+      "expect_blocks": true
+    },
+    {
+      "name": "delegation_block_stalling_owned_blocks",
+      "op": "delegation_block",
+      "status": "stalling",
+      "external": false,
+      "expect_blocks": true
+    },
+    {
+      "name": "delegation_block_finalizing_owned_blocks",
+      "op": "delegation_block",
+      "status": "finalizing",
+      "external": false,
+      "expect_blocks": true
+    },
+    {
+      "name": "delegation_block_finalizing_inside_bound_blocks",
+      "op": "delegation_block",
+      "status": "finalizing",
+      "external": false,
+      "age_seconds": 299,
+      "expect_blocks": true
+    },
+    {
+      "name": "delegation_block_finalizing_at_bound_stops_blocking",
+      "op": "delegation_block",
+      "status": "finalizing",
+      "external": false,
+      "age_seconds": 300,
+      "expect_blocks": false
+    },
+    {
+      "name": "delegation_block_running_has_no_time_bound",
+      "op": "delegation_block",
+      "status": "running",
+      "external": false,
+      "age_seconds": 86400,
+      "expect_blocks": true
+    },
+    {
+      "name": "delegation_block_running_external_never_blocks",
+      "op": "delegation_block",
+      "status": "running",
+      "external": true,
+      "expect_blocks": false
+    },
+    {
+      "name": "delegation_block_stalling_external_never_blocks",
+      "op": "delegation_block",
+      "status": "stalling",
+      "external": true,
+      "expect_blocks": false
+    },
+    {
+      "name": "delegation_block_finalizing_external_never_blocks",
+      "op": "delegation_block",
+      "status": "finalizing",
+      "external": true,
+      "expect_blocks": false
+    },
+    {
+      "name": "delegation_block_completed_never_blocks",
+      "op": "delegation_block",
+      "status": "completed",
+      "external": false,
+      "expect_blocks": false
+    },
+    {
+      "name": "delegation_block_failed_never_blocks",
+      "op": "delegation_block",
+      "status": "failed",
+      "external": false,
+      "expect_blocks": false
+    },
+    {
+      "name": "delegation_block_interrupted_never_blocks",
+      "op": "delegation_block",
+      "status": "interrupted",
+      "external": false,
+      "expect_blocks": false
+    },
+    {
+      "name": "delegation_block_unknown_status_never_blocks",
+      "op": "delegation_block",
+      "status": "unknown_future_status",
+      "external": false,
+      "expect_blocks": false
+    },
+    {
+      "name": "completion_hold_fresh_is_live",
+      "op": "completion_hold",
+      "age_seconds": 0,
+      "max_seconds": 300,
+      "expect_live": true
+    },
+    {
+      "name": "completion_hold_mid_window_is_live",
+      "op": "completion_hold",
+      "age_seconds": 42.5,
+      "max_seconds": 300,
+      "expect_live": true
+    },
+    {
+      "name": "completion_hold_at_bound_expires",
+      "op": "completion_hold",
+      "age_seconds": 300,
+      "max_seconds": 300,
+      "expect_live": false
+    },
+    {
+      "name": "completion_hold_past_bound_expires",
+      "op": "completion_hold",
+      "age_seconds": 3600,
+      "max_seconds": 300,
+      "expect_live": false
+    },
+    {
+      "name": "completion_hold_negative_age_expires",
+      "op": "completion_hold",
+      "age_seconds": -1,
+      "max_seconds": 300,
+      "expect_live": false
+    },
+    {
+      "name": "accepted_result_started_turn_delivers",
+      "op": "accepted_result",
+      "turn": "success",
+      "expect_settlement": "delivered"
+    },
+    {
+      "name": "accepted_result_unsettled_when_its_event_ends_is_returned",
+      "op": "accepted_result",
+      "turn": "success",
+      "event_ended": true,
+      "expect_settlement": "returned"
+    },
+    {
+      "name": "accepted_result_failed_before_turn_is_returned",
+      "op": "accepted_result",
+      "turn": "failure",
+      "expect_settlement": "returned"
+    },
+    {
+      "name": "accepted_result_cancelled_before_turn_is_returned",
+      "op": "accepted_result",
+      "turn": "cancelled",
+      "expect_settlement": "returned"
+    },
+    {
+      "name": "accepted_result_refused_turn_is_returned",
+      "op": "accepted_result",
+      "turn": "deferred",
+      "expect_settlement": "returned"
+    },
+    {
       "name": "stopping_ping_live_managed_successor_keeps_pinging",
       "op": "stopping_ping",
       "successor_identity": "live",

@@ -58,6 +58,32 @@
 //	  managed/handover bits mirror the hard_exit request shape; they never
 //	  change the answer — both of their outcomes stay silent.
 //
+//	{"op": "delegation_block", "status": string, "external": bool,
+//	 "age_seconds": float}
+//	  → prints {"blocks": bool}: may ONE async-delegation record in this
+//	  status pin a gateway restart (DelegationBlocksRestart)? Live statuses
+//	  (running/stalling/finalizing) block unless the record is external —
+//	  externally-driven records (a mission waiting on a human, an inline
+//	  wait) have no runner in this process and never pin it. age_seconds is
+//	  how long a finalizing record has been finalizing (absent: just now);
+//	  it stops blocking at the completion-hold bound.
+//
+//	{"op": "completion_hold", "age_seconds": float, "max_seconds": float}
+//	  → prints {"live": bool}: does a completion-delivery hold of this age
+//	  still pin a restart (CompletionHoldLive)? The bound lets an
+//	  undeliverable completion age out instead of holding the process
+//	  forever; its durable row stays pending for the next boot.
+//
+//	{"op": "accepted_result",
+//	 "turn": "success" | "failure" | "cancelled" | "deferred",
+//	 "event_ended": bool}
+//	  → prints {"settlement": "delivered" | "returned", "releases_hold": bool}:
+//	  what the ledger records for a background result an adapter accepted,
+//	  given what became of its turn (SettleAcceptedResult), and whether a
+//	  restart may stop waiting for it (OutcomeReleasesHold). event_ended
+//	  says that the end of the event's processing reports the turn, which
+//	  proves no delivery.
+//
 //	{"op": "stopping_ping", ...the stopping_notify inputs...}
 //	  → prints {"keep_pinging": bool}: must the stopping gateway keep sending
 //	  systemd WATCHDOG=1 until the stop has finished (KeepPingingOnAction)?
@@ -130,6 +156,13 @@ func main() {
 		IntervalSeconds     float64 `json:"interval_seconds"`
 		LagSeconds          float64 `json:"lag_seconds"`
 		Booting             bool    `json:"booting"`
+
+		Status     string  `json:"status"`
+		External   bool    `json:"external"`
+		AgeSeconds float64 `json:"age_seconds"`
+		MaxSeconds float64 `json:"max_seconds"`
+		Turn       string  `json:"turn"`
+		EventEnded bool    `json:"event_ended"`
 	}
 	if err := json.NewDecoder(os.Stdin).Decode(&request); err != nil {
 		fmt.Fprintf(os.Stderr, "restartplan: unreadable request: %v\n", err)
@@ -196,6 +229,21 @@ func main() {
 				request.SuccessorIdentity, request.NewerLiveGeneration,
 				request.SystemdManaged, request.MainpidHandoverDone,
 			))})
+	case "delegation_block":
+		emit(struct {
+			Blocks bool `json:"blocks"`
+		}{restartplan.DelegationBlocksRestart(request.Status, request.External, request.AgeSeconds)})
+	case "completion_hold":
+		emit(struct {
+			Live bool `json:"live"`
+		}{restartplan.CompletionHoldLive(request.AgeSeconds, request.MaxSeconds)})
+	case "accepted_result":
+		settlement := restartplan.SettleAcceptedResult(
+			restartplan.TurnOutcome(request.Turn), request.EventEnded)
+		emit(struct {
+			Settlement   restartplan.DeliveryOutcome `json:"settlement"`
+			ReleasesHold bool                        `json:"releases_hold"`
+		}{settlement, restartplan.OutcomeReleasesHold(settlement)})
 	case "stopping_ping":
 		emit(struct {
 			KeepPinging bool `json:"keep_pinging"`

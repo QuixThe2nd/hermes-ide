@@ -18,7 +18,7 @@ from typing import Any, Dict, Optional
 
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
-from gateway.platforms.event import MessageEvent, ProcessingOutcome
+from gateway.platforms.event import MessageEvent, ProcessingOutcome, settle_replay_completion
 from hermes_constants import get_default_hermes_root, get_hermes_home
 from plugins.platforms.discord.hub import default_socket_path
 
@@ -619,16 +619,17 @@ class DiscordHubClientAdapter(HubOverlapClientMixin, BasePlatformAdapter):
                 return
             owner = registration.get("owner")
             if owner != self._generation_id:
-                # A replay's completion callback is process-local. Decline it so
-                # its durable owner retains the claim instead of acknowledging a
-                # deserialized remote copy that could never settle the original.
-                if owner and not callable(getattr(event, "_gateway_replay_completion", None)):
+                # A replay's completion callback never crosses the hub: the routing receipt settles
+                # it here. Without one the event is declined and its durable owner keeps the claim.
+                if owner:
                     record = serialize_drain_event(session_key, event)
                     generation = await self._call("route", {
                         "session_key": session_key,
                         "record": record,
                     })
                     event._gateway_accepted = generation is not None
+                    if event._gateway_accepted:
+                        settle_replay_completion(event, ProcessingOutcome.SUCCESS)
                 return
             version = registration.get("version")
             if version is None:

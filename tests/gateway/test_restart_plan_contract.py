@@ -44,8 +44,11 @@ from gateway.restart import (
     resolve_planned_restart_exit_code,
     restart_transport_plan,
 )
+from gateway.completion_settlement import settlement_operation
+from gateway.platforms.event import MessageEvent, ProcessingOutcome, settle_finished_event, settle_replay_completion
 from gateway.run_shutdown import GatewayShutdownMixin
 from gateway.systemd_notify import SystemdWatchdog, handover_main_pid
+from tools.async_delegation_restart import completion_hold_live, unit_blocks_restart
 
 _REPO = Path(__file__).resolve().parents[2]
 _TABLE = _REPO / "internal" / "restartplan" / "testdata" / "restart_cases.json"
@@ -127,6 +130,15 @@ def _hard_exit_code(case):
 def _stopping_notify(case):
     """The stop-notification gate reads the same hard-exit action."""
     return stopping_notify_on_action(_hard_exit_action(case))
+
+def _accepted_result(case):
+    """Drive the runtime settlement of an event: which ledger operation does it run?"""
+    event, operations = MessageEvent(text=""), []
+    event._gateway_replay_completion = completion = lambda outcome: operations.append(settlement_operation(outcome))
+    completion.needs_turn = True
+    settle = settle_finished_event if case.get("event_ended") else settle_replay_completion
+    settle(event, ProcessingOutcome(case["turn"]))
+    return {"complete": "delivered", "return": "returned"}[operations[0]]
 
 def _keep_pinging(case):
     """Drive the runtime stop head itself: does it leave the watchdog running?"""
@@ -227,6 +239,11 @@ _OPS = {
     "hard_exit_code": _Op(_hard_exit_code, lambda go: go["code"] if go["exited"] else None,
                           lambda case: case["expect_code"] if case["expect_exited"] else None),
     "stopping_notify": _Op(_stopping_notify, itemgetter("notify"), itemgetter("expect_notify")),
+    "delegation_block": _Op(lambda case: unit_blocks_restart(case["status"], case["external"], case.get("age_seconds", 0)),
+                            itemgetter("blocks"), itemgetter("expect_blocks")),
+    "completion_hold": _Op(lambda case: completion_hold_live(case["age_seconds"], case["max_seconds"]),
+                           itemgetter("live"), itemgetter("expect_live")),
+    "accepted_result": _Op(_accepted_result, itemgetter("settlement"), itemgetter("expect_settlement")),
     "stopping_ping": _Op(_keep_pinging, itemgetter("keep_pinging"), itemgetter("expect_keep_pinging")),
     "held_adapter": _Op(_held_adapter, dict, itemgetter("expect_held")),
     "mainpid_datagram": _Op(_mainpid_datagram, itemgetter("datagram"), itemgetter("expect_datagram")),

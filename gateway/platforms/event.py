@@ -4,12 +4,15 @@ A leaf module: adapters, helpers and the runner import it, so it must not import
 gateway.platforms.*.
 """
 
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
 from gateway.session import SessionSource
+
+logger = logging.getLogger(__name__)
 
 
 class MessageType(Enum):
@@ -95,9 +98,11 @@ class MessageEvent:
     _goal_intent_held: Optional[str] = field(default=None, init=False, repr=False, compare=False)
     # (text, task) of this event's Goal Intent; a merged follow-up changes the text and is classified anew.
     _goal_intent_task: Any = field(default=None, init=False, repr=False, compare=False)
-    # Process-local replay settlement hook. The drain queue binds its record/claim
-    # identity before enqueue; base processing invokes it with the real outcome.
+    # Process-local replay settlement hook: the owner of a durable record binds it before
+    # enqueue; ``settle_replay_completion`` reports what became of the turn.
     _gateway_replay_completion: Any = field(default=None, init=False, repr=False, compare=False)
+    # The owner took its record back, so another turn will carry it: this event must not run.
+    _gateway_replay_returned: bool = field(default=False, init=False, repr=False, compare=False)
     # Original durable inbound ids absorbed by replay dedup/media merges. These move
     # with the completion callback so platform hooks can settle every accepted row.
     _gateway_replay_message_ids: List[str] = field(default_factory=list, init=False, repr=False, compare=False)
@@ -106,6 +111,10 @@ class MessageEvent:
     _incognito_reply_bounded: bool = field(default=False, init=False, repr=False, compare=False)
     # Run-owned final presentation snapshot; never deserialized from ingress metadata.
     _notification_reply_muted: Optional[bool] = field(default=None, init=False, repr=False, compare=False)
+
+    def answers_prompts(self) -> bool:
+        """Whether this may be the user's reply to a pending question; a background result never is."""
+        return self.allow_gateway_control and not self.internal
 
     def is_command(self) -> bool:
         """Check if this is a command message (e.g., /new, /reset)."""
@@ -164,11 +173,41 @@ def transfer_replay_completion(
                 previous(outcome)
             finally:
                 following(outcome)
+        combined.needs_turn = awaits_turn(consumer) or awaits_turn(incoming)
     else:
         combined = callback
     consumer._gateway_replay_completion = combined
     incoming._gateway_replay_completion = None
     return consumer
+
+
+def settle_replay_completion(event: Optional[MessageEvent], outcome: ProcessingOutcome) -> bool:
+    """Report the event's outcome to its replay owner, once: the first caller wins.
+    False means the owner already took the record back, so this event must not run."""
+    callback = getattr(event, "_gateway_replay_completion", None)
+    if not callable(callback):
+        return not getattr(event, "_gateway_replay_returned", False)
+    event._gateway_replay_returned = outcome is not ProcessingOutcome.SUCCESS
+    event._gateway_replay_completion = None
+    try:
+        return callback(outcome) is not False
+    except Exception:
+        # A failed settlement must not replace the turn's real outcome: a later replay resumes the claim.
+        logger.error("Replay completion failed", exc_info=True)
+        return True
+
+
+def awaits_turn(event: Optional[MessageEvent]) -> bool:
+    """Whether the event carries a background result that no turn has received yet."""
+    return getattr(getattr(event, "_gateway_replay_completion", None), "needs_turn", None) is True
+
+
+def settle_finished_event(event: Optional[MessageEvent], outcome: ProcessingOutcome) -> None:
+    """Settle an event whose processing is over. The launch of a turn settles the result it
+    receives, so one still waiting here reached none, whatever the handler returned."""
+    if outcome is ProcessingOutcome.SUCCESS and awaits_turn(event):
+        outcome = ProcessingOutcome.DEFERRED
+    settle_replay_completion(event, outcome)
 
 
 def inbound_platform_message_id(event: MessageEvent) -> Optional[str]:

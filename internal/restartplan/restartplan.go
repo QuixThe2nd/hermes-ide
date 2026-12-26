@@ -54,6 +54,8 @@ package restartplan
 import (
 	"errors"
 	"fmt"
+	"sync"
+	"time"
 )
 
 // Trigger names the door a restart request arrived through.
@@ -409,4 +411,287 @@ func Decide(trigger Trigger, supervised, container bool) (Plan, error) {
 		Detached:        !viaService,
 		SpawnsSuccessor: supervised || !viaService,
 	}, nil
+}
+
+// CompletionHoldMaxSeconds is the bound on how long a finished-but-
+// undelivered async-delegation completion may pin a gateway restart. It is
+// the twin of the Python constant _COMPLETION_HOLD_MAX_SECONDS in
+// tools/async_delegation_restart.py and MUST stay equal to it: both twins' tests
+// pin the value against the shared table, and a divergence would let the
+// two implementations disagree about when an undeliverable completion
+// stops blocking a restart. The watcher converges an unroutable row to
+// terminal "dropped" after its delivery attempts in ~16s of polls, so
+// 300s covers slow adapter admissions and reconnect flaps with a wide
+// margin while never pinning a restart meaningfully.
+const CompletionHoldMaxSeconds = 300.0
+
+// liveDelegationStates are the record statuses whose runner may still be
+// executing in this process. Twin of _LIVE_STATES in
+// tools/async_delegation.py.
+var liveDelegationStates = map[string]bool{
+	"running":    true,
+	"stalling":   true,
+	"finalizing": true,
+}
+
+// DelegationBlocksRestart decides whether ONE async-delegation record may
+// pin a gateway restart: a live state whose runner this process owns.
+// Twin of tools/async_delegation_restart.py::unit_blocks_restart.
+//
+// Records flagged external — register_background_delegation (a mission
+// waiting on a human) and register_inline_wait records — have no runner
+// in this process: the completion arrives from wherever the waiter lives,
+// so counting them could park a restart forever on a person. A record in
+// any terminal or unknown status has no live runner either; unknown
+// statuses fall to "does not block" deliberately — a status string from
+// the future must not be able to wedge the restart machinery, and the
+// producer side only ever writes the known states.
+//
+// finalizingSeconds is how long a "finalizing" record has been storing and
+// publishing its result. That takes milliseconds, but a write that failed
+// leaves the record in this state for the life of the process, so it stops
+// blocking at CompletionHoldMaxSeconds like the delivery hold it precedes.
+// Other statuses ignore it: a running child may take as long as it needs.
+func DelegationBlocksRestart(status string, external bool, finalizingSeconds float64) bool {
+	if external || !liveDelegationStates[status] {
+		return false
+	}
+	return status != "finalizing" || CompletionHoldLive(finalizingSeconds, CompletionHoldMaxSeconds)
+}
+
+// CompletionHoldLive decides whether a completion-delivery hold of this
+// age still pins a gateway restart. Twin of
+// tools/async_delegation_restart.py::completion_hold_live.
+//
+// A hold is taken when this process publishes a finished completion onto
+// the completion queue and released when the delivery settles (delivered
+// or terminally dropped). While live, the restart must keep waiting so
+// stop() cannot interrupt the window where only the durable row would
+// carry the result to the next boot. The bound exists so an
+// undeliverable completion (missing adapter, exhausted retries) cannot
+// pin the process forever: an aged-out hold simply stops counting — the
+// durable row stays "pending" and the next boot replays the result.
+// Negative ages (a clock that moved backwards) read as expired too: the
+// Python twin's contract is 0 <= age < max, and only a hold inside that
+// window may pin the restart.
+func CompletionHoldLive(ageSeconds, maxSeconds float64) bool {
+	return ageSeconds >= 0 && ageSeconds < maxSeconds
+}
+
+// DeliveryOutcome names one settlement a published completion can undergo
+// after this process placed it on the completion queue. It is the twin of
+// the delivery transitions in tools/async_delegation.py: every place the
+// durable row's delivery_state changes maps to exactly one outcome here.
+type DeliveryOutcome string
+
+const (
+	// OutcomeDelivered is a delivered settle: the rail ack
+	// (complete_completion_delivery, mark_completion_delivered) or an
+	// inline settle (a won claim_inline_takeover,
+	// finalize_inline_delivery). The row is terminal.
+	OutcomeDelivered DeliveryOutcome = "delivered"
+	// OutcomeDropped is a terminally-dropped settle: a permanently-gone
+	// target (drop_completion_delivery) or the exhausted delivery-attempt
+	// budget (release_completion_delivery's capped branch). The row is
+	// terminal and never replays.
+	OutcomeDropped DeliveryOutcome = "dropped"
+	// OutcomeRetry is an ordinary release: the claim failed and the row
+	// returns to pending so another consumer may retry. Delivery is still
+	// owed, so the hold must stay.
+	OutcomeRetry DeliveryOutcome = "retry"
+	// OutcomeDeferred returns an unadmitted completion to pending without
+	// spending a delivery attempt (defer_completion_delivery). Delivery is
+	// still owed, so the hold must stay.
+	OutcomeDeferred DeliveryOutcome = "deferred"
+	// OutcomeTakeoverLost is a lost inline takeover: a live rail consumer
+	// holds a fresh claim on the row, so its delivery — and this process's
+	// hold — continues exactly as before.
+	OutcomeTakeoverLost DeliveryOutcome = "takeover_lost"
+	// OutcomeReturned hands an accepted completion back because its turn
+	// never started (return_completion_delivery). The row is pending again
+	// and the attempt is refunded, but this process will not retry it: it is
+	// the next start's to replay, so this restart owes it nothing more.
+	OutcomeReturned DeliveryOutcome = "returned"
+)
+
+// OutcomeReleasesHold decides whether one delivery outcome settles this
+// process's completion-delivery hold. Twin of the release call sites in
+// tools/async_delegation.py.
+//
+// The hold spans queue publication until this process is done with the row:
+// delivered and dropped make it terminal, returned leaves it to the next
+// start. Retry, defer, and a lost takeover leave the row pending with this
+// process (or a live consumer) still owing the delivery, so the restart
+// must keep waiting. An unrecognized outcome keeps the hold: a settle
+// string from the future must not silently free a restart that may still
+// be carrying an undelivered result; the bound (CompletionHoldMaxSeconds)
+// is the only other release valve, and it leaves the durable row pending
+// for the next boot.
+func OutcomeReleasesHold(outcome DeliveryOutcome) bool {
+	switch outcome {
+	case OutcomeDelivered, OutcomeDropped, OutcomeReturned:
+		return true
+	default:
+		return false
+	}
+}
+
+// TurnOutcome names what became of the turn an accepted completion asked
+// for. Twin of gateway/platforms/event.py::ProcessingOutcome.
+type TurnOutcome string
+
+const (
+	// TurnStarted: the agent run received the result's text, so it now
+	// counts as active work of its own, or the hub confirmed that the
+	// successor took the event.
+	TurnStarted TurnOutcome = "success"
+	// TurnFailed: an error ended the event before the agent ran.
+	TurnFailed TurnOutcome = "failure"
+	// TurnCancelled: stop() or an adapter replacement cancelled the task.
+	TurnCancelled TurnOutcome = "cancelled"
+	// TurnRefused: the drain gate, a session cap or a full queue declined it.
+	TurnRefused TurnOutcome = "deferred"
+)
+
+// SettleAcceptedResult decides what the ledger records for a completion an
+// adapter accepted. Twin of
+// gateway/completion_settlement.py::settlement_operation, and of
+// gateway/platforms/event.py::settle_finished_event for eventEnded.
+//
+// Acceptance only schedules a task or queues the event, so it settles
+// nothing: a row marked delivered there is lost when the restart cancels
+// the task. Only a started turn delivers. Every other end, a future outcome
+// included, returns the row, because replaying a result is recoverable and
+// losing it is not.
+//
+// eventEnded means that the report comes from the end of the event's
+// processing. The launch and the hub settle at once and the first report
+// wins, so a result still unsettled there reached no agent. The handler can
+// return without a turn and without an error (a /stop, a session that moved,
+// an unreadable transcript), so its success proves nothing about the result.
+func SettleAcceptedResult(turn TurnOutcome, eventEnded bool) DeliveryOutcome {
+	if turn == TurnStarted && !eventEnded {
+		return OutcomeDelivered
+	}
+	return OutcomeReturned
+}
+
+// CompletionHoldLedger is the twin of the _completion_holds registry in
+// tools/async_delegation_restart.py: the in-memory pins a process takes when it
+// publishes a finished completion onto the shared queue, counted by the
+// restart accounting so stop() cannot strand a result between queue and
+// chat delivery.
+//
+// The registry is guarded by a mutex for the same reason the Python twin
+// takes _records_lock: a completion is published on a worker thread while
+// the watcher settles deliveries and the restart accounting counts, all
+// concurrently. And like the Python twin, every stamp and every sweep
+// sample is taken UNDER that mutex: a count whose clock sample predates
+// its lock can be older than a hold registered in the gap, and the
+// resulting negative age would prune that new, unsettled pin.
+//
+// ORDERING CONTRACT (the defect this pins): Register MUST run before the
+// event is handed to any consumer (the queue put). A consumer fast enough
+// to pop and settle inside the put releases the pin through Settle; if
+// Register ran after the put, that early settle would find nothing and the
+// late Register would leave a stale pin holding the restart for the full
+// bound although the result was delivered. Settle of an unregistered id is
+// a no-op BY DESIGN — it makes the register-before-put order safe — so the
+// order is the whole contract.
+type CompletionHoldLedger struct {
+	mu    sync.Mutex
+	holds map[string]float64
+	// clock stamps registrations and sweeps; read ONLY while mu is held,
+	// mirroring the Python twin's _hold_clock() under _records_lock.
+	clock func() float64
+}
+
+// monotonicStart anchors the default ledger clock: seconds on a
+// process-local monotonic scale, matching the Python twin's
+// time.monotonic().
+var monotonicStart = time.Now()
+
+func monotonicClock() float64 {
+	return time.Since(monotonicStart).Seconds()
+}
+
+// NewCompletionHoldLedger returns an empty ledger stamped by the
+// monotonic process clock.
+func NewCompletionHoldLedger() *CompletionHoldLedger {
+	return newCompletionHoldLedger(monotonicClock)
+}
+
+// newCompletionHoldLedger returns an empty ledger stamped by clock — the
+// seam tests use to pin exact hold ages.
+func newCompletionHoldLedger(clock func() float64) *CompletionHoldLedger {
+	return &CompletionHoldLedger{holds: map[string]float64{}, clock: clock}
+}
+
+// Register pins one published completion, stamped by the ledger clock
+// UNDER the mutex — the sample cannot straddle a concurrent sweep. An
+// empty id pins nothing, mirroring the Python twin's guard (a legacy
+// event without a delegation id takes no hold). Re-registering the same
+// id restarts its window, matching the overwrite in enqueue_held.
+func (l *CompletionHoldLedger) Register(id string) {
+	if id == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.holds[id] = l.clock()
+}
+
+// Accept pins a completion an adapter is about to accept unless a pin
+// already exists, and reports whether it took one. Twin of
+// tools/async_delegation_restart.py::hold_accepted_completion.
+//
+// A completion restored from an earlier process has no pin from
+// publication. An existing pin keeps its age: acceptance must not restart
+// the bound, or a result accepted over and over could hold a restart
+// forever. The caller releases only a pin it took itself.
+func (l *CompletionHoldLedger) Accept(id string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, held := l.holds[id]; held || id == "" {
+		return false
+	}
+	l.holds[id] = l.clock()
+	return true
+}
+
+// Settle records one delivery outcome against the pin for id and reports
+// whether a live pin was released. Only terminal outcomes release (see
+// OutcomeReleasesHold); settling an id with no pin is a no-op, which is
+// what makes the register-before-put ordering safe against a consumer
+// settling inside the put.
+func (l *CompletionHoldLedger) Settle(id string, outcome DeliveryOutcome) bool {
+	if !OutcomeReleasesHold(outcome) {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, ok := l.holds[id]; !ok {
+		return false
+	}
+	delete(l.holds, id)
+	return true
+}
+
+// LiveCount reports how many pins still block a restart, forgetting the
+// ones whose bound lapsed. Twin of
+// tools/async_delegation_restart.py::completion_delivery_hold_count: the
+// clock is sampled UNDER the mutex, so a registration can never land
+// between the sample and the sweep and be pruned by a stale now; and
+// expiry drops only the in-memory pin — the durable row stays pending,
+// so the next boot replays the completion instead of losing it.
+func (l *CompletionHoldLedger) LiveCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.clock()
+	for id, publishedAt := range l.holds {
+		if !CompletionHoldLive(now-publishedAt, CompletionHoldMaxSeconds) {
+			delete(l.holds, id)
+		}
+	}
+	return len(l.holds)
 }

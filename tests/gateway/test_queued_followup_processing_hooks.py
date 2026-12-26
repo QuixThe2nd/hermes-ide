@@ -214,6 +214,22 @@ async def test_queued_followup_fires_processing_hooks(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_depth_limit_keeps_every_queued_event_in_order(monkeypatch, tmp_path):
+    """At the recursion limit the next event goes back to the slot, where the drain had already staged its successor."""
+    _TwoTurnAgent.calls = []
+    _install_fake_agent(monkeypatch, tmp_path, _TwoTurnAgent)
+    adapter = HookRecordingAdapter()
+    runner = _make_runner(adapter)
+    events = [MessageEvent(text=text, source=_source(), message_id=text) for text in ("a", "b", "c")]
+    adapter._pending_messages[SESSION_KEY] = events[0]
+    runner._session_state(SESSION_KEY).conversation.queued_events.extend(events[1:])
+    await runner._run_agent(message="first", context_prompt="", history=[], source=_source(), session_id="sess-depth",
+                            session_key=SESSION_KEY, _interrupt_depth=runner._MAX_INTERRUPT_DEPTH)
+    assert _TwoTurnAgent.calls == ["first"]
+    assert [adapter._pending_messages[SESSION_KEY], *runner._overflow_queue(SESSION_KEY)] == events
+
+
+@pytest.mark.asyncio
 async def test_queued_followup_failure_completes_the_hook(monkeypatch, tmp_path):
     """A follow-up turn that blows up still closes its hook, so a platform
     never strands a 'still working' marker on the user's message."""
@@ -245,7 +261,8 @@ async def test_queued_followup_failure_completes_the_hook(monkeypatch, tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_synthetic_followup_is_not_acknowledged(monkeypatch, tmp_path):
+@pytest.mark.parametrize("draining", [False, True])
+async def test_synthetic_followup_is_not_acknowledged(monkeypatch, tmp_path, draining):
     """Drains with no inbound platform message — /goal continuations, wake-ups,
     CLI hand-offs — carry no message_id and must stay silent: there is nothing
     on the platform to react to."""
@@ -254,6 +271,7 @@ async def test_synthetic_followup_is_not_acknowledged(monkeypatch, tmp_path):
 
     adapter = HookRecordingAdapter()
     runner = _make_runner(adapter)
+    runner._draining = adapter.supports_overlap_restart = draining
 
     adapter._pending_messages[SESSION_KEY] = MessageEvent(
         text="synthetic continuation",
@@ -261,6 +279,8 @@ async def test_synthetic_followup_is_not_acknowledged(monkeypatch, tmp_path):
         source=_source(),
         message_id=None,
     )
+    settled: list = []
+    adapter._pending_messages[SESSION_KEY]._gateway_replay_completion = settled.append
 
     result = await runner._run_agent(
         message="the first turn",
@@ -271,12 +291,15 @@ async def test_synthetic_followup_is_not_acknowledged(monkeypatch, tmp_path):
         session_key=SESSION_KEY,
     )
 
-    # It still ran — we only suppressed the acknowledgement, not the turn.
-    assert result["final_response"] == "done-2"
-    assert _TwoTurnAgent.calls == ["the first turn", "synthetic continuation"]
+    # Not acknowledged, but still run, unless a draining hub transport leaves it to its successor.
+    turns = ["the first turn"] if draining else ["the first turn", "synthetic continuation"]
+    assert _TwoTurnAgent.calls == turns
+    assert result["final_response"] == f"done-{len(turns)}"
 
     assert adapter.started == []
     assert adapter.completed == []
+    # Base never processes this event, so the lane settles its durable claim itself.
+    assert settled == [ProcessingOutcome.DEFERRED if draining else ProcessingOutcome.SUCCESS]
 
 
 @pytest.mark.asyncio

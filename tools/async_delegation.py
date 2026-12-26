@@ -67,6 +67,7 @@ the foreground ``delegate_assistant`` mission wait).
 from __future__ import annotations
 
 import contextvars
+import functools
 import json
 import logging
 import os
@@ -242,6 +243,8 @@ def _persist_dispatch(record: Dict[str, Any], *, replace: bool = True) -> None:
         )
         if key in record
     }
+    # Pruned first: the insert is the last write, so a locked ledger leaves no row behind.
+    _prune_durable_records()
     with _DB_LOCK, _transaction() as conn:
         # ``replace``=False keeps an already-written row intact: a delegation
         # registered at accept time (``register_background_delegation``)
@@ -258,7 +261,6 @@ def _persist_dispatch(record: Dict[str, Any], *, replace: bool = True) -> None:
             (record["delegation_id"], record.get("session_key", ""), record.get("origin_ui_session_id", ""),
              record.get("parent_session_id"), record["dispatched_at"], now, os.getpid(), owner_started_at,
              json.dumps(task_payload), record.get("origin_session_id", "")))
-    _prune_durable_records()
 
 
 def _prune_durable_records() -> None:
@@ -465,6 +467,19 @@ def _update_delivery(sql: str, params: tuple) -> bool:
         return conn.execute(sql, params).rowcount == 1
 
 
+def _settles_hold(settle: Callable[..., bool]) -> Callable[..., bool]:
+    """Settling a row for good also ends its hold on a restart; losing the row keeps the hold."""
+    @functools.wraps(settle)
+    def wrapper(delegation_id: str, *args, **kwargs) -> bool:
+        settled = settle(delegation_id, *args, **kwargs)
+        if settled:
+            from tools.async_delegation_restart import _release_completion_hold
+            _release_completion_hold(delegation_id)
+        return settled
+    return wrapper
+
+
+@_settles_hold
 def mark_completion_delivered(delegation_id: str) -> bool:
     """Atomically acknowledge successful injection of a durable completion."""
     now = time.time()
@@ -473,6 +488,7 @@ def mark_completion_delivered(delegation_id: str) -> bool:
            WHERE delegation_id=? AND delivery_state!='delivered'""", (now, now, delegation_id))
 
 
+@_settles_hold
 def finalize_inline_delivery(delegation_id: str, status: str) -> bool:
     """Retire a durable row whose outcome was delivered INLINE, not on the rail.
 
@@ -510,6 +526,7 @@ def claim_completion_delivery(delegation_id: str, claim_id: str) -> bool:
         return cur.rowcount == 1
 
 
+@_settles_hold
 def claim_inline_takeover(delegation_id: str, status: str = "completed") -> bool:
     """Atomically let an INLINE reader own one terminal delivery.
 
@@ -635,16 +652,18 @@ def release_completion_delivery(delegation_id: str, claim_id: str) -> bool:
                WHERE delegation_id=? AND delivery_state='pending'
                  AND delivery_claim=? AND delivery_attempts>=?""",
             (now, delegation_id, claim_id, _MAX_DELIVERY_ATTEMPTS))
-        if capped.rowcount == 1:
-            logger.warning("Async delegation %s exhausted its %d delivery attempts; "
-                           "marking terminally dropped (result remains queryable).",
-                           delegation_id, _MAX_DELIVERY_ATTEMPTS)
-            return True
-        cur = conn.execute("""UPDATE async_delegations SET delivery_claim=NULL,
-                      delivery_claimed_at=NULL, updated_at=?
-               WHERE delegation_id=? AND delivery_state='pending'
-                 AND delivery_claim=?""", (now, delegation_id, claim_id))
-        return cur.rowcount == 1
+        if capped.rowcount != 1:
+            cur = conn.execute("""UPDATE async_delegations SET delivery_claim=NULL,
+                          delivery_claimed_at=NULL, updated_at=?
+                   WHERE delegation_id=? AND delivery_state='pending'
+                     AND delivery_claim=?""", (now, delegation_id, claim_id))
+            return cur.rowcount == 1
+    logger.warning("Async delegation %s exhausted its %d delivery attempts; "
+                   "marking terminally dropped (result remains queryable).",
+                   delegation_id, _MAX_DELIVERY_ATTEMPTS)
+    from tools.async_delegation_restart import _release_completion_hold
+    _release_completion_hold(delegation_id)
+    return True
 
 
 def defer_completion_delivery(delegation_id: str, claim_id: str) -> bool:
@@ -656,6 +675,30 @@ def defer_completion_delivery(delegation_id: str, claim_id: str) -> bool:
         (time.time(), delegation_id, claim_id))
 
 
+def return_completion_delivery(delegation_id: str, claim_id: str) -> bool:
+    """Hand back an accepted completion whose turn never started, for the next start to replay.
+    The hold goes first: a locked ledger must not keep a restart waiting for it."""
+    from tools.async_delegation_restart import _release_completion_hold
+    _release_completion_hold(delegation_id)
+    return defer_completion_delivery(delegation_id, claim_id)
+
+
+def renew_completion_claim(delegation_id: str, claim_id: str) -> bool:
+    """Keep the claim of an accepted completion whose turn is still waiting to start."""
+    return _update_delivery("""UPDATE async_delegations SET delivery_claimed_at=?
+           WHERE delegation_id=? AND delivery_state='pending' AND delivery_claim=?""",
+        (time.time(), delegation_id, claim_id))
+
+
+def completion_claimed(delegation_id: str) -> bool:
+    """Whether a consumer holds this pending row right now and may still hand it back."""
+    with _DB_LOCK, _transaction() as conn:
+        return conn.execute("""SELECT 1 FROM async_delegations WHERE delegation_id=?
+               AND delivery_state='pending' AND delivery_claimed_at >= ?""",
+            (delegation_id, time.time() - 300)).fetchone() is not None
+
+
+@_settles_hold
 def drop_completion_delivery(delegation_id: str, claim_id: str) -> bool:
     """Terminally drop a claimed completion whose target is permanently gone (the
     spawning session ended at an explicit user boundary such as /new or reset).
@@ -668,6 +711,7 @@ def drop_completion_delivery(delegation_id: str, claim_id: str) -> bool:
              AND delivery_claim=?""", (time.time(), delegation_id, claim_id))
 
 
+@_settles_hold
 def complete_completion_delivery(delegation_id: str, claim_id: str) -> bool:
     """Acknowledge acceptance for the consumer holding this claim."""
     now = time.time()
@@ -906,15 +950,15 @@ def _dispatch_admitted(
             return {"status": "rejected", "error": capacity_error()}
         _records[delegation_id] = record
         live_units = sum(1 for r in _records.values() if r.get("status") in _LIVE_STATES)
-    _persist_dispatch(record)
-    # Units of one call share a slot, so live units can exceed slots: size the pool by units or a
-    # unit queues behind a full pool and the stale monitor kills it before its child ever starts.
-    executor = _get_executor(max(max_async_children, live_units))
+    launched = threading.Event()  # set once the ledger row is committed, or the dispatch is withdrawn
 
     def _worker() -> None:
         from tools.interrupt import clear_current_thread_interrupt
 
         result: Dict[str, Any] = {}
+        launched.wait()
+        if record["status"] == "withdrawn":
+            return
         status = "error"
         with _records_lock:
             rec = _records.get(delegation_id)
@@ -954,16 +998,26 @@ def _dispatch_admitted(
     # The outer dispatch reservation prevents a freeze during this handoff. Retain a worker
     # reservation too: the stall monitor may finalize its registry record before it really exits.
     retirement.acquire()
+    future = None
     try:
+        # Units of one call share a slot, so live units can exceed slots: size the pool by units or a
+        # unit queues behind a full pool and the stale monitor kills it before its child ever starts.
+        executor = _get_executor(max(max_async_children, live_units))
         future = executor.submit(propagate_context_to_thread(_worker))
         future.add_done_callback(lambda _: retirement.release())
-    except Exception as exc:  # pragma: no cover — pool submit failure is rare
-        retirement.release()
+        # Last, so every failure before the runner starts leaves no row to delete from a locked ledger.
+        _persist_dispatch(record)
+    except BaseException as exc:
         with _records_lock:
+            record["status"] = "withdrawn"
             _records.pop(delegation_id, None)
-        with _DB_LOCK, _transaction() as conn:
-            conn.execute("DELETE FROM async_delegations WHERE delegation_id=?", (delegation_id,))
-        return {"status": "rejected", "error": f"Failed to schedule async delegation{label}: {exc}"}
+        if future is None:
+            retirement.release()
+            if isinstance(exc, Exception):
+                return {"status": "rejected", "error": f"Failed to schedule async delegation{label}: {exc}"}
+        raise
+    finally:
+        launched.set()
     if progress_fn is not None:
         _ensure_stale_monitor()
     return {"status": "dispatched", "delegation_id": delegation_id}
@@ -1041,11 +1095,13 @@ def _finalize(delegation_id: str, result: Any, status: str) -> None:
     stays active ("finalizing") until durable persistence and queue publication finish; otherwise
     process shutdown can kill this daemon worker after status flips but before SQLite commits.
     A second call for the same id (late runner return after a forced stall) is a no-op."""
+    from tools.async_delegation_restart import _hold_clock
     with _records_lock:
         record = _records.get(delegation_id)
         if record is None or record.get("status") not in _ACTIVE_STATES:
             return
         record["status"] = "finalizing"
+        record["_finalizing_since"] = _hold_clock()
         record["goal_result_pending"] = True
         record["completed_at"] = time.time()
         record["interrupt_fn"] = None  # drop the closure; child is done
@@ -1094,17 +1150,9 @@ def publish_terminal_event(evt: Dict[str, Any], result: Dict[str, Any]) -> bool:
             return False
 
     _persist_completion(evt, result)
+    from tools.async_delegation_restart import enqueue_held
     try:
-        from tools.process_registry import process_registry
-    except Exception as exc:  # pragma: no cover
-        logger.error(
-            "Async delegation %s finished but process_registry import failed; "
-            "result lost: %s",
-            delegation_id, exc,
-        )
-        return False
-    try:
-        process_registry.completion_queue.put(evt)
+        enqueue_held(evt)
     except Exception as exc:  # pragma: no cover
         logger.error(
             "Async delegation %s: failed to enqueue completion event; "
@@ -1122,12 +1170,6 @@ def _push_completion_event(record: Dict[str, Any], result: Dict[str, Any], statu
     must not crash the worker, but it WOULD mean a silently-lost result, so we log loudly."""
     is_batch = bool(record.get("is_batch"))
     label = " batch" if is_batch else ""
-    try:
-        from tools.process_registry import process_registry
-    except Exception as exc:  # pragma: no cover
-        logger.error(f"Async delegation{label} %s finished but process_registry import failed; "
-                     "result lost: %s", record.get("delegation_id"), exc)
-        return
     dispatched_at = record.get("dispatched_at") or time.time()
     completed_at = record.get("completed_at") or time.time()
     if is_batch:
@@ -1167,8 +1209,9 @@ def _push_completion_event(record: Dict[str, Any], result: Dict[str, Any], statu
     except Exception as exc:  # noqa: BLE001 — a lost durable row is recoverable; a lost result + leaked slot is not
         logger.error(f"Async delegation{label} %s: durable completion write failed; delivering in-memory "
                      "only (a restart may report this unit as unknown): %s", record.get("delegation_id"), exc)
+    from tools.async_delegation_restart import enqueue_held
     try:
-        process_registry.completion_queue.put(evt)
+        enqueue_held(evt)
     except Exception as exc:  # pragma: no cover
         logger.error(f"Async delegation{label} %s: failed to enqueue completion event; "
                      "result lost: %s", record.get("delegation_id"), exc)
@@ -1228,67 +1271,6 @@ def _stamp_event_provenance(evt: Dict[str, Any], record: Dict[str, Any]) -> None
     if record.get("result_kind"):
         evt["result_kind"] = record["result_kind"]
     evt["background"] = True
-
-
-def _finalize_batch(
-    delegation_id: str, combined: Dict[str, Any], status: str
-) -> None:
-    """Mark a batch record complete and push ONE combined completion event."""
-    claimed = _begin_finalization(delegation_id)
-    if claimed is None:
-        return
-    event_record, _interrupt_fn = claimed
-
-    _push_batch_completion_event(event_record, combined, status)
-    _finish_finalization(delegation_id, status)
-
-
-def _push_batch_completion_event(
-    event_record: Dict[str, Any], combined: Dict[str, Any], status: str
-) -> None:
-    """Build + publish a combined async-delegation batch completion event."""
-    dispatched_at = event_record.get("dispatched_at") or time.time()
-    completed_at = event_record.get("completed_at") or time.time()
-    evt = {
-        "type": "async_delegation",
-        "delegation_id": event_record.get("delegation_id"),
-        "session_key": event_record.get("session_key", ""),
-        "origin_ui_session_id": event_record.get("origin_ui_session_id", ""),
-        "origin_session_id": event_record.get("origin_session_id", ""),
-        "parent_session_id": event_record.get("parent_session_id"),
-        "goal": event_record.get("goal", ""),
-        "goals": event_record.get("goals"),
-        "context": event_record.get("context"),
-        "toolsets": event_record.get("toolsets"),
-        "role": event_record.get("role"),
-        "model": event_record.get("model"),
-        "status": status,
-        "is_batch": True,
-        # The full per-task results list — the formatter renders a
-        # consolidated multi-task block from this.
-        "results": combined.get("results") or [],
-        # Per-task live transcript log paths (cache/delegation/live/...).
-        # They persist after completion and double as the full-fidelity
-        # operational record of each child's run.
-        "live_transcripts": combined.get("live_transcripts"),
-        "error": combined.get("error"),
-        "total_duration_seconds": combined.get("total_duration_seconds"),
-        "dispatched_at": dispatched_at,
-        "completed_at": completed_at,
-    }
-    _stamp_event_provenance(evt, event_record)
-    # Structured stall metadata (#51690) — additive, present only on
-    # stall-monitor finalizations.
-    for _k in (
-        "stalled_after_quiet_seconds",
-        "stall_threshold_seconds",
-        "stall_phase",
-        "stall_grace_seconds",
-    ):
-        if _k in combined:
-            evt[_k] = combined[_k]
-    publish_terminal_event(evt, combined)
-
 
 
 # ── Stale monitor ───────────────────────────────────────────────────────────
@@ -1970,12 +1952,12 @@ def finalize_external_delegation(delegation_id: str, status: str) -> None:
     """Retire an externally-driven delegation's in-memory record.
 
     ``register_background_delegation`` / ``register_inline_wait`` records
-    have no worker of ours, so nothing ever runs ``_begin_finalization`` for
+    have no worker of ours, so nothing ever runs ``_finalize`` for
     them: whoever publishes the terminal event must also retire the record
     here, or it pins a phantom ``running`` unit against ``active_count()``
     (capacity accounting, scale-to-zero) for the life of the process.
 
-    Mirrors ``_finish_finalization``: terminal status, then the same
+    Mirrors the end of ``_finalize``: terminal status, then the same
     bounded-retention prune executor-owned records get.
     """
     with _records_lock:
@@ -2061,7 +2043,12 @@ def register_background_delegation(
         ):
             return {"status": "duplicate", "delegation_id": delegation_id}
         _records[delegation_id] = record
-    _persist_dispatch(record)
+    try:
+        _persist_dispatch(record)
+    except BaseException:
+        with _records_lock:
+            _records.pop(delegation_id, None)
+        raise
     return {"status": "dispatched", "delegation_id": delegation_id}
 
 
@@ -2209,8 +2196,10 @@ def _reset_for_tests() -> None:
         thread, _monitor_thread = _monitor_thread, None
     if thread is not None and thread.is_alive():
         thread.join(timeout=2)
+    from tools.async_delegation_restart import _completion_holds
     with _records_lock:
         _records.clear()
+        _completion_holds.clear()
 
 
 # ---- BEGIN PLUGIN-COMPAT (revert-scheduled; see COMPAT_MANIFEST.md) ----

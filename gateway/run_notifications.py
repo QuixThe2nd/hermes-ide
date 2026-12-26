@@ -48,6 +48,8 @@ _DURABLE_CLAIM_OPS = {
     "drop": ("drop_completion_delivery", "Could not drop durable completion claim"),
     "release": ("release_completion_delivery", "Could not release durable completion claim"),
     "defer": ("defer_completion_delivery", "Could not defer unadmitted completion claim"),
+    "return": ("return_completion_delivery", "Could not hand back a completion whose turn did not start"),
+    "renew": ("renew_completion_claim", "Could not renew a waiting completion claim"),
     "complete": ("complete_completion_delivery", "Could not acknowledge durable completion claim"),
 }
 
@@ -1287,6 +1289,7 @@ class GatewayNotificationsMixin:
                 message_id=_anchor, metadata=metadata,
                 ledger_message_id=ledger_message_id,
             )
+            synth_event._gateway_replay_completion = evt.pop("_settlement", None)
             if evt.get("type") == "async_delegation":
                 from tools.process_registry_notifications import delegation_receipt
                 synth_event._goal_results = [delegation_receipt(evt), *evt.get("_sibling_receipts", ())]
@@ -1520,10 +1523,11 @@ class GatewayNotificationsMixin:
     async def _deliver_completion_notification(
         self, synth_text: str, evt: dict, *, sibling_claims=(),
     ) -> Optional[bool]:
-        """Acknowledge one admitted batch, refund refusals, or release failed deliveries.
+        """Deliver one batch, refund refusals, or release failed deliveries.
 
-        True means adapter admission, not model execution; None means deduplicated or
-        terminal. False remains retryable. Claims are settled together for every sibling.
+        True means adapter admission, not model execution: the rows are acknowledged when the
+        turn starts (``completion_settlement``). None means deduplicated or terminal. False
+        remains retryable. Claims are settled together for every sibling.
         """
         async with self._completion_event_scope(evt):
             return await self._deliver_completion_notification_scoped(
@@ -1532,44 +1536,40 @@ class GatewayNotificationsMixin:
     async def _deliver_completion_notification_scoped(
         self, synth_text: str, evt: dict, *, sibling_claims=(),
     ) -> Optional[bool]:
+        from gateway.completion_settlement import CompletionSettlement
         from gateway.wake import WakeNotAccepted
-        identity = self._completion_delivery_identity(evt)
-        claim = self._CompletionClaim()
-        accepted = identity_claimed = refused = False
+        settlement = CompletionSettlement(self)
+        operation: Optional[str] = "release"
         try:
+            for sibling, claim_id in sibling_claims:
+                settlement.add(sibling, claim_id)
             claim = await self._preflight_completion_delivery(evt)
+            settlement.add(evt, claim.claim_id)
             if not claim.proceed:
                 return claim.early_result
-            if identity is not None:
-                if self._completion_identity_seen(identity, claim=True):
-                    return None
-                identity_claimed = True
+            # The primary first: a replayed copy of it batched as a sibling must not claim its identity.
+            if not settlement.own_identity(evt):
+                return None
+            for sibling, _claim_id in sibling_claims:
+                settlement.own_identity(sibling)
             if sibling_claims:
                 from tools.process_registry_notifications import delegation_receipt
                 evt = dict(evt, _sibling_receipts=[delegation_receipt(e) for e, _ in sibling_claims])
+            if settlement.claims:
+                settlement.hold_restart()
+                evt = dict(evt, _settlement=settlement)
             injection_result = await self._inject_watch_notification(synth_text, evt, raise_not_accepted=True)
             if injection_result is not True:
                 return injection_result
-            accepted = True
-            if identity is not None:
-                with self._completion_delivery_lock:
-                    self._mark_completions_delivered_locked((identity,))
+            # An accepted event took the settlement along and closes it when its turn starts.
+            operation = None if settlement.claims and "_settlement" not in evt else "complete"
             return True
         except WakeNotAccepted:
-            refused = True
+            operation = "defer"
             return False
         finally:
-            if identity_claimed and not accepted:
-                with self._completion_delivery_lock:
-                    self._completion_deliveries_inflight.discard(identity)
-            operation = "complete" if accepted else "defer" if refused else "release"
-            if claim.claim_id:
-                self._settle_durable_claim(operation, claim.delegation_id, claim.claim_id)
-            for sibling, claim_id in sibling_claims:
-                if claim_id:
-                    self._settle_durable_claim(operation, sibling["delegation_id"], claim_id)
-            if accepted and sibling_claims:
-                self._record_coalesced_completion_siblings([event for event, _claim_id in sibling_claims])
+            if operation:
+                settlement.close(operation)
 
     @staticmethod
     def _event_route_key(evt: dict, fields: tuple[str, ...]) -> tuple[str, ...]:
@@ -1730,6 +1730,7 @@ class GatewayNotificationsMixin:
 
     async def _deliver_async_delegation_group_scoped(self, group: list[dict]) -> Optional[bool]:
         from gateway.run import _format_gateway_process_notification
+        from tools.async_delegation import completion_claimed
         from tools.process_registry import process_registry as _pr
         # API delivery does not start a model turn, so there is nothing to coalesce.
         # Keep each unit's stable identity with its row across partial delivery/retry.
@@ -1747,6 +1748,10 @@ class GatewayNotificationsMixin:
                 continue
             identity = self._completion_delivery_identity(evt)
             if identity is not None and self._completion_identity_seen(identity):
+                continue
+            if evt.get("restored") and completion_claimed(evt.get("delegation_id")):
+                # An older process holds this row and may still hand it back: keep our copy.
+                _pr.completion_queue.put(evt)
                 continue
             deliverable.append((evt, synth_text))
         if not deliverable:
@@ -1815,8 +1820,11 @@ class GatewayNotificationsMixin:
         consumer; both must progress without a later foreground turn.
         """
         await asyncio.sleep(3)  # let platforms finish connecting
+        from gateway.completion_settlement import unsettled_completions
         from tools.process_registry import process_registry as _pr
         while self._running:
+            for settlement in unsettled_completions(self):
+                settlement.renew()
             with _log_suppressed(logging.DEBUG, "Async delegation watcher error: %s"):
                 # Pattern events also need an idle consumer; foreground turns are optional.
                 await self._drain_watch_notifications(_pr.completion_queue)

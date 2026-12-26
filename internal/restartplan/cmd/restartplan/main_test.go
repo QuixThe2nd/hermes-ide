@@ -422,6 +422,61 @@ func TestBinaryStoppingNotifyWireContract(t *testing.T) {
 	}
 }
 
+// TestBinaryDelegationBlockWireContract pins the delegation_block op: the
+// executable form of DelegationBlocksRestart, the per-record decision the
+// gateway's restart wait consults before it may stop(). The rows are the
+// failure modes that decision exists for: an owned live child must hold
+// the restart open, and an externally-driven record (a mission waiting on
+// a human, an inline wait) must never pin the process on a person.
+func TestBinaryDelegationBlockWireContract(t *testing.T) {
+	bin := buildBinary(t)
+	for _, tc := range []struct {
+		name  string
+		stdin string
+		want  string
+	}{
+		{
+			"owned running child blocks the restart",
+			`{"op": "delegation_block", "status": "running", "external": false}`,
+			`{"blocks": true}`,
+		},
+		{
+			"owned stalling child blocks the restart",
+			`{"op": "delegation_block", "status": "stalling", "external": false}`,
+			`{"blocks": true}`,
+		},
+		{
+			"owned finalizing child blocks the restart",
+			`{"op": "delegation_block", "status": "finalizing", "external": false}`,
+			`{"blocks": true}`,
+		},
+		{
+			"child stuck finalizing stops blocking at the bound",
+			`{"op": "delegation_block", "status": "finalizing", "external": false, "age_seconds": 300}`,
+			`{"blocks": false}`,
+		},
+		{
+			"external record never blocks even while live",
+			`{"op": "delegation_block", "status": "running", "external": true}`,
+			`{"blocks": false}`,
+		},
+		{
+			"terminal record does not block",
+			`{"op": "delegation_block", "status": "completed", "external": false}`,
+			`{"blocks": false}`,
+		},
+		{
+			"unknown status does not block",
+			`{"op": "delegation_block", "status": "unknown_future_status", "external": false}`,
+			`{"blocks": false}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertJSONOutput(t, bin, tc.stdin, tc.want)
+		})
+	}
+}
+
 // TestBinaryStoppingPingWireContract pins the watchdog-ping answer: pings go
 // on exactly when stopping_notify keeps systemd in the dark about the stop.
 func TestBinaryStoppingPingWireContract(t *testing.T) {
@@ -467,6 +522,66 @@ func TestBinaryStoppingPingWireContract(t *testing.T) {
 	}
 }
 
+// TestBinaryCompletionHoldWireContract pins the completion_hold op: the
+// executable form of CompletionHoldLive, the window a finished-but-
+// undelivered completion may hold a restart open. The rows are the
+// failure modes that window exists for: a fresh completion (still queued
+// or mid-delivery) must keep the restart waiting, and an aged-out hold
+// must let it go — the durable row stays pending for the next boot.
+func TestBinaryCompletionHoldWireContract(t *testing.T) {
+	bin := buildBinary(t)
+	for _, tc := range []struct {
+		name  string
+		stdin string
+		want  string
+	}{
+		{
+			"fresh hold is live",
+			`{"op": "completion_hold", "age_seconds": 0, "max_seconds": 300}`,
+			`{"live": true}`,
+		},
+		{
+			"mid-window hold is live",
+			`{"op": "completion_hold", "age_seconds": 42.5, "max_seconds": 300}`,
+			`{"live": true}`,
+		},
+		{
+			"hold at the bound expires",
+			`{"op": "completion_hold", "age_seconds": 300, "max_seconds": 300}`,
+			`{"live": false}`,
+		},
+		{
+			"hold past the bound expires",
+			`{"op": "completion_hold", "age_seconds": 3600, "max_seconds": 300}`,
+			`{"live": false}`,
+		},
+		{
+			"negative age expires like the Python twin",
+			`{"op": "completion_hold", "age_seconds": -1, "max_seconds": 300}`,
+			`{"live": false}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertJSONOutput(t, bin, tc.stdin, tc.want)
+		})
+	}
+}
+
+// TestBinaryAcceptedResultWireContract pins the accepted_result op, including
+// a request without a turn: a result nobody can account for is returned.
+func TestBinaryAcceptedResultWireContract(t *testing.T) {
+	bin := buildBinary(t)
+	for stdin, want := range map[string]string{
+		`{"op": "accepted_result", "turn": "success"}`:                      `{"settlement": "delivered", "releases_hold": true}`,
+		`{"op": "accepted_result", "turn": "deferred"}`:                     `{"settlement": "returned", "releases_hold": true}`,
+		`{"op": "accepted_result", "turn": "cancelled"}`:                    `{"settlement": "returned", "releases_hold": true}`,
+		`{"op": "accepted_result"}`:                                         `{"settlement": "returned", "releases_hold": true}`,
+		`{"op": "accepted_result", "turn": "success", "event_ended": true}`: `{"settlement": "returned", "releases_hold": true}`,
+	} {
+		assertJSONOutput(t, bin, stdin, want)
+	}
+}
+
 // TestBinaryHeldAdapterWireContract pins the held-adapter request fields and
 // the flat answer object, including the fail-safe for a missing connect state.
 func TestBinaryHeldAdapterWireContract(t *testing.T) {
@@ -509,6 +624,89 @@ func TestBinaryHeldAdapterWireContract(t *testing.T) {
 	for _, tc := range requests {
 		t.Run(tc.name, func(t *testing.T) {
 			assertJSONOutput(t, bin, tc.stdin, tc.wantOut)
+		})
+	}
+}
+
+// TestBinaryDelegationBlockEdgeRows pins the wire surface for the rows a
+// hand-typed request can still produce: stalling/finalizing externals, an
+// interrupted record, an empty status (a missing "status" key decodes to
+// ""), and a missing "external" key (decodes to false — the owned
+// interpretation, matching the Python twin's bool(record.get("external"))).
+func TestBinaryDelegationBlockEdgeRows(t *testing.T) {
+	bin := buildBinary(t)
+	for _, tc := range []struct {
+		name  string
+		stdin string
+		want  string
+	}{
+		{
+			"external stalling record never blocks",
+			`{"op": "delegation_block", "status": "stalling", "external": true}`,
+			`{"blocks": false}`,
+		},
+		{
+			"external finalizing record never blocks",
+			`{"op": "delegation_block", "status": "finalizing", "external": true}`,
+			`{"blocks": false}`,
+		},
+		{
+			"interrupted record does not block",
+			`{"op": "delegation_block", "status": "interrupted", "external": false}`,
+			`{"blocks": false}`,
+		},
+		{
+			"missing status key decodes empty and does not block",
+			`{"op": "delegation_block", "external": false}`,
+			`{"blocks": false}`,
+		},
+		{
+			"missing external key decodes false: an owned live record blocks",
+			`{"op": "delegation_block", "status": "running"}`,
+			`{"blocks": true}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertJSONOutput(t, bin, tc.stdin, tc.want)
+		})
+	}
+}
+
+// TestBinaryCompletionHoldEdgeRows pins the wire surface at the window's
+// edges: the last instant before the bound is live, a zero bound makes
+// nothing live (the degenerate window), and fractional ages compare
+// exactly — a drift of one representable step at the boundary would let
+// the twins disagree about whether a restart may proceed.
+func TestBinaryCompletionHoldEdgeRows(t *testing.T) {
+	bin := buildBinary(t)
+	for _, tc := range []struct {
+		name  string
+		stdin string
+		want  string
+	}{
+		{
+			"last representable instant before the bound is live",
+			`{"op": "completion_hold", "age_seconds": 299.999, "max_seconds": 300}`,
+			`{"live": true}`,
+		},
+		{
+			"zero bound: nothing is ever live, even age zero",
+			`{"op": "completion_hold", "age_seconds": 0, "max_seconds": 0}`,
+			`{"live": false}`,
+		},
+		{
+			"tiny custom bound honors the same window rule",
+			`{"op": "completion_hold", "age_seconds": 0.25, "max_seconds": 0.5}`,
+			`{"live": true}`,
+		},
+		{
+			"tiny custom bound expires at it",
+			`{"op": "completion_hold", "age_seconds": 0.5, "max_seconds": 0.5}`,
+			`{"live": false}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertJSONOutput(t, bin, tc.stdin, tc.want)
 		})
 	}
 }

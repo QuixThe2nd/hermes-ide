@@ -162,7 +162,19 @@ class GatewayShutdownMixin:
             + self._active_deferred_agent_worker_count()
             + self._pending_background_task_count()
             + self._drain_local_admission_count()
+            + self._active_delegation_count()
         )
+
+    def _active_delegation_count(self, *, strict: bool = False) -> int:
+        """Async delegations this process still runs, plus finished results no turn has received.
+        ``strict`` as in ``_active_cron_job_count``."""
+        try:
+            from tools.async_delegation_restart import completion_delivery_hold_count, owned_active_count
+            return owned_active_count() + completion_delivery_hold_count()
+        except Exception:
+            if strict:
+                raise
+            return 0
 
     @staticmethod
     def _running_cron_job_count() -> int:
@@ -2020,7 +2032,7 @@ class GatewayShutdownMixin:
         (``hermes update``, ``hermes gateway status``) can name it instead of printing a bare count.
 
         ``kind`` ∈ ``chat`` (session turn), ``cron`` (job id + external worker pid when the run was
-        handed to a restart-safe scope), ``api`` / ``deferred`` (count only — those sources expose
+        handed to a restart-safe scope), ``api`` / ``deferred`` / ``delegation`` (count only — those expose
         no identity). Best-effort: a source that can't be read is omitted, never raises.
         """
         from gateway.run import _AGENT_PENDING_SENTINEL
@@ -2047,7 +2059,8 @@ class GatewayShutdownMixin:
             for job in get_running_job_details():
                 units.append({"kind": "cron", "job_id": job["job_id"], "elapsed_s": job["elapsed_s"],
                               "pid": job["worker_pid"] or os.getpid(), "external": bool(job["worker_pid"])})
-        for kind, count in (("api", self._active_api_run_count()), ("deferred", self._active_deferred_agent_worker_count())):
+        for kind, count in (("api", self._active_api_run_count()), ("deferred", self._active_deferred_agent_worker_count()),
+                            ("delegation", self._active_delegation_count())):
             units.extend({"kind": kind, "pid": os.getpid()} for _ in range(count))
         return units
 
