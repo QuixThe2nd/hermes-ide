@@ -15,11 +15,12 @@ import (
 const defaultLimit = 1936
 
 type scenario struct {
-	Name   string     `json:"name"`
-	Limit  int        `json:"limit"`
-	Steps  []string   `json:"steps"`
-	Open   [][]string `json:"open"`
-	Closed [][]string `json:"closed"`
+	Name     string     `json:"name"`
+	Limit    int        `json:"limit"`
+	Steps    []string   `json:"steps"`
+	Open     [][]string `json:"open"`
+	Closed   [][]string `json:"closed"`
+	MaxCalls int        `json:"max_calls"`
 }
 
 type table struct {
@@ -147,6 +148,9 @@ func TestSharedScenarios(t *testing.T) {
 			tn.card.Cancel()
 			if want := tbl.expand(sc.Closed); !reflect.DeepEqual(tn.card.Bubbles, want) {
 				t.Errorf("closed: got %q, want %q", tn.card.Bubbles, want)
+			}
+			if tn.card.Writes > sc.MaxCalls {
+				t.Errorf("%d writes, at most %d allowed", tn.card.Writes, sc.MaxCalls)
 			}
 		})
 	}

@@ -87,15 +87,12 @@ def capture_served_model_from_stream(agent: Any, stream: Any) -> None:
 
 def capture_served_model_from_event(agent: Any, event: Any) -> None:
     """Capture the model a Responses stream event names, on itself or on its ``response``."""
-    try:
-        model = _event_field(event, "model")
-        if not isinstance(model, str):
-            model = _event_field(_event_field(event, "response"), "model")
-        store_served_model(agent, model)
-        if isinstance(model, str) and is_displayable_served_model(model.strip()):
-            note_served_model(agent, model)
-    except Exception:
-        logger.debug("served-model event capture skipped", exc_info=True)
+    model = _event_field(event, "model")
+    if not isinstance(model, str):
+        model = _event_field(_event_field(event, "response"), "model")
+    store_served_model(agent, model)
+    if isinstance(model, str) and is_displayable_served_model(model.strip()):
+        note_served_model(agent, model)
 
 
 def install_served_model_capture(agent: Any, client: Any) -> None:

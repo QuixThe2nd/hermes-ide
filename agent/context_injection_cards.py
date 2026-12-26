@@ -146,16 +146,16 @@ def render_section_row(kind: str, detail: str = "") -> str:
     return SECTION_ROW_LABELS.get(kind, kind)
 
 
-def emit_card(agent: Any, payload: dict) -> bool:
-    """Fire one prebuilt ``context.injected`` payload; never raises."""
+def emit_card(agent: Any, payload: dict, event: str = "context.injected", name: str = "context") -> bool:
+    """Fire one prebuilt payload, a ``context.injected`` card by default; never raises."""
     callback = getattr(agent, "tool_progress_callback", None)
     if not callable(callback):
         return False
     try:
-        callback("context.injected", "context", None, payload)
+        callback(event, name, None, payload)
         return True
     except Exception:
-        logger.debug("injection card progress callback failed", exc_info=True)
+        logger.debug("%s progress callback failed", event, exc_info=True)
         return False
 
 
@@ -202,15 +202,8 @@ def _fire_llm_line(event: str, call: _LLMCall) -> bool:
     """Fire one progress-line payload; never raises. Subagents stay silent."""
     if getattr(call.agent, "platform", None) == "subagent":
         return False
-    callback = getattr(call.agent, "tool_progress_callback", None)
-    if not callable(callback):
-        return False
-    try:
-        callback(event, "llm", None, {"model": call.shown, "attempt": call.attempt, "call": call.id})
-        return True
-    except Exception:
-        logger.debug("llm call progress callback failed", exc_info=True)
-        return False
+    payload = {"model": call.shown, "attempt": call.attempt, "call": call.id}
+    return emit_card(call.agent, payload, event, "llm")
 
 
 def _announce_llm_call(agent: Any, route: Tuple[str, str, str], attempt: int) -> bool:

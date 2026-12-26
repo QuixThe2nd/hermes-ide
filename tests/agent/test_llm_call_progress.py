@@ -190,12 +190,12 @@ _SERVED_SCENARIOS = json.loads(
     .read_text("utf-8"))["scenarios"]
 
 
-def _respond(agent, served, deployment=False):
+def _respond(agent, served, deployment=False, header="x-litellm-model-name"):
     """The response names its model: in the proxy's header, or in a stream event."""
     from agent.served_model import capture_served_model_from_event, capture_served_model_from_stream
     if deployment:
         capture_served_model_from_stream(
-            agent, SimpleNamespace(response=SimpleNamespace(headers={"x-litellm-model-name": served})))
+            agent, SimpleNamespace(response=SimpleNamespace(headers={header: served})))
     else:
         capture_served_model_from_event(agent, {"type": "response.created", "response": {"model": served}})
 
@@ -245,13 +245,11 @@ def test_the_line_names_the_wire_model_and_ends_with_the_call():
 
 def test_a_deployment_id_is_not_shown_as_a_model_name():
     from agent.context_injection_cards import emit_llm_call
-    from agent.served_model import capture_served_model_from_stream
 
     events = []
     agent = _codex_stand_in(tool_progress_callback=lambda *a: events.append(a))
-    headers = {"x-litellm-model-id": "team-deployment-a"}
     emit_llm_call(agent, 0)
-    capture_served_model_from_stream(agent, SimpleNamespace(response=SimpleNamespace(headers=headers)))
+    _respond(agent, "team-deployment-a", deployment=True, header="x-litellm-model-id")
     assert [e[0] for e in events] == ["llm.calling"]
     assert agent.last_served_model == "team-deployment-a"  # the footer keeps its fallback
 

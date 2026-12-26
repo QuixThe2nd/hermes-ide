@@ -50,6 +50,7 @@ func trimGap(lines []string) []string {
 type Card struct {
 	Buffer
 	Bubbles [][]string
+	Writes  int // sends and edits so far; platforms rate-limit both
 
 	limit int
 	open  bool // the last bubble is ours to edit
@@ -69,6 +70,7 @@ func (c *Card) Deliver() {
 	if len(groups) == 0 {
 		return
 	}
+	c.Writes += len(groups)
 	for _, group := range groups {
 		if c.open {
 			c.Bubbles[len(c.Bubbles)-1] = group
