@@ -1273,67 +1273,6 @@ def _stamp_event_provenance(evt: Dict[str, Any], record: Dict[str, Any]) -> None
     evt["background"] = True
 
 
-def _finalize_batch(
-    delegation_id: str, combined: Dict[str, Any], status: str
-) -> None:
-    """Mark a batch record complete and push ONE combined completion event."""
-    claimed = _begin_finalization(delegation_id)
-    if claimed is None:
-        return
-    event_record, _interrupt_fn = claimed
-
-    _push_batch_completion_event(event_record, combined, status)
-    _finish_finalization(delegation_id, status)
-
-
-def _push_batch_completion_event(
-    event_record: Dict[str, Any], combined: Dict[str, Any], status: str
-) -> None:
-    """Build + publish a combined async-delegation batch completion event."""
-    dispatched_at = event_record.get("dispatched_at") or time.time()
-    completed_at = event_record.get("completed_at") or time.time()
-    evt = {
-        "type": "async_delegation",
-        "delegation_id": event_record.get("delegation_id"),
-        "session_key": event_record.get("session_key", ""),
-        "origin_ui_session_id": event_record.get("origin_ui_session_id", ""),
-        "origin_session_id": event_record.get("origin_session_id", ""),
-        "parent_session_id": event_record.get("parent_session_id"),
-        "goal": event_record.get("goal", ""),
-        "goals": event_record.get("goals"),
-        "context": event_record.get("context"),
-        "toolsets": event_record.get("toolsets"),
-        "role": event_record.get("role"),
-        "model": event_record.get("model"),
-        "status": status,
-        "is_batch": True,
-        # The full per-task results list — the formatter renders a
-        # consolidated multi-task block from this.
-        "results": combined.get("results") or [],
-        # Per-task live transcript log paths (cache/delegation/live/...).
-        # They persist after completion and double as the full-fidelity
-        # operational record of each child's run.
-        "live_transcripts": combined.get("live_transcripts"),
-        "error": combined.get("error"),
-        "total_duration_seconds": combined.get("total_duration_seconds"),
-        "dispatched_at": dispatched_at,
-        "completed_at": completed_at,
-    }
-    _stamp_event_provenance(evt, event_record)
-    # Structured stall metadata (#51690) — additive, present only on
-    # stall-monitor finalizations.
-    for _k in (
-        "stalled_after_quiet_seconds",
-        "stall_threshold_seconds",
-        "stall_phase",
-        "stall_grace_seconds",
-    ):
-        if _k in combined:
-            evt[_k] = combined[_k]
-    publish_terminal_event(evt, combined)
-
-
-
 # ── Stale monitor ───────────────────────────────────────────────────────────
 def _ensure_stale_monitor() -> None:
     """Start (once) the stale-delegation monitor thread. One daemon thread serves
@@ -2013,12 +1952,12 @@ def finalize_external_delegation(delegation_id: str, status: str) -> None:
     """Retire an externally-driven delegation's in-memory record.
 
     ``register_background_delegation`` / ``register_inline_wait`` records
-    have no worker of ours, so nothing ever runs ``_begin_finalization`` for
+    have no worker of ours, so nothing ever runs ``_finalize`` for
     them: whoever publishes the terminal event must also retire the record
     here, or it pins a phantom ``running`` unit against ``active_count()``
     (capacity accounting, scale-to-zero) for the life of the process.
 
-    Mirrors ``_finish_finalization``: terminal status, then the same
+    Mirrors the end of ``_finalize``: terminal status, then the same
     bounded-retention prune executor-owned records get.
     """
     with _records_lock:

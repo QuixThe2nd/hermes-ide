@@ -364,8 +364,7 @@ def test_finalization_failure_still_clears_recycled_worker_interrupt(monkeypatch
     interrupt wipe in ONE flat ``finally`` block, so a ``_finalize`` that
     raised (durable store failure mid-finalization) skipped the wipe and the
     recycled worker carried a set bit into its NEXT delegation. The nested
-    ``try/finally`` guarantees the wipe regardless. Same shape for the batch
-    worker's ``_finalize_batch``.
+    ``try/finally`` guarantees the wipe regardless.
     """
     from tools.interrupt import is_interrupted, is_thread_interrupted, set_interrupt
 
