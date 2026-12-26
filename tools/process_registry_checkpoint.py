@@ -1,47 +1,167 @@
-"""Running-process checkpoint persistence and PID-safe recovery."""
+"""Running-process checkpoint persistence and PID-safe recovery.
+
+Every process with a registry shares one ``processes.json`` per home, and during an overlap
+restart that includes several live gateways. Each entry therefore names the process tracking it
+(``_OWNER_FIELDS``), and every writer merges under a file lock instead of overwriting the file.
+"""
 
 import json
 import logging
+import os
 import time
-from typing import Any, Dict, List, Optional
+from contextlib import contextmanager
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from agent.redact import redact_sensitive_text
 
 logger = logging.getLogger("tools.process_registry")
 
+_OWNER_FIELDS = ("owner_pid", "owner_start_time", "owner_is_gateway")
+
+
+@contextmanager
+def _locked_checkpoint() -> Iterator[Tuple[Any, List[Dict[str, Any]]]]:
+    """``(path, entries)`` of the active profile's checkpoint, locked against other processes.
+    Take ``registry._lock`` only inside this lock, never around it."""
+    from tools.process_registry import _checkpoint_path
+    from tools.skill_usage import skill_file_lock
+
+    path = _checkpoint_path()
+    with skill_file_lock(path.with_suffix(".json.lock")):
+        # Any other read error must stop the caller: merging into nothing would erase the file.
+        try:
+            entries = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (FileNotFoundError, ValueError):
+            entries = []
+        yield path, [e for e in entries if isinstance(e, dict)] if isinstance(entries, list) else []
+
 
 class ProcessCheckpointMixin:
     # ----- Checkpoint (crash recovery) -----
 
+    # Only gateways recover the checkpoint, and only a gateway's entries may pass to another one.
+    _is_gateway = False
+
+    def _own_stamp(self) -> Dict[str, Any]:
+        pid = os.getpid()
+        return dict(zip(_OWNER_FIELDS, (pid, self._safe_host_start_time(pid), self._is_gateway)))
+
+    def _live_owner(self, entry: Dict[str, Any]) -> Optional[Tuple[int, Optional[int]]]:
+        """``(pid, start time)`` of the live process tracking *entry*, or None when nobody is."""
+        owner = pid, start_time = entry.get("owner_pid"), entry.get("owner_start_time")
+        if not pid:
+            return None
+        # This process is alive by definition; only another owner needs the pid-reuse probe.
+        if owner == (os.getpid(), self._safe_host_start_time(os.getpid())):
+            return owner
+        return owner if self._host_pid_is_ours(pid, start_time) else None
+
+    def _is_recoverable(self, entry: Dict[str, Any]) -> bool:
+        """Whether a gateway reading *entry* now would adopt its process or still has a unit to reap."""
+        return entry.get("pid_scope", "host") == "host" and bool(
+            entry.get("systemd_unit") or self._host_pid_is_ours(entry.get("pid"), entry.get("host_start_time")))
+
+    def _checkpoint_entry(self, session: Any, stamp: Dict[str, Any]) -> Dict[str, Any]:
+        from tools.process_registry import _CHECKPOINT_FIELDS
+
+        # Backfill the start time so recovery can detect PID recycling
+        # even for sessions spawned before this field existed.
+        if session.host_start_time is None and session.pid_scope == "host" and session.pid:
+            session.host_start_time = self._safe_host_start_time(session.pid)
+        entry = {"session_id": session.id, **{f: getattr(session, f) for f in _CHECKPOINT_FIELDS}, **stamp}
+        # Redact inline credentials before persisting (~/.hermes/processes.json).
+        # Recovery uses command only for display (adoption re-validates the
+        # PID, never re-runs it), so masking is lossless.
+        # See #77484.
+        entry["command"] = redact_sensitive_text(session.command, code_file=True)
+        entry["owner_task_id"] = session.owner_task_id or session.task_id
+        return entry
+
     def _write_checkpoint(self, extra_entries: Optional[List[Dict[str, Any]]] = None):
-        """Write running process metadata to the checkpoint file atomically."""
-        from tools.process_registry import _checkpoint_path, _CHECKPOINT_FIELDS
+        """Merge this process's running sessions into the checkpoint file atomically."""
+        from utils import atomic_json_write
 
         try:
-            with self._lock:
-                entries = []
-                for s in self._running.values():
-                    if s.exited:
+            with _locked_checkpoint() as (path, listed):
+                with self._lock:
+                    tracked = {s.id: s for s in self._running.values() if not s.exited}
+                stamp, entries = self._own_stamp(), []
+                for entry in listed:
+                    owner, session = self._live_owner(entry), tracked.pop(entry.get("session_id"), None)
+                    if owner and owner[0] != stamp["owner_pid"]:
+                        entries.append(entry)
+                    elif session:
+                        entries.append(self._checkpoint_entry(session, stamp))
+                    elif not owner and self._is_recoverable(entry):
+                        entries.append(entry)
+                for session in tracked.values():
+                    # Another gateway retired this adopted process; listing it again would undo that.
+                    if (session.detached or session.systemd_unit) and session.pid_scope == "host" and (
+                            not self._host_pid_is_ours(session.pid, session.host_start_time)):
                         continue
-                    # Backfill the start time so recovery can detect PID recycling
-                    # even for sessions spawned before this field existed.
-                    if s.host_start_time is None and s.pid_scope == "host" and s.pid:
-                        s.host_start_time = self._safe_host_start_time(s.pid)
-                    entry = {"session_id": s.id, **{f: getattr(s, f) for f in _CHECKPOINT_FIELDS}}
-                    # Redact inline credentials before persisting (~/.hermes/processes.json).
-                    # Recovery uses command only for display (adoption re-validates the
-                    # PID, never re-runs it), so masking is lossless.
-                    # See #77484.
-                    entry["command"] = redact_sensitive_text(s.command, code_file=True)
-                    entry["owner_task_id"] = s.owner_task_id or s.task_id
-                    entries.append(entry)
-                if extra_entries:
-                    tracked_ids = {item.get("session_id") for item in entries}
-                    entries.extend(item for item in extra_entries if item.get("session_id") not in tracked_ids)
-            from utils import atomic_json_write
-            atomic_json_write(_checkpoint_path(), entries)
+                    entries.append(self._checkpoint_entry(session, stamp))
+                listed_ids = {entry.get("session_id") for entry in entries}
+                entries.extend(e for e in extra_entries or () if e.get("session_id") not in listed_ids)
+                atomic_json_write(path, entries)
         except Exception as e:
             logger.debug("Failed to write checkpoint file: %s", e, exc_info=True)
+
+    def _claim_checkpoint(self) -> List[Dict[str, Any]]:
+        """Take over the entries a starting gateway is about to recover, and return them.
+
+        Recovery can wait on systemd for every entry. Claiming first shows a gateway that closes in
+        the meantime that these processes have a successor. A live CLI session's entries stay its own.
+        """
+        from utils import atomic_json_write
+
+        claimed, entries = [], []
+        with _locked_checkpoint() as (path, listed):
+            stamp = self._own_stamp()
+            for entry in listed:
+                if entry.get("owner_is_gateway") or not self._live_owner(entry):
+                    claimed.append({k: v for k, v in entry.items() if k not in _OWNER_FIELDS})
+                    if entry.get("pid") and entry.get("pid_scope", "host") == "host":
+                        entry = {**entry, **stamp}
+                entries.append(entry)
+            if claimed:
+                try:
+                    atomic_json_write(path, entries)
+                except Exception as e:
+                    logger.warning(
+                        "Could not claim the process checkpoint; a closing gateway may kill its processes: %s", e)
+        return claimed
+
+    def release_to_successor(self, starting: Iterable[Tuple[int, int]] = ()) -> int:
+        """Stop tracking every process that now belongs to a live successor gateway, so nothing this
+        gateway still does while closing can kill it. Returns how many were released.
+
+        A process belongs to a successor that claimed its checkpoint entry. *starting* names live
+        successors, as ``(pid, start time)``, that are still booting: until one of them has claimed
+        something here it has yet to read the file, and will adopt whatever is recoverable in it.
+        """
+        from utils import atomic_json_write
+
+        released, entries = [], []
+        with _locked_checkpoint() as (path, listed):
+            owners = [self._live_owner(entry) for entry in listed]
+            will_read = any(successor not in owners for successor in starting)
+            with self._lock:
+                tracked = set(self._running)
+            for entry, owner in zip(listed, owners):
+                if entry.get("session_id") in tracked:
+                    if owner and owner[0] != os.getpid():
+                        released.append(entry["session_id"])
+                    elif will_read and self._is_recoverable(entry):
+                        released.append(entry["session_id"])
+                        # Left with this gateway's stamp, its next write would drop the entry.
+                        entry = {k: v for k, v in entry.items() if k not in _OWNER_FIELDS}
+                entries.append(entry)
+            if released:
+                atomic_json_write(path, entries)
+                with self._lock:
+                    for session_id in released:
+                        self._running.pop(session_id, None)
+        return len(released)
 
     def recover_from_checkpoint(self) -> int:
         """On gateway startup, probe PIDs from the checkpoint file; returns how many
@@ -51,12 +171,11 @@ class ProcessCheckpointMixin:
             _CHECKPOINT_DEFAULTS, _WATCHER_ROUTE_KEYS, _stop_systemd_unit,
         )
 
-        checkpoint_path = _checkpoint_path()
-        if not checkpoint_path.exists():
+        self._is_gateway = True
+        if not _checkpoint_path().exists():
             return 0
-        try:
-            entries = json.loads(checkpoint_path.read_text(encoding="utf-8-sig"))
-        except Exception:
+        entries = self._claim_checkpoint()
+        if not entries:
             return 0
         recovered = 0
         unresolved_scope_entries: List[Dict[str, Any]] = []

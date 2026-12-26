@@ -1341,6 +1341,25 @@ class TestCheckpoint:
             data = json.loads(checkpoint.read_text())
             assert data == []
 
+    def test_failed_checkpoint_read_keeps_other_gateways_entries(self, registry, tmp_path, monkeypatch):
+        """Writes merge into the shared file, so a read error must not count as an empty one."""
+        checkpoint = tmp_path / "procs.json"
+        original = json.dumps([{"session_id": "proc_other", "pid": os.getpid(), "pid_scope": "host"}])
+        checkpoint.write_text(original)
+        read_text = type(checkpoint).read_text
+
+        def failing_read(path, *args, **kwargs):
+            if path == checkpoint:
+                raise OSError("I/O error")
+            return read_text(path, *args, **kwargs)
+
+        with patch("tools.process_registry.CHECKPOINT_PATH", checkpoint):
+            with monkeypatch.context() as broken:
+                broken.setattr(type(checkpoint), "read_text", failing_read)
+                registry._write_checkpoint()
+
+        assert checkpoint.read_text() == original
+
     def test_checkpoint_redacts_command_with_inline_secret(self, registry, tmp_path):
         """Issue #77484: the checkpoint file persists raw commands; inline
         credentials (e.g. ``curl -H 'Authorization: Bearer sk-...'``) must be

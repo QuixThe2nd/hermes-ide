@@ -8740,7 +8740,7 @@ class GatewayRunner(
                 # children left behind by an interrupted terminal tool get
                 # killed by systemd instead of us (issue #8202).  The final
                 # catch-all cleanup below still runs for the graceful path.
-                _interrupted_cron_jobs = GatewayRunner._stop_kill_tool_subprocesses("post-interrupt")
+                _interrupted_cron_jobs = GatewayRunner._stop_kill_tool_subprocesses(self, "post-interrupt")
                 logger.info(
                     "Shutdown phase: post-interrupt tool kill done at +%.2fs",
                     _phase_elapsed(),
@@ -8770,6 +8770,8 @@ class GatewayRunner(
                 except Exception as e:
                     logger.error("Failed to launch detached restart watcher: %s", e)
 
+            # Closing an agent kills the processes its conversation started.
+            GatewayRunner._stop_hand_over_processes(self)
             await self._finalize_shutdown_agents(active_agents)
 
             # Also shut down memory providers on idle cached agents.
@@ -8882,7 +8884,7 @@ class GatewayRunner(
             # where drain succeeded without interrupt, and (b) anything
             # that got respawned between the earlier call and adapter
             # disconnect (defense in depth; safe to call repeatedly).
-            GatewayRunner._stop_kill_tool_subprocesses("final-cleanup")
+            GatewayRunner._stop_kill_tool_subprocesses(self, "final-cleanup")
             logger.info(
                 "Shutdown phase: final-cleanup tool kill done at +%.2fs",
                 _phase_elapsed(),

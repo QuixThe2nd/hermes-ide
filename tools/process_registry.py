@@ -46,7 +46,7 @@ ProcessCheckpointMixin = _process_registry_checkpoint.ProcessCheckpointMixin
 
 logger = logging.getLogger(__name__)
 
-# Crash-recovery checkpoint (gateway only)
+# Crash-recovery checkpoint: every process with a registry writes it, only gateways recover it.
 CHECKPOINT_PATH = get_hermes_home() / "processes.json"
 _CHECKPOINT_PATH_AT_IMPORT = CHECKPOINT_PATH
 
