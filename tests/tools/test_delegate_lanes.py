@@ -150,6 +150,7 @@ def test_omp_argv_has_required_flags_model_soul_and_tools(tmp_path):
     assert restored[restored.index("--append-system-prompt") + 1] == "soul.md"
     assert restored[restored.index("--tools") + 1] == "read,grep"
     assert "test-key" not in " ".join(restored)
+    assert "--wait-async" in argv and "--wait-async" in restored
 
 
 def test_omp_run_loads_secret_and_stages_only_declared_mcp(monkeypatch, tmp_path, workdir):
