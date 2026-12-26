@@ -321,12 +321,12 @@ def registry(tmp_path, monkeypatch):
     return fresh
 
 
-def _lane(tmp_path):
+def _lane(tmp_path, **spec):
     """One lane run, the way a background delegation starts it."""
     secrets = tmp_path / "omp.env"
     secrets.write_text("LITELLM_API_KEY=test-key\n")
     return omp.run_omp_lane(
-        {"mcp": None}, "task", str(tmp_path), "provider/model",
+        {"mcp": None, **spec}, "task", str(tmp_path), "provider/model",
         omp_config={"secrets_file": str(secrets)}, startup_evidence={})
 
 
@@ -387,6 +387,25 @@ def test_lane_whose_unit_was_stopped_did_not_succeed(systemd, clock, tmp_path, r
     assert "exit code" in result["error"]
     assert result["final_report"] == "half of it is built"
     assert len(systemd.outputs) == 1  # not started again: somebody ended it
+
+
+def test_goal_lane_whose_driver_was_killed_did_not_succeed(systemd, clock, tmp_path, registry):
+    """Its last whole state counts, and no word in it starts the run again or the next model."""
+    def kill():
+        unit, = systemd.outputs
+        output = systemd.outputs[unit]
+        state = {"final_report": "half of it", "error": "429 quota", "completed": False, "active": True}
+        output.write_text(json.dumps(state) + '\n{"final_report": "half of it and')
+        output.with_name(output.name + ".code").write_text("-9")
+        del systemd.units["system"][unit]
+
+    clock.at(60, kill)
+    result = _lane(tmp_path, goal=True)
+
+    assert (result["success"], result["final_report"]) == (False, "half of it")
+    assert "code -9" in result["error"]
+    assert result["stopped"] is True and result["quota"] is False
+    assert len(systemd.outputs) == 1
 
 
 # --- run_agent_cli ---------------------------------------------------------

@@ -144,10 +144,12 @@ previous version lack it. Never put a key or an environment value there. A file 
 to the run, not to the gateway: whoever sees the run end removes it. Only that row reports the run; the
 process entry of an omp run has no watcher, and a claude run has no entry. A closing gateway does not
 interrupt such a delegation (`async_delegation.py::interrupt_all`): between two runs that would report the
-first one's failure as the result. `/stop` still ends it.
-`recover_abandoned_delegations` leaves such rows alone, because CLI starts call it too. Goal lanes and
-subagent lanes record no run and still end as "outcome unknown". A gateway older than a row's kind of run
-cannot finish it: after a downgrade a claude lane starts a second run, a background claude run reports a
+first one's failure as the result. `/stop` still ends it. omp exits when its stdin closes, so a goal lane
+runs `omp_goal_driver.py` in the unit: it holds omp's pipes, keeps the timeout and prints the goal's
+state, whose last line is the result (`delegate_tool_omp.py::_collect_detached_goal`).
+`recover_abandoned_delegations` leaves such rows alone, because CLI starts call it too. Subagent lanes
+record no run and still end as "outcome unknown". A gateway older than a row's kind of run cannot finish
+it: after a downgrade a claude lane starts a second run, a background claude run and a goal lane report a
 failure.
 
 **A recovered process reports only what it recorded.** Nobody can wait for a process another gateway
