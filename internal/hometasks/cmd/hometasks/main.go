@@ -91,7 +91,7 @@ func run(stdin io.Reader, stdout, stderr io.Writer) int {
 func (r *request) env() (*hometasks.Env, error) {
 	env := &hometasks.Env{
 		Home: r.Home, Token: r.Token, APIBase: r.APIBase,
-		GuildID: r.GuildID, OwnerID: r.OwnerID, Channel: r.Channel, Origin: r.Origin,
+		GuildID: r.GuildID, OwnerID: r.OwnerID, Channel: r.Channel, Origin: r.Origin, Profile: r.Profile,
 	}
 	if r.Now != "" {
 		parsed, err := hometasks.ParseTime(r.Now)

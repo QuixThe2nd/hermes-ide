@@ -16,8 +16,9 @@ import (
 type Store struct {
 	Version int    `json:"version"`
 	Tasks   []Task `json:"tasks"`
-	// Origins are the conversations of tasks, by task ID. They are kept apart
-	// because whole tasks are handed to the model. Older builds drop them.
+	// Origins are the conversations and profiles that created tasks, by task ID.
+	// They are kept apart because whole tasks are handed to the model. Older
+	// builds drop them, and any profile then finds the task.
 	Origins map[string]Origin `json:"origins,omitempty"`
 	// NextTask is where the next tick starts, saved when one ran out of time.
 	NextTask string `json:"next_task,omitempty"`
