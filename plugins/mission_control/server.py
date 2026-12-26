@@ -486,7 +486,7 @@ from plugins.mission_control.ui_assets import (
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from hermes_constants import display_hermes_home, get_hermes_home
-from hermes_state import SessionDB
+from hermes_state import SessionDB, _ensure_test_isolation
 
 # State/profile discovery always flows through get_hermes_home() so a
 # custom HERMES_HOME (or profile override) is honored; tests and the CLI
@@ -912,6 +912,8 @@ def _connect_db(path, write=False, timeout=2.0):
     canonical = _canonical_db(path, _home_root())
     if canonical is None:
         raise sqlite3.OperationalError("database not available")
+    if write:
+        _ensure_test_isolation(canonical)
     # The identity the open must land on: the one discovery recorded, or
     # — for a caller connecting ahead of any discovery pass — the one
     # stated just before the open. Either way the post-open restatement

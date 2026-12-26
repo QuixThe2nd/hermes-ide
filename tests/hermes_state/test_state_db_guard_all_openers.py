@@ -1,4 +1,4 @@
-"""The ledgers that open the shared ``state.db`` directly honour the live-DB guard, as ``SessionDB`` does.
+"""Direct writers of the shared ``state.db`` honour the live-DB guard, as ``SessionDB`` does.
 
 Each case is a child process with a fake HOME and a rebuilt environment (no HERMES_HOME, isolation
 marker or bypass). The pytest children run a probe file outside ``tests/``, so the hermetic conftest
@@ -54,6 +54,20 @@ def test_ledger_refuses_to_create_the_production_db(home, body):
     created = sorted(path.name for path in (home / ".hermes").glob("state.db*"))
     assert created == [], f"production state.db created\n{result.stdout}"
     assert "RuntimeError: live-system guard" in result.stdout, result.stdout + result.stderr
+
+
+def test_mission_control_refuses_to_write_the_production_db(home):
+    # Its write mode never creates the file, so the production database has to exist first.
+    (home / ".hermes").mkdir()
+    (home / ".hermes" / "state.db").touch()
+    result = _run_under_pytest(home, """
+    import pytest
+    from plugins.mission_control import server
+    server._connect_db(server.MAIN_DB).close()  # read-only opens stay allowed
+    with pytest.raises(RuntimeError, match="live-system guard"):
+        server._connect_db(server.MAIN_DB, write=True)
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("body", LEDGERS)
