@@ -214,6 +214,11 @@ def systemd_user_bus_env(base_env: Optional[Dict[str, str]] = None) -> Dict[str,
     return env
 
 
+def has_user_bus(env: Dict[str, str]) -> bool:
+    """True if ``systemctl --user`` run with ``env`` has a manager to talk to."""
+    return bool(env.get("DBUS_SESSION_BUS_ADDRESS") or env.get("XDG_RUNTIME_DIR"))
+
+
 def _systemd_scope_cached() -> Optional[bool]:
     """Cached probe verdict, or None when a (re)probe is due."""
     if _SYSTEMD_SCOPE_AVAILABLE is None:
@@ -463,18 +468,20 @@ def _stop_systemd_unit(unit_name: str) -> bool:
     if binary is None:
         return False
     env = systemd_user_bus_env()
-    try:
-        user = _systemctl_stop_result(binary, ["--user", "stop", unit_name], env)
-    except Exception as exc:
-        logger.debug("systemctl --user stop %s failed: %s", unit_name, exc)
-        user = "failed"
+    user = "missing"  # without a user bus there is no user manager that could own the unit
+    if has_user_bus(env):
+        try:
+            user = _systemctl_stop_result(binary, ["--user", "stop", unit_name], env)
+        except Exception as exc:
+            logger.debug("systemctl --user stop %s failed: %s", unit_name, exc)
+            user = "failed"
     if user == "stopped":
         return True
     try:
         system = _systemctl_stop_result(binary, ["stop", unit_name], env)
     except Exception as exc:
         logger.debug("systemctl stop %s failed: %s", unit_name, exc)
-        return user == "missing"
+        return False
     if system == "stopped":
         return True
     return user == "missing" and system == "missing"
@@ -601,6 +608,8 @@ class ProcessRegistry(ProcessCheckpointMixin):
     def __init__(self):
         self._running: Dict[str, ProcessSession] = {}
         self._finished: Dict[str, ProcessSession] = {}
+        # Checkpoint entries recovery could neither adopt nor drop, keyed by session id
+        self._unresolved_entries: Dict[str, Dict[str, Any]] = {}
         self._lock = threading.Lock()
         # Side-channel for check_interval watchers (gateway reads after agent run)
         self.pending_watchers: List[Dict[str, Any]] = []

@@ -1039,7 +1039,7 @@ def _dispatch_claude_background(
 
             try:
                 pgid = os.getpgid(proc.pid)
-            except (OSError, ProcessLookupError):
+            except (OSError, ProcessLookupError, TypeError):  # TypeError: detached unit, pid not known
                 pgid = None
             _terminate_process(proc, pgid)
         except Exception:
