@@ -3390,7 +3390,7 @@ class BasePlatformAdapter(ABC):
         # Clarify bypass: while blocked on clarify_tool the next message must reach the
         # text-intercept so numeric/exact/"Other" answers resolve it and unblock the agent.
         # Otherwise it lands in _pending_messages as a follow-up turn and the answer is discarded.
-        if not cmd and event.allow_gateway_control:
+        if not cmd and event.answers_prompts():
             try:
                 from tools import clarify_gateway as _clarify_mod
                 _has_text_clarify = _clarify_mod.get_pending_for_session(

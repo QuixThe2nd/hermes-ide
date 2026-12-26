@@ -112,6 +112,10 @@ class MessageEvent:
     # Run-owned final presentation snapshot; never deserialized from ingress metadata.
     _notification_reply_muted: Optional[bool] = field(default=None, init=False, repr=False, compare=False)
 
+    def answers_prompts(self) -> bool:
+        """Whether this may be the user's reply to a pending question; a background result never is."""
+        return self.allow_gateway_control and not self.internal
+
     def is_command(self) -> bool:
         """Check if this is a command message (e.g., /new, /reset)."""
         return self.allow_gateway_control and (self.text or "").lstrip().startswith("/")

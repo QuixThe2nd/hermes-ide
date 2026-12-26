@@ -30,6 +30,7 @@ from tests.gateway.restart_test_helpers import make_restart_runner, make_restart
 from tests.gateway.test_queued_followup_processing_hooks import _TwoTurnAgent, _install_fake_agent
 from tools import async_delegation as ad
 from tools import async_delegation_restart as adr
+from tools import clarify_gateway
 from tools.process_registry import process_registry
 
 
@@ -549,6 +550,25 @@ async def test_a_users_follow_up_never_replaces_a_staged_result(monkeypatch, tmp
     await runner._handle_message(message)
     assert adapter._pending_messages[session_key] is result and result.text == "result"
     assert runner._overflow_queue(session_key) == [message]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt", ["clarify", "update"])
+async def test_result_does_not_answer_a_prompt_meant_for_the_user(_delegation_state, monkeypatch, tmp_path, prompt):
+    """A question or an /update prompt waits for the user. A result arriving meanwhile gets its own turn."""
+    runner, adapter = _turn_runner(monkeypatch, tmp_path)
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    adapter.set_busy_session_handler(runner._handle_active_session_busy_message)
+    waiting = runner._session_state("agent:main:discord:dm:4242").persistent
+    waiting.update_prompt_pending = prompt == "update"
+    if prompt == "clarify":
+        await _start_live_turn(runner, adapter)
+        clarify_gateway.register("ask", "agent:main:discord:dm:4242", "Which one?", None)
+    await _accept_result(runner)
+    await asyncio.sleep(0.2)
+    assert waiting.update_prompt_pending or clarify_gateway.clear_session("agent:main:discord:dm:4242")
+    assert await _turns_when_idle(runner, adapter) == ["first"] * (prompt == "clarify") + ["result"]
+    assert ad.get_durable_delegation("deleg_a")["delivery_state"] == "delivered"
 
 
 @pytest.mark.asyncio

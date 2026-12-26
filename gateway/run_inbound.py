@@ -1199,8 +1199,8 @@ class GatewayInboundMixin:
         self, event: "MessageEvent", source: SessionSource, _quick_key: str
     ) -> Optional[str]:
         """Replies owned by in-flight work: pending /update prompt, clarify, slash-confirm.
-        Only events that may control the gateway (``allow_gateway_control``) can answer them."""
-        if not event.allow_gateway_control:
+        Only the user can answer them (``answers_prompts``)."""
+        if not event.answers_prompts():
             return None
         _reply = self._hm_update_prompt_reply(event, _quick_key)
         if _reply is None:
@@ -1428,7 +1428,7 @@ class GatewayInboundMixin:
         # profile-scoped work; no classification/HTTP/DB/JSONL work runs
         # inline with the reply) so the decision is ready at the turn boundary.
         self._schedule_auto_goal_intent(event, _quick_key)
-        allow_gateway_control = event.allow_gateway_control
+        allow_gateway_control = event.answers_prompts()
         _up_state = self._peek_session_state(_quick_key)
         if (
             allow_gateway_control
