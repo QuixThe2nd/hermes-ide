@@ -16,6 +16,7 @@ side fails BOTH suites unless the table — and therefore both twins — moves.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -120,6 +121,21 @@ def _code_identity_lines(request: dict) -> list[str]:
     return lines
 
 
+def _laid_out(case: dict, root: Path) -> dict:
+    """A note_eligibility case with its homes and links made real under *root*."""
+    if case["op"] != "note_eligibility":
+        return case
+    request = case["input"]
+    for link, target in sorted(request.get("links", {}).items()):
+        for directory in ((root / link).parent, root / target):
+            directory.mkdir(parents=True, exist_ok=True)
+        (root / link).symlink_to(root / target, target_is_directory=True)
+    paths = {key: request[key] and str(root / request[key]) for key in ("profiles_root", "home")}
+    for path in filter(None, paths.values()):
+        Path(path).mkdir(parents=True, exist_ok=True)
+    return {**case, "input": paths}
+
+
 def _python_render(case: dict):
     if case["op"] == "note":
         with patch.object(si, "_static_identity_fields",
@@ -142,9 +158,10 @@ def _python_render(case: dict):
             request["record"]["start_time"], request.get("note")) else "skip")
     if case["op"] == "note_eligibility":
         from gateway.serving_transition import active_profile_gets_serving_notes
-        profile = case["input"]["profile"]
-        lookup = {"side_effect": OSError} if profile is None else {"return_value": profile}
-        with patch("hermes_cli.profiles.get_active_profile_name", **lookup):
+        home, main = case["input"]["home"], Path(case["input"]["profiles_root"]).parent
+        lookup = {"side_effect": OSError} if home is None else {"return_value": Path(home)}
+        with patch.dict(os.environ, {"HERMES_HOME": str(main)}), \
+                patch("hermes_constants.get_hermes_home", **lookup):
             return "stage" if active_profile_gets_serving_notes() else "skip"
     if case["op"] == "code_delta_decision":
         from gateway.serving_codedelta import code_delta_decision
@@ -208,7 +225,8 @@ def _python_render(case: dict):
 
 
 @pytest.mark.parametrize("case", _shared_cases(), ids=lambda case: case["name"])
-def test_python_module_matches_the_shared_table(case):
+def test_python_module_matches_the_shared_table(case, tmp_path):
+    case = _laid_out(case, tmp_path)
     if case["op"] in _VALUE_OPS:
         assert _python_render(case) == case["expect"]
     else:
@@ -216,7 +234,7 @@ def test_python_module_matches_the_shared_table(case):
 
 
 @pytest.mark.parametrize("case", _shared_cases(), ids=lambda case: case["name"])
-def test_python_module_matches_the_running_go_binary(case, go_servingidentity):
+def test_python_module_matches_the_running_go_binary(case, go_servingidentity, tmp_path):
     """The real Go binary renders the same record: Python module == Go output.
 
     Skipped only where no Go toolchain exists (CI builds it; the Go tests run
@@ -224,6 +242,7 @@ def test_python_module_matches_the_running_go_binary(case, go_servingidentity):
     """
     if go_servingidentity is None:
         pytest.skip("no Go toolchain available")
+    case = _laid_out(case, tmp_path)
     run = subprocess.run(
         [go_servingidentity], input=json.dumps({"op": case["op"], **case["input"]}),
         capture_output=True, text=True, timeout=30,
@@ -277,6 +296,9 @@ def test_shared_table_covers_the_honesty_contract():
         "note_eligibility_custom_home",
         "note_eligibility_lookup_failed",
         "note_eligibility_named_profile",
+        "note_eligibility_profile_named_custom",
+        "note_eligibility_symlinked_profile",
+        "note_eligibility_symlinked_main",
         # CONTRACT CHANGE: the record durably remembers the exact note the
         # session saw; an unchanged note is a skip, a wording change writes,
         # and the turn composition suppresses the proven-seen note

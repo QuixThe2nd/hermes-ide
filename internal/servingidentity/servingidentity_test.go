@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/QuixThe2nd/hermes-ide/internal/servingidentity/servingtest"
 )
 
 // The shared contract table (testdata/serving_cases.json) is generated from
@@ -133,8 +135,12 @@ func TestNoteEligibilityMatchesSharedTable(t *testing.T) {
 			continue
 		}
 		input, _ := c.Input.(map[string]any)
+		homes := servingtest.LayOutHomes(t, input)
 		got := "skip"
-		if ProfileGetsServingNotes(tableString(input["profile"])) {
+		if ProfileGetsServingNotes(TurnHome{
+			Path:         tableString(homes["home"]),
+			ProfilesRoot: tableString(homes["profiles_root"]),
+		}) {
 			got = "stage"
 		}
 		if got != c.expectString() {

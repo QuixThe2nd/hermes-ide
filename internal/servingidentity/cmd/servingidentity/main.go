@@ -39,9 +39,10 @@
 //	  → prints the rewritten ack as JSON, with pid naming the process that
 //	    will actually restart.
 //
-//	{"op": "note_eligibility", "profile": "…" | null}
-//	  → prints "stage" when a turn under this profile gets the serving notes,
-//	    "skip" when it gets none; null means the profile lookup failed.
+//	{"op": "note_eligibility", "home": "…" | null, "profiles_root": "…"}
+//	  → prints "stage" when a turn running in this home gets the serving
+//	    notes, "skip" when it gets none. Both paths are absolute and exactly
+//	    as the gateway was given them; a null home means the lookup failed.
 //
 //	{"op": "code_delta_decision", "stored": …, "code_sha": …}
 //	  → prints the delta verdict ("none" | "unprovable" | "delta") the
@@ -210,9 +211,12 @@ func recordVerdictFromRequest(request map[string]any) string {
 }
 
 // eligibilityVerdictFromRequest renders the profile gate's verdict ("stage" |
-// "skip"). A null profile maps to the empty name, the failed-lookup form.
+// "skip"). A null home maps to the empty path, the failed-lookup form.
 func eligibilityVerdictFromRequest(request map[string]any) string {
-	if servingidentity.ProfileGetsServingNotes(stringValue(request["profile"])) {
+	if servingidentity.ProfileGetsServingNotes(servingidentity.TurnHome{
+		Path:         stringValue(request["home"]),
+		ProfilesRoot: stringValue(request["profiles_root"]),
+	}) {
 		return "stage"
 	}
 	return "skip"

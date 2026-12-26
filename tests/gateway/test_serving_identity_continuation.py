@@ -233,13 +233,18 @@ def test_restart_requester_restore_note_carries_serving_identity():
 
 
 @pytest.mark.parametrize("message", ["", "what is left to do?"])
-@pytest.mark.parametrize("profile", ["default", "coder"])
-def test_resume_message_names_the_serving_process_only_in_the_main_profile(profile, message):
+@pytest.mark.parametrize("profile", ["default", "coder", "custom", "linked"])
+def test_resume_message_names_the_serving_process_only_in_the_main_profile(
+        tmp_path, profile, message):
     from gateway.run import _profile_runtime_scope, build_resume_recovery_note
     from gateway.serving_identity import serving_identity_clause
     from hermes_cli.profiles import get_profile_dir
 
     home = get_profile_dir(profile)
+    if profile == "linked":
+        (tmp_path / "data").mkdir()
+        home.parent.mkdir()
+        home.symlink_to(tmp_path / "data", target_is_directory=True)
     home.mkdir(parents=True, exist_ok=True)
     history = [{"role": "user", "content": "deploy the service", "timestamp": time.time()}]
     with _profile_runtime_scope(home):

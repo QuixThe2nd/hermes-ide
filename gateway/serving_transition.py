@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+from pathlib import Path
 from typing import Any, Mapping, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -44,14 +46,24 @@ def active_profile_gets_serving_notes() -> bool:
     turn under a named profile gets none. Call it once per turn, inside the
     turn's profile scope, and never keep the answer: one multiplexed runner
     serves many profiles, and outside a scope this reads the launch profile.
-    ``custom`` is a main install in a non-standard home. If the lookup fails
-    the turn counts as main, because losing the notes there is worse than an
-    extra note elsewhere. Shared contract with ``internal/servingidentity``.
+    A named profile's home sits directly under the profiles root. That is read
+    from the path as given, before a symlinked profile directory is followed,
+    and does not depend on the profile's name. Any other home is a main install,
+    wherever it is. If the lookup fails the turn counts as main, because losing
+    the notes there is worse than an extra note elsewhere. Shared contract with
+    ``internal/servingidentity``.
     """
     try:
-        from hermes_cli.profiles import get_active_profile_name
+        from hermes_cli.profiles import _get_profiles_root
+        from hermes_constants import get_hermes_home
 
-        return (get_active_profile_name() or "default") in ("default", "custom")
+        home = Path(os.path.abspath(get_hermes_home()))
+        profiles_root = _get_profiles_root().resolve()
+        # Only the parent is resolved at first, so a linked profile keeps its own name.
+        located = home.parent.resolve() / home.name
+        if located.parent != profiles_root:
+            located = home.resolve()  # a link elsewhere can still lead to a profile
+        return located.parent != profiles_root or located.name == "default"
     except Exception:
         logger.debug("serving notes: active profile lookup failed", exc_info=True)
         return True

@@ -609,8 +609,9 @@ def _profile_turn(home, runner, session_id, tool_names=()):
             _wire, runner, _seam_ctx(session_id), tool_names))
 
 
+@pytest.mark.parametrize("profile", ["coder", "custom", "linked"])
 def test_one_runner_gives_serving_notes_to_main_turns_and_none_to_named_ones(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, profile):
     from gateway import serving_transition
     from gateway.context_injection_labels import tag_turn_note
     from hermes_cli.profiles import get_profile_dir
@@ -622,12 +623,16 @@ def test_one_runner_gives_serving_notes_to_main_turns_and_none_to_named_ones(
         db.set_meta(f"served_by:{session_id}", stored)
     runner = _runner(session_store=db, _consume_pending_turn_sidecar_notes=lambda _key: [
         tag_turn_note("session_reset", "reset note"), "legacy plain note"])
-    main, coder = get_profile_dir("default"), get_profile_dir("coder")
+    main, named_home = get_profile_dir("default"), get_profile_dir(profile)
+    if profile == "linked":
+        (tmp_path / "data").mkdir()
+        named_home.parent.mkdir()
+        named_home.symlink_to(tmp_path / "data", target_is_directory=True)
     with _canned_delta(), patch.object(
             serving_transition, "session_turn_notes",
             wraps=serving_transition.session_turn_notes) as staged:
         before = _profile_turn(main, runner, "before")
-        named = _profile_turn(coder, runner, "named", ("terminal", "restart"))
+        named = _profile_turn(named_home, runner, "named", ("terminal", "restart"))
         after = _profile_turn(main, runner, "after")
     assert [call.args[1] for call in staged.call_args_list] == ["before", "after"]
     for agent in (before, after):
@@ -642,7 +647,7 @@ def test_one_runner_gives_serving_notes_to_main_turns_and_none_to_named_ones(
 
 
 @pytest.mark.parametrize("tool_names", [(), ("terminal", "restart")])
-@pytest.mark.parametrize("install", ["default", "custom", "lookup fails"])
+@pytest.mark.parametrize("install", ["default", "custom", "linked", "lookup fails"])
 def test_main_install_gets_the_full_notes_whatever_its_tools(
         tmp_path, monkeypatch, install, tool_names):
     from gateway.serving_transition import session_turn_notes
@@ -652,10 +657,14 @@ def test_main_install_gets_the_full_notes_whatever_its_tools(
     monkeypatch.setattr(si, "_static_identity_fields", lambda: _current_identity())
     for session_id in ("expected", "wired"):
         db.set_meta(f"served_by:{session_id}", json.dumps(_handoff_record()))
+    if install == "linked":
+        (tmp_path / "linked").symlink_to(
+            profiles.get_profile_dir("default"), target_is_directory=True)
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "linked"))
     home = tmp_path / "elsewhere" if install == "custom" else profiles.get_profile_dir("default")
     if install == "lookup fails":
         home = profiles.get_profile_dir("coder")
-        monkeypatch.setattr(profiles, "get_active_profile_name", MagicMock(side_effect=OSError))
+        monkeypatch.setattr(profiles, "_get_profiles_root", MagicMock(side_effect=OSError))
     with _canned_delta():
         *notes, pending = session_turn_notes(db, "expected", _runner())
         agent = _profile_turn(home, _runner(session_store=db), "wired", tool_names)
