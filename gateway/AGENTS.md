@@ -88,9 +88,15 @@ schedules a turn, so it never acknowledges a durable result. The event carries i
 (`completion_settlement.py`) as `_gateway_replay_completion`. Only two places deliver the row: the
 launch of the agent run that receives the text (`run_turn_runner.py`, or the proxy's accepted
 request) and a confirmed handoff. A result still unsettled when its event's processing ends
-(`settle_finished_event`) reached no agent: its row returns to pending for the next start, so an
-early return needs no settlement of its own. Code that takes an event out of the queue must run it,
-queue it again or settle it. A launched run is not proof that the model or the final outbound reply
+(`settle_finished_event`) reached no agent: its row returns to pending, so an early return needs no
+settlement of its own. `take_back_completions` reads such rows on every tick of the async-delegation
+watcher, for the launch profile and each served one, so a running gateway delivers them without a
+restart; a draining one takes nothing. `may_take_back` picks the rows: handed back by a gateway
+(`delivery_returns`), or stored by a process that is gone. Any other pending row is still queued in a
+live process (CLI, TUI), so never queue it here. A copy refused by the ledger or an adapter stays
+queued with `_retry_at` (`postpone_retry`) and costs no query until then. No notice goes to the chat
+for a result that is offered again. Code that takes an event out of the queue must run it, queue it
+again or settle it. A launched run is not proof that the model or the final outbound reply
 completed. Internal events never interrupt, steer, merge or answer a prompt. API-server
 async completions remain durable delivery rows, never autonomous new model turns. Require the
 `admit_internal_event` receipt for completion/watch injection: a handler returning None is not

@@ -2541,8 +2541,9 @@ class GatewayInboundMixin:
                 break
             from gateway.overlap_restart import drop_inbound_session_refusal_during_overlap
 
+            background_result = awaits_turn(event)
             if drop_inbound_session_refusal_during_overlap(self, _limit_message, _quick_key):
-                if awaits_turn(event):  # the predecessor is stopping and would only hand it back
+                if background_result:  # the predecessor is stopping and would only hand it back
                     settle_replay_completion(event, ProcessingOutcome.DEFERRED)
                     return None
                 from gateway.overlap_restart import handoff_to_overlap_predecessor
@@ -2565,7 +2566,7 @@ class GatewayInboundMixin:
                 _quick_key,
             )
             settle_replay_completion(event, ProcessingOutcome.DEFERRED)
-            return _limit_message
+            return None if background_result else _limit_message  # a result is offered again: no notice
 
         self._release_held_goal_intent(event)
         # ── FIFO orphan rescue (#99882) ────────────────────────────────
@@ -2639,11 +2640,15 @@ class GatewayInboundMixin:
                     _quick_key,
                     exc.session_id,
                 )
+                if awaits_turn(event):
+                    return None
                 return DeferredReply(
                     "⏳ Another turn is still running on this session. To "
                     "protect the transcript, this message was not processed. "
                     "Wait for the active turn to finish, then resend it."
                 )
+            if awaits_turn(event):  # it ended without a turn: the result is offered again, so no notice
+                return None
             try:
                 await self._run_post_turn_hooks(
                     agent_result=_agent_result,

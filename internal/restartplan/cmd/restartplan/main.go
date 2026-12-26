@@ -72,7 +72,7 @@
 //	  → prints {"live": bool}: does a completion-delivery hold of this age
 //	  still pin a restart (CompletionHoldLive)? The bound lets an
 //	  undeliverable completion age out instead of holding the process
-//	  forever; its durable row stays pending for the next boot.
+//	  forever; its durable row stays pending for a running gateway.
 //
 //	{"op": "accepted_result",
 //	 "turn": "success" | "failure" | "cancelled" | "deferred",
@@ -83,6 +83,16 @@
 //	  restart may stop waiting for it (OutcomeReleasesHold). event_ended
 //	  says that the end of the event's processing reports the turn, which
 //	  proves no delivery.
+//
+//	{"op": "take_back", "returns": int, "owner_alive": bool,
+//	 "claim_age_seconds": float | null, "idle_seconds": float}
+//	  → prints {"take": bool}: may a running gateway queue this pending
+//	  result, or does another process still have it (MayTakeBack)?
+//	  claim_age_seconds is absent for a row that nobody claimed.
+//
+//	{"op": "retry_pause", "refusals": int}
+//	  → prints {"pause_seconds": float}: how long a result refused this often
+//	  waits before it is offered again (RetryPause).
 //
 //	{"op": "stopping_ping", ...the stopping_notify inputs...}
 //	  → prints {"keep_pinging": bool}: must the stopping gateway keep sending
@@ -156,6 +166,12 @@ func main() {
 		IntervalSeconds     float64 `json:"interval_seconds"`
 		LagSeconds          float64 `json:"lag_seconds"`
 		Booting             bool    `json:"booting"`
+
+		Returns         int      `json:"returns"`
+		OwnerAlive      bool     `json:"owner_alive"`
+		ClaimAgeSeconds *float64 `json:"claim_age_seconds"`
+		IdleSeconds     float64  `json:"idle_seconds"`
+		Refusals        int      `json:"refusals"`
 
 		Status     string  `json:"status"`
 		External   bool    `json:"external"`
@@ -244,6 +260,19 @@ func main() {
 			Settlement   restartplan.DeliveryOutcome `json:"settlement"`
 			ReleasesHold bool                        `json:"releases_hold"`
 		}{settlement, restartplan.OutcomeReleasesHold(settlement)})
+	case "take_back":
+		emit(struct {
+			Take bool `json:"take"`
+		}{restartplan.MayTakeBack(restartplan.PendingResult{
+			Returns:         request.Returns,
+			OwnerAlive:      request.OwnerAlive,
+			ClaimAgeSeconds: request.ClaimAgeSeconds,
+			IdleSeconds:     request.IdleSeconds,
+		})})
+	case "retry_pause":
+		emit(struct {
+			PauseSeconds float64 `json:"pause_seconds"`
+		}{restartplan.RetryPause(request.Refusals)})
 	case "stopping_ping":
 		emit(struct {
 			KeepPinging bool `json:"keep_pinging"`

@@ -224,13 +224,27 @@ def _capture_routing_origin() -> Dict[str, Any]:
         return {}
 
 
-def _persist_dispatch(record: Dict[str, Any], *, replace: bool = True) -> None:
-    now = time.time()
+def _owner_stamp() -> tuple:
+    """This process, as the row of a delegation it runs or still has to deliver names it."""
     try:
         from gateway.status import get_process_start_time
-        owner_started_at = get_process_start_time(os.getpid())
+        return os.getpid(), get_process_start_time(os.getpid())
     except Exception:
-        owner_started_at = None
+        return os.getpid(), None
+
+
+def _owner_alive(pid: Optional[int], started_at: Optional[int]) -> bool:
+    """Whether the process a row names still runs. One that cannot be looked up counts as alive."""
+    try:
+        from gateway.status import _pid_exists, get_process_start_time
+    except Exception:
+        return True
+    return bool(pid) and _pid_exists(int(pid)) and (
+        started_at is None or get_process_start_time(int(pid)) == int(started_at))
+
+
+def _persist_dispatch(record: Dict[str, Any], *, replace: bool = True) -> None:
+    now = time.time()
     task_payload = {
         key: record.get(key)
         for key in (
@@ -259,7 +273,7 @@ def _persist_dispatch(record: Dict[str, Any], *, replace: bool = True) -> None:
                 owner_started_at, task_json, origin_session_id)
                VALUES (?, ?, ?, ?, 'running', ?, ?, 'pending', 0, ?, ?, ?, ?)""",
             (record["delegation_id"], record.get("session_key", ""), record.get("origin_ui_session_id", ""),
-             record.get("parent_session_id"), record["dispatched_at"], now, os.getpid(), owner_started_at,
+             record.get("parent_session_id"), record["dispatched_at"], now, *_owner_stamp(),
              json.dumps(task_payload), record.get("origin_session_id", "")))
 
 
@@ -289,14 +303,16 @@ def _prune_durable_records() -> None:
 
 
 def _persist_completion(event: Dict[str, Any], result: Dict[str, Any]) -> None:
+    """Store the result under the process that is about to queue it, which need not be the one that
+    dispatched it: no other process may take the row while this one lives."""
     now = time.time()
     with _DB_LOCK, _transaction() as conn:
         conn.execute("""UPDATE async_delegations SET state=?, completed_at=?, updated_at=?,
-               event_json=?, result_json=?, delivery_state='pending'
+               event_json=?, result_json=?, delivery_state='pending', owner_pid=?, owner_started_at=?
                WHERE delegation_id=?
                  AND (delivery_state IS NULL OR delivery_state!='delivered')""",
             (event.get("status", "completed"), event.get("completed_at", now), now,
-             json.dumps(event), json.dumps(result), event["delegation_id"]))
+             json.dumps(event), json.dumps(result), *_owner_stamp(), event["delegation_id"]))
 
 
 def record_unit_child(delegation_id: str, entry: Dict[str, Any]) -> None:
@@ -360,10 +376,6 @@ def _recovered_results(task: Dict[str, Any], result_json: Optional[str], error: 
 def recover_abandoned_delegations() -> int:
     """Classify records whose owning process disappeared as outcome unknown; children a multi-child unit had already
     recorded (``record_unit_child``) are replayed with their real results."""
-    try:
-        from gateway.status import _pid_exists, get_process_start_time
-    except Exception:
-        return 0
     now, recovered = time.time(), 0
     with _DB_LOCK, _transaction() as conn:
         rows = conn.execute("""SELECT delegation_id, origin_session, origin_ui_session_id,
@@ -384,7 +396,7 @@ def recover_abandoned_delegations() -> int:
                 # spurious "outcome unknown" turn at every gateway restart
                 # while the mission is still active.
                 continue
-            if pid and _pid_exists(int(pid)) and (started is None or get_process_start_time(int(pid)) == int(started)):
+            if _owner_alive(pid, started):
                 continue
             error = "Delegation owner exited before recording a terminal result; outcome unknown."
             recovered_results = _recovered_results(task, result_json, error)
@@ -421,8 +433,9 @@ def recover_abandoned_delegations() -> int:
     return recovered
 
 
-def restore_undelivered_completions(target_queue) -> int:
-    """Enqueue durable pending completions as fresh turns after process start.
+def restore_undelivered_completions(target_queue, *, left_behind_only: bool = False) -> int:
+    """Enqueue durable pending completions as fresh turns: all of them after process start, or, for a
+    running gateway, only those ``may_take_back`` finds in no other process's hands.
     Restored events are stamped ``restored=True`` in memory only: they came from a PREVIOUS
     process, so drains without an ownership filter must leave them for a consumer that can
     prove ownership. Rows older than ``_MAX_COMPLETION_REPLAY_AGE_S`` are terminally dropped
@@ -435,14 +448,21 @@ def restore_undelivered_completions(target_queue) -> int:
     ownership, otherwise a brand-new session adopts a dead session's delegation results seconds after boot
     (#64484).
     """
-    recover_abandoned_delegations()
+    from tools.async_delegation_restart import may_take_back
+    if not left_behind_only:
+        recover_abandoned_delegations()
     now, restored = time.time(), 0
     with _DB_LOCK, _transaction() as conn:
-        rows = conn.execute("""SELECT delegation_id, event_json, completed_at, dispatched_at
+        rows = conn.execute("""SELECT delegation_id, event_json, completed_at, dispatched_at,
+                      delivery_returns, owner_pid, owner_started_at, ?-delivery_claimed_at, ?-updated_at
                FROM async_delegations
                WHERE state != 'running' AND delivery_state='pending' AND event_json IS NOT NULL
-               ORDER BY completed_at, delegation_id""").fetchall()
-        for delegation_id, payload, completed_at, dispatched_at in rows:
+               ORDER BY completed_at, delegation_id""", (now, now)).fetchall()
+        for delegation_id, payload, completed_at, dispatched_at, returns, pid, started, claim_age, idle in rows:
+            # First of all: a live process's own row is not ours to drop either.
+            if left_behind_only and not may_take_back(
+                    returns, bool(returns) or _owner_alive(pid, started), claim_age, idle):
+                continue
             age_basis = completed_at or dispatched_at
             if age_basis and (now - age_basis) > _MAX_COMPLETION_REPLAY_AGE_S:
                 conn.execute("""UPDATE async_delegations SET delivery_state='dropped',
@@ -666,21 +686,22 @@ def release_completion_delivery(delegation_id: str, claim_id: str) -> bool:
     return True
 
 
-def defer_completion_delivery(delegation_id: str, claim_id: str) -> bool:
+def defer_completion_delivery(delegation_id: str, claim_id: str, *, returned: bool = False) -> bool:
     """Return an unadmitted completion to pending without spending a delivery attempt."""
     return _update_delivery("""UPDATE async_delegations SET delivery_claim=NULL,
                   delivery_claimed_at=NULL, delivery_attempts=MAX(0, delivery_attempts-1),
-                  updated_at=?
+                  delivery_returns=delivery_returns+?, updated_at=?
            WHERE delegation_id=? AND delivery_state='pending' AND delivery_claim=?""",
-        (time.time(), delegation_id, claim_id))
+        (returned, time.time(), delegation_id, claim_id))
 
 
 def return_completion_delivery(delegation_id: str, claim_id: str) -> bool:
-    """Hand back an accepted completion whose turn never started, for the next start to replay.
-    The hold goes first: a locked ledger must not keep a restart waiting for it."""
+    """Hand back an accepted completion whose turn never started. This process keeps no copy; the
+    count tells every running gateway that nobody else does. The hold goes first: a locked ledger
+    must not keep a restart waiting for it."""
     from tools.async_delegation_restart import _release_completion_hold
     _release_completion_hold(delegation_id)
-    return defer_completion_delivery(delegation_id, claim_id)
+    return defer_completion_delivery(delegation_id, claim_id, returned=True)
 
 
 def renew_completion_claim(delegation_id: str, claim_id: str) -> bool:

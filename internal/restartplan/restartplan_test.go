@@ -78,6 +78,7 @@ type sharedCase struct {
 	// stopping_ping inputs reuse the hard_exit fields.
 	ExpectKeepPinging *bool `json:"expect_keep_pinging"`
 	watchdogCase
+	takeBackCase
 }
 
 // heldExpectation is the held_adapter wire answer.
@@ -204,6 +205,8 @@ func TestSharedTable(t *testing.T) {
 				checkWatchdogCase(t, tc)
 			case "planned_exit_pass":
 				checkPlannedExitCase(t, tc)
+			case "take_back", "retry_pause":
+				checkTakeBackCase(t, tc)
 			default:
 				t.Fatalf("unknown op %q", tc.Op)
 			}
@@ -599,6 +602,7 @@ func TestSharedTableNamesEveryOp(t *testing.T) {
 		"mainpid_datagram": false, "feed_start": false, "watchdog_tick": false,
 		"planned_exit_pass": false,
 		"delegation_block":  false, "completion_hold": false, "accepted_result": false,
+		"take_back": false, "retry_pause": false,
 	}
 	for _, tc := range loadSharedCases(t) {
 		if _, known := ops[tc.Op]; !known {
@@ -1043,7 +1047,7 @@ func TestOutcomeReleasesHoldFullSpace(t *testing.T) {
 	}{
 		{OutcomeDelivered, true},     // rail ack / inline settle — row terminal
 		{OutcomeDropped, true},       // gone target / attempt cap — row terminal
-		{OutcomeReturned, true},      // the turn never started — the next start replays it
+		{OutcomeReturned, true},      // the turn never started — any running gateway takes it back
 		{OutcomeRetry, false},        // pending again: delivery still owed
 		{OutcomeDeferred, false},     // pending again: delivery still owed
 		{OutcomeTakeoverLost, false}, // a live rail consumer still owes it

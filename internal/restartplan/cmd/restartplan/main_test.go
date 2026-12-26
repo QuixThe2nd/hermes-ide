@@ -545,7 +545,7 @@ func TestBinaryStoppingPingWireContract(t *testing.T) {
 // undelivered completion may hold a restart open. The rows are the
 // failure modes that window exists for: a fresh completion (still queued
 // or mid-delivery) must keep the restart waiting, and an aged-out hold
-// must let it go — the durable row stays pending for the next boot.
+// must let it go — the durable row stays pending for a running gateway.
 func TestBinaryCompletionHoldWireContract(t *testing.T) {
 	bin := buildBinary(t)
 	for _, tc := range []struct {
@@ -595,6 +595,23 @@ func TestBinaryAcceptedResultWireContract(t *testing.T) {
 		`{"op": "accepted_result", "turn": "cancelled"}`:                    `{"settlement": "returned", "releases_hold": true}`,
 		`{"op": "accepted_result"}`:                                         `{"settlement": "returned", "releases_hold": true}`,
 		`{"op": "accepted_result", "turn": "success", "event_ended": true}`: `{"settlement": "returned", "releases_hold": true}`,
+	} {
+		assertJSONOutput(t, bin, stdin, want)
+	}
+}
+
+// TestBinaryTakeBackWireContract pins the take_back and retry_pause ops. An
+// absent claim age must not read as a claim of age zero, or no returned
+// result would ever be taken back.
+func TestBinaryTakeBackWireContract(t *testing.T) {
+	bin := buildBinary(t)
+	for stdin, want := range map[string]string{
+		`{"op": "take_back", "returns": 1, "owner_alive": true, "idle_seconds": 1}`:                            `{"take": true}`,
+		`{"op": "take_back", "returns": 1, "owner_alive": true, "idle_seconds": 1, "claim_age_seconds": null}`: `{"take": true}`,
+		`{"op": "take_back", "returns": 1, "owner_alive": true, "idle_seconds": 1, "claim_age_seconds": 0}`:    `{"take": false}`,
+		`{"op": "take_back", "owner_alive": true, "idle_seconds": 3600}`:                                       `{"take": false}`,
+		`{"op": "retry_pause", "refusals": 3}`:                                                                 `{"pause_seconds": 4}`,
+		`{"op": "retry_pause"}`:                                                                                `{"pause_seconds": 0}`,
 	} {
 		assertJSONOutput(t, bin, stdin, want)
 	}

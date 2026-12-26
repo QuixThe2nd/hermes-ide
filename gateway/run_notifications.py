@@ -1459,6 +1459,7 @@ class GatewayNotificationsMixin:
                     from tools.async_delegation import claim_completion_delivery
                     claim.claim_id = f"gateway:{id(self)}:{__import__('uuid').uuid4().hex}"
                     if not claim_completion_delivery(claim.delegation_id, claim.claim_id):
+                        self._keep_copy_claimed_elsewhere(evt)
                         claim.proceed = False
                         return claim
                 except Exception as exc:
@@ -1500,6 +1501,14 @@ class GatewayNotificationsMixin:
                 self._settle_durable_claim("release", claim.delegation_id, claim.claim_id)
             claim.proceed, claim.early_result = False, False
         return claim
+
+    @staticmethod
+    def _keep_copy_claimed_elsewhere(evt: dict) -> None:
+        """Another process was faster. Until the row is settled it may still hand the result back."""
+        from gateway.completion_settlement import postpone_retry
+        from tools.async_delegation import get_durable_delegation
+        if (get_durable_delegation(evt["delegation_id"]) or {}).get("delivery_state") == "pending":
+            postpone_retry(evt)
 
     def _completion_event_scope(self, evt: dict):
         """Profile runtime scope of the session a completion event targets (a no-op context when the
@@ -1546,6 +1555,7 @@ class GatewayNotificationsMixin:
             claim = await self._preflight_completion_delivery(evt)
             settlement.add(evt, claim.claim_id)
             if not claim.proceed:
+                operation = "defer"  # a sibling was not even offered: it keeps its attempt
                 return claim.early_result
             # The primary first: a replayed copy of it batched as a sibling must not claim its identity.
             if not settlement.own_identity(evt):
@@ -1724,19 +1734,30 @@ class GatewayNotificationsMixin:
         consolidated text of every sibling THIS runner claimed (siblings owned elsewhere are excluded;
         their claims are acked only after adapter acceptance). True after acceptance, False to requeue
         the group, None when nothing is deliverable here (retry siblings requeued)."""
+        from gateway.completion_settlement import postpone_retry
         from tools.async_delegation import completion_claimed
         from tools.process_registry import process_registry as _pr
         # The group shares one session_key, hence one profile: scope the pre-checks and sibling claims too.
         async with self._completion_event_scope(group[0]):
-            held, ready = [], []
+            now = time.time()
+            ready = []
             for evt in group:
+                if evt.get("_retry_at", 0) > now:
+                    continue
                 identity = self._completion_delivery_identity(evt)
                 seen = identity is not None and self._completion_identity_seen(identity)
-                waits = evt.get("restored") and not seen and completion_claimed(evt.get("delegation_id"))
-                (held if waits else ready).append(evt)
+                if evt.get("restored") and not seen and completion_claimed(evt.get("delegation_id")):
+                    postpone_retry(evt)
+                else:
+                    ready.append(evt)
             delivered = await self._deliver_async_delegation_group_scoped(ready)
-            if delivered is not False:  # after a False or an exception the caller requeues these too
-                for evt in held:  # an older process holds the row and may still hand it back: keep our copy
+            if delivered is False:  # the caller requeues the group
+                for evt in ready:
+                    if evt.get("restored"):
+                        postpone_retry(evt)
+                return False
+            for evt in group:  # another process holds the row and may still hand it back: keep our copy
+                if evt.get("_retry_at", 0) > now:
                     _pr.completion_queue.put(evt)
             return delivered
 
@@ -1778,14 +1799,15 @@ class GatewayNotificationsMixin:
         for evt, synth_text in deliverable[1:]:
             try:
                 claim_id = claim_event_delivery(evt, f"gateway-batch:{id(self)}")
+                if claim_id is None:
+                    # Another consumer owns this row: keep it out of our text so it is never double-injected.
+                    self._keep_copy_claimed_elsewhere(evt)
+                    continue
             except Exception:  # the caller requeues the group: a claim kept here would refuse our own retry
                 for sibling, taken in siblings:
                     if taken:
                         self._settle_durable_claim("defer", sibling["delegation_id"], taken)
                 raise
-            if claim_id is None:
-                # Another consumer owns this row: keep it out of our text so it is never double-injected.
-                continue
             siblings.append((evt, claim_id))
             blocks.append(synth_text)
         if not siblings:
@@ -1806,39 +1828,23 @@ class GatewayNotificationsMixin:
                 _pr.completion_queue.put(evt)
         return delivered
 
-    def _restore_secondary_completion_ledgers(self, profile_homes) -> None:
-        """Re-queue undelivered async completions from every SECONDARY profile's ledger. The process
-        registry restores only the launch profile's ``state.db`` at import; a secondary's rows would
-        otherwise never be replayed after a restart."""
-        from gateway.run import _profile_runtime_scope
-        from tools.async_delegation import restore_undelivered_completions
-        from tools.process_registry import process_registry as _pr
-        primary = getattr(self, "_primary_profile_name", None)
-        for profile_name, profile_home in profile_homes:
-            if profile_name == primary:
-                continue
-            try:
-                with _profile_runtime_scope(Path(profile_home), {}):
-                    restored = restore_undelivered_completions(_pr.completion_queue)
-            except Exception:
-                logger.warning("Could not restore async completions for profile %r", profile_name, exc_info=True)
-                continue
-            if restored:
-                logger.info("Restored %d undelivered async completion(s) for profile %r", restored, profile_name)
-
     async def _async_delegation_watcher(self, interval: float = 2.0) -> None:
         """Drain async completions and pattern notifications even while sessions are idle.
 
         Background subagents and process pattern events have no per-process notification
-        consumer; both must progress without a later foreground turn.
+        consumer; both must progress without a later foreground turn. Results that another gateway
+        handed back since this one started are picked up here as well.
         """
         await asyncio.sleep(3)  # let platforms finish connecting
-        from gateway.completion_settlement import unsettled_completions
+        from gateway.completion_settlement import take_back_completions, unsettled_completions
         from tools.process_registry import process_registry as _pr
+        recovered: set = set()
         while self._running:
             for settlement in unsettled_completions(self):
                 settlement.renew()
             with _log_suppressed(logging.DEBUG, "Async delegation watcher error: %s"):
+                if not self._draining:
+                    await take_back_completions(self, recovered)
                 # Pattern events also need an idle consumer; foreground turns are optional.
                 await self._drain_watch_notifications(_pr.completion_queue)
                 # Process completions remain owned by their per-process watchers.

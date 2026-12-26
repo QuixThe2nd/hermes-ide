@@ -957,7 +957,7 @@ def test_ledger_error_while_batching_hands_back_the_claims_already_taken(monkeyp
 def test_waiting_claim_is_renewed_and_its_handed_back_row_is_retried(monkeypatch, isolated_registry):
     """A result can wait behind a turn longer than the 300s claim. The successor's restored copy
     must neither run beside it nor be forgotten: it runs once the holder hands the row back."""
-    accepted, event = [], _distinct_async_event("deleg_waiting")
+    accepted, event = [], dict(_distinct_async_event("deleg_waiting"), completed_at=time.time())
     _persist_pending_completion(event)
 
     async def accept(synthetic):
@@ -977,6 +977,68 @@ def test_waiting_claim_is_renewed_and_its_handed_back_row_is_retried(monkeypatch
     _watch(monkeypatch, successor, started + 402)
     handler.assert_awaited_once()
     assert len(accepted) == 1 and isolated_registry.completion_queue.empty()
+
+
+@pytest.mark.parametrize("stolen", ["first", "second"])
+def test_result_claimed_between_the_look_and_the_claim_is_not_forgotten(monkeypatch, isolated_registry, stolen):
+    """Another process claims one of a chat's two results in that gap, then hands it back. It stays
+    queued once, without a query on every tick, and then runs once."""
+    from tools import async_delegation
+    names, now, looks, look = ["first", "second"], time.time(), [], async_delegation.completion_claimed
+    handler, queued = AdmittingHandler(), isolated_registry.completion_queue
+    runner = _runner(SimpleNamespace(handle_message=handler))
+    for name in names:
+        _persist_pending_completion(dict(_distinct_async_event(name), completed_at=now))
+    async_delegation.restore_undelivered_completions(queued)
+
+    def claimed_right_after(unit):
+        held = look(unit)
+        if unit == stolen and unit not in looks:
+            assert async_delegation.claim_completion_delivery(unit, "old-process")
+        looks.append(unit)
+        return held
+
+    with monkeypatch.context() as race:
+        race.setattr(async_delegation, "completion_claimed", claimed_right_after)
+        _watch(race, runner, now, ticks=4)
+        assert ([event["delegation_id"] for event in queued.queue].count(stolen), looks.count(stolen)) == (1, 1)
+        assert async_delegation.return_completion_delivery(stolen, "old-process")
+        race.setattr(runner, "adapters", {})
+        _watch(race, runner, now + 5, ticks=4)
+    assert [event["delegation_id"] for event in queued.queue].count(stolen) == 1
+    _watch(monkeypatch, runner, now + 60, ticks=3)
+    texts = [call.args[0].text for call in handler.await_args_list]
+    assert [sum(f"Result for {name}" in text for text in texts) for name in names] == [1, 1]
+    rows = [async_delegation.get_durable_delegation(name) for name in names]
+    assert [(row["delivery_state"], row["delivery_attempts"]) for row in rows] == [("delivered", 1)] * 2
+    assert queued.empty()
+
+
+def test_running_gateway_takes_only_results_no_other_process_still_has(monkeypatch, isolated_registry):
+    """A CLI on the same ledger still has these queued or in work. Only its death frees them, and
+    then one without a chat is left for a resumed CLI."""
+    from tools import async_delegation
+    now, alive, handler, names = time.time(), [True], AdmittingHandler(), ["queued", "claimed", "no_chat", "too_old"]
+    monkeypatch.setattr("gateway.status._pid_exists", lambda _pid: alive[0])
+    for name in names:
+        event = _distinct_async_event(name, *["cli-session"] * (name == "no_chat"))
+        _persist_pending_completion(event if name == "too_old" else event | {"completed_at": now})
+    with monkeypatch.context() as clock:
+        clock.setattr("time.time", lambda: now)
+        assert async_delegation.claim_completion_delivery("claimed", "cli")
+    runner = _runner(SimpleNamespace(handle_message=handler))
+
+    def states():
+        return [async_delegation.get_durable_delegation(name)["delivery_state"] for name in names]
+
+    _watch(monkeypatch, runner, now + 10, ticks=3)
+    assert (states(), handler.await_count) == (["pending"] * 4, 0)
+    alive[0] = False
+    _watch(monkeypatch, runner, now + 300, ticks=3)
+    assert (states(), handler.await_count) == (["delivered", "pending", "pending", "dropped"], 1)
+    _watch(monkeypatch, runner, now + 301, ticks=3)
+    assert (states(), handler.await_count) == (["delivered", "delivered", "pending", "dropped"], 2)
+    assert isolated_registry.completion_queue.empty()
 
 
 @pytest.mark.parametrize("unavailable", ["raw_adapter", "transport", "owner_db", "api_db"])

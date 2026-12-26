@@ -555,7 +555,10 @@ CREATE TABLE IF NOT EXISTS async_delegations (
     -- async_delegations shapes depending on whether the delegation tool had
     -- ever run, breaking rebuild/replay pipelines that reconstruct state.db
     -- from the canonical schema (#94691).
-    origin_session_id TEXT NOT NULL DEFAULT ''
+    origin_session_id TEXT NOT NULL DEFAULT '',
+    -- How often a gateway handed an accepted result back without a turn. Above 0, the owner_pid
+    -- process keeps no queued copy, so any running gateway may take the pending row.
+    delivery_returns INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_source ON sessions(source);

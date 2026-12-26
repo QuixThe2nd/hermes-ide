@@ -656,6 +656,112 @@
       "expect_settlement": "returned"
     },
     {
+      "name": "take_back_waits_in_a_live_process",
+      "op": "take_back",
+      "returns": 0,
+      "owner_alive": true,
+      "idle_seconds": 3600,
+      "expect_take": false
+    },
+    {
+      "name": "take_back_expired_claim_leaves_it_to_its_live_process",
+      "op": "take_back",
+      "returns": 0,
+      "owner_alive": true,
+      "claim_age_seconds": 301,
+      "idle_seconds": 3600,
+      "expect_take": false
+    },
+    {
+      "name": "take_back_left_by_a_dead_process",
+      "op": "take_back",
+      "returns": 0,
+      "owner_alive": false,
+      "idle_seconds": 0,
+      "expect_take": true
+    },
+    {
+      "name": "take_back_returned_by_a_live_process",
+      "op": "take_back",
+      "returns": 1,
+      "owner_alive": true,
+      "idle_seconds": 1,
+      "expect_take": true
+    },
+    {
+      "name": "take_back_returned_a_moment_ago",
+      "op": "take_back",
+      "returns": 3,
+      "owner_alive": false,
+      "idle_seconds": 3.5,
+      "expect_take": false
+    },
+    {
+      "name": "take_back_clock_moved_backwards",
+      "op": "take_back",
+      "returns": 3,
+      "owner_alive": false,
+      "idle_seconds": -10,
+      "expect_take": true
+    },
+    {
+      "name": "take_back_fresh_claim_of_a_dead_process",
+      "op": "take_back",
+      "returns": 0,
+      "owner_alive": false,
+      "claim_age_seconds": 300,
+      "idle_seconds": 3600,
+      "expect_take": false
+    },
+    {
+      "name": "take_back_claim_from_the_future_is_fresh",
+      "op": "take_back",
+      "returns": 1,
+      "owner_alive": false,
+      "claim_age_seconds": -10,
+      "idle_seconds": 3600,
+      "expect_take": false
+    },
+    {
+      "name": "take_back_expired_claim_of_a_returned_result",
+      "op": "take_back",
+      "returns": 1,
+      "owner_alive": true,
+      "claim_age_seconds": 300.5,
+      "idle_seconds": 3600,
+      "expect_take": true
+    },
+    {
+      "name": "retry_pause_never_refused",
+      "op": "retry_pause",
+      "refusals": 0,
+      "expect_pause_seconds": 0
+    },
+    {
+      "name": "retry_pause_first_refusal",
+      "op": "retry_pause",
+      "refusals": 1,
+      "expect_pause_seconds": 1
+    },
+    {
+      "name": "retry_pause_doubles",
+      "op": "retry_pause",
+      "refusals": 5,
+      "expect_pause_seconds": 16
+    },
+    {
+      "name": "retry_pause_stops_growing",
+      "op": "retry_pause",
+      "refusals": 6,
+      "expect_pause_seconds": 30
+    },
+    {
+      "name": "retry_pause_refused_all_night",
+      "op": "retry_pause",
+      "refusals": 5000,
+      "expect_pause_seconds": 30
+    },
+    {
       "name": "stopping_ping_live_managed_successor_keeps_pinging",
       "op": "stopping_ping",
       "successor_identity": "live",

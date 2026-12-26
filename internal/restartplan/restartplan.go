@@ -467,10 +467,10 @@ func DelegationBlocksRestart(status string, external bool, finalizingSeconds flo
 // the completion queue and released when the delivery settles (delivered
 // or terminally dropped). While live, the restart must keep waiting so
 // stop() cannot interrupt the window where only the durable row would
-// carry the result to the next boot. The bound exists so an
+// carry the result to the next gateway. The bound exists so an
 // undeliverable completion (missing adapter, exhausted retries) cannot
 // pin the process forever: an aged-out hold simply stops counting — the
-// durable row stays "pending" and the next boot replays the result.
+// durable row stays "pending" for a running gateway (MayTakeBack).
 // Negative ages (a clock that moved backwards) read as expired too: the
 // Python twin's contract is 0 <= age < max, and only a hold inside that
 // window may pin the restart.
@@ -509,8 +509,8 @@ const (
 	OutcomeTakeoverLost DeliveryOutcome = "takeover_lost"
 	// OutcomeReturned hands an accepted completion back because its turn
 	// never started (return_completion_delivery). The row is pending again
-	// and the attempt is refunded, but this process will not retry it: it is
-	// the next start's to replay, so this restart owes it nothing more.
+	// and the attempt is refunded, but this process keeps no copy: any
+	// running gateway may take it back, so this restart owes it nothing more.
 	OutcomeReturned DeliveryOutcome = "returned"
 )
 
@@ -519,14 +519,14 @@ const (
 // tools/async_delegation.py.
 //
 // The hold spans queue publication until this process is done with the row:
-// delivered and dropped make it terminal, returned leaves it to the next
-// start. Retry, defer, and a lost takeover leave the row pending with this
+// delivered and dropped make it terminal, returned leaves it to any running
+// gateway. Retry, defer, and a lost takeover leave the row pending with this
 // process (or a live consumer) still owing the delivery, so the restart
 // must keep waiting. An unrecognized outcome keeps the hold: a settle
 // string from the future must not silently free a restart that may still
 // be carrying an undelivered result; the bound (CompletionHoldMaxSeconds)
 // is the only other release valve, and it leaves the durable row pending
-// for the next boot.
+// for the next gateway.
 func OutcomeReleasesHold(outcome DeliveryOutcome) bool {
 	switch outcome {
 	case OutcomeDelivered, OutcomeDropped, OutcomeReturned:

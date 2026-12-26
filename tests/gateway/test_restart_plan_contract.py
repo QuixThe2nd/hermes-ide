@@ -48,7 +48,7 @@ from gateway.completion_settlement import settlement_operation
 from gateway.platforms.event import MessageEvent, ProcessingOutcome, settle_finished_event, settle_replay_completion
 from gateway.run_shutdown import GatewayShutdownMixin
 from gateway.systemd_notify import SystemdWatchdog, handover_main_pid
-from tools.async_delegation_restart import completion_hold_live, unit_blocks_restart
+from tools.async_delegation_restart import completion_hold_live, may_take_back, retry_pause, unit_blocks_restart
 
 _REPO = Path(__file__).resolve().parents[2]
 _TABLE = _REPO / "internal" / "restartplan" / "testdata" / "restart_cases.json"
@@ -244,6 +244,10 @@ _OPS = {
     "completion_hold": _Op(lambda case: completion_hold_live(case["age_seconds"], case["max_seconds"]),
                            itemgetter("live"), itemgetter("expect_live")),
     "accepted_result": _Op(_accepted_result, itemgetter("settlement"), itemgetter("expect_settlement")),
+    "take_back": _Op(lambda case: may_take_back(case["returns"], case["owner_alive"], case.get("claim_age_seconds"),
+                                                case["idle_seconds"]), itemgetter("take"), itemgetter("expect_take")),
+    "retry_pause": _Op(lambda case: retry_pause(case["refusals"]), itemgetter("pause_seconds"),
+                       itemgetter("expect_pause_seconds")),
     "stopping_ping": _Op(_keep_pinging, itemgetter("keep_pinging"), itemgetter("expect_keep_pinging")),
     "held_adapter": _Op(_held_adapter, dict, itemgetter("expect_held")),
     "mainpid_datagram": _Op(_mainpid_datagram, itemgetter("datagram"), itemgetter("expect_datagram")),

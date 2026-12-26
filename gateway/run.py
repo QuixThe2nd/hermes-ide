@@ -8918,7 +8918,7 @@ class GatewayRunner(
                 "Shutdown phase: all adapters disconnected at +%.2fs",
                 _phase_elapsed(),
             )
-            # Results accepted but never started go back to their rows for the next start.
+            # Results accepted but never started go back to their rows for the next gateway.
             from gateway.completion_settlement import unsettled_completions
             for _settlement in unsettled_completions(self):
                 _settlement.close("return")

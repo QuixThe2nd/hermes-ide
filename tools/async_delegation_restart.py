@@ -3,17 +3,19 @@
 A restart must not interrupt work this process still runs (``owned_active_count()``), nor strand a
 finished result before it reaches its chat (``completion_delivery_hold_count()``). A hold lasts from
 publication until the delivery settles, at most ``_COMPLETION_HOLD_MAX_SECONDS``; a result that
-outlives it stays ``pending`` on its row and is replayed by the next start.
+outlives it stays ``pending`` on its row for a running gateway to take back (``may_take_back``).
 """
 
 import time
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from tools.async_delegation import _LIVE_STATES, _records, _records_lock
 
 # The watcher polls every 2s and drops an unroutable row after _MAX_DELIVERY_ATTEMPTS claims
 # (~16s); 300s also covers slow adapters and reconnects.
 _COMPLETION_HOLD_MAX_SECONDS = 300.0
+# The distance between two offers of a refused result stops growing here.
+_RETRY_PAUSE_MAX_SECONDS = 30.0
 # delegation_id -> _hold_clock() at publication or acceptance. Guarded by _records_lock.
 _completion_holds: Dict[str, float] = {}
 
@@ -29,6 +31,19 @@ def unit_blocks_restart(status: str, external: bool, finalizing_seconds: float =
 def completion_hold_live(age_seconds: float, max_seconds: float = _COMPLETION_HOLD_MAX_SECONDS) -> bool:
     """Whether a completion-delivery hold of this age still pins a restart."""
     return 0.0 <= age_seconds < max_seconds
+
+
+def retry_pause(refusals: int) -> float:
+    """Seconds before a result refused this often is offered again."""
+    return min(2.0 ** min(refusals - 1, 10), _RETRY_PAUSE_MAX_SECONDS) if refusals > 0 else 0.0
+
+
+def may_take_back(returns: int, owner_alive: bool, claim_age: Optional[float], idle_seconds: float) -> bool:
+    """Whether a running gateway may queue this pending row: no consumer holds a fresh claim on it, and
+    it was handed back or its process is gone. Otherwise a live process still has it queued."""
+    if claim_age is not None and claim_age <= 300:
+        return False
+    return (returns > 0 or not owner_alive) and not completion_hold_live(idle_seconds, retry_pause(returns))
 
 
 def owned_active_count() -> int:
