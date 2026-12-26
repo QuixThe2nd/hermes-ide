@@ -6277,16 +6277,13 @@ class GatewayTurnMixin:
         from gateway.run import logger
 
         from gateway.run import (
-            _build_media_placeholder, _dequeue_pending_event, _is_control_interrupt_message
+            _build_media_placeholder, _is_control_interrupt_message
         )
 
         pending_event = None
         pending = None
         if result and adapter and session_key:
-            pending_event = _dequeue_pending_event(adapter, session_key)
-            # /queue overflow: promote the next queued event into the consumed "next-up" slot so the
-            # recursive drain sees it (keeps FIFO order; a mid-chain /queue can't jump the queue).
-            pending_event = self._promote_queued_event(session_key, adapter, pending_event)
+            pending_event = self._next_queued_event(session_key, adapter, result)
             if result.get("interrupted") and not pending_event and result.get("interrupt_message"):
                 interrupt_message = result.get("interrupt_message")
                 if _is_control_interrupt_message(interrupt_message):
@@ -6788,7 +6785,6 @@ class GatewayTurnMixin:
             _INTERRUPT_REASON_TIMEOUT,
             _abandon_timed_out_gateway_turn,
             _build_media_placeholder,
-            _dequeue_pending_event,
             _finish_queued_followup_result,
             _float_env,
             _interim_metadata,
@@ -7988,14 +7984,7 @@ class GatewayTurnMixin:
             # Use session_key (not source.chat_id) to match adapter's storage keys.
             pending = None
             if result and adapter and session_key:
-                pending_event = _dequeue_pending_event(adapter, session_key)
-                # /queue overflow: after consuming the adapter's "next-up"
-                # slot, promote the next queued event into it so the
-                # recursive run's drain will see it.  This keeps the slot
-                # occupied for the full FIFO chain, which (a) preserves
-                # order, and (b) causes any mid-chain /queue to correctly
-                # route to overflow rather than jumping the queue.
-                pending_event = self._promote_queued_event(session_key, adapter, pending_event)
+                pending_event = self._next_queued_event(session_key, adapter, result)
                 if result.get("interrupted") and not pending_event and result.get("interrupt_message"):
                     interrupt_message = result.get("interrupt_message")
                     if _is_control_interrupt_message(interrupt_message):

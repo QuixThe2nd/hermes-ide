@@ -436,6 +436,14 @@ def _turn_runner(monkeypatch, tmp_path):
     return runner, adapter
 
 
+async def _start_live_turn(runner, adapter):
+    source = make_restart_source("4242")
+    await adapter.handle_message(MessageEvent(text="first", source=source, message_id="1"))
+    while not any(isinstance(agent, _GatedAgent) for agent in runner._running_agents.values()):
+        await asyncio.sleep(0.01)
+    return source
+
+
 async def _accept_result(runner, **fields):
     _dispatch_controlled("deleg_a").set()
     event = await asyncio.to_thread(_drain_event_for, "deleg_a")
@@ -499,28 +507,48 @@ async def test_only_a_turn_that_receives_the_result_delivers_it(_delegation_stat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case, turns", [
-    ("alone", ["first", "result"]), ("user_queues", ["first", "user", "result"]), ("hub_draining", ["first"])])
+    ("alone", ["first", "result"]), ("user_queues", ["first", "user", "result"]),
+    ("user_interrupts", ["first", "user", "result"]), ("hub_draining", ["first"]), ("text_refused", ["first"]),
+    ("queue_full", ["first"])])
 async def test_result_waits_for_the_live_turn(_delegation_state, monkeypatch, tmp_path, case, turns):
     """A reconnect replaced the adapter under a live turn, so the result reaches the runner's busy path.
     It runs after that turn and after the user's own message, or it stays pending."""
     runner, adapter = _turn_runner(monkeypatch, tmp_path)
-    source = make_restart_source("4242")
-    await adapter.handle_message(MessageEvent(text="first", source=source, message_id="1"))
-    while not any(isinstance(agent, _GatedAgent) for agent in runner._running_agents.values()):
-        await asyncio.sleep(0.01)
+    source = await _start_live_turn(runner, adapter)
     adapter._active_sessions.clear()
     if case == "hub_draining":
         adapter.supports_overlap_restart = runner._draining = True
         adapter.admits_owned_work_while_draining = lambda _source=None: True
+    elif case == "text_refused":  # the follow-up lane gets no text to run
+        runner._prepare_inbound_message_text = AsyncMock(return_value=None)
+    elif case == "queue_full":
+        runner._BUSY_QUEUE_MAX_PENDING = 0
     await _accept_result(runner)
     await asyncio.sleep(0.2)
     interrupts, held = list(_GatedAgent.asked), adr.completion_delivery_hold_count()
+    message = MessageEvent(text="user", source=source, message_id="2")
     if case == "user_queues":
-        adapter._pending_messages[runner._session_key_for_source(source)] = MessageEvent(text="user", source=source)
+        adapter._pending_messages[runner._session_key_for_source(source)] = message
+    elif case == "user_interrupts":
+        await runner._handle_message(message)
     assert await _turns_when_idle(runner, adapter) == turns
     state = ad.get_durable_delegation("deleg_a")["delivery_state"]
     assert state == ("delivered" if "result" in turns else "pending")
-    assert (interrupts, held) == ([], 1)
+    assert (interrupts, held) == ([], int(case != "queue_full"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [MessageType.PHOTO, MessageType.TEXT])
+async def test_a_users_follow_up_never_replaces_a_staged_result(monkeypatch, tmp_path, kind):
+    """The queue stages its next event in the slot that a user's photo or early text merges into."""
+    runner, adapter = _turn_runner(monkeypatch, tmp_path)
+    source, session_key = make_restart_source("4242"), "agent:main:discord:dm:4242"
+    runner._running_agents[session_key] = gateway_run._AGENT_PENDING_SENTINEL
+    adapter._pending_messages[session_key] = result = MessageEvent(text="result", source=source, internal=True)
+    message = MessageEvent(text="user", source=source, message_id="2", message_type=kind)
+    await runner._handle_message(message)
+    assert adapter._pending_messages[session_key] is result and result.text == "result"
+    assert runner._overflow_queue(session_key) == [message]
 
 
 @pytest.mark.asyncio

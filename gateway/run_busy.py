@@ -315,6 +315,19 @@ class GatewayBusySessionMixin:
             overflow.insert(0, next_queued)
         return pending_event
 
+    def _next_queued_event(self, session_key: str, adapter: Any, result: dict) -> Optional["MessageEvent"]:
+        """Take the next turn's event off the queue. None while a user's interrupt text, which is
+        not queued, waits behind internal events only: it runs first and its turn drains them."""
+        from gateway.run import _dequeue_pending_event, _is_control_interrupt_message
+        text = result.get("interrupted") and result.get("interrupt_message")
+        if text and not _is_control_interrupt_message(text):
+            slot = getattr(adapter, "_pending_messages", None) or {}
+            queued = [e for e in (slot.get(session_key), *(self._overflow_queue(session_key) or ())) if e]
+            if queued and all(e.internal is True and e.text != text for e in queued):
+                return None
+        # Promotion refills the consumed slot, so a mid-chain /queue cannot jump the queue.
+        return self._promote_queued_event(session_key, adapter, _dequeue_pending_event(adapter, session_key))
+
     def _requeue_next(self, session_key: str, adapter: Any, event: "MessageEvent") -> None:
         """Put a dequeued event back first in line, ahead of the one its promotion staged."""
         staged = adapter._pending_messages.get(session_key)
@@ -664,6 +677,18 @@ class GatewayBusySessionMixin:
         """Queue an event its adapter already accepted; a full queue hands a background result back."""
         if self._queue_or_replace_pending_event(session_key, event) is None:
             settle_replay_completion(event, ProcessingOutcome.DEFERRED)
+
+    def _merge_accepted_event(self, session_key: str, event: MessageEvent, *, merge_text: bool = False) -> None:
+        """Merge a user's follow-up into the next turn. An internal event keeps a turn of its own,
+        so neither side of such a pair is merged into or replaced by the other."""
+        from gateway.platforms.base import merge_pending_message_event
+        adapter = self._adapter_for_source(event.source)
+        slot = getattr(adapter, "_pending_messages", None) or {}
+        if event.internal or getattr(slot.get(session_key), "internal", None) is True:
+            self._queue_accepted_event(session_key, event)
+        elif adapter:
+            merge_pending_message_event(adapter._pending_messages, session_key, event, merge_text=merge_text)
+            event._gateway_processing_deferred = True
 
     def _steer_text_with_origin(self, text: str, event: MessageEvent) -> str:
         """Keep event origin in this injection, never in the cached system prompt."""
