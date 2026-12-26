@@ -48,7 +48,6 @@ logger = logging.getLogger(__name__)
 HttpFn = Callable[[urllib.request.Request, float], Tuple[int, bytes]]
 NowFn = Callable[[], float]
 
-_BINARY_SOURCES = ("types.go", "fingerprint.go", "registry.go", "identity.go", "native.go", "litellm.go", "discover.go", "cmd/modelaccounts/main.go")
 _BUILD_TIMEOUT_SECONDS = 180
 _BRIDGE_TIMEOUT_SECONDS = 30
 _MAX_PROBES_PER_TICK = 8
@@ -86,13 +85,10 @@ def _cached_binary_path() -> Path:
     digest = "unavailable"
     if module_dir is not None:
         hasher = hashlib.sha256()
-        for rel in _BINARY_SOURCES:
-            path = module_dir / rel
-            try:
-                hasher.update(rel.encode())
-                hasher.update(path.read_bytes())
-            except OSError:
-                continue
+        sources = [p for p in module_dir.rglob("*.go") if not p.name.endswith("_test.go")]
+        for path in sorted([*sources, module_dir / "go.mod"]):
+            hasher.update(path.relative_to(module_dir).as_posix().encode())
+            hasher.update(path.read_bytes())
         digest = hasher.hexdigest()[:16]
     return _hermes_home() / "cache" / "modelaccounts" / f"modelaccounts-{digest}"
 
@@ -130,11 +126,11 @@ def _go_binary() -> Optional[str]:
         return _binary_cache
 
 
-def _run_bridge(binary: str, inputs: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
-    """One discovery verdict from the Go owner, or None when it failed."""
+def _run_binary(binary: str, inputs: Mapping[str, Any], *args: str) -> Any:
+    """One JSON reply from the Go owner, or None when it failed."""
     try:
         proc = subprocess.run(
-            [binary],
+            [binary, *args],
             input=json.dumps(inputs),
             capture_output=True,
             text=True,
@@ -147,10 +143,15 @@ def _run_bridge(binary: str, inputs: Mapping[str, Any]) -> Optional[Dict[str, An
         logger.warning("modelaccounts: bridge exit %d: %s", proc.returncode, proc.stderr.strip()[:300])
         return None
     try:
-        verdict = json.loads(proc.stdout)
+        return json.loads(proc.stdout)
     except json.JSONDecodeError:
-        logger.warning("modelaccounts: bridge verdict is not JSON")
+        logger.warning("modelaccounts: bridge reply is not JSON")
         return None
+
+
+def _run_bridge(binary: str, inputs: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """One discovery verdict from the Go owner, or None when it failed."""
+    verdict = _run_binary(binary, inputs)
     if not isinstance(verdict, dict) or not isinstance(verdict.get("accounts"), list):
         return None
     return verdict
@@ -751,16 +752,33 @@ def _read_account_quota(
 _QUOTA_READERS = frozenset({"anthropic", "kimi", "zai", "codex", "grok"})
 
 
+def _reset_label(binary: str, reset_secs: float) -> str:
+    """The countdown with its window's length, or alone without the Go owner."""
+    from plugins.quota_channels.core import WindowedReset, format_reset_left
+
+    if isinstance(reset_secs, WindowedReset):
+        request = {
+            "reset_seconds": float(reset_secs),
+            "source": reset_secs.source,
+            "window": reset_secs.window,
+        }
+        reply = _run_binary(binary, request, "-quota-label")
+        if isinstance(reply, dict) and reply.get("label"):
+            return str(reply["label"])
+    return format_reset_left(reset_secs)
+
+
 def _format_account_name(
     label: str,
     remaining: int,
     reset_secs: float,
     *,
+    binary: str,
     resets: Any = None,
 ) -> str:
-    from plugins.quota_channels.core import format_reset_left, format_resets_segment
+    from plugins.quota_channels.core import format_resets_segment
 
-    name = f"{label}: {remaining}% \u2022 {format_reset_left(reset_secs)}"
+    name = f"{label}: {remaining}% \u2022 {_reset_label(binary, reset_secs)}"
     if resets is not None and getattr(resets, "count", 0):
         name += f" \u2022 {format_resets_segment(resets)}"
     return name[:_DISCORD_NAME_LIMIT]
@@ -1065,7 +1083,7 @@ def run_accounts_quota(
         channel_id = _ensure_channel(account)
         if channel_id is None:
             continue
-        name = _format_account_name(label, int(remaining), float(reset_secs), resets=resets)
+        name = _format_account_name(label, int(remaining), reset_secs, binary=binary, resets=resets)
         try:
             rename = core.rename_channel(channel_id, name, headers, http_fn=http_fn)
         except Exception as exc:
