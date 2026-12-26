@@ -11,6 +11,7 @@ import cron.scheduler as sched
 from gateway.run import GatewayRunner
 from gateway.session_state import SessionState
 from hermes_cli.update_cmd_drain_report import drain_progress_reporter
+from tools import async_delegation_restart
 
 
 class _FakeAgent:
@@ -49,6 +50,15 @@ def test_draining_status_names_chat_and_cron_units_and_clears_when_running(tmp_p
     assert sched.get_running_job_details() == []
     runner._update_runtime_status("running")
     assert json.loads((tmp_path / "gateway_state.json").read_text())["active_work"] is None
+
+
+def test_draining_status_names_the_delegation_it_waits_on(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(async_delegation_restart, "owned_active_count", lambda: 1)
+    _runner()._update_runtime_status("draining")
+    out = []
+    drain_progress_reporter(tmp_path, budget_s=600, interval_s=0.0, emit=out.append)()
+    assert "waiting on 1 active work unit(s)" in out[0] and "delegation run" in out[0]
 
 
 def test_drain_progress_reporter_prints_holder_and_wait_reason(tmp_path, monkeypatch):
