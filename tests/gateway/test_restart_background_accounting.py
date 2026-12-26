@@ -300,9 +300,9 @@ def test_owned_running_delegation_blocks_then_releases(_delegation_state):
     assert runner._authoritative_active_work_count() == 0
 
 
-def test_finalizing_delegation_blocks(_delegation_state, monkeypatch):
-    """A record parked inside ``_finalize`` (status finalizing: durable write
-    and queue publication not done yet) still owns a runner and blocks."""
+def test_finalizing_delegation_blocks_for_a_bounded_time(_delegation_state, monkeypatch):
+    """A record inside ``_finalize`` still owns a runner and blocks. One whose write failed
+    stays there forever, so the restart stops waiting for it at the bound."""
     runner, _adapter = make_restart_runner()
     entered = threading.Event()
     proceed = threading.Event()
@@ -328,6 +328,8 @@ def test_finalizing_delegation_blocks(_delegation_state, monkeypatch):
         assert status == "finalizing"
         assert runner._active_work_count() == 1
         assert runner._authoritative_active_work_count() == 1
+        monkeypatch.setattr(adr, "_hold_clock", lambda: time.monotonic() + adr._COMPLETION_HOLD_MAX_SECONDS)
+        assert runner._authoritative_active_work_count() == 0
     finally:
         proceed.set()
     assert _drain_event_for("deleg_finalizing") is not None
