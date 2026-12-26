@@ -23,7 +23,10 @@ import pytest
 
 import gateway.run as gateway_run
 from gateway.platforms.event import MessageEvent
+from gateway.session import SessionStore, TranscriptReadError
+from hermes_state import AsyncSessionDB
 from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
+from tests.gateway.test_queued_followup_processing_hooks import _TwoTurnAgent, _install_fake_agent
 from tools import async_delegation as ad
 from tools import async_delegation_restart as adr
 from tools.process_registry import process_registry
@@ -406,6 +409,105 @@ async def test_result_cancelled_before_its_turn_is_handed_back(_delegation_state
     await adapter.cancel_background_tasks()
     assert adr.completion_delivery_hold_count() == 0
     assert ad.claim_completion_delivery("deleg_a", "next boot")
+
+
+class _GatedAgent(_TwoTurnAgent):
+    """A live agent: its first turn runs until released, then reports who interrupted it."""
+
+    def run_conversation(self, message, **kwargs):
+        result = super().run_conversation(message, **kwargs)
+        if len(self.calls) == 1:
+            self.gate.wait(20)
+            result |= {"interrupted": bool(self.asked), "interrupt_message": "".join(self.asked[-1:])}
+        return result
+
+    def interrupt(self, message=None, **_kwargs):
+        self.asked.append(message)
+
+
+def _turn_runner(monkeypatch, tmp_path):
+    """A delivering runner whose turns run for real, down to the stub agent."""
+    runner, adapter = _delivering_runner(monkeypatch)
+    _install_fake_agent(monkeypatch, tmp_path, _GatedAgent)
+    for name, value in (("calls", []), ("asked", []), ("gate", threading.Event())):
+        monkeypatch.setattr(_GatedAgent, name, value, raising=False)
+    vars(runner).update(_provider_routing={}, _prefill_messages=[], _ephemeral_system_prompt="", _reasoning_config=None,
+                        _fallback_model=None, session_store=SessionStore(tmp_path, runner.config))
+    runner._session_db = AsyncSessionDB(runner.session_store._db)
+    adapter.set_message_handler(runner._handle_message)
+    return runner, adapter
+
+
+async def _accept_result(runner, **fields):
+    _dispatch_controlled("deleg_a").set()
+    event = await asyncio.to_thread(_drain_event_for, "deleg_a")
+    assert await runner._deliver_async_delegation_group([{**event, **fields}]) is True
+
+
+async def _turns_when_idle(runner, adapter):
+    """Release the agent, wait for every turn, and name each one by the text the agent received."""
+    _GatedAgent.gate.set()
+    for _ in range(200):
+        await asyncio.sleep(0.05)
+        if not (adr.completion_delivery_hold_count() or adapter._active_sessions or runner._running_agents):
+            break
+    return ["result" if "deleg_a" in text else text for text in _GatedAgent.calls]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["runs", "stopped_while_resolving", "route_changed", "history_unreadable"])
+async def test_only_a_turn_that_receives_the_result_delivers_it(_delegation_state, monkeypatch, tmp_path, case):
+    """A turn can end before its agent starts. The agent never saw the result, so the next boot replays it."""
+    runner, adapter = _turn_runner(monkeypatch, tmp_path)
+    store, turn = runner.session_store, runner._handle_message_with_agent
+    parent, lookup = store.get_or_create_session(make_restart_source("4242")).session_id, runner._session_db.get_session
+
+    async def stop_during_lookup(session_id):
+        runner._invalidate_session_run_generation("agent:main:discord:dm:4242", reason="stop")
+        return await lookup(session_id)
+
+    async def reroute_then_run(*args):
+        runner._session_key_for_source = lambda _source: "agent:main:discord:dm:other"
+        return await turn(*args)
+
+    if case == "stopped_while_resolving":
+        store._db.create_session(parent := "older", source="discord")
+        runner._session_db.get_session = stop_during_lookup
+    elif case == "route_changed":
+        runner._handle_message_with_agent = reroute_then_run
+    elif case == "history_unreadable":
+        store.load_transcript = MagicMock(side_effect=TranscriptReadError(parent))
+    await _accept_result(runner, parent_session_id=parent)
+    assert await _turns_when_idle(runner, adapter) == ["result"] * (case == "runs")
+    state = ad.get_durable_delegation("deleg_a")["delivery_state"]
+    assert state == ("delivered" if case == "runs" else "pending")
+    assert case == "runs" or ad.claim_completion_delivery("deleg_a", "next boot")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case, turns", [
+    ("alone", ["first", "result"]), ("user_queues", ["first", "user", "result"]), ("hub_draining", ["first"])])
+async def test_result_waits_for_the_live_turn(_delegation_state, monkeypatch, tmp_path, case, turns):
+    """A reconnect replaced the adapter under a live turn, so the result reaches the runner's busy path.
+    It runs after that turn and after the user's own message, or it stays pending."""
+    runner, adapter = _turn_runner(monkeypatch, tmp_path)
+    source = make_restart_source("4242")
+    await adapter.handle_message(MessageEvent(text="first", source=source, message_id="1"))
+    while not any(isinstance(agent, _GatedAgent) for agent in runner._running_agents.values()):
+        await asyncio.sleep(0.01)
+    adapter._active_sessions.clear()
+    if case == "hub_draining":
+        adapter.supports_overlap_restart = runner._draining = True
+        adapter.admits_owned_work_while_draining = lambda _source=None: True
+    await _accept_result(runner)
+    await asyncio.sleep(0.2)
+    interrupts, held = list(_GatedAgent.asked), adr.completion_delivery_hold_count()
+    if case == "user_queues":
+        adapter._pending_messages[runner._session_key_for_source(source)] = MessageEvent(text="user", source=source)
+    assert await _turns_when_idle(runner, adapter) == turns
+    state = ad.get_durable_delegation("deleg_a")["delivery_state"]
+    assert state == ("delivered" if "result" in turns else "pending")
+    assert (interrupts, held) == ([], 1)
 
 
 @pytest.mark.asyncio
