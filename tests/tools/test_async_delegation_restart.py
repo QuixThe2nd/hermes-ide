@@ -11,10 +11,18 @@ from tools import async_delegation_restart as adr
 
 
 @pytest.fixture(autouse=True)
-def _clean_state():
+def _clean_state(monkeypatch):
+    """A write to a locked ledger fails at once instead of after the usual wait."""
+    open_db = sqlite_util.open_db
+    monkeypatch.setattr(sqlite_util, "open_db", lambda *a, **kw: open_db(*a, **{**kw, "busy_timeout_ms": 50}))
     ad._reset_for_tests()
     yield
     ad._reset_for_tests()
+
+
+def _dispatch(delegation_id, runner=lambda: {"status": "completed"}):
+    return ad.dispatch_async_delegation(delegation_id=delegation_id, runner=runner, goal="g", context=None,
+                                        toolsets=None, role="leaf", model=None, session_key="s")
 
 
 def test_hold_registered_during_clock_sample_is_not_pruned(monkeypatch):
@@ -26,15 +34,10 @@ def test_hold_registered_during_clock_sample_is_not_pruned(monkeypatch):
 
 
 @pytest.mark.parametrize("settle, args, state, holds", [
-    ("release_completion_delivery", ["claim"], "pending", 1),
-    ("defer_completion_delivery", ["claim"], "pending", 1),
-    ("return_completion_delivery", ["claim"], "pending", 0),
-    ("drop_completion_delivery", ["claim"], "dropped", 0),
-    ("complete_completion_delivery", ["claim"], "delivered", 0),
-    ("mark_completion_delivered", [], "delivered", 0),
-    ("claim_inline_takeover", ["completed"], "delivered", 0),
-    ("finalize_inline_delivery", ["completed"], "delivered", 0),
-])
+    ("release_completion_delivery", ["claim"], "pending", 1), ("defer_completion_delivery", ["claim"], "pending", 1),
+    ("return_completion_delivery", ["claim"], "pending", 0), ("drop_completion_delivery", ["claim"], "dropped", 0),
+    ("complete_completion_delivery", ["claim"], "delivered", 0), ("mark_completion_delivered", [], "delivered", 0),
+    ("claim_inline_takeover", ["completed"], "delivered", 0), ("finalize_inline_delivery", ["completed"], "delivered", 0)])
 def test_settling_a_result_frees_the_restart(settle, args, state, holds):
     """The hold ends with this process's part in the delivery. A retry still owes one, until the
     attempt cap drops the row."""
@@ -50,37 +53,31 @@ def test_settling_a_result_frees_the_restart(settle, args, state, holds):
         assert (ad.get_durable_delegation("d1")["delivery_state"], adr.completion_delivery_hold_count()) == ("dropped", 0)
 
 
-@pytest.mark.parametrize("failure", ["ledger_locked", "prune", "executor", "submit"])
+@pytest.mark.parametrize("failure", ["ledger_locked", "_prune_durable_records", "_get_executor", "_adjust_thread_count"])
 def test_failed_dispatch_pins_nothing_and_is_not_lost_work(monkeypatch, failure):
     """A dispatch that fails before its runner starts leaves no live record (it would hold every
     later restart) and no stored row (the next start would report it as lost work), even when the
     ledger is locked and the row cannot be deleted. The original error reaches the caller."""
-    open_db, ran = sqlite_util.open_db, []
-    monkeypatch.setattr(sqlite_util, "open_db", lambda *a, **kw: open_db(*a, **{**kw, "busy_timeout_ms": 50}))
-    kwargs = dict(goal="g", context=None, toolsets=None, role="leaf", model=None, session_key="s")
+    ran = []
     ad.recover_abandoned_delegations()  # create state.db before anything locks it
     with contextlib.closing(sqlite3.connect(ad._db_path(), isolation_level=None)) as locker, monkeypatch.context() as broken:
         def fail(*_args, **_kwargs):
-            if failure == "submit":
+            if failure == "_adjust_thread_count":
                 locker.execute("BEGIN IMMEDIATE")
             raise RuntimeError("original error")
 
         if failure == "ledger_locked":
             locker.execute("BEGIN IMMEDIATE")
-        elif failure == "prune":
-            broken.setattr(ad, "_prune_durable_records", fail)
-        elif failure == "executor":
-            broken.setattr(ad, "_get_executor", fail)
         else:
-            broken.setattr(ad._get_executor(1), "_adjust_thread_count", fail)
+            broken.setattr(ad._get_executor(1) if failure == "_adjust_thread_count" else ad, failure, fail)
         try:
-            error = ad.dispatch_async_delegation(delegation_id="d1", runner=lambda: ran.append(1), **kwargs)["error"]
+            error = _dispatch("d1", lambda: ran.append(1))["error"]
         except Exception as exc:
             error = str(exc)
     assert ("locked" if failure == "ledger_locked" else "original error") in error
     assert (adr.owned_active_count(), ad.active_count()) == (0, 0)
     # The next dispatch works, and whatever the failed one queued never runs beside it.
-    ok = ad.dispatch_async_delegation(delegation_id="d2", runner=lambda: {"status": "completed"}, **kwargs)
+    ok = _dispatch("d2")
     ad._executor.shutdown(wait=True)
     assert (ok["status"], ran) == ("dispatched", [])
     monkeypatch.setattr("gateway.status._pid_exists", lambda _pid: False)
@@ -98,12 +95,9 @@ def test_failed_mission_registration_can_be_retried(monkeypatch):
     assert ad.register_background_delegation(delegation_id="m1")["status"] == "dispatched"
 
 
-def test_returned_completion_frees_the_restart_on_a_locked_ledger(monkeypatch):
+def test_returned_completion_frees_the_restart_on_a_locked_ledger():
     """A result whose turn was refused stops holding the restart even when its row cannot be written."""
-    open_db = sqlite_util.open_db
-    monkeypatch.setattr(sqlite_util, "open_db", lambda *a, **kw: open_db(*a, **{**kw, "busy_timeout_ms": 50}))
-    ad.dispatch_async_delegation(delegation_id="d1", runner=lambda: {"status": "completed"},
-                                 goal="g", context=None, toolsets=None, role="leaf", model=None, session_key="s")
+    _dispatch("d1")
     ad._executor.shutdown(wait=True)
     assert ad.claim_completion_delivery("d1", "claim") and adr.completion_delivery_hold_count() == 1
     with contextlib.closing(sqlite3.connect(ad._db_path(), isolation_level=None)) as locker:

@@ -291,8 +291,7 @@ async def test_synthetic_followup_is_not_acknowledged(monkeypatch, tmp_path, dra
         session_key=SESSION_KEY,
     )
 
-    # It still ran — we only suppressed the acknowledgement, not the turn. A hub transport's
-    # follow-up is discarded while draining instead: its successor redelivers it.
+    # Not acknowledged, but still run, unless a draining hub transport leaves it to its successor.
     turns = ["the first turn"] if draining else ["the first turn", "synthetic continuation"]
     assert _TwoTurnAgent.calls == turns
     assert result["final_response"] == f"done-{len(turns)}"
