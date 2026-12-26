@@ -1979,8 +1979,8 @@ class TestAsyncDelegationsSchemaAgreement:
             ref.close()
 
     def _legacy_db(self, db_path):
-        """A database created before origin_session_id and delivery_returns existed, carrying
-        a pre-existing delegation row that must survive every opening order."""
+        """A database created before origin_session_id existed, carrying a
+        pre-existing delegation row that must survive every opening order."""
         import sqlite3
 
         from hermes_state_common import SCHEMA_SQL
