@@ -37,6 +37,7 @@ class Host:
         self.home.mkdir()
         self.systemctl_log = tmp_path / "systemctl.log"
         self.systemctl_hold = tmp_path / "systemctl.hold"
+        self.systemctl_down = tmp_path / "systemctl.down"
         self._units = tmp_path / "units"
         self._units.mkdir()
         bin_dir = tmp_path / "bin"
@@ -46,12 +47,14 @@ class Host:
             "systemctl": (
                 f'echo "$*" >> "{self.systemctl_log}"\n'
                 f'while [ -e "{self.systemctl_hold}" ]; do sleep 0.05; done\n'
+                f'[ -e "{self.systemctl_down}" ] && {{ echo "Failed to connect to bus" >&2; exit 1; }}\n'
                 '[ "$1" = --user ] && shift\n'
-                f'pid=$(cat "{self._units}/$2" 2>/dev/null) || exit 1\n'
-                'case "$1 $4" in\n'
-                '  "show ActiveState") kill -0 "$pid" 2>/dev/null && echo active || echo inactive ;;\n'
-                '  "show MainPID") echo "$pid" ;;\n'
-                '  "stop "*) kill "$pid" ;;\n'
+                f'pid=$(cat "{self._units}/$2" 2>/dev/null) && kill -0 "$pid" 2>/dev/null || pid=\n'
+                'case "$1" in\n'
+                '  show) if [ "$pid" ]; then state="loaded active"; else state="not-found inactive"; fi\n'
+                '    printf "LoadState=%s\\nActiveState=%s\\n" $state\n'
+                '    printf "MainPID=%d\\nExecMainPID=%d\\nExecMainStatus=0\\n" "${pid:-0}" "${pid:-0}" ;;\n'
+                '  stop) [ "$pid" ] || { echo "Unit $2 not loaded." >&2; exit 5; }; kill "$pid" ;;\n'
                 'esac\n'),
             "systemd-run": (
                 'while [ "$1" != -- ]; do case "$1" in --unit=*) unit=${1#--unit=} ;; esac; shift; done; shift\n'
@@ -193,7 +196,9 @@ def test_successor_in_the_middle_of_recovery_keeps_its_processes(host):
                     systemd_unit=_HARNESS_UNIT)
     job = host.running_process("proc_job")
     old, new = host.gateway(), host.gateway()
+    host.systemctl_down.touch()  # so the old gateway leaves proc_gone for the successor to ask about
     old.call("recover")
+    host.systemctl_down.unlink()
     host.systemctl_log.unlink()
     host.systemctl_hold.touch()
     new.send("recover")

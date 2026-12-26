@@ -77,7 +77,7 @@ class ProcessCheckpointMixin:
         entry["owner_task_id"] = session.owner_task_id or session.task_id
         return entry
 
-    def _write_checkpoint(self, extra_entries: Optional[List[Dict[str, Any]]] = None):
+    def _write_checkpoint(self):
         """Merge this process's running sessions into the checkpoint file atomically."""
         from utils import atomic_json_write
 
@@ -85,24 +85,29 @@ class ProcessCheckpointMixin:
             with _locked_checkpoint() as (path, listed):
                 with self._lock:
                     tracked = {s.id: s for s in self._running.values() if not s.exited}
-                stamp, entries = self._own_stamp(), []
+                    unresolved = set(self._unresolved_entries)
+                stamp, entries, added = self._own_stamp(), [], []
                 for entry in listed:
-                    owner, session = self._live_owner(entry), tracked.pop(entry.get("session_id"), None)
+                    session_id = entry.get("session_id")
+                    owner, session = self._live_owner(entry), tracked.pop(session_id, None)
                     if owner and owner[0] != stamp["owner_pid"]:
                         entries.append(entry)
                     elif session:
                         entries.append(self._checkpoint_entry(session, stamp))
-                    elif not owner and self._is_recoverable(entry):
+                    # An unresolved entry is only ever kept, never added: its absence means that it
+                    # belongs to another profile, or that a successor settled it.
+                    elif session_id in unresolved or (not owner and self._is_recoverable(entry)):
                         entries.append(entry)
                 for session in tracked.values():
-                    # Another gateway retired this adopted process; listing it again would undo that.
-                    if (session.detached or session.systemd_unit) and session.pid_scope == "host" and (
+                    # Another gateway retired this process; listing it again would undo that.
+                    if session._checkpointed and session.pid_scope == "host" and (
                             not self._host_pid_is_ours(session.pid, session.host_start_time)):
                         continue
                     entries.append(self._checkpoint_entry(session, stamp))
-                listed_ids = {entry.get("session_id") for entry in entries}
-                entries.extend(e for e in extra_entries or () if e.get("session_id") not in listed_ids)
+                    added.append(session)
                 atomic_json_write(path, entries)
+                for session in added:
+                    session._checkpointed = True
         except Exception as e:
             logger.debug("Failed to write checkpoint file: %s", e, exc_info=True)
 
@@ -111,6 +116,7 @@ class ProcessCheckpointMixin:
 
         Recovery can wait on systemd for every entry. Claiming first shows a gateway that closes in
         the meantime that these processes have a successor. A live CLI session's entries stay its own.
+        Until recovery has settled an entry it counts as unresolved, so that no write drops it.
         """
         from utils import atomic_json_write
 
@@ -120,8 +126,10 @@ class ProcessCheckpointMixin:
             for entry in listed:
                 if entry.get("owner_is_gateway") or not self._live_owner(entry):
                     claimed.append({k: v for k, v in entry.items() if k not in _OWNER_FIELDS})
-                    if entry.get("pid") and entry.get("pid_scope", "host") == "host":
+                    if entry.get("pid_scope", "host") == "host" and (entry.get("pid") or entry.get("systemd_unit")):
                         entry = {**entry, **stamp}
+                        with self._lock:
+                            self._unresolved_entries.add(entry.get("session_id"))
                 entries.append(entry)
             if claimed:
                 try:
@@ -177,11 +185,11 @@ class ProcessCheckpointMixin:
         entries = self._claim_checkpoint()
         if not entries:
             return 0
-        recovered = 0
-        unresolved_scope_entries: List[Dict[str, Any]] = []
+        recovered, unresolved = 0, set()
         for entry in entries:
             pid, pid_scope = entry.get("pid"), entry.get("pid_scope", "host")
-            if not pid:
+            systemd_unit = entry.get("systemd_unit", "") or ""
+            if not pid and not systemd_unit:
                 continue
             # The registry is process-global, so every profile's checkpoint carries every live
             # process; a multiplexer recovering several homes must adopt each session once.
@@ -198,11 +206,18 @@ class ProcessCheckpointMixin:
             # recycled the PID onto a stranger, and adopting it would let a later
             # kill tree-kill e.g. a browser.
             if not self._host_pid_is_ours(pid, entry.get("host_start_time")):
-                systemd_unit = entry.get("systemd_unit", "") or ""
                 live_pid = None
                 if systemd_unit:
-                    from tools.harness_persist import active_service_main_pid
-                    live_pid = active_service_main_pid(systemd_unit)
+                    from tools.harness_persist import UnitStateUnknown, active_service_main_pid
+                    try:
+                        live_pid = active_service_main_pid(systemd_unit)
+                    except UnitStateUnknown as exc:
+                        logger.warning(
+                            "Not recovering session %s yet: %s; leaving the unit alone and "
+                            "retaining its checkpoint entry for the next startup",
+                            entry.get("session_id", "?"), exc)
+                        unresolved.add(entry.get("session_id"))
+                        continue
                 if live_pid and self._host_pid_is_ours(live_pid, self._safe_host_start_time(live_pid)):
                     entry = dict(entry)
                     entry["pid"] = live_pid
@@ -220,7 +235,7 @@ class ProcessCheckpointMixin:
                             "Could not reap persisted scope %s for dead wrapper pid %s; "
                             "retaining checkpoint entry for the next startup",
                             systemd_unit, pid)
-                        unresolved_scope_entries.append(entry)
+                        unresolved.add(entry.get("session_id"))
                     continue
             fields = {f: entry.get(f, _CHECKPOINT_DEFAULTS[f]) for f in _CHECKPOINT_FIELDS}
             fields.update(
@@ -228,7 +243,7 @@ class ProcessCheckpointMixin:
                 owner_task_id=entry.get("owner_task_id", "") or entry.get("task_id", ""),
                 started_at=entry.get("started_at", time.time()))
             # detached: can't read output, but can report status + kill
-            session = ProcessSession(id=entry["session_id"], detached=True, **fields)
+            session = ProcessSession(id=entry["session_id"], detached=True, _checkpointed=True, **fields)
             with self._lock:
                 self._running[session.id] = session
             recovered += 1
@@ -243,5 +258,8 @@ class ProcessCheckpointMixin:
                     "notify_on_complete": session.notify_on_complete,
                     "parent_session_id": session.parent_session_id,
                 })
-        self._write_checkpoint(extra_entries=unresolved_scope_entries)
+        # An id settled here needs no keeping in another profile's file either.
+        with self._lock:
+            self._unresolved_entries -= {entry.get("session_id") for entry in entries} - unresolved
+        self._write_checkpoint()
         return recovered

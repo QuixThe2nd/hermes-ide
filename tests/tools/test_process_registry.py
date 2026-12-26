@@ -1295,7 +1295,9 @@ class TestCheckpoint:
             assert registry.recover_from_checkpoint() == 0
 
         stop_unit.assert_called_once_with(entry["systemd_unit"])
-        assert json.loads(checkpoint.read_text()) == [entry]
+        [kept] = json.loads(checkpoint.read_text())
+        assert kept.items() >= entry.items()
+        assert kept["owner_pid"] == os.getpid()
 
     def test_recover_dead_wrapper_drops_reaped_systemd_scope(
         self, registry, tmp_path, monkeypatch
@@ -1320,6 +1322,31 @@ class TestCheckpoint:
 
         stop_unit.assert_called_once_with(entry["systemd_unit"])
         assert json.loads(checkpoint.read_text()) == []
+
+    def test_unresolved_scope_entry_survives_later_checkpoint_writes(self, registry, tmp_path):
+        """Every spawn and exit rewrites the file; the next startup must still see the entry."""
+        checkpoint = tmp_path / "procs.json"
+        entry = {
+            "session_id": "proc_dead_scope", "command": "daemonize", "pid": 999999999,
+            "pid_scope": "host", "host_start_time": 123.0,
+            "systemd_unit": "hermes-worker-proc_dead_scope.scope",
+        }
+        checkpoint.write_text(json.dumps([entry]))
+
+        with patch("tools.process_registry.CHECKPOINT_PATH", checkpoint), patch(
+            "tools.harness_persist.active_service_main_pid", return_value=None
+        ), patch("tools.process_registry._stop_systemd_unit", side_effect=[False, True]):
+            registry.recover_from_checkpoint()
+            session = _make_session(sid="proc_other")
+            registry._running[session.id] = session
+            registry._move_to_finished(session)
+            [kept] = json.loads(checkpoint.read_text())
+            assert kept.items() >= entry.items()
+            assert kept["owner_pid"] == os.getpid()
+
+            registry.recover_from_checkpoint()
+            registry._write_checkpoint()
+            assert json.loads(checkpoint.read_text()) == []
 
 
     def test_recovery_skips_explicit_sandbox_backed_entries(self, registry, tmp_path):
@@ -2820,6 +2847,34 @@ class TestSystemdCgroupIsolation:
         )
 
         assert pr._stop_systemd_unit("hermes-worker-gone.scope") is True
+
+    def test_stop_systemd_unit_does_not_call_an_unanswered_stop_clean(self, monkeypatch):
+        """The user manager's miss says nothing about a unit the system manager may still run."""
+        import tools.process_registry as pr
+
+        def run(cmd, **kwargs):
+            if "--user" in cmd:
+                return subprocess.CompletedProcess(cmd, 5, stderr=b"Unit h.service not loaded.\n")
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+        monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemctl")
+        monkeypatch.setattr(pr, "systemd_user_bus_env", lambda: {"XDG_RUNTIME_DIR": "/run/user/1"})
+        monkeypatch.setattr("subprocess.run", run)
+
+        assert pr._stop_systemd_unit("h.service") is False
+
+    def test_stop_systemd_unit_treats_absent_unit_as_clean_without_a_user_manager(self, monkeypatch):
+        import tools.process_registry as pr
+
+        def run(cmd, **kwargs):
+            error = b"Failed to connect to user scope bus" if "--user" in cmd else b"Unit h.service not loaded."
+            return subprocess.CompletedProcess(cmd, 1 if "--user" in cmd else 5, stderr=error)
+
+        monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemctl")
+        monkeypatch.setattr(pr, "systemd_user_bus_env", lambda: {})
+        monkeypatch.setattr("subprocess.run", run)
+
+        assert pr._stop_systemd_unit("h.service") is True
 
     def test_darwin_never_takes_scope_path_even_with_systemd_run_on_path(
         self, registry, monkeypatch, _gateway_identity
