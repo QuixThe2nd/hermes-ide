@@ -2418,13 +2418,32 @@ class GatewayShutdownMixin:
             logger.debug("%s: %s", label, _e)
             return None
 
-    @staticmethod
-    def _stop_kill_tool_subprocesses(phase: str) -> list:
+    def _stop_hand_over_processes(self) -> None:
+        """Leave alone every background process a live successor gateway adopted or can still adopt."""
+        with _log_suppressed(logging.WARNING, "Could not hand background processes to a successor gateway: %s"):
+            from tools.process_registry import process_registry
+            if not process_registry.has_any_active():
+                return
+            from gateway.overlap_registry import starting_successors
+            from gateway.run_profile_reconcile import run_in_secondary_profiles
+            starting = starting_successors()  # compares homes, so ask before entering another profile's scope
+
+            def _release() -> int:
+                return process_registry.release_to_successor(starting)
+
+            released = _release()
+            released += run_in_secondary_profiles(
+                getattr(self, "config", None), "Process handover to a successor gateway", _release)
+            if released:
+                logger.info("Shutdown: left %s background process(es) to the successor gateway", released)
+
+    def _stop_kill_tool_subprocesses(self, phase: str) -> list:
         """Kill tool subprocesses + terminal envs + browsers; returns cron job IDs marked interrupted.
 
         Called twice: after a drain timeout (reclaim children before systemd SIGKILLs) and as a final
         catch-all. Best-effort; one failing subsystem cannot block the rest.
         """
+        GatewayShutdownMixin._stop_hand_over_processes(self)
 
         def _step(label: str, fn: Callable[[], Any]) -> Any:
             return GatewayShutdownMixin._quiet_step(f"{label} ({phase}) error", fn)
@@ -2462,11 +2481,22 @@ class GatewayShutdownMixin:
                 lambda: _interrupt_async(reason=f"gateway shutdown ({phase})"),
             )
 
+        def _abandon_inline_waits() -> None:
+            # Foreground delegation waits block tool threads that die with the process. Release each claim
+            # without losing its outcome: a parked result is published durably and replays after the
+            # restart, a pending one flips back to the completion rail.
+            from tools.async_delegation import abandon_all_inline_waits
+            _count_step(
+                "Shutdown (%s): abandoned %d foreground delegation wait(s)",
+                lambda: abandon_all_inline_waits(reason=f"gateway shutdown ({phase})"),
+            )
+
         _step("process_registry.kill_all", _kill_processes)
         _marked_cron_jobs = _step("mark_running_jobs_interrupted", _mark_cron_interrupted) or []
         _step("async interrupt_all", _interrupt_delegations)
+        _step("abandon_all_inline_waits", _abandon_inline_waits)
         def _cleanup_environments() -> None:
-            from tools.terminal_tool_lifecycle import cleanup_all_environments
+            from tools.terminal_tool import cleanup_all_environments
             cleanup_all_environments()
 
         def _cleanup_browsers() -> None:
@@ -2586,7 +2616,7 @@ class GatewayShutdownMixin:
             self._interrupt_running_agents(reason)
             logger.debug("Re-signaled interrupt for work still live at settle-window exit")
         # Kill tool subprocesses NOW: deferring past adapter/DB teardown risks the systemd cgroup SIGKILL.
-        _interrupted_cron_jobs = GatewayRunner._stop_kill_tool_subprocesses("post-interrupt")
+        _interrupted_cron_jobs = GatewayRunner._stop_kill_tool_subprocesses(self, "post-interrupt")
         logger.info("Shutdown phase: post-interrupt tool kill done at +%.2fs", ctx.elapsed())
         # Last window with the transport up (the cron worker's own notice arrives after teardown).
         with _log_suppressed(logging.DEBUG, "Cron interrupt notification failed: %s"):
@@ -2602,6 +2632,8 @@ class GatewayShutdownMixin:
         ):
             with _log_suppressed(logging.ERROR, "Failed to launch detached gateway restart: %s"):
                 await self._launch_detached_restart_command()
+        # Closing an agent kills the processes its conversation started.
+        GatewayShutdownMixin._stop_hand_over_processes(self)
         await self._finalize_shutdown_agents(ctx.active_agents)
         # Idle cached agents too: their MemoryProviders may never have seen on_session_end().
         _cache_lock = getattr(self, "_agent_cache_lock", None)
@@ -2670,7 +2702,7 @@ class GatewayShutdownMixin:
                 getattr(self, _attr).clear()
         self._shutdown_event.set()
         # Global catch-all subprocess kill (safe to repeat) for the graceful path and late respawns.
-        GatewayRunner._stop_kill_tool_subprocesses("final-cleanup")
+        GatewayRunner._stop_kill_tool_subprocesses(self, "final-cleanup")
         logger.info("Shutdown phase: final-cleanup tool kill done at +%.2fs", ctx.elapsed())
         # Reap the auxiliary-client cache: clients bound to dead worker-thread loops leak httpx transports.
         def _reap_aux_clients() -> None:

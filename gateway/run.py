@@ -7594,6 +7594,7 @@ class GatewayRunner(
         try:
             from tools.process_registry import process_registry
             recovered = process_registry.recover_from_checkpoint()
+            recovered += self._recover_secondary_process_checkpoints(process_registry)
             if recovered:
                 logger.info("Recovered %s background process(es) from previous run", recovered)
         except Exception as e:
@@ -8439,100 +8440,6 @@ class GatewayRunner(
             return
 
         async def _stop_impl() -> None:
-            def _kill_tool_subprocesses(phase: str) -> list:
-                """Kill tool subprocesses + tear down terminal envs + browsers.
-
-                Returns the cron job IDs this phase marked interrupted, so the
-                caller can notify their owners while adapters are still up
-                (#82232). Empty list when no cron work was in flight.
-
-                Called twice in the shutdown path: once eagerly after a
-                drain timeout forces agent interrupt (so we reclaim bash/
-                sleep children before systemd TimeoutStopSec escalates to
-                SIGKILL on the cgroup — #8202), and once as a final
-                catch-all at the end of _stop_impl() for the graceful
-                path or anything respawned mid-teardown.
-
-                All steps are best-effort; exceptions are swallowed so
-                one subsystem's failure doesn't block the rest.
-                """
-                try:
-                    from tools.process_registry import process_registry
-                    _killed = process_registry.kill_all()
-                    if _killed:
-                        logger.info(
-                            "Shutdown (%s): killed %d tool subprocess(es)",
-                            phase, _killed,
-                        )
-                except Exception as _e:
-                    logger.debug("process_registry.kill_all (%s) error: %s", phase, _e)
-                _marked_cron_jobs: list = []
-                try:
-                    # Any cron job still dispatched at this instant just had
-                    # its tool subprocess killed above (kill_all() has no
-                    # per-job-ID targeting — it's a global sweep). Its agent
-                    # thread is still alive in this process and may go on to
-                    # produce a plausible-looking final response from the
-                    # now-truncated tool output; mark the run interrupted so
-                    # the scheduler can never report that as success (#60432).
-                    # No-op when no cron job is in flight.
-                    from cron.scheduler import mark_running_jobs_interrupted
-                    _interrupted = _marked_cron_jobs = mark_running_jobs_interrupted(
-                        f"Gateway shutdown ({phase}) killed the job's tool "
-                        "subprocess before the run finished."
-                    )
-                    if _interrupted:
-                        logger.warning(
-                            "Shutdown (%s): marked %d in-flight cron job(s) interrupted: %s",
-                            phase, len(_interrupted), ", ".join(_interrupted),
-                        )
-                except Exception as _e:
-                    logger.debug("mark_running_jobs_interrupted (%s) error: %s", phase, _e)
-                try:
-                    from tools.async_delegation import interrupt_all as _interrupt_async
-                    _async_n = _interrupt_async(reason=f"gateway shutdown ({phase})")
-                    if _async_n:
-                        logger.info(
-                            "Shutdown (%s): interrupted %d background delegation(s)",
-                            phase, _async_n,
-                        )
-                except Exception as _e:
-                    logger.debug("async interrupt_all (%s) error: %s", phase, _e)
-                try:
-                    # Foreground delegation waits (delegate_assistant
-                    # background=false) block tool threads inside running
-                    # turns; those threads die with the process, so release
-                    # each inline claim without losing its outcome — a parked
-                    # result is published durably (it replays after the
-                    # restart), a pending one flips back to the completion
-                    # rail for the work's own terminalization.
-                    from tools.async_delegation import (
-                        abandon_all_inline_waits as _abandon_inline,
-                    )
-                    _inline_n = _abandon_inline(
-                        reason=f"gateway shutdown ({phase})"
-                    )
-                    if _inline_n:
-                        logger.info(
-                            "Shutdown (%s): abandoned %d foreground delegation wait(s)",
-                            phase, _inline_n,
-                        )
-                except Exception as _e:
-                    logger.debug(
-                        "abandon_all_inline_waits (%s) error: %s", phase, _e
-                    )
-                try:
-                    from tools.terminal_tool import cleanup_all_environments
-                    cleanup_all_environments()
-                except Exception as _e:
-                    logger.debug("cleanup_all_environments (%s) error: %s", phase, _e)
-                try:
-                    from tools.browser_tool_lifecycle import cleanup_all_browsers
-                    cleanup_all_browsers()
-                except Exception as _e:
-                    logger.debug("cleanup_all_browsers (%s) error: %s", phase, _e)
-                return _marked_cron_jobs
-
             # Thread-based shutdown watchdog (#66892): asyncio timeouts cannot
             # recover a frozen loop. Arm a plain OS thread at the start of
             # stop(); if teardown never finishes within drain+grace it dumps
@@ -8582,15 +8489,12 @@ class GatewayRunner(
                 )
 
             try:
-                await _stop_impl_body(
-                    _kill_tool_subprocesses,
-                    _stop_started_at_box,
-                )
+                await _stop_impl_body(_stop_started_at_box)
             finally:
                 _watchdog_done.set()
                 await GatewayRunner._finish_systemd_watchdog(self)
 
-        async def _stop_impl_body(_kill_tool_subprocesses, _stop_started_at_box) -> None:
+        async def _stop_impl_body(_stop_started_at_box) -> None:
             # Shutdown-path tests and third-party runner doubles may only
             # implement the older drain-count surface.
             _deferred_worker_count = getattr(
@@ -8837,7 +8741,7 @@ class GatewayRunner(
                 # children left behind by an interrupted terminal tool get
                 # killed by systemd instead of us (issue #8202).  The final
                 # catch-all cleanup below still runs for the graceful path.
-                _interrupted_cron_jobs = _kill_tool_subprocesses("post-interrupt")
+                _interrupted_cron_jobs = GatewayRunner._stop_kill_tool_subprocesses(self, "post-interrupt")
                 logger.info(
                     "Shutdown phase: post-interrupt tool kill done at +%.2fs",
                     _phase_elapsed(),
@@ -8867,6 +8771,8 @@ class GatewayRunner(
                 except Exception as e:
                     logger.error("Failed to launch detached restart watcher: %s", e)
 
+            # Closing an agent kills the processes its conversation started.
+            GatewayRunner._stop_hand_over_processes(self)
             await self._finalize_shutdown_agents(active_agents)
 
             # Also shut down memory providers on idle cached agents.
@@ -8979,7 +8885,7 @@ class GatewayRunner(
             # where drain succeeded without interrupt, and (b) anything
             # that got respawned between the earlier call and adapter
             # disconnect (defense in depth; safe to call repeatedly).
-            _kill_tool_subprocesses("final-cleanup")
+            GatewayRunner._stop_kill_tool_subprocesses(self, "final-cleanup")
             logger.info(
                 "Shutdown phase: final-cleanup tool kill done at +%.2fs",
                 _phase_elapsed(),

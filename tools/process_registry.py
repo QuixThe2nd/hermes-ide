@@ -27,7 +27,7 @@ from pathlib import Path
 _IS_LINUX = platform.system() == "Linux"
 from tools.environments.local import _find_shell, _resolve_safe_cwd, _sanitize_subprocess_env
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Literal, NamedTuple, Optional
+from typing import Any, Dict, List, Literal, NamedTuple, Optional, Set
 
 from hermes_cli.config import get_hermes_home
 
@@ -46,7 +46,7 @@ ProcessCheckpointMixin = _process_registry_checkpoint.ProcessCheckpointMixin
 
 logger = logging.getLogger(__name__)
 
-# Crash-recovery checkpoint (gateway only)
+# Crash-recovery checkpoint: every process with a registry writes it, only gateways recover it.
 CHECKPOINT_PATH = get_hermes_home() / "processes.json"
 _CHECKPOINT_PATH_AT_IMPORT = CHECKPOINT_PATH
 
@@ -212,6 +212,11 @@ def systemd_user_bus_env(base_env: Optional[Dict[str, str]] = None) -> Dict[str,
     env["XDG_RUNTIME_DIR"] = str(runtime_dir)
     env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus_path}"
     return env
+
+
+def has_user_bus(env: Dict[str, str]) -> bool:
+    """True if ``systemctl --user`` run with ``env`` has a manager to talk to."""
+    return bool(env.get("DBUS_SESSION_BUS_ADDRESS") or env.get("XDG_RUNTIME_DIR"))
 
 
 def _systemd_scope_cached() -> Optional[bool]:
@@ -463,18 +468,20 @@ def _stop_systemd_unit(unit_name: str) -> bool:
     if binary is None:
         return False
     env = systemd_user_bus_env()
-    try:
-        user = _systemctl_stop_result(binary, ["--user", "stop", unit_name], env)
-    except Exception as exc:
-        logger.debug("systemctl --user stop %s failed: %s", unit_name, exc)
-        user = "failed"
+    user = "missing"  # without a user bus there is no user manager that could own the unit
+    if has_user_bus(env):
+        try:
+            user = _systemctl_stop_result(binary, ["--user", "stop", unit_name], env)
+        except Exception as exc:
+            logger.debug("systemctl --user stop %s failed: %s", unit_name, exc)
+            user = "failed"
     if user == "stopped":
         return True
     try:
         system = _systemctl_stop_result(binary, ["stop", unit_name], env)
     except Exception as exc:
         logger.debug("systemctl stop %s failed: %s", unit_name, exc)
-        return user == "missing"
+        return False
     if system == "stopped":
         return True
     return user == "missing" and system == "missing"
@@ -554,6 +561,7 @@ class ProcessSession:
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _reader_thread: Optional[threading.Thread] = field(default=None, repr=False)
     _pty: Any = field(default=None, repr=False)  # ptyprocess handle (use_pty=True)
+    _checkpointed: bool = field(default=False, repr=False)  # has been listed in a checkpoint file
 
     def append_output(self, text: str) -> None:
         """Append to the rolling output buffer under the session lock, keeping the tail."""
@@ -601,6 +609,8 @@ class ProcessRegistry(ProcessCheckpointMixin):
     def __init__(self):
         self._running: Dict[str, ProcessSession] = {}
         self._finished: Dict[str, ProcessSession] = {}
+        # Session ids of the checkpoint entries this gateway claimed but could not adopt or drop yet
+        self._unresolved_entries: Set[str] = set()
         self._lock = threading.Lock()
         # Side-channel for check_interval watchers (gateway reads after agent run)
         self.pending_watchers: List[Dict[str, Any]] = []

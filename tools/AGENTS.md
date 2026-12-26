@@ -118,6 +118,18 @@ teardown, kills the worker cgroup) runs only after that PID kill in `kill()`, or
 proven dead/recycled (`session.exited`, `_signal_kill` recycled-PID path, checkpoint recovery) —
 it is never the first signal a live parent receives.
 
+**Several processes share one `processes.json`.** During an overlap restart the old gateway drains
+while its successor already runs, and CLI sessions write the same file. `process_registry_checkpoint.
+py` stamps each entry with the process tracking it and merges every write under
+`processes.json.lock`: never overwrite the file, and never drop another live owner's entry. A starting
+gateway claims the entries before it recovers them. A closing one calls `release_to_successor`
+before anything that kills processes, so whatever the successor owns or can still adopt survives;
+without a live successor everything is killed as before. An entry whose systemd unit could not be
+asked about or stopped keeps its claimer's stamp and stays listed until a later startup settles it. A
+write only ever keeps such an entry, never adds it back: if it is missing, it belongs to another
+profile's file or a successor settled it. The file is per profile: a multiplexer does
+both for every served profile too (`gateway/run_profile_reconcile.py::run_in_secondary_profiles`).
+
 ## Delegation (`tools/delegate_tool.py`)
 
 Spawns a subagent with isolated context + terminal session; the parent waits for the summary unless
