@@ -1,15 +1,11 @@
-"""Regression: a completion hold registered while the restart count samples
-its clock must not be pruned.
+"""What may pin a gateway restart: live owned delegations and completion holds."""
 
-``completion_delivery_hold_count()`` sampled ``now`` BEFORE taking
-``_records_lock``. A worker publishing its completion in that gap registers
-a hold stamped LATER than the sampled ``now``; the count then computed a
-negative age for the brand-new hold and permanently deleted it — a restart
-could stop() before that delivery settled.
-"""
+import contextlib
+import sqlite3
 
 import pytest
 
+from hermes_cli import sqlite_util
 from tools import async_delegation as ad
 from tools import async_delegation_restart as adr
 
@@ -51,3 +47,41 @@ def test_hold_registered_during_clock_sample_is_not_pruned(monkeypatch):
     # The pin itself must survive the count too — expiry must never delete a
     # hold younger than the sample's own ordering window.
     assert "deleg_registered_during_sample" in adr._completion_holds
+
+
+@pytest.mark.parametrize("failure", ["ledger_locked", "prune", "executor", "submit"])
+def test_failed_dispatch_pins_nothing_and_is_not_lost_work(monkeypatch, failure):
+    """A dispatch that fails before its runner starts leaves no live record (it would hold every
+    later restart) and no stored row (the next start would report it as lost work), even when the
+    ledger is locked and the row cannot be deleted. The original error reaches the caller."""
+    open_db, ran = sqlite_util.open_db, []
+    monkeypatch.setattr(sqlite_util, "open_db", lambda *a, **kw: open_db(*a, **{**kw, "busy_timeout_ms": 50}))
+    kwargs = dict(goal="g", context=None, toolsets=None, role="leaf", model=None, session_key="s")
+    ad.recover_abandoned_delegations()  # create state.db before anything locks it
+    with contextlib.closing(sqlite3.connect(ad._db_path(), isolation_level=None)) as locker, monkeypatch.context() as broken:
+        def fail(*_args, **_kwargs):
+            if failure == "submit":
+                locker.execute("BEGIN IMMEDIATE")
+            raise RuntimeError("original error")
+
+        if failure == "ledger_locked":
+            locker.execute("BEGIN IMMEDIATE")
+        elif failure == "prune":
+            broken.setattr(ad, "_prune_durable_records", fail)
+        elif failure == "executor":
+            broken.setattr(ad, "_get_executor", fail)
+        else:
+            broken.setattr(ad._get_executor(1), "_adjust_thread_count", fail)
+        try:
+            error = ad.dispatch_async_delegation(delegation_id="d1", runner=lambda: ran.append(1), **kwargs)["error"]
+        except Exception as exc:
+            error = str(exc)
+    assert ("locked" if failure == "ledger_locked" else "original error") in error
+    assert (adr.owned_active_count(), ad.active_count()) == (0, 0)
+    # The next dispatch works, and whatever the failed one queued never runs beside it.
+    ok = ad.dispatch_async_delegation(delegation_id="d2", runner=lambda: {"status": "completed"}, **kwargs)
+    ad._executor.shutdown(wait=True)
+    assert (ok["status"], ran) == ("dispatched", [])
+    monkeypatch.setattr("gateway.status._pid_exists", lambda _pid: False)
+    assert ad.recover_abandoned_delegations() == 0
+    assert ad.get_durable_delegation("d1") is None
