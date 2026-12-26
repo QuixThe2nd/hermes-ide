@@ -251,12 +251,13 @@ def run_omp_goal(
     startup_evidence: Optional[Dict[str, Any]] = None,
     resume: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Run one goal-mode attempt: continue until OMP reports the goal terminal.
+    """Run one goal-mode attempt: continue until OMP is done with the goal.
 
     Success requires the goal to complete (status ``complete`` or a null goal
-    after activation). A stopped goal (paused / budget-limited / dropped), a
-    refused create, or process exit before completion all fail, keeping the
-    last assistant text as the wrap-up report.
+    after activation); the report is what the model writes after that. A
+    stopped goal (paused / budget-limited / dropped), a refused create, or
+    process exit before completion all fail, keeping the last assistant text
+    as the wrap-up report.
 
     *resume* is a run a previous gateway launched and recorded, as for ``run_omp_lane``.
     """
@@ -326,13 +327,17 @@ def _run_omp_goal_process(
 
 
 def _collect_detached_goal(beside: Path, collect: Callable[[], "_Completed"]) -> Dict[str, Any]:
-    """The state a detached driver ended with. Removes its input files, which are *beside* this one."""
+    """The state a detached driver ended with. Removes its input files, which are *beside* this one.
+
+    A driver that was ended while it waited for the report has already printed that the goal is complete."""
     try:
         completed = collect()
     finally:
         for name in _GOAL_INPUTS:
             beside.with_name(name).unlink(missing_ok=True)
     state = last_state(completed.stdout)
+    if state["completed"] and not state["error"]:
+        return state
     if completed.stopped:
         return {**state, "completed": False, "stopped": True, "error": "interrupted" if completed.interrupted else
                 "OMP goal run ended without recording an exit code; its outcome is unknown"}

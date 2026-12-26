@@ -217,11 +217,12 @@ def _write_fake_omp(tmp_path: Path) -> Path:
     """Write a fake omp RPC stand-in driven by markers in the objective.
 
     Objective markers pick the transcript: ``REFUSE`` answers the create with
-    a failed response, ``BUDGET`` ends the goal ``budget-limited`` after the
-    turns, ``EXIT`` closes its output and quits with code 3 after them, ``NOISY`` first fills
+    a failed response, ``BUDGET`` ends the goal ``budget-limited`` after two
+    assistant turns, ``EXIT`` closes its output and quits with code 3 after them, ``NOISY`` first fills
     a stderr pipe nobody reads; anything else plays
-    ready + accepted create + two assistant turns + goal ``complete`` and then
-    idles until terminated (as the real RPC server does).
+    ready + accepted create + an assistant turn + a turn that completes the goal
+    + the final assistant turn and then idles until terminated (as the real RPC
+    server does).
     """
     script = tmp_path / "omp-fake"
     script.write_text(
@@ -234,6 +235,10 @@ import time
 
 def emit(frame):
     print(json.dumps(frame), flush=True)
+
+
+def emit_turn_end(text):
+    emit({"type": "turn_end", "message": {"role": "assistant", "content": [{"text": text}]}})
 
 
 argv_out = os.environ.get("FAKE_OMP_ARGV_OUT")
@@ -274,10 +279,9 @@ for line in sys.stdin:
           "success": True,
           "data": {"goal": {"id": "g1", "objective": objective,
                             "status": "active"}}})
-    emit({"type": "turn_end",
-          "message": {"role": "assistant", "content": [{"text": "partial findings"}]}})
-    emit({"type": "turn_end",
-          "message": {"role": "assistant", "content": [{"text": "final analysis complete"}]}})
+    emit_turn_end("partial findings")
+    if "EXIT" in objective or "BUDGET" in objective:
+        emit_turn_end("final analysis complete")
     if "EXIT" in objective:
         os.close(1)
         time.sleep(0.5)
@@ -286,8 +290,13 @@ for line in sys.stdin:
         emit({"type": "goal_updated",
               "goal": {"id": "g1", "objective": objective, "status": "budget-limited"}})
         break
+    emit({"type": "turn_start"})
     emit({"type": "goal_updated",
           "goal": {"id": "g1", "objective": objective, "status": "complete"}})
+    emit_turn_end("completing the goal")
+    emit({"type": "turn_start"})
+    emit_turn_end("final analysis complete")
+    emit({"type": "agent_end", "isTerminal": True})
     emit({"type": "session_settled"})
     while True:
         time.sleep(1)
@@ -353,8 +362,8 @@ def test_goal_lane_success_requires_completed_goal(monkeypatch, tmp_path, workdi
     result = omp.run_omp_lane(
         spec, "Analyze the firmware", str(workdir), "provider/model", omp_config=config,
     )
-    # The fake played two assistant turns before completing the goal; success
-    # carries the LAST turn's text, and only after goal completion.
+    # The fake writes its final turn after completing the goal, as the model
+    # does; success carries that turn's text.
     assert result["success"] is True
     assert result["final_report"] == "final analysis complete"
 
