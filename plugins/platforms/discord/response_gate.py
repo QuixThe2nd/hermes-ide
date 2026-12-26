@@ -159,6 +159,12 @@ class ChannelContextBuffer:
                 bucket.popleft()
         bucket.append(entry)
 
+    def adopt(self, other: "ChannelContextBuffer") -> None:
+        """Take over another buffer's conversations, keeping the newest that fit this window."""
+        self._channels = OrderedDict(
+            (key, deque(bucket, maxlen=self._max_messages)) for key, bucket in other._channels.items()
+        )
+
     def snapshot(
         self, conversation_id: str, *, exclude_id: Optional[str] = None,
     ) -> List[Dict[str, str]]:
@@ -177,10 +183,6 @@ class ChannelContextBuffer:
             entry for entry in bucket if not (exclude_id and entry[2] == exclude_id)
         ][-_MAX_SNAPSHOT_MESSAGES:]
         return [{"author": author, "content": text} for author, text, _ in chosen]
-
-    def forget(self, conversation_id: str) -> None:
-        """Drop one conversation's buffer (used when a channel leaves the gate scope)."""
-        self._channels.pop(conversation_id, None)
 
     def _clean_author(self, author_name: Any) -> str:
         text = str(author_name or "").strip()
@@ -601,8 +603,8 @@ def build_conversation_state(
 class GateRuntime:
     """One adapter's gate: validated config, judge client and the context buffer.
 
-    Built at ``connect()`` and refreshed on each Discord ``READY`` from the typed
-    ``response_gate`` block and the profile credential captured at startup.
+    Built at ``connect()`` and refreshed on each Discord ``READY`` and live config reload
+    from the typed ``response_gate`` block and the profile credential captured at startup.
     ``client is None`` means no usable credential, which leaves the gate *active but
     always denying* — enforce mode must fail closed, never
     quietly disable itself and fall back to legacy ambient admission.

@@ -533,6 +533,11 @@ def _socket_ack_names_restarting_process(
     return ack
 
 
+def _describe_failure(exc: BaseException) -> str:
+    """Name ``exc`` even when its text is blank, as a timeout's is."""
+    return f"{type(exc).__name__}: {exc}" if str(exc).strip() else type(exc).__name__
+
+
 def _restart_via_control_socket(*, restart_hub: bool = False) -> str:
     """Queue the restart through the gateway's control socket (out-of-process path).
 
@@ -582,7 +587,8 @@ def _restart_via_control_socket(*, restart_hub: bool = False) -> str:
             request_kwargs["requester"] = requester
         ack = request_gateway_restart(get_hermes_home(), **request_kwargs)
     except Exception as exc:
-        logger.warning("restart tool: control-socket transport failed: %s", exc)
+        logger.warning("restart tool: control-socket transport failed: %s",
+                       _describe_failure(exc))
         return _error_json(_NO_GATEWAY_ERROR)
     if not isinstance(ack, dict):
         return _error_json(_NO_GATEWAY_ERROR)
@@ -691,11 +697,10 @@ def handle_restart(args: dict, **_: Any) -> str:
         _queue_user_restart(runner, source, message_id, restart_hub=restart_hub), loop
     )
     if submit_error is not None:
+        detail = _describe_failure(submit_error)
         logger.warning(
-            "restart tool: the queued restart could not be submitted: %s",
-            submit_error,
-        )
-        return _error_json(f"Failed to begin gateway restart: {submit_error}")
+            "restart tool: the queued restart could not be submitted: %s", detail)
+        return _error_json(f"Failed to begin gateway restart: {detail}")
     try:
         status = future.result(timeout=_BEGIN_RESTART_TIMEOUT_S)
     except Exception as exc:
@@ -703,9 +708,13 @@ def handle_restart(args: dict, **_: Any) -> str:
         # request_restart call mutates admission, and request_restart rolls
         # its own setup back when it cannot establish the drain task — so
         # the gateway stays retryable and stop() is never reached.
+        detail = _describe_failure(exc)
+        if isinstance(exc, TimeoutError) and not future.done():
+            detail += (f": timed out after {_BEGIN_RESTART_TIMEOUT_S:g}s "
+                       "waiting for the gateway to accept it")
         future.cancel()
-        logger.warning("restart tool: queued restart failed: %s", exc)
-        return _error_json(f"Failed to begin gateway restart: {exc}")
+        logger.warning("restart tool: queued restart failed: %s", detail)
+        return _error_json(f"Failed to begin gateway restart: {detail}")
 
     if status.get("status") == "shutdown_in_progress":
         return _error_json(

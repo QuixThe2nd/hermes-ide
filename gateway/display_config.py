@@ -284,7 +284,9 @@ def format_progress_group(lines: list) -> str:
         return f"```\n{_neuter_box_fences(body)}\n```"
     segments: list[str] = []
     run: list[str] = []
-    for line in lines:
+    for i, line in enumerate(lines):
+        if line == "" and any(map(_row_contains_fence, lines[max(i - 1, 0) : i + 2])):
+            continue  # batch gap beside a fenced row: the segment break already is one
         if _row_contains_fence(line):
             if run:
                 segments.append("```\n" + "\n".join(run) + "\n```")

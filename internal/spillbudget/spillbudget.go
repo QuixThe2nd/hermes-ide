@@ -1,8 +1,8 @@
 // Package spillbudget is the Go twin of the tool-result persistence
 // budget contract in tools/budget_config.py. Every tool result over the
-// per-result threshold is spilled to $HERMES_HOME/cache/spillover
-// (preview + path kept inline) instead of riding every subsequent
-// request in full.
+// per-result threshold is saved to $HERMES_HOME/cache/spillover instead of
+// riding every subsequent request in full. Page one stays inline and ends
+// with the marker that names the next page (pages.go).
 //
 // This is the canonical statement of the contract; the Python module is
 // what the runtime executes (deployments carry no Go toolchain, the same
@@ -20,9 +20,10 @@
 //     a config without the keys is byte-identical to the historical
 //     hardcoded behavior.
 //   - Pinned tools (read_file, skill_view) resolve to +Inf and are NEVER
-//     spilled: read_file prevents persist->read->persist loops;
+//     saved: read_file is how saved results are read back, so saving a
+//     page would only start another (it is shortened instead, FitPage);
 //     skill_view returns instructional content the model must read in
-//     full — a preview+path stub would paginate instructional reads.
+//     full, and paging it would let the model stop after page one.
 //   - Resolution priority: pinned > per-call tool_overrides > mcp_
 //     prefix > registry per-tool value > default. Registry and MCP
 //     values are CAPPED by the effective default_result_size so a

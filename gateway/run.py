@@ -3410,27 +3410,41 @@ async def _discover_gateway_mcp_tools(config: object) -> None:
     """Run startup MCP discovery for every profile this gateway serves.
 
     Under multiplex, run it once per served profile inside that profile's ``_profile_runtime_scope`` and
-    carry the scope into the executor thread with ``copy_context()`` (the same shape as
-    ``_run_in_executor_with_context``). See #95518.
+    carry the scope into the worker thread (``DaemonThreadPoolExecutor.submit`` copies the context). See #95518.
 
     No gateway run can complete a browser OAuth flow (nobody watches its stdout),
     so discovery runs with interactive OAuth suppressed — the
     same gate the CLI's background discovery uses. An expired token then parks the server with an
     actionable ``hermes mcp login`` warning instead of opening an authorize tab.
     """
+    from tools.daemon_pool import DaemonThreadPoolExecutor
     from tools.mcp_oauth import suppress_interactive_oauth
     from tools.mcp_tool_discovery import discover_mcp_tools
+
+    def _discover() -> None:
+        try:
+            discover_mcp_tools()
+        except concurrent.futures.CancelledError as exc:
+            # /reload-mcp stopped the MCP loop under this pass. asyncio would re-raise this as a
+            # cancellation of the awaiting task and drop the profiles still to come.
+            raise RuntimeError("MCP loop was shut down during discovery") from exc
+
     loop = asyncio.get_running_loop()
-    with suppress_interactive_oauth():
-        if not getattr(config, "multiplex_profiles", False):
-            await loop.run_in_executor(None, copy_context().run, discover_mcp_tools)
-            return
-        for profile_name, profile_home in _multiplex_profile_homes(config):
-            try:
-                with _profile_runtime_scope(Path(profile_home)):
-                    await loop.run_in_executor(None, copy_context().run, discover_mcp_tools)
-            except Exception:
-                logger.warning("MCP tool discovery failed for profile '%s'", profile_name, exc_info=True)
+    # Not the default executor: ``asyncio.run`` joins it, so a stuck connect would hold process exit.
+    pool = DaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="startup-mcp-discovery")
+    try:
+        with suppress_interactive_oauth():
+            if not getattr(config, "multiplex_profiles", False):
+                await loop.run_in_executor(pool, _discover)
+                return
+            for profile_name, profile_home in _multiplex_profile_homes(config):
+                try:
+                    async with _async_profile_runtime_scope(Path(profile_home)):
+                        await loop.run_in_executor(pool, _discover)
+                except Exception:
+                    logger.warning("MCP tool discovery failed for profile '%s'", profile_name, exc_info=True)
+    finally:
+        pool.shutdown(wait=False)
 
 
 def _platform_has_bot_credential(platform: "Platform", platform_config: "PlatformConfig") -> bool:
@@ -5738,10 +5752,7 @@ def _format_context_injection_progress(
         if time_line is None:
             time_line = f"{chr(0x1F550)} Injecting time"
 
-    from gateway.context_injection_labels import (
-        context_injection_heading_lines,
-        triggering_message_id_kind, CONTEXT_INJECTION_SPILLOVER_CONTINUATION_LABEL,
-    )
+    from gateway.context_injection_labels import context_injection_heading_lines, triggering_message_id_kind
 
     # Kind-tagged heading lines: one per classified segment, in payload
     # order. The Discord triggering-id note leads the card bytes, so its
@@ -5785,8 +5796,6 @@ def _format_context_injection_progress(
     # differ, and recalled text must never wake another user by accident.
     visible = visible.replace("@", "@\u200b")
 
-    header = heading
-    continuation = CONTEXT_INJECTION_SPILLOVER_CONTINUATION_LABEL if _heading_kinds == ["spillover"] else heading
     measure = message_len_fn if callable(message_len_fn) else len
 
     try:
@@ -5801,9 +5810,9 @@ def _format_context_injection_progress(
     # plain chunks while preserving every display byte. Real chat adapters have
     # much larger limits, but the helper's cap contract should still be true.
     rich_overhead = measure("\n```\n\n```") if supports_code_blocks else measure("\n")
-    if max(measure(header), measure(continuation)) + rich_overhead >= limit:
+    if measure(heading) + rich_overhead >= limit:
         card_messages = (
-            _split_context_progress_text(header, limit, measure)
+            _split_context_progress_text(heading, limit, measure)
             + _split_context_progress_text(visible, limit, measure)
         )
         return ([time_line] + card_messages) if time_line is not None else card_messages
@@ -5812,22 +5821,14 @@ def _format_context_injection_progress(
         from gateway.stream_consumer import escape_code_fences_for_display
 
         visible = escape_code_fences_for_display(visible)
-        overhead = max(measure(header), measure(continuation)) + measure("\n```\n\n```")
+        overhead = measure(heading) + measure("\n```\n\n```")
         budget = max(1, limit - overhead)
         chunks = _split_context_progress_text(visible, budget, measure)
-        card_messages = [
-            f"{header if index == 0 else continuation}\n```\n{chunk}\n```"
-            for index, chunk in enumerate(chunks)
-        ]
+        card_messages = [f"{heading}\n```\n{chunk}\n```" for chunk in chunks]
         return ([time_line] + card_messages) if time_line is not None else card_messages
 
-    overhead = max(measure(header), measure(continuation)) + measure("\n")
-    budget = max(1, limit - overhead)
-    chunks = _split_context_progress_text(visible, budget, measure)
-    card_messages = [
-        f"{header if index == 0 else continuation}\n{chunk}"
-        for index, chunk in enumerate(chunks)
-    ]
+    chunks = _split_context_progress_text(visible, max(1, limit - measure(heading) - measure("\n")), measure)
+    card_messages = [f"{heading}\n{chunk}" for chunk in chunks]
     return ([time_line] + card_messages) if time_line is not None else card_messages
 
 
@@ -5960,6 +5961,7 @@ class GatewayRunner(
     _systemd_watchdog: Optional[Any] = None
     _startup_restore_in_progress: bool = False
     _startup_warmup_task: Optional[asyncio.Task] = None
+    _startup_mcp_discovery: Optional[Any] = None
 
     # ------------------------------------------------------------------
     # Legacy per-session dict adapters.  All per-session state lives in
@@ -8587,6 +8589,7 @@ class GatewayRunner(
                 )
             finally:
                 _watchdog_done.set()
+                await GatewayRunner._finish_systemd_watchdog(self)
 
         async def _stop_impl_body(_kill_tool_subprocesses, _stop_started_at_box) -> None:
             # Shutdown-path tests and third-party runner doubles may only
@@ -9227,14 +9230,14 @@ class GatewayRunner(
     def clear_gate_config_warning(self, *, profile: str, platform: str, gate: str) -> None:
         """Drop one gate's refusals from the accumulator and republish, keeping siblings.
 
-        The writer that learns a refusal went stale (the Discord reaction-gate live
-        reload, after an accepted corrected/disabled block) holds no config to
+        The writer that learns a refusal went stale (a Discord gate's live reload,
+        after an accepted corrected/disabled block) holds no config to
         re-collect from, so it asks the accumulator's owner to prune
         ``<profile>:<platform> <gate>...`` entries and republish through the same
         status write the boot/reconcile path uses. Pruning only the disk record
         would let the next ``_record_served_profiles`` resurrect the warning. Every
         gate ValueError text starts with the gate name, so the prefix selects
-        exactly that gate's refusals (a sibling response_gate warning survives).
+        exactly that gate's refusals (the other gate's warning survives).
         """
         gate_warnings = getattr(self, "_gate_config_warnings", None)
         if not isinstance(gate_warnings, list):
@@ -10692,6 +10695,15 @@ async def _shutdown_mcp_servers_nonblocking(timeout: float = 5.0) -> bool:
     return done
 
 
+async def _stop_gateway_mcp(runner: Any) -> None:
+    """End startup discovery, then close the MCP servers. Every ``start_gateway`` exit goes through here."""
+    discovery = getattr(runner, "_startup_mcp_discovery", None)
+    if discovery is not None:
+        discovery.stop()
+    with suppress(Exception):
+        await _shutdown_mcp_servers_nonblocking()
+
+
 def _shutdown_gateway_health_export(runner: Any) -> None:
     """Idempotently drain and detach Gateway Health OTLP export."""
     runtime = getattr(runner, "_gateway_health_export_runtime", None)
@@ -11388,8 +11400,7 @@ async def _start_gateway_shutdown_tail(
     _planned_stop_watcher_stop.set()
     _planned_stop_watcher_thread.join(timeout=2)
 
-    with suppress(Exception):
-        await _shutdown_mcp_servers_nonblocking()
+    await _stop_gateway_mcp(runner)
 
     # The failure verdict comes AFTER the cooperative teardown: returning early here leaked the
     # cron ticker + housekeeping threads (and open MCP connections) for embedded callers (#12175).
@@ -11491,7 +11502,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     # The one marked overlap successor may attach to the Discord hub before it wins this claim.
     from gateway.overlap_restart import (
         GATEWAY_CLAIM_SUCCESSOR_PENDING, OVERLAP_PREDECESSOR_PID_ENV, OVERLAP_SUCCESSOR_ENV,
-        overlap_predecessor_pid,
+        feed_watchdog_during_successor_boot, overlap_predecessor_pid,
     )
     runner._launched_as_overlap_successor = os.environ.get(OVERLAP_SUCCESSOR_ENV) == "1"
     _claim_state = _start_gateway_claim_pid_file()
@@ -11506,6 +11517,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         # The runner and claim task now own this one-shot launch state; do not leak it into tool children.
         os.environ.pop(OVERLAP_SUCCESSOR_ENV, None)
         os.environ.pop(OVERLAP_PREDECESSOR_PID_ENV, None)
+    await feed_watchdog_during_successor_boot(runner)
 
     # A pending successor is not a truthful control-plane authority yet; its socket starts after the claim.
     _control_server = None
@@ -11523,23 +11535,21 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     if not runner._overlap_successor_pending:
         _best_effort(_lifecycle_record_startup, "Lifecycle ledger startup record failed: %s")
 
-    # discover_mcp_tools() blocks up to 120s; on the loop thread it would freeze platform heartbeats.
-    try:
-        # MCP tool discovery — run in an executor so the asyncio event loop stays responsive even when a
-        # configured MCP server is slow or unreachable.  discover_mcp_tools() uses a blocking 120s wait
-        # internally; calling it from the loop thread would freeze platform heartbeats (Discord shard,
-        # platform polling) until it returned. See #16856.
-        await _discover_gateway_mcp_tools(runner.config)
-    except Exception as e:
-        logger.debug("MCP tool discovery failed: %s", e)
+    # Beside runner.start(), never before it: an unreachable MCP server holds discovery for up to 120s
+    # per profile, and until the adapters connect nobody picks up messages (an overlap successor is not
+    # attached to its hub, so the hub holds them).
+    from gateway.startup_mcp import StartupMcpDiscovery
+    runner._startup_mcp_discovery = StartupMcpDiscovery(runner.config)
 
     try:
         success = await runner.start()
     except BaseException:
         _shutdown_gateway_health_export(runner)
+        await _stop_gateway_mcp(runner)
         raise
     if not success:
         _shutdown_gateway_health_export(runner)
+        await _stop_gateway_mcp(runner)
         return False
 
     def _recover_pending() -> None:
@@ -11553,6 +11563,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     _best_effort(_recover_pending)
     if runner.should_exit_cleanly:
         _shutdown_gateway_health_export(runner)
+        await _stop_gateway_mcp(runner)
         if runner.exit_reason:
             logger.error("Gateway exiting cleanly: %s", runner.exit_reason)
         # Explicit exit codes (GATEWAY_FATAL_CONFIG_EXIT_CODE) must propagate so s6 finish maps 78 → 125.
@@ -11563,8 +11574,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         # Startup aborted by restart/shutdown before running mode; preserve that path without starting cron.
         try:
             await runner.wait_for_shutdown()
-            with suppress(Exception):
-                await _shutdown_mcp_servers_nonblocking()
+            await _stop_gateway_mcp(runner)
             return _resolve_gateway_exit_verdict(runner, _signal_initiated_shutdown[0])
         finally:
             _shutdown_gateway_health_export(runner)
@@ -11576,16 +11586,16 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         cron_stop, cron_provider, cron_thread, housekeeping_thread = (
             _start_gateway_start_cron_and_housekeeping(
                 runner, in_process_only=True, with_housekeeping=False))
-        from gateway.overlap_restart import claim_authority_when_lock_frees, start_deferred_adapters
+        from gateway.overlap_restart import (
+            claim_authority_when_lock_frees, publish_claimed_status, start_deferred_adapters,
+        )
 
         async def _on_overlap_authoritative() -> None:
             nonlocal _control_server, cron_stop, cron_provider, cron_thread, housekeeping_thread
-            # Authority is ours: re-arm status writes and stamp the shared
-            # record fresh so every consumer (get_running_pid, CLI status,
-            # updater) sees this generation immediately.
-            from gateway.status import clear_runtime_status_released
-
-            clear_runtime_status_released()
+            # Authority is ours: stamp the shared record so every consumer
+            # (get_running_pid, CLI status, updater) sees this generation
+            # immediately.
+            publish_claimed_status(runner)
             _control_server = await _start_gateway_start_control_socket(runner)
             runner._control_server = _control_server
             _best_effort(_lifecycle_record_startup, "Lifecycle ledger startup record failed: %s")

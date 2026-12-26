@@ -64,6 +64,20 @@ type sharedCase struct {
 	AgeSeconds float64 `json:"age_seconds"`
 	MaxSeconds float64 `json:"max_seconds"`
 	ExpectLive *bool   `json:"expect_live"`
+	// held_adapter inputs (RestartRequested is shared) and the full answer.
+	Draining     bool             `json:"draining"`
+	ShuttingDown bool             `json:"shutting_down"`
+	ConnectState string           `json:"connect_state"`
+	ExpectHeld   *heldExpectation `json:"expect_held"`
+	// stopping_ping inputs reuse the hard_exit fields.
+	ExpectKeepPinging *bool `json:"expect_keep_pinging"`
+	watchdogCase
+}
+
+// heldExpectation is the held_adapter wire answer.
+type heldExpectation struct {
+	Action HeldAdapterAction `json:"action"`
+	HeldAdapterSettlement
 }
 
 func loadSharedCases(t *testing.T) []sharedCase {
@@ -92,14 +106,9 @@ func loadSharedCases(t *testing.T) []sharedCase {
 	return cases
 }
 
-// TestSharedTable pins all seven decisions against the shared table: the
-// transport rows (op "decide"), the planned-exit rows (op "exit_code"), the
-// watchdog hard-exit rows (op "hard_exit"), the resolver's evidence-selection
-// rows (op "hard_exit_runner"), and the action→exit-code rows
-// (op "hard_exit_code"), the stop-notification rows (op
-// "stopping_notify"), the per-record restart-pin rows (op
-// "delegation_block"), and the completion-delivery-hold rows (op
-// "completion_hold").
+// TestSharedTable pins every op's decision against the shared table: each row
+// names its op and carries the inputs and the answer both twins must give.
+// TestSharedTableNamesEveryOp guards the set of ops.
 func TestSharedTable(t *testing.T) {
 	for _, tc := range loadSharedCases(t) {
 		t.Run(tc.Name, func(t *testing.T) {
@@ -176,6 +185,14 @@ func TestSharedTable(t *testing.T) {
 					t.Fatalf("CompletionHoldLive(age=%v, max=%v) = %t, want %t",
 						tc.AgeSeconds, tc.MaxSeconds, got, *tc.ExpectLive)
 				}
+			case "held_adapter":
+				checkHeldAdapterCase(t, tc)
+			case "stopping_ping":
+				checkStoppingPingCase(t, tc)
+			case "mainpid_datagram", "feed_start", "watchdog_tick":
+				checkWatchdogCase(t, tc)
+			case "planned_exit_pass":
+				checkPlannedExitCase(t, tc)
 			default:
 				t.Fatalf("unknown op %q", tc.Op)
 			}
@@ -566,8 +583,11 @@ func TestSharedTableNamesEveryOp(t *testing.T) {
 	ops := map[string]bool{
 		"decide": false, "exit_code": false,
 		"hard_exit": false, "hard_exit_runner": false, "hard_exit_code": false,
-		"stopping_notify":  false,
-		"delegation_block": false, "completion_hold": false,
+		"stopping_notify": false, "stopping_ping": false,
+		"held_adapter":     false,
+		"mainpid_datagram": false, "feed_start": false, "watchdog_tick": false,
+		"planned_exit_pass": false,
+		"delegation_block":  false, "completion_hold": false,
 	}
 	for _, tc := range loadSharedCases(t) {
 		if _, known := ops[tc.Op]; !known {

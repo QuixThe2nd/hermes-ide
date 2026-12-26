@@ -71,6 +71,39 @@
 //	  undeliverable completion age out instead of holding the process
 //	  forever; its durable row stays pending for the next boot.
 //
+//	{"op": "stopping_ping", ...the stopping_notify inputs...}
+//	  → prints {"keep_pinging": bool}: must the stopping gateway keep sending
+//	  systemd WATCHDOG=1 until the stop has finished (KeepPingingOnAction)?
+//
+//	{"op": "held_adapter", "restart_requested": bool, "draining": bool,
+//	 "shutting_down": bool,
+//	 "connect_state": "not_started" | "finished" | "interrupted"}
+//	  → prints {"action": "connect" | "hold" | "drop", "publish": bool,
+//	  "tear_down": bool, "hold_again": bool}: may held-back adapters connect
+//	  now (ResolveHeldAdapterAction), and what becomes of one whose connect
+//	  got as far as connect_state (SettleHeldAdapter)?
+//
+//	{"op": "mainpid_datagram", "successor_pid": int, "watchdog_enabled": bool}
+//	  → prints {"datagram": string}: the notification that hands MAINPID to
+//	  the successor (HandoverDatagram).
+//
+//	{"op": "feed_start", "watchdog_enabled": bool, "launched_as_successor": bool}
+//	  → prints {"start": "never" | "boot" | "running"}: the boot milestone at
+//	  which this gateway starts its WATCHDOG=1 pings (ResolveFeedStart).
+//
+//	{"op": "watchdog_tick", "interval_seconds": float, "lag_seconds": float,
+//	 "booting": bool}
+//	  → prints {"cadence_seconds": float, "ping": bool}: the time between two
+//	  pings (PingCadence), and whether one that is lag_seconds late is still
+//	  sent (PingOnTick).
+//
+//	{"op": "planned_exit_pass", "successor_identity": "live" | "dead" |
+//	 "unknown" (else treated as unknown), "successor_pid": int,
+//	 "systemd_managed": bool, "mainpid_transfer_succeeds": bool,
+//	 "watchdog_enabled": bool}
+//	  → prints {"datagrams": [string]}: what one attempt of the predecessor's
+//	  planned exit sends to systemd (PlannedExitPass).
+//
 // An unknown op or trigger exits 2 with a message on stderr.
 package main
 
@@ -78,31 +111,43 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/QuixThe2nd/hermes-ide/internal/restartplan"
 )
 
 func main() {
 	var request struct {
-		Op                      string  `json:"op"`
-		Trigger                 string  `json:"trigger"`
-		Supervised              bool    `json:"supervised"`
-		Container               bool    `json:"container"`
-		RestartRequested        bool    `json:"restart_requested"`
-		ViaService              bool    `json:"via_service"`
-		SuccessorStarted        bool    `json:"successor_started"`
-		NewerLiveGeneration     bool    `json:"newer_live_generation"`
-		ProbeFailed             bool    `json:"probe_failed"`
-		SuccessorIdentity       string  `json:"successor_identity"`
-		SystemdManaged          bool    `json:"systemd_managed"`
-		MainpidHandoverDone     bool    `json:"mainpid_handover_done"`
-		MainpidTransferSucceeds bool    `json:"mainpid_transfer_succeeds"`
-		Action                  string  `json:"action"`
-		ArmedExitCode           int     `json:"armed_exit_code"`
-		Status                  string  `json:"status"`
-		External                bool    `json:"external"`
-		AgeSeconds              float64 `json:"age_seconds"`
-		MaxSeconds              float64 `json:"max_seconds"`
+		Op                      string `json:"op"`
+		Trigger                 string `json:"trigger"`
+		Supervised              bool   `json:"supervised"`
+		Container               bool   `json:"container"`
+		RestartRequested        bool   `json:"restart_requested"`
+		ViaService              bool   `json:"via_service"`
+		SuccessorStarted        bool   `json:"successor_started"`
+		NewerLiveGeneration     bool   `json:"newer_live_generation"`
+		ProbeFailed             bool   `json:"probe_failed"`
+		SuccessorIdentity       string `json:"successor_identity"`
+		SystemdManaged          bool   `json:"systemd_managed"`
+		MainpidHandoverDone     bool   `json:"mainpid_handover_done"`
+		MainpidTransferSucceeds bool   `json:"mainpid_transfer_succeeds"`
+		Action                  string `json:"action"`
+		ArmedExitCode           int    `json:"armed_exit_code"`
+		Draining                bool   `json:"draining"`
+		ShuttingDown            bool   `json:"shutting_down"`
+		ConnectState            string `json:"connect_state"`
+
+		SuccessorPID        int     `json:"successor_pid"`
+		WatchdogEnabled     bool    `json:"watchdog_enabled"`
+		LaunchedAsSuccessor bool    `json:"launched_as_successor"`
+		IntervalSeconds     float64 `json:"interval_seconds"`
+		LagSeconds          float64 `json:"lag_seconds"`
+		Booting             bool    `json:"booting"`
+
+		Status     string  `json:"status"`
+		External   bool    `json:"external"`
+		AgeSeconds float64 `json:"age_seconds"`
+		MaxSeconds float64 `json:"max_seconds"`
 	}
 	if err := json.NewDecoder(os.Stdin).Decode(&request); err != nil {
 		fmt.Fprintf(os.Stderr, "restartplan: unreadable request: %v\n", err)
@@ -177,10 +222,57 @@ func main() {
 		emit(struct {
 			Live bool `json:"live"`
 		}{restartplan.CompletionHoldLive(request.AgeSeconds, request.MaxSeconds)})
+	case "stopping_ping":
+		emit(struct {
+			KeepPinging bool `json:"keep_pinging"`
+		}{restartplan.KeepPingingOnAction(
+			restartplan.ResolveHardExitAction(
+				request.SuccessorIdentity, request.NewerLiveGeneration,
+				request.SystemdManaged, request.MainpidHandoverDone,
+			))})
+	case "held_adapter":
+		action := restartplan.ResolveHeldAdapterAction(
+			request.RestartRequested, request.Draining, request.ShuttingDown)
+		emit(struct {
+			Action restartplan.HeldAdapterAction `json:"action"`
+			restartplan.HeldAdapterSettlement
+		}{action, restartplan.SettleHeldAdapter(
+			action, restartplan.HeldConnectState(request.ConnectState))})
+	case "mainpid_datagram":
+		emit(struct {
+			Datagram string `json:"datagram"`
+		}{restartplan.HandoverDatagram(request.SuccessorPID, request.WatchdogEnabled)})
+	case "feed_start":
+		emit(struct {
+			Start restartplan.FeedStart `json:"start"`
+		}{restartplan.ResolveFeedStart(request.WatchdogEnabled, request.LaunchedAsSuccessor)})
+	case "watchdog_tick":
+		interval := seconds(request.IntervalSeconds)
+		emit(struct {
+			CadenceSeconds float64 `json:"cadence_seconds"`
+			Ping           bool    `json:"ping"`
+		}{
+			restartplan.PingCadence(interval).Seconds(),
+			restartplan.PingOnTick(interval, seconds(request.LagSeconds), request.Booting),
+		})
+	case "planned_exit_pass":
+		emit(struct {
+			Datagrams []string `json:"datagrams"`
+		}{restartplan.PlannedExitPass{
+			Identity:           restartplan.SuccessorIdentity(request.SuccessorIdentity),
+			SuccessorPID:       request.SuccessorPID,
+			SystemdManaged:     request.SystemdManaged,
+			TransferSucceeds:   request.MainpidTransferSucceeds,
+			WatchdogConfigured: request.WatchdogEnabled,
+		}.Datagrams()})
 	default:
 		fmt.Fprintf(os.Stderr, "restartplan: unknown op %q\n", op)
 		os.Exit(2)
 	}
+}
+
+func seconds(value float64) time.Duration {
+	return time.Duration(value * float64(time.Second))
 }
 
 func emit(value any) {

@@ -40,10 +40,10 @@ func TestRunDecodesEveryOpShape(t *testing.T) {
 			`["🗂️ Injecting pkg/AGENTS.md"]`,
 		},
 		{
-			"continuation",
-			`{"op":"continuation","kinds":["spillover"],"meta":{"spillover":"result.txt"},` +
-				`"default":"📦 Large tool result saved to disk (result.txt)"}`,
-			`"📄 Large tool result saved to disk (continued)"`,
+			"heading_saved_notes_ignores_recalled_count",
+			`{"op":"heading","kinds":["saved_notes"],"memory_sourced":true,` +
+				`"recalled_count":2}`,
+			`["📌 Injecting saved notes"]`,
 		},
 		{
 			"llm_call_heading_first_attempt",
@@ -98,6 +98,23 @@ func TestRunDecodesEveryOpShape(t *testing.T) {
 			`{"attempt":0,"emit":false}`,
 		},
 		{
+			"text_queue_gate_open",
+			`{"op":"text_queue_gate","tool_progress":true,"has_queue":true,` +
+				`"native_cards":false,"can_edit":true}`,
+			`true`,
+		},
+		{
+			"text_queue_gate_native_cards",
+			`{"op":"text_queue_gate","tool_progress":true,"has_queue":true,` +
+				`"native_cards":true,"can_edit":true}`,
+			`false`,
+		},
+		{
+			"text_queue_gate_missing_keys_default_closed",
+			`{"op":"text_queue_gate"}`,
+			`false`,
+		},
+		{
 			"classify",
 			`{"op":"classify","text":"[Continuing toward your standing goal]\nGoal: x"}`,
 			`{"kind":"goal","detail":""}`,
@@ -106,12 +123,6 @@ func TestRunDecodesEveryOpShape(t *testing.T) {
 			"steer_card",
 			`{"op":"steer_card","text":"turn left"}`,
 			cardJSON("steer", "turn left", "user"),
-		},
-		{
-			"spillover_card",
-			`{"op":"spillover_card","stub":"<persisted-output>/tmp/s</persisted-output>"}`,
-			cardJSON("spillover", "<persisted-output>/tmp/s</persisted-output>",
-				"tool_result"),
 		},
 		{
 			"subdirectory_card",
@@ -151,17 +162,6 @@ func TestRunDecodesEveryOpShape(t *testing.T) {
 			`{"op":"compaction_summary","before":[],` +
 				`"after":[{"role":"user","content":"[CONTEXT SUMMARY]: x"}]}`,
 			`{"summary":"[CONTEXT SUMMARY]: x","changed":true}`,
-		},
-		{
-			"spilled_stub_string",
-			`{"op":"spilled_stub","text":"<persisted-output>x</persisted-output>"}`,
-			`{"stub":"<persisted-output>x</persisted-output>","found":true}`,
-		},
-		{
-			"spilled_stub_parts",
-			`{"op":"spilled_stub","parts":[{"type":"text","text":"clean"},` +
-				`{"type":"text","text":"<persisted-output>y"}]}`,
-			`{"stub":"<persisted-output>y","found":true}`,
 		},
 	}
 	for _, c := range cases {

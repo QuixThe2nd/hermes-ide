@@ -886,12 +886,6 @@ def runtime_status_authority_released() -> bool:
     return _runtime_status_authority_released
 
 
-def clear_runtime_status_released() -> None:
-    """Re-arm status writes: called by the generation that just claimed authority."""
-    global _runtime_status_authority_released
-    _runtime_status_authority_released = False
-
-
 # Max age of a ``gateway_state.json`` snapshot before its liveness claim is suspect: an older record
 # outlived an ungracefully-killed writer (OOM, power loss) — or, with the PID alive, the
 # housekeeping thread that re-stamps ``updated_at`` every tick has wedged (#113372). 2x the 60 s

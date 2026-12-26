@@ -2188,9 +2188,14 @@ class GatewayTurnMixin:
             from gateway.run import _terminal_scope_cwd
             from gateway.runtime_footer import build_footer_line as _bfl
             from gateway.runtime_footer import footer_phase_times as _ftp
+            _usage = agent_result.get("turn_usage") or {}
+            _context_tokens = agent_result.get("last_prompt_tokens", 0) or 0
+            if _usage.get("context_tokens"):
+                # MoA folds its advisors' tokens into last_prompt_tokens; show the main model's prompt.
+                _context_tokens = min(_context_tokens, _usage["context_tokens"])
             _footer_line = _bfl(
                 model=agent_result.get("model"),
-                context_tokens=agent_result.get("last_prompt_tokens", 0) or 0,
+                context_tokens=_context_tokens,
                 context_length=agent_result.get("context_length") or None,
                 cwd=_terminal_scope_cwd(""),
                 turn_seconds=turn_seconds,
@@ -2202,7 +2207,7 @@ class GatewayTurnMixin:
                 phase_times=_ftp(agent_result, turn_ended_at=turn_ended_at),
                 requested_model=agent_result.get("requested_model"),
                 served_model=agent_result.get("served_model"),
-                reasoning_effort=reasoning_effort,
+                reasoning_effort=reasoning_effort, usage=_usage,
             )
         except Exception as _footer_err:
             logger.debug("runtime_footer build failed: %s", _footer_err)
@@ -5038,6 +5043,8 @@ class GatewayTurnMixin:
             agent_holder: dict = {}
 
             def run_sync():
+                from gateway.startup_mcp import wait_for_startup_mcp
+                wait_for_startup_mcp(self)
                 agent = AIAgent(
                     model=turn_route["model"],
                     **turn_route["runtime"],
@@ -7022,6 +7029,19 @@ class GatewayTurnMixin:
                 for _attr in ("send_tool_stage_embed", "edit_tool_stage_embed")
             ):
                 _stage_embed_adapter = _stage_candidate
+
+        def _stage_embed_adapter_provider():
+            # Re-resolve after a mid-turn hub reconnect: the gateway swaps in
+            # a new adapter object, and a looked-up adapter must still carry
+            # the stage-embed capability. TurnContext falls back to the
+            # turn-start snapshot when this lookup misses or raises.
+            _live_candidate = self._adapter_for_source(source)
+            if _live_candidate is not None and all(
+                hasattr(_live_candidate, _attr)
+                for _attr in ("send_tool_stage_embed", "edit_tool_stage_embed")
+            ):
+                return _live_candidate
+            return None
         # Browser image events share the same bounded turn-owned queue.
         _browser_progress_enabled = False
         try:
@@ -7092,7 +7112,8 @@ class GatewayTurnMixin:
             progress_queue=progress_queue,
             log_queue=log_queue,
             stage_event_queue=stage_event_queue,
-            _stage_embed_adapter=_stage_embed_adapter,
+            _stage_embed_adapter_snapshot=_stage_embed_adapter,
+            _stage_embed_adapter_provider=_stage_embed_adapter_provider,
             _browser_progress_enabled=_browser_progress_enabled,
             last_progress_msg=last_progress_msg,
             last_tool=last_tool,

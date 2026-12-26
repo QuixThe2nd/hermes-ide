@@ -2,7 +2,8 @@
 
 Covers the full seam end to end:
 
-1. ``moa_ask`` / ``moa_debate`` publish ordered, allowlisted stage
+1. ``delegate_moe_answerers`` / ``delegate_moe_debaters`` publish ordered,
+   allowlisted stage
    events onto the ``agent.moa_loop`` bus (stage ordering, terminal
    success/partial/degraded/failure classification, optional-revision run
    vs skip, sensitive-payload exclusion).
@@ -268,12 +269,13 @@ def _slot_row(event, index, round_name=None):
 
 
 def _make_stage_ctx(adapter, current):
-    return TurnContext(
+    ctx = TurnContext(
         source=SimpleNamespace(chat_id="chat-1"),
         _run_still_current=lambda: current["value"],
         stage_event_queue=queue_mod.Queue(),
-        _stage_embed_adapter=adapter,
     )
+    ctx._stage_embed_adapter = adapter
+    return ctx
 
 
 class _StubGatewayRunner:
@@ -308,12 +310,22 @@ def _stage_ctx(adapter):
     return ctx
 
 
+async def _wait_for(condition, timeout=4.0):
+    """Poll until ``condition()`` holds; fail the test on timeout."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("timed out waiting for condition")
+
+
 # ---------------------------------------------------------------------------
 # 1. Tool-side stage emission
 # ---------------------------------------------------------------------------
 
 
-def test_moa_ask_stage_order_and_terminal_success(monkeypatch, configured_moa):
+def test_delegate_moe_answerers_stage_order_and_terminal_success(monkeypatch, configured_moa):
     from tools import moa_tool
 
     _install_consult_fakes(
@@ -322,7 +334,7 @@ def test_moa_ask_stage_order_and_terminal_success(monkeypatch, configured_moa):
 
     with _StageCollector("sess-consult-ok") as collector:
         result = json.loads(
-            moa_tool.moa_ask(
+            moa_tool.delegate_moe_answerers(
                 question="Which architecture?",
                 session_id="sess-consult-ok",
                 task_id="task-9",
@@ -345,7 +357,7 @@ def test_moa_ask_stage_order_and_terminal_success(monkeypatch, configured_moa):
     assert all(e["status"] is None for e in collector.events[:-1])
 
 
-def test_moa_ask_terminal_partial_when_one_advisor_fails(
+def test_delegate_moe_answerers_terminal_partial_when_one_advisor_fails(
     monkeypatch, configured_moa
 ):
     from tools import moa_tool
@@ -356,7 +368,7 @@ def test_moa_ask_terminal_partial_when_one_advisor_fails(
     )
 
     with _StageCollector("sess-consult-partial") as collector:
-        result = json.loads(moa_tool.moa_ask(question="q", session_id="sess-consult-partial"))
+        result = json.loads(moa_tool.delegate_moe_answerers(question="q", session_id="sess-consult-partial"))
 
     assert result["partial"] is True
     assert collector.stages() == ["starting", "advisors", "aggregating", "complete"]
@@ -364,13 +376,13 @@ def test_moa_ask_terminal_partial_when_one_advisor_fails(
     assert collector.events[-1]["counts"]["failed"] == 1
 
 
-def test_moa_ask_terminal_failure_when_config_unusable(monkeypatch, configured_moa):
+def test_delegate_moe_answerers_terminal_failure_when_config_unusable(monkeypatch, configured_moa):
     from tools import moa_tool
 
     configured_moa["moa"]["presets"]["homelab"]["enabled"] = False
 
     with _StageCollector("sess-consult-fail") as collector:
-        result = json.loads(moa_tool.moa_ask(question="q", session_id="sess-consult-fail"))
+        result = json.loads(moa_tool.delegate_moe_answerers(question="q", session_id="sess-consult-fail"))
 
     assert result["success"] is False
     assert collector.stages() == ["starting", "complete"]
@@ -378,7 +390,7 @@ def test_moa_ask_terminal_failure_when_config_unusable(monkeypatch, configured_m
     assert collector.events[-1]["terminal"] is True
 
 
-def test_moa_ask_advisor_progress_emits_monotonic_advisors_stages(
+def test_delegate_moe_answerers_advisor_progress_emits_monotonic_advisors_stages(
     monkeypatch, configured_moa
 ):
     from tools import moa_tool
@@ -387,7 +399,7 @@ def test_moa_ask_advisor_progress_emits_monotonic_advisors_stages(
 
     with _StageCollector("sess-advisor-progress") as collector:
         result = json.loads(
-            moa_tool.moa_ask(question="q", session_id="sess-advisor-progress")
+            moa_tool.delegate_moe_answerers(question="q", session_id="sess-advisor-progress")
         )
 
     assert result["success"] is True
@@ -413,7 +425,7 @@ def test_moa_ask_advisor_progress_emits_monotonic_advisors_stages(
     assert set(stages[1:-2]) == {"advisors"}
 
 
-def test_moa_ask_advisor_progress_never_carries_slot_labels(
+def test_delegate_moe_answerers_advisor_progress_never_carries_slot_labels(
     monkeypatch, configured_moa
 ):
     from tools import moa_tool
@@ -421,7 +433,7 @@ def test_moa_ask_advisor_progress_never_carries_slot_labels(
     _install_progress_fan_out(monkeypatch)
 
     with _StageCollector("sess-progress-labels") as collector:
-        json.loads(moa_tool.moa_ask(question="q", session_id="sess-progress-labels"))
+        json.loads(moa_tool.delegate_moe_answerers(question="q", session_id="sess-progress-labels"))
 
     # The fan-out hands its callback a provider:model label; the stage
     # payload must stay numeric-only.
@@ -432,7 +444,7 @@ def test_moa_ask_advisor_progress_never_carries_slot_labels(
             assert isinstance(value, int)
 
 
-def test_moa_ask_advisor_progress_is_fail_soft_when_rendering_raises(
+def test_delegate_moe_answerers_advisor_progress_is_fail_soft_when_rendering_raises(
     monkeypatch, configured_moa
 ):
     from agent.moa_loop import subscribe_tool_stage_events
@@ -446,7 +458,7 @@ def test_moa_ask_advisor_progress_is_fail_soft_when_rendering_raises(
     unsub = subscribe_tool_stage_events("sess-progress-boom", exploding_subscriber)
     try:
         result = json.loads(
-            moa_tool.moa_ask(question="q", session_id="sess-progress-boom")
+            moa_tool.delegate_moe_answerers(question="q", session_id="sess-progress-boom")
         )
     finally:
         unsub()
@@ -457,7 +469,7 @@ def test_moa_ask_advisor_progress_is_fail_soft_when_rendering_raises(
 # --- Per-slot roster: identity, live updates, truthfulness ------------------
 
 
-def test_moa_ask_initial_roster_identifies_every_advisor_waiting(
+def test_delegate_moe_answerers_initial_roster_identifies_every_advisor_waiting(
     monkeypatch, configured_moa
 ):
     """Before any result arrives the first advisors event names every slot."""
@@ -466,7 +478,7 @@ def test_moa_ask_initial_roster_identifies_every_advisor_waiting(
     _install_progress_fan_out(monkeypatch)
 
     with _StageCollector("sess-roster-init") as collector:
-        json.loads(moa_tool.moa_ask(question="q", session_id="sess-roster-init"))
+        json.loads(moa_tool.delegate_moe_answerers(question="q", session_id="sess-roster-init"))
 
     first = next(e for e in collector.events if e["stage"] == "advisors")
     rows = first["slots"]
@@ -485,7 +497,7 @@ def test_moa_ask_initial_roster_identifies_every_advisor_waiting(
     assert all("round" not in row for row in rows)
 
 
-def test_moa_ask_out_of_order_completions_flip_the_right_slot(
+def test_delegate_moe_answerers_out_of_order_completions_flip_the_right_slot(
     monkeypatch, configured_moa
 ):
     """A fast later slot shows responded while an earlier one is still waiting."""
@@ -495,7 +507,7 @@ def test_moa_ask_out_of_order_completions_flip_the_right_slot(
     _install_progress_fan_out(monkeypatch, completion_order=[2, 0, 1])
 
     with _StageCollector("sess-roster-ooo") as collector:
-        result = json.loads(moa_tool.moa_ask(question="q", session_id="sess-roster-ooo"))
+        result = json.loads(moa_tool.delegate_moe_answerers(question="q", session_id="sess-roster-ooo"))
 
     assert result["success"] is True
     advisors = [e for e in collector.events if e["stage"] == "advisors"]
@@ -513,7 +525,7 @@ def test_moa_ask_out_of_order_completions_flip_the_right_slot(
     assert terminal["terminal"] is True
 
 
-def test_moa_ask_duplicate_models_stay_distinct_rows(monkeypatch, configured_moa):
+def test_delegate_moe_answerers_duplicate_models_stay_distinct_rows(monkeypatch, configured_moa):
     from tools import moa_tool
 
     # Two configured copies of the same provider/model — identity is the
@@ -531,7 +543,7 @@ def test_moa_ask_duplicate_models_stay_distinct_rows(monkeypatch, configured_moa
     )
 
     with _StageCollector("sess-roster-dup") as collector:
-        result = json.loads(moa_tool.moa_ask(question="q", session_id="sess-roster-dup"))
+        result = json.loads(moa_tool.delegate_moe_answerers(question="q", session_id="sess-roster-dup"))
 
     assert result["partial"] is True
     terminal = collector.events[-1]
@@ -552,7 +564,7 @@ def test_moa_ask_duplicate_models_stay_distinct_rows(monkeypatch, configured_moa
     }
 
 
-def test_moa_ask_mixed_slot_statuses_survive_to_terminal(monkeypatch, configured_moa):
+def test_delegate_moe_answerers_mixed_slot_statuses_survive_to_terminal(monkeypatch, configured_moa):
     """Empty and skipped slots never render as responded."""
     from tools import moa_tool
 
@@ -563,14 +575,14 @@ def test_moa_ask_mixed_slot_statuses_survive_to_terminal(monkeypatch, configured
     )
 
     with _StageCollector("sess-roster-mixed") as collector:
-        result = json.loads(moa_tool.moa_ask(question="q", session_id="sess-roster-mixed"))
+        result = json.loads(moa_tool.delegate_moe_answerers(question="q", session_id="sess-roster-mixed"))
 
     assert result["partial"] is True
     statuses = {row["index"]: row["status"] for row in collector.events[-1]["slots"]}
     assert statuses == {0: "responded", 1: "empty", 2: "skipped"}
 
 
-def test_moa_ask_fan_out_exception_marks_waiting_slots_failed(
+def test_delegate_moe_answerers_fan_out_exception_marks_waiting_slots_failed(
     monkeypatch, configured_moa
 ):
     from tools import moa_tool
@@ -582,7 +594,7 @@ def test_moa_ask_fan_out_exception_marks_waiting_slots_failed(
 
     with _StageCollector("sess-roster-fanout-fail") as collector:
         result = json.loads(
-            moa_tool.moa_ask(question="q", session_id="sess-roster-fanout-fail")
+            moa_tool.delegate_moe_answerers(question="q", session_id="sess-roster-fanout-fail")
         )
 
     assert result["success"] is False
@@ -607,7 +619,7 @@ def test_published_slot_snapshots_are_detached_from_later_mutations(
     _install_progress_fan_out(monkeypatch)
 
     with _StageCollector("sess-roster-detach") as collector:
-        json.loads(moa_tool.moa_ask(question="q", session_id="sess-roster-detach"))
+        json.loads(moa_tool.delegate_moe_answerers(question="q", session_id="sess-roster-detach"))
 
     seen_row_ids = set()
     for event in collector.events:
@@ -621,7 +633,7 @@ def test_published_slot_snapshots_are_detached_from_later_mutations(
     assert all(row["status"] == "responded" for row in collector.events[-1]["slots"])
 
 
-def test_moa_debate_stage_order_with_revision_round(monkeypatch, configured_moa):
+def test_delegate_moe_debaters_stage_order_with_revision_round(monkeypatch, configured_moa):
     from tools import moa_debate
 
     _install_debate_fakes(
@@ -630,7 +642,7 @@ def test_moa_debate_stage_order_with_revision_round(monkeypatch, configured_moa)
 
     with _StageCollector("sess-debate-rev") as collector:
         result = json.loads(
-            moa_debate.moa_debate(
+            moa_debate.delegate_moe_debaters(
                 question="Extend the proxy?",
                 revision=True,
                 session_id="sess-debate-rev",
@@ -655,14 +667,14 @@ def test_moa_debate_stage_order_with_revision_round(monkeypatch, configured_moa)
     assert terminal["counts"]["advisors"] == 3
 
 
-def test_moa_debate_revision_skip_is_explicit_not_running(monkeypatch, configured_moa):
+def test_delegate_moe_debaters_revision_skip_is_explicit_not_running(monkeypatch, configured_moa):
     from tools import moa_debate
 
     _install_debate_fakes(monkeypatch, ["answer a", "answer b", "answer c"])
 
     with _StageCollector("sess-debate-skip") as collector:
         result = json.loads(
-            moa_debate.moa_debate(question="q", session_id="sess-debate-skip")
+            moa_debate.delegate_moe_debaters(question="q", session_id="sess-debate-skip")
         )
 
     assert result["success"] is True
@@ -678,7 +690,7 @@ def test_moa_debate_revision_skip_is_explicit_not_running(monkeypatch, configure
     assert collector.events[-1]["counts"]["rounds"] == 2
 
 
-def test_moa_debate_degraded_and_failure_terminals(monkeypatch, configured_moa):
+def test_delegate_moe_debaters_degraded_and_failure_terminals(monkeypatch, configured_moa):
     from tools import moa_debate
 
     # One usable proposal of three: the debate degrades to a single-opinion
@@ -688,7 +700,7 @@ def test_moa_debate_degraded_and_failure_terminals(monkeypatch, configured_moa):
     )
     with _StageCollector("sess-debate-degraded") as collector:
         result = json.loads(
-            moa_debate.moa_debate(question="q", session_id="sess-debate-degraded")
+            moa_debate.delegate_moe_debaters(question="q", session_id="sess-debate-degraded")
         )
     assert result["degraded"] is True
     assert collector.stages() == ["starting", "proposal", "complete"]
@@ -700,14 +712,14 @@ def test_moa_debate_degraded_and_failure_terminals(monkeypatch, configured_moa):
     )
     with _StageCollector("sess-debate-failure") as collector:
         result = json.loads(
-            moa_debate.moa_debate(question="q", session_id="sess-debate-failure")
+            moa_debate.delegate_moe_debaters(question="q", session_id="sess-debate-failure")
         )
     assert result["success"] is False
     assert collector.stages() == ["starting", "proposal", "complete"]
     assert collector.events[-1]["status"] == "failure"
 
 
-def test_moa_debate_partial_when_a_later_round_degrades(monkeypatch, configured_moa):
+def test_delegate_moe_debaters_partial_when_a_later_round_degrades(monkeypatch, configured_moa):
     from tools import moa_debate
 
     proposals = ["answer a", "answer b", "answer c"]
@@ -734,7 +746,7 @@ def test_moa_debate_partial_when_a_later_round_degrades(monkeypatch, configured_
 
     with _StageCollector("sess-debate-partial") as collector:
         result = json.loads(
-            moa_debate.moa_debate(question="q", session_id="sess-debate-partial")
+            moa_debate.delegate_moe_debaters(question="q", session_id="sess-debate-partial")
         )
 
     assert result["partial"] is True
@@ -745,7 +757,7 @@ def test_moa_debate_partial_when_a_later_round_degrades(monkeypatch, configured_
 # --- Debate round-aware roster ----------------------------------------------
 
 
-def test_moa_debate_round_aware_roster_lives_and_terminals(monkeypatch, configured_moa):
+def test_delegate_moe_debaters_round_aware_roster_lives_and_terminals(monkeypatch, configured_moa):
     """Each round reports live per-slot rows keyed by the stable proposal
     index, and the terminal event retains every round's final statuses."""
     from tools import moa_debate
@@ -754,7 +766,7 @@ def test_moa_debate_round_aware_roster_lives_and_terminals(monkeypatch, configur
 
     with _StageCollector("sess-debate-roster") as collector:
         result = json.loads(
-            moa_debate.moa_debate(
+            moa_debate.delegate_moe_debaters(
                 question="q", revision=True, session_id="sess-debate-roster"
             )
         )
@@ -809,7 +821,7 @@ def test_moa_debate_round_aware_roster_lives_and_terminals(monkeypatch, configur
     )
 
 
-def test_moa_debate_fast_later_slot_beats_slow_earlier(monkeypatch, configured_moa):
+def test_delegate_moe_debaters_fast_later_slot_beats_slow_earlier(monkeypatch, configured_moa):
     """Out-of-order critique arrivals flip the RIGHT rows in arrival order."""
     from tools import moa_debate
 
@@ -820,7 +832,7 @@ def test_moa_debate_fast_later_slot_beats_slow_earlier(monkeypatch, configured_m
     )
 
     with _StageCollector("sess-debate-ooo") as collector:
-        json.loads(moa_debate.moa_debate(question="q", session_id="sess-debate-ooo"))
+        json.loads(moa_debate.delegate_moe_debaters(question="q", session_id="sess-debate-ooo"))
 
     critique_events = [e for e in collector.events if e["stage"] == "critique"]
 
@@ -838,7 +850,7 @@ def test_moa_debate_fast_later_slot_beats_slow_earlier(monkeypatch, configured_m
     assert _statuses(critique_events[3]) == {0: "responded", 1: "responded", 2: "responded"}
 
 
-def test_moa_debate_failed_proposal_preserved_in_final_accounting(
+def test_delegate_moe_debaters_failed_proposal_preserved_in_final_accounting(
     monkeypatch, configured_moa
 ):
     """A failed proposal stays in the roster for every later round as skipped,
@@ -855,7 +867,7 @@ def test_moa_debate_failed_proposal_preserved_in_final_accounting(
 
     with _StageCollector("sess-debate-preserve") as collector:
         result = json.loads(
-            moa_debate.moa_debate(
+            moa_debate.delegate_moe_debaters(
                 question="q", revision=True, session_id="sess-debate-preserve"
             )
         )
@@ -887,7 +899,7 @@ def test_moa_debate_failed_proposal_preserved_in_final_accounting(
     assert first_arrival == {0: "waiting", 1: "skipped", 2: "responded"}
 
 
-def test_moa_debate_unparsed_critique_reflected_truthfully(
+def test_delegate_moe_debaters_unparsed_critique_reflected_truthfully(
     monkeypatch, configured_moa
 ):
     from tools import moa_debate
@@ -908,7 +920,7 @@ def test_moa_debate_unparsed_critique_reflected_truthfully(
 
     with _StageCollector("sess-debate-unparsed") as collector:
         result = json.loads(
-            moa_debate.moa_debate(question="q", session_id="sess-debate-unparsed")
+            moa_debate.delegate_moe_debaters(question="q", session_id="sess-debate-unparsed")
         )
 
     assert [c["status"] for c in result["critiques"]][1] == "unparsed"
@@ -921,7 +933,7 @@ def test_moa_debate_unparsed_critique_reflected_truthfully(
     assert critique_rows == {0: "responded", 1: "unparsed", 2: "responded"}
 
 
-def test_moa_debate_revision_skipped_is_not_a_responded_round(
+def test_delegate_moe_debaters_revision_skipped_is_not_a_responded_round(
     monkeypatch, configured_moa
 ):
     from tools import moa_debate
@@ -930,7 +942,7 @@ def test_moa_debate_revision_skipped_is_not_a_responded_round(
 
     with _StageCollector("sess-debate-revskip-roster") as collector:
         json.loads(
-            moa_debate.moa_debate(question="q", session_id="sess-debate-revskip-roster")
+            moa_debate.delegate_moe_debaters(question="q", session_id="sess-debate-revskip-roster")
         )
 
     skipped_event = next(
@@ -956,7 +968,7 @@ def test_stage_events_never_carry_prompts_evidence_or_answers(
 
     with _StageCollector("sess-canary") as collector:
         json.loads(
-            moa_tool.moa_ask(
+            moa_tool.delegate_moe_answerers(
                 question=canary_prompt,
                 evidence=canary_evidence,
                 session_id="sess-canary",
@@ -1002,12 +1014,12 @@ def test_tools_run_unchanged_without_any_subscriber(monkeypatch, configured_moa)
 
     # No subscription for this session id — publish must be a silent no-op.
     result = json.loads(
-        moa_tool.moa_ask(question="q", session_id="sess-unheard", task_id="t")
+        moa_tool.delegate_moe_answerers(question="q", session_id="sess-unheard", task_id="t")
     )
     assert result["success"] is True
 
     # And with no session at all (direct/test invocation shape).
-    result = json.loads(moa_tool.moa_ask(question="q"))
+    result = json.loads(moa_tool.delegate_moe_answerers(question="q"))
     assert result["success"] is True
 
 
@@ -1022,7 +1034,7 @@ def test_registry_dispatch_delivers_session_id_to_stage_reporter(
 
     with _StageCollector("sess-registry") as collector:
         raw = registry.dispatch(
-            "moa_ask",
+            "delegate_moe_answerers",
             {"question": "Which architecture?"},
             task_id="task-reg",
             session_id="sess-registry",
@@ -1044,10 +1056,10 @@ async def test_drain_creates_one_embed_and_edits_same_message():
     adapter = _RecordingStageAdapter()
     ctx = _stage_ctx(adapter)
     events = [
-        _stage_event("moa_ask", "inv-1", "starting"),
-        _stage_event("moa_ask", "inv-1", "advisors", advisors=2, models=2),
-        _stage_event("moa_ask", "inv-1", "aggregating", advisors=2, usable=2),
-        _stage_event("moa_ask", "inv-1", "complete", "success", advisors=2),
+        _stage_event("delegate_moe_answerers", "inv-1", "starting"),
+        _stage_event("delegate_moe_answerers", "inv-1", "advisors", advisors=2, models=2),
+        _stage_event("delegate_moe_answerers", "inv-1", "aggregating", advisors=2, usable=2),
+        _stage_event("delegate_moe_answerers", "inv-1", "complete", "success", advisors=2),
     ]
     for event in events:
         ctx.stage_event_queue.put_nowait(event)
@@ -1075,14 +1087,14 @@ async def test_drain_correlates_concurrent_invocations():
     adapter = _RecordingStageAdapter()
     ctx = _stage_ctx(adapter)
     stream_a = [
-        _stage_event("moa_ask", "inv-a", "starting"),
-        _stage_event("moa_ask", "inv-a", "advisors", advisors=2),
-        _stage_event("moa_ask", "inv-a", "complete", "success", advisors=2),
+        _stage_event("delegate_moe_answerers", "inv-a", "starting"),
+        _stage_event("delegate_moe_answerers", "inv-a", "advisors", advisors=2),
+        _stage_event("delegate_moe_answerers", "inv-a", "complete", "success", advisors=2),
     ]
     stream_b = [
-        _stage_event("moa_debate", "inv-b", "starting"),
-        _stage_event("moa_debate", "inv-b", "proposal", advisors=3),
-        _stage_event("moa_debate", "inv-b", "complete", "partial", advisors=3),
+        _stage_event("delegate_moe_debaters", "inv-b", "starting"),
+        _stage_event("delegate_moe_debaters", "inv-b", "proposal", advisors=3),
+        _stage_event("delegate_moe_debaters", "inv-b", "complete", "partial", advisors=3),
     ]
     # Interleave the two invocations so a shared-message bug would mispair.
     for a, b in zip(stream_a, stream_b):
@@ -1112,9 +1124,9 @@ async def test_drain_edit_failure_fails_soft_and_recovers_terminal():
     adapter = _RecordingStageAdapter(fail_edits=1)
     ctx = _stage_ctx(adapter)
     events = [
-        _stage_event("moa_debate", "inv-x", "starting"),
-        _stage_event("moa_debate", "inv-x", "proposal", advisors=3),
-        _stage_event("moa_debate", "inv-x", "complete", "failure", advisors=3),
+        _stage_event("delegate_moe_debaters", "inv-x", "starting"),
+        _stage_event("delegate_moe_debaters", "inv-x", "proposal", advisors=3),
+        _stage_event("delegate_moe_debaters", "inv-x", "complete", "failure", advisors=3),
     ]
     for event in events:
         ctx.stage_event_queue.put_nowait(event)
@@ -1135,9 +1147,9 @@ async def test_drain_send_failure_fails_soft_and_later_events_retry():
     adapter = _RecordingStageAdapter(fail_sends=1)
     ctx = _stage_ctx(adapter)
     events = [
-        _stage_event("moa_ask", "inv-y", "starting"),
-        _stage_event("moa_ask", "inv-y", "advisors", advisors=2),
-        _stage_event("moa_ask", "inv-y", "complete", "success", advisors=2),
+        _stage_event("delegate_moe_answerers", "inv-y", "starting"),
+        _stage_event("delegate_moe_answerers", "inv-y", "advisors", advisors=2),
+        _stage_event("delegate_moe_answerers", "inv-y", "complete", "success", advisors=2),
     ]
     for event in events:
         ctx.stage_event_queue.put_nowait(event)
@@ -1159,10 +1171,112 @@ async def test_drain_noop_without_queue_or_adapter():
     runner = TurnRunner(_StubGatewayRunner(), TurnContext(stage_event_queue=None))
     assert await runner.send_tool_stage_embeds() is None
 
-    ctx = TurnContext(
-        stage_event_queue=queue_mod.Queue(), _stage_embed_adapter=None
-    )
+    ctx = TurnContext(stage_event_queue=queue_mod.Queue())
     assert await TurnRunner(_StubGatewayRunner(), ctx).send_tool_stage_embeds() is None
+
+
+# --- Mid-turn hub reconnect: the stage card must follow the live adapter ----
+
+
+@pytest.mark.asyncio
+async def test_drain_reconnected_adapter_edits_same_message_mid_call():
+    """Adapter replaced between two events of one call: the second event
+    reaches the NEW adapter as an edit of the SAME message id (the Discord
+    message survives the hub reconnect), and the old adapter gets nothing
+    more."""
+    from gateway.run_turn_runner import TurnRunner
+
+    old_adapter = _RecordingStageAdapter()
+    new_adapter = _RecordingStageAdapter()
+    live = {"adapter": old_adapter}
+    ctx = _stage_ctx(old_adapter)
+    ctx._stage_embed_adapter_provider = lambda: live["adapter"]
+    runner = TurnRunner(_StubGatewayRunner(), ctx)
+    task = asyncio.create_task(runner.send_tool_stage_embeds())
+    try:
+        ctx.stage_event_queue.put_nowait(
+            _stage_event("delegate_moe_answerers", "inv-reconnect", "starting")
+        )
+        await _wait_for(lambda: len(old_adapter.sends) >= 1)
+        message_id = old_adapter.ok_sends[-1]["id"]
+        live["adapter"] = new_adapter  # hub reconnect swaps the adapter object
+        ctx.stage_event_queue.put_nowait(
+            _stage_event(
+                "delegate_moe_answerers", "inv-reconnect", "advisors",
+                advisors=2, models=2,
+            )
+        )
+        await _wait_for(lambda: len(new_adapter.edits) >= 1)
+    finally:
+        ctx._current_flag["value"] = False
+        await asyncio.wait_for(task, timeout=2.0)
+    assert new_adapter.edits[0]["message_id"] == message_id
+    assert not new_adapter.sends  # no duplicate fresh card after reconnect
+    assert not old_adapter.edits  # detached adapter gets nothing more
+
+
+@pytest.mark.asyncio
+async def test_drain_second_call_uses_reconnected_adapter():
+    """Adapter replaced between two calls in one turn: the second call's
+    card is sent through the new adapter."""
+    from gateway.run_turn_runner import TurnRunner
+
+    old_adapter = _RecordingStageAdapter()
+    new_adapter = _RecordingStageAdapter()
+    live = {"adapter": old_adapter}
+    ctx = _stage_ctx(old_adapter)
+    ctx._stage_embed_adapter_provider = lambda: live["adapter"]
+    runner = TurnRunner(_StubGatewayRunner(), ctx)
+    task = asyncio.create_task(runner.send_tool_stage_embeds())
+    try:
+        ctx.stage_event_queue.put_nowait(
+            _stage_event("delegate_moe_answerers", "inv-first", "starting")
+        )
+        await _wait_for(lambda: len(old_adapter.sends) >= 1)
+        live["adapter"] = new_adapter  # hub reconnect between the two calls
+        ctx.stage_event_queue.put_nowait(
+            _stage_event("delegate_moe_debaters", "inv-second", "starting")
+        )
+        await _wait_for(lambda: len(new_adapter.sends) >= 1)
+    finally:
+        ctx._current_flag["value"] = False
+        await asyncio.wait_for(task, timeout=2.0)
+    assert len(old_adapter.sends) == 1
+    assert not old_adapter.edits
+    assert new_adapter.sends[0]["ok"]
+
+
+def test_stage_adapter_falls_back_to_turn_start_adapter_when_lookup_fails():
+    """Lookup returning None (outage) or raising (reconnect in flight):
+    the turn-start adapter stays in charge."""
+    snapshot = _RecordingStageAdapter()
+    ctx = TurnContext(_stage_embed_adapter_snapshot=snapshot)
+    ctx._stage_embed_adapter_provider = lambda: None
+    assert ctx._stage_embed_adapter is snapshot
+
+    def _exploding_lookup():
+        raise RuntimeError("hub reconnect in flight")
+
+    ctx._stage_embed_adapter_provider = _exploding_lookup
+    assert ctx._stage_embed_adapter is snapshot
+
+
+@pytest.mark.asyncio
+async def test_drain_turn_without_card_support_never_gains_it_mid_turn():
+    """A turn that started without card support sends no card even if a
+    capable adapter appears later."""
+    from gateway.run_turn_runner import TurnRunner
+
+    capable = _RecordingStageAdapter()
+    ctx = _stage_ctx(None)  # non-Discord or tool progress off at turn start
+    ctx._stage_embed_adapter_provider = lambda: capable
+    ctx.stage_event_queue.put_nowait(
+        _stage_event("delegate_moe_answerers", "inv-no-support", "starting")
+    )
+    runner = TurnRunner(_StubGatewayRunner(), ctx)
+    await asyncio.wait_for(runner.send_tool_stage_embeds(), timeout=2.0)
+    assert not capable.sends
+    assert not capable.edits
 
 
 def test_stage_event_callback_without_queue_is_silent():
@@ -1182,7 +1296,7 @@ def test_stage_event_callback_enqueues_only_while_run_is_current():
         _run_still_current=lambda: False,
     )
     TurnRunner(_StubGatewayRunner(), ctx).tool_stage_event_callback(
-        _stage_event("moa_ask", "inv", "starting")
+        _stage_event("delegate_moe_answerers", "inv", "starting")
     )
     assert ctx.stage_event_queue.empty()
 
@@ -1191,7 +1305,7 @@ def test_stage_event_callback_enqueues_only_while_run_is_current():
 async def test_full_path_real_tool_events_render_through_drain(
     monkeypatch, configured_moa
 ):
-    """moa_ask -> bus -> queue -> drain -> adapter, one embed."""
+    """delegate_moe_answerers -> bus -> queue -> drain -> adapter, one embed."""
     from gateway.run_turn_runner import TurnRunner
     from tools import moa_tool
 
@@ -1209,7 +1323,7 @@ async def test_full_path_real_tool_events_render_through_drain(
         try:
             task = asyncio.create_task(runner.send_tool_stage_embeds())
             result = json.loads(
-                moa_tool.moa_ask(
+                moa_tool.delegate_moe_answerers(
                     question="Which architecture?",
                     session_id="sess-full",
                     task_id="task-full",
@@ -1430,11 +1544,11 @@ async def test_drain_cancel_delivers_inflight_terminal():
     ctx = _stage_ctx(adapter)
     runner = TurnRunner(_StubGatewayRunner(), ctx)
     ctx.stage_event_queue.put_nowait(
-        _stage_event("moa_ask", "inv-cancel-inflight", "starting")
+        _stage_event("delegate_moe_answerers", "inv-cancel-inflight", "starting")
     )
     ctx.stage_event_queue.put_nowait(
         _stage_event(
-            "moa_ask",
+            "delegate_moe_answerers",
             "inv-cancel-inflight",
             "complete",
             "success",
@@ -1473,11 +1587,11 @@ async def test_drain_cancel_after_terminal_side_effect_is_exactly_once():
     ctx = _stage_ctx(adapter)
     runner = TurnRunner(_StubGatewayRunner(), ctx)
     ctx.stage_event_queue.put_nowait(
-        _stage_event("moa_ask", "inv-post-side-effect", "starting")
+        _stage_event("delegate_moe_answerers", "inv-post-side-effect", "starting")
     )
     ctx.stage_event_queue.put_nowait(
         _stage_event(
-            "moa_ask",
+            "delegate_moe_answerers",
             "inv-post-side-effect",
             "complete",
             "success",
@@ -1522,11 +1636,11 @@ async def test_drain_double_cancel_is_exactly_once():
     ctx = _stage_ctx(adapter)
     runner = TurnRunner(_StubGatewayRunner(), ctx)
     ctx.stage_event_queue.put_nowait(
-        _stage_event("moa_ask", "inv-double-cancel", "starting")
+        _stage_event("delegate_moe_answerers", "inv-double-cancel", "starting")
     )
     ctx.stage_event_queue.put_nowait(
         _stage_event(
-            "moa_ask",
+            "delegate_moe_answerers",
             "inv-double-cancel",
             "complete",
             "success",
@@ -1660,14 +1774,14 @@ async def test_drain_unknown_pin_parks_then_delivers_terminal_once(monkeypatch):
     runner = TurnRunner(_StubGatewayRunner(), ctx)
     invocation = "inv-parked-terminal"
     ctx.stage_event_queue.put_nowait(
-        _stage_event("moa_ask", invocation, "starting")
+        _stage_event("delegate_moe_answerers", invocation, "starting")
     )
     ctx.stage_event_queue.put_nowait(
-        _stage_event("moa_ask", invocation, "advisors", advisors=2)
+        _stage_event("delegate_moe_answerers", invocation, "advisors", advisors=2)
     )
     ctx.stage_event_queue.put_nowait(
         _stage_event(
-            "moa_ask",
+            "delegate_moe_answerers",
             invocation,
             "complete",
             "success",
@@ -1734,11 +1848,11 @@ async def test_drain_harvest_timeout_pins_delivery_no_retry(monkeypatch):
     ctx = _stage_ctx(adapter)
     runner = TurnRunner(_StubGatewayRunner(), ctx)
     ctx.stage_event_queue.put_nowait(
-        _stage_event("moa_ask", "inv-harvest-timeout", "starting")
+        _stage_event("delegate_moe_answerers", "inv-harvest-timeout", "starting")
     )
     ctx.stage_event_queue.put_nowait(
         _stage_event(
-            "moa_ask",
+            "delegate_moe_answerers",
             "inv-harvest-timeout",
             "complete",
             "success",
@@ -1794,14 +1908,14 @@ async def test_stop_drain_unknown_pin_bounded_returns_without_teardown_block(
     runner = TurnRunner(_StubGatewayRunner(), ctx)
     invocation = "inv-stop-drain-timeout"
     ctx.stage_event_queue.put_nowait(
-        _stage_event("moa_ask", invocation, "starting")
+        _stage_event("delegate_moe_answerers", invocation, "starting")
     )
     ctx.stage_event_queue.put_nowait(
-        _stage_event("moa_ask", invocation, "advisors", advisors=2)
+        _stage_event("delegate_moe_answerers", invocation, "advisors", advisors=2)
     )
     ctx.stage_event_queue.put_nowait(
         _stage_event(
-            "moa_ask",
+            "delegate_moe_answerers",
             invocation,
             "complete",
             "success",
@@ -1888,11 +2002,11 @@ async def test_drain_unknown_timeout_pins_delivery_no_retry(monkeypatch):
     ctx = _stage_ctx(adapter)
     runner = TurnRunner(_StubGatewayRunner(), ctx)
     ctx.stage_event_queue.put_nowait(
-        _stage_event("moa_ask", "inv-unknown", "starting")
+        _stage_event("delegate_moe_answerers", "inv-unknown", "starting")
     )
     ctx.stage_event_queue.put_nowait(
         _stage_event(
-            "moa_ask",
+            "delegate_moe_answerers",
             "inv-unknown",
             "complete",
             "success",
@@ -1939,11 +2053,11 @@ async def test_drain_terminal_failure_retries_exactly_once_in_normal_path():
     adapter = _FastFailTerminalAdapter()
     ctx = _stage_ctx(adapter)
     ctx.stage_event_queue.put_nowait(
-        _stage_event("moa_ask", "inv-normal-retry", "starting")
+        _stage_event("delegate_moe_answerers", "inv-normal-retry", "starting")
     )
     ctx.stage_event_queue.put_nowait(
         _stage_event(
-            "moa_ask",
+            "delegate_moe_answerers",
             "inv-normal-retry",
             "complete",
             "success",
@@ -1969,11 +2083,11 @@ async def test_drain_terminal_second_failure_has_no_third_attempt():
     adapter = _FastFailTerminalAdapter()
     ctx = _stage_ctx(adapter)
     ctx.stage_event_queue.put_nowait(
-        _stage_event("moa_ask", "inv-no-third", "starting")
+        _stage_event("delegate_moe_answerers", "inv-no-third", "starting")
     )
     ctx.stage_event_queue.put_nowait(
         _stage_event(
-            "moa_ask",
+            "delegate_moe_answerers",
             "inv-no-third",
             "complete",
             "success",
@@ -2010,11 +2124,11 @@ async def test_drain_cancel_while_blocked_creates_no_new_deliveries():
     runner._claim_tool_stage_delivery = counting_claim
 
     ctx.stage_event_queue.put_nowait(
-        _stage_event("moa_ask", "inv-cancel-no-flush", "starting")
+        _stage_event("delegate_moe_answerers", "inv-cancel-no-flush", "starting")
     )
     ctx.stage_event_queue.put_nowait(
         _stage_event(
-            "moa_ask",
+            "delegate_moe_answerers",
             "inv-cancel-no-flush",
             "complete",
             "success",
@@ -2075,10 +2189,10 @@ async def test_drain_cancel_during_idle_sleep_creates_no_deliveries(monkeypatch)
     await asyncio.wait_for(sleep_entered.wait(), timeout=2.0)
 
     ctx.stage_event_queue.put_nowait(
-        _stage_event("moa_ask", "inv-cancel", "starting")
+        _stage_event("delegate_moe_answerers", "inv-cancel", "starting")
     )
     ctx.stage_event_queue.put_nowait(
-        _stage_event("moa_ask", "inv-cancel", "complete", "success", advisors=2)
+        _stage_event("delegate_moe_answerers", "inv-cancel", "complete", "success", advisors=2)
     )
 
     task.cancel()
@@ -2096,13 +2210,13 @@ async def test_drain_stop_path_delivers_terminal_not_discarding():
 
     adapter = _RecordingStageAdapter()
     ctx = _stage_ctx(adapter)
-    ctx.stage_event_queue.put_nowait(_stage_event("moa_ask", "inv-stop", "starting"))
+    ctx.stage_event_queue.put_nowait(_stage_event("delegate_moe_answerers", "inv-stop", "starting"))
     ctx.stage_event_queue.put_nowait(
-        _stage_event("moa_ask", "inv-stop", "advisors", advisors=2)
+        _stage_event("delegate_moe_answerers", "inv-stop", "advisors", advisors=2)
     )
     ctx.stage_event_queue.put_nowait(
         _stage_event(
-            "moa_ask", "inv-stop", "complete", "partial", advisors=2, failed=1
+            "delegate_moe_answerers", "inv-stop", "complete", "partial", advisors=2, failed=1
         )
     )
     ctx._current_flag["value"] = False
@@ -2115,7 +2229,7 @@ async def test_drain_stop_path_delivers_terminal_not_discarding():
     assert len(adapter.ok_edits) == 0
 
 
-def test_moa_ask_unexpected_exception_still_reports_terminal_failure(
+def test_delegate_moe_answerers_unexpected_exception_still_reports_terminal_failure(
     monkeypatch, configured_moa
 ):
     from tools import moa_tool
@@ -2129,7 +2243,7 @@ def test_moa_ask_unexpected_exception_still_reports_terminal_failure(
 
     with _StageCollector("sess-boom") as collector:
         with pytest.raises(RuntimeError, match="unexpected"):
-            moa_tool.moa_ask(question="q", session_id="sess-boom")
+            moa_tool.delegate_moe_answerers(question="q", session_id="sess-boom")
 
     terminals = [e for e in collector.events if e.get("terminal")]
     assert len(terminals) == 1
@@ -2141,7 +2255,7 @@ def test_moa_ask_unexpected_exception_still_reports_terminal_failure(
     assert [row["status"] for row in final_rows] == ["responded", "responded", "responded"]
 
 
-def test_moa_debate_unexpected_exception_still_reports_terminal_failure(
+def test_delegate_moe_debaters_unexpected_exception_still_reports_terminal_failure(
     monkeypatch, configured_moa
 ):
     from tools import moa_debate
@@ -2155,7 +2269,7 @@ def test_moa_debate_unexpected_exception_still_reports_terminal_failure(
 
     with _StageCollector("sess-debate-boom") as collector:
         with pytest.raises(RuntimeError, match="unexpected"):
-            moa_debate.moa_debate(question="q", session_id="sess-debate-boom")
+            moa_debate.delegate_moe_debaters(question="q", session_id="sess-debate-boom")
 
     terminals = [e for e in collector.events if e.get("terminal")]
     assert len(terminals) == 1
@@ -2229,20 +2343,20 @@ def _make_discord_stage_adapter():
 async def test_discord_send_and_edit_stage_embed_same_message():
     adapter, sent, edited, deliveries = _make_discord_stage_adapter()
 
-    running = _stage_event("moa_ask", "inv-abc", "advisors", advisors=2, models=2)
+    running = _stage_event("delegate_moe_answerers", "inv-abc", "advisors", advisors=2, models=2)
     result = await adapter.send_tool_stage_embed("555", running, reply_to=None)
     assert result.success is True
     assert result.message_id == "4242"
     embed = sent["embed"]
-    assert "moa_ask" in embed.title
+    assert "MoE answerers" in embed.title
     assert "advisors running" in embed.title
     assert "2 advisors" in embed.description
     assert "inv-abc"[:8] in embed.footer["text"]
 
-    terminal = _stage_event("moa_ask", "inv-abc", "complete", "success", advisors=2)
+    terminal = _stage_event("delegate_moe_answerers", "inv-abc", "complete", "success", advisors=2)
     edit_result = await adapter.edit_tool_stage_embed("555", "4242", terminal)
     assert edit_result.success is True
-    assert edited["embed"].title.startswith("moa_ask — ✅ complete")
+    assert edited["embed"].title.startswith("MoE answerers — ✅ complete")
 
 
 @pytest.mark.asyncio
@@ -2257,7 +2371,7 @@ async def test_discord_stage_embed_terminal_marks_and_colors():
         ("failure", "❌", "red"),
     ]
     for status, mark, color_name in cases:
-        event = _stage_event("moa_debate", "inv-1", "complete", status, advisors=3)
+        event = _stage_event("delegate_moe_debaters", "inv-1", "complete", status, advisors=3)
         await adapter.send_tool_stage_embed("555", event)
         embed = sent["embed"]
         assert mark in embed.title, status
@@ -2269,7 +2383,7 @@ async def test_discord_stage_embed_terminal_marks_and_colors():
 async def test_discord_stage_embed_renders_only_allowlisted_fields():
     adapter, sent, _, _ = _make_discord_stage_adapter()
 
-    event = _stage_event("moa_ask", "inv-2", "advisors", advisors=2)
+    event = _stage_event("delegate_moe_answerers", "inv-2", "advisors", advisors=2)
     # A hostile/buggy extra key must never reach the rendered embed.
     event["prompt"] = "SECRET-PROMPT-never-render"
     event["raw_args"] = {"evidence": "SECRET-EVIDENCE-never-render"}
@@ -2290,7 +2404,7 @@ async def test_discord_stage_embeds_fail_soft_when_disconnected():
 
     adapter = DiscordAdapter(PlatformConfig(enabled=True, token="***"))
     adapter._client = None
-    event = _stage_event("moa_ask", "inv-3", "starting")
+    event = _stage_event("delegate_moe_answerers", "inv-3", "starting")
 
     result = await adapter.send_tool_stage_embed("555", event)
     assert result.success is False
@@ -2304,12 +2418,12 @@ def test_tool_stage_appearance_maps_all_documented_stages():
 
     # Consult stages render a human label; terminal statuses a marked title.
     title, desc, color = _tool_stage_appearance(
-        "moa_ask", "starting", None, {}
+        "delegate_moe_answerers", "starting", None, {}
     )
-    assert title == "moa_ask — starting"
+    assert title == "MoE answerers — starting"
     assert color == "running"
 
-    title, _, color = _tool_stage_appearance("moa_ask", "complete", "partial", {"failed": 1})
+    title, _, color = _tool_stage_appearance("delegate_moe_answerers", "complete", "partial", {"failed": 1})
     assert "⚠️ partial" in title
     assert color == "warn"
 
@@ -2324,7 +2438,7 @@ def test_tool_stage_appearance_maps_all_documented_stages():
     assert len(title) <= 100
 
     # Counts render only when safely present — strings and bools are dropped.
-    _, desc, _ = _tool_stage_appearance("moa_ask", "advisors", None, {"advisors": 2, "junk": "text"})
+    _, desc, _ = _tool_stage_appearance("delegate_moe_answerers", "advisors", None, {"advisors": 2, "junk": "text"})
     assert "2 advisors" in desc
     assert "junk" not in desc
 
@@ -2333,18 +2447,18 @@ def test_discord_stage_renders_advisor_completion_fraction():
     from plugins.platforms.discord.adapter import _tool_stage_appearance
 
     title, description, color = _tool_stage_appearance(
-        "moa_ask",
+        "delegate_moe_answerers",
         "advisors",
         None,
         {"advisors": 4, "models": 4, "completed": 2, "total": 4},
     )
-    assert title == "moa_ask — advisors running"
+    assert title == "MoE answerers — advisors running"
     assert description == "2/4 advisors complete · 4 models"
     assert color == "running"
 
     # Nothing completed yet still shows the live total.
     _, initial, _ = _tool_stage_appearance(
-        "moa_ask", "advisors", None,
+        "delegate_moe_answerers", "advisors", None,
         {"advisors": 3, "models": 2, "completed": 0, "total": 3},
     )
     assert initial == "0/3 advisors complete · 2 models"
@@ -2364,13 +2478,14 @@ def test_discord_stage_fraction_only_renders_with_both_counts_valid():
         {"advisors": 4, "completed": 2, "total": 0},
     ]
     for counts in invalid_counts:
-        _, description, _ = _tool_stage_appearance("moa_ask", "advisors", None, counts)
+        _, description, _ = _tool_stage_appearance("delegate_moe_answerers", "advisors", None, counts)
         assert "advisors complete" not in description, counts
         assert "4 advisors" in description, counts
 
 
-def test_discord_advisor_fraction_is_exclusive_to_moa_ask_advisors_stage():
-    """Only moa_ask's running advisors stage may say ``N/T advisors complete``.
+def test_discord_advisor_fraction_is_exclusive_to_answerers_advisors_stage():
+    """Only delegate_moe_answerers' running advisors stage may say ``N/T
+    advisors complete``.
 
     ``completed``/``total`` are generic count names a future or unknown tool
     could easily publish. Regression: any other tool, any other stage of a
@@ -2383,10 +2498,10 @@ def test_discord_advisor_fraction_is_exclusive_to_moa_ask_advisors_stage():
     collisions = [
         ("future_tool", "advisors", None),  # unknown tool, borrowed stage id
         ("future_tool", "weird_stage", None),  # unknown tool and stage
-        ("moa_debate", "advisors", None),  # known tool, not an advisors publisher
-        ("moa_ask", "aggregating", None),  # another stage of the owning tool
-        ("moa_ask", "advisors", "success"),  # terminal event on the owning stage
-        ("moa_ask", "complete", "success"),  # terminal stage, valid counts
+        ("delegate_moe_debaters", "advisors", None),  # known tool, not an advisors publisher
+        ("delegate_moe_answerers", "aggregating", None),  # another stage of the owning tool
+        ("delegate_moe_answerers", "advisors", "success"),  # terminal event on the owning stage
+        ("delegate_moe_answerers", "complete", "success"),  # terminal stage, valid counts
     ]
     for tool, stage, status in collisions:
         _, description, _ = _tool_stage_appearance(tool, stage, status, live_counts)
@@ -2396,7 +2511,7 @@ def test_discord_advisor_fraction_is_exclusive_to_moa_ask_advisors_stage():
 
     # The one intended pair keeps its live-progress rendering.
     _, description, _ = _tool_stage_appearance(
-        "moa_ask", "advisors", None, dict(live_counts)
+        "delegate_moe_answerers", "advisors", None, dict(live_counts)
     )
     assert description == "2/4 advisors complete · 2 models"
 
@@ -2406,7 +2521,7 @@ async def test_discord_advisor_progress_edits_same_embed():
     adapter, sent, edited, deliveries = _make_discord_stage_adapter()
 
     first = _stage_event(
-        "moa_ask", "inv-live", "advisors", advisors=4, models=4, completed=0, total=4
+        "delegate_moe_answerers", "inv-live", "advisors", advisors=4, models=4, completed=0, total=4
     )
     result = await adapter.send_tool_stage_embed("555", first)
     assert result.success is True
@@ -2414,7 +2529,7 @@ async def test_discord_advisor_progress_edits_same_embed():
 
     for done in (1, 2, 3, 4):
         event = _stage_event(
-            "moa_ask",
+            "delegate_moe_answerers",
             "inv-live",
             "advisors",
             advisors=4,
@@ -2447,7 +2562,7 @@ async def test_discord_stage_embed_renders_per_slot_roster():
     adapter, sent, edited, deliveries = _make_discord_stage_adapter()
 
     live = _stage_event(
-        "moa_ask", "inv-roster", "advisors",
+        "delegate_moe_answerers", "inv-roster", "advisors",
         advisors=3, models=3, completed=1, total=3,
         slots=_ask_slots(),
     )
@@ -2463,7 +2578,7 @@ async def test_discord_stage_embed_renders_per_slot_roster():
 
     # Terminal edit retains identities + final statuses on the same message.
     terminal = _stage_event(
-        "moa_ask", "inv-roster", "complete", "success",
+        "delegate_moe_answerers", "inv-roster", "complete", "success",
         advisors=3, usable=2, failed=1,
         slots=_ask_slots({1: {"status": "skipped"}}),
     )
@@ -2489,7 +2604,7 @@ async def test_discord_roster_puts_successes_first_with_stable_status_groups():
     ]
     original_slots = [dict(row) for row in slots]
     event = _stage_event(
-        "moa_ask", "inv-status-order", "complete", "partial",
+        "delegate_moe_answerers", "inv-status-order", "complete", "partial",
         advisors=len(slots), slots=slots,
     )
 
@@ -2522,7 +2637,7 @@ async def test_discord_roster_orders_successes_before_applying_row_cap():
         for i in range(24, 30)
     ]
     event = _stage_event(
-        "moa_ask", "inv-ordered-cap", "complete", "partial",
+        "delegate_moe_answerers", "inv-ordered-cap", "complete", "partial",
         advisors=len(slots), slots=slots,
     )
 
@@ -2547,7 +2662,7 @@ async def test_discord_roster_groups_rounds_and_keeps_duplicate_rows_distinct():
         {"index": 0, "provider": "xai", "model": "grok-4.5", "round": "critique", "status": "responded"},
         {"index": 1, "provider": "xai", "model": "grok-4.5", "round": "critique", "status": "skipped"},
     ]
-    event = _stage_event("moa_debate", "inv-r", "complete", "partial", advisors=2, slots=slots)
+    event = _stage_event("delegate_moe_debaters", "inv-r", "complete", "partial", advisors=2, slots=slots)
     await adapter.send_tool_stage_embed("555", event)
     description = sent["embed"].description
     # Round headers group their rows; duplicates stay two rows (#2 suffix).
@@ -2568,7 +2683,7 @@ async def test_discord_roster_bounds_rows_and_notes_omissions():
         for i in range(40)
     ]
     event = _stage_event(
-        "moa_ask", "inv-big", "advisors", advisors=40, models=40, completed=0, total=40,
+        "delegate_moe_answerers", "inv-big", "advisors", advisors=40, models=40, completed=0, total=40,
         slots=slots,
     )
     result = await adapter.send_tool_stage_embed("555", event)
@@ -2600,7 +2715,7 @@ async def test_discord_roster_survives_oversized_and_malformed_slots():
         {"index": 2, "provider": "a", "model": "b", "round": "round\n<script>", "status": "skipped"},
     ]
     event = _stage_event(
-        "moa_ask", "inv-evil", "advisors", advisors=3, models=3, completed=1, total=3,
+        "delegate_moe_answerers", "inv-evil", "advisors", advisors=3, models=3, completed=1, total=3,
         slots=hostile,
     )
     result = await adapter.send_tool_stage_embed("555", event)
@@ -2621,7 +2736,7 @@ async def test_discord_legacy_count_only_events_render_unchanged():
     adapter, sent, _, _ = _make_discord_stage_adapter()
 
     event = _stage_event(
-        "moa_ask", "inv-legacy", "advisors", advisors=4, models=4, completed=2, total=4
+        "delegate_moe_answerers", "inv-legacy", "advisors", advisors=4, models=4, completed=2, total=4
     )
     assert "slots" not in event
     await adapter.send_tool_stage_embed("555", event)
@@ -2632,7 +2747,7 @@ async def test_discord_legacy_count_only_events_render_unchanged():
 async def test_full_path_per_slot_events_render_in_real_embed(
     monkeypatch, configured_moa
 ):
-    """Real moa_ask → bus → drain → real DiscordAdapter → real embed lines."""
+    """Real delegate_moe_answerers → bus → drain → real DiscordAdapter → real embed lines."""
     from gateway.run_turn_runner import TurnRunner
     from tools import moa_tool
 
@@ -2650,8 +2765,8 @@ async def test_full_path_per_slot_events_render_in_real_embed(
         source=SimpleNamespace(chat_id="555"),
         _run_still_current=lambda: current["value"],
         stage_event_queue=queue_mod.Queue(),
-        _stage_embed_adapter=adapter,
     )
+    ctx._stage_embed_adapter = adapter
     ctx._current_flag = current
     runner = TurnRunner(_StubGatewayRunner(), ctx)
 
@@ -2663,7 +2778,7 @@ async def test_full_path_per_slot_events_render_in_real_embed(
         try:
             task = asyncio.create_task(runner.send_tool_stage_embeds())
             result = json.loads(
-                moa_tool.moa_ask(
+                moa_tool.delegate_moe_answerers(
                     question="Which architecture?",
                     session_id="sess-full-roster",
                     task_id="task-full-roster",
@@ -2684,7 +2799,7 @@ async def test_full_path_per_slot_events_render_in_real_embed(
     # One embed, edited in place, ending with the terminal roster.
     assert deliveries["sends"] == 1
     assert deliveries["edits"] >= 6
-    assert sent["embed"].title.startswith("moa_ask")
+    assert sent["embed"].title.startswith("MoE answerers")
     description = edited["embed"].description
     assert "Finished" in description  # the terminal edit landed last
     assert "✅ xai-oauth:grok-4.5" in description

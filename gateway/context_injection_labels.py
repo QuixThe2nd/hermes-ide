@@ -30,12 +30,12 @@ CONTEXT_INJECTION_KIND_LABELS = {
     "process": "🖥️ Injecting process info",
     "code_delta": "📝 Injecting code delta",
     "session": "🗺️ Injecting session context",
+    "saved_notes": "📌 Injecting saved notes",
     "goal": "🎯 Injecting standing goal",
     "skill": "📚 Injecting skill",
     "compaction": "🗜️ Injecting conversation summary",
     "steer": "🧭 Injecting steering update",
     "subdirectory": "🗂️ Injecting directory context",
-    "spillover": "📦 Large tool result saved to disk",
 }
 
 # Kinds whose meta detail REPLACES the generic tail of the label instead of
@@ -47,7 +47,6 @@ CONTEXT_INJECTION_KIND_LABELS = {
 CONTEXT_INJECTION_KIND_DETAIL_TEMPLATES = {
     "subdirectory": "🗂️ Injecting {detail}",
 }
-CONTEXT_INJECTION_SPILLOVER_CONTINUATION_LABEL = "📄 Large tool result saved to disk (continued)"
 CONTEXT_INJECTION_GENERIC_LABEL = "🧠 Injecting context"
 
 # Memory is special-cased: it keeps its dedicated heading (with an optional
@@ -80,6 +79,11 @@ def llm_call_gate(tool_progress: Any, run_current: Any, interrupted: Any) -> boo
     """Twin of ``LLMCallGate``: render only with tool progress on, the run
     still current, and no stop landed."""
     return bool(tool_progress) and bool(run_current) and not interrupted
+
+
+def text_queue_gate(tool_progress: Any, has_queue: Any, native_cards: Any, can_edit: Any) -> bool:
+    """Twin of ``TextQueueGate``: False means a queued line would never be shown."""
+    return bool(tool_progress and has_queue and can_edit) and not native_cards
 
 
 def _memory_heading(recalled_count: Any) -> str:

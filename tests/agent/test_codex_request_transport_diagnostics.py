@@ -7,6 +7,7 @@ import logging
 import re
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -99,7 +100,7 @@ def test_zero_event_retry_prunes_oversized_tool_output_and_logs_size_delta(monke
     """#95429 criterion 3: a reconnect after a zero-event attempt must not resend the same oversized
     payload unchanged -- the inline tool output is spilled and the size delta is logged."""
     from tests.agent.test_run_agent_codex_responses import _build_agent
-    from tools.tool_result_storage import PERSISTED_OUTPUT_TAG
+    from tools.tool_result_storage import extract_persisted_path
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: tmp_path, raising=False)
@@ -114,12 +115,34 @@ def test_zero_event_retry_prunes_oversized_tool_output_and_logs_size_delta(monke
     first, second = (len(json.dumps(i)) for i in seen)
     assert second < first // 10
     retried_output = seen[1][2]["output"]
-    assert PERSISTED_OUTPUT_TAG in retried_output and len(retried_output) < 10_000
+    assert extract_persisted_path(retried_output) and len(retried_output) < 10_000
     assert Path(tmp_path, "cache", "spillover", "call_browser.txt").read_text() == "x" * 760_396
     assert seen[0][2]["output"] == "x" * 760_396  # the caller's kwargs are not mutated
     prune_logs = [r.message for r in caplog.records if "zero-event" in r.message]
     assert len(prune_logs) == 1 and "attempt 1/2" in prune_logs[0]
     assert re.search(r"serialized_input_bytes=\d+ -> \d+", prune_logs[0])
+
+
+def test_zero_event_retry_keeps_pages_and_names_the_backend_path(monkeypatch, tmp_path):
+    """A page is not saved a second time, and a fresh save names the path the model's own
+    ``read_file`` can open, which on a remote backend is not the host path."""
+    from agent.codex_runtime import _prune_zero_event_retry_payload
+    from tools.tool_result_pages import page_marker
+    from tools.tool_result_storage import extract_persisted_path
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    env = MagicMock()
+    env.execute.side_effect = lambda cmd, **_: {"output": "", "returncode": 1 if "test -r" in cmd else 0}
+    env.get_temp_dir.return_value = "/sandbox/tmp"
+    monkeypatch.setattr("tools.terminal_tool_lifecycle.get_active_env", lambda task_id: env)
+    page = json.dumps({"content": "p" * 150_000 + "\n" + page_marker(1, 150_000, 400_000, "/big.json")})
+    kwargs = _oversized_codex_kwargs(300_000)
+    kwargs["input"].append({"type": "function_call_output", "call_id": "call_page", "output": page})
+
+    retried = _prune_zero_event_retry_payload(kwargs, 1, 2, "task-1")["input"]
+
+    assert retried[-1]["output"] == page
+    assert extract_persisted_path(retried[2]["output"]) == "/sandbox/tmp/hermes-results/call_browser.txt"
 
 
 def test_zero_event_retry_without_prunable_output_logs_unchanged_resend(monkeypatch, caplog):

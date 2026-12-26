@@ -1,9 +1,11 @@
 """Tool result persistence -- preserves large outputs instead of truncating. Layers against
 context overflow: (1) per-tool caps inside each tool; (2) ``maybe_persist_tool_result`` —
-output over the tool's threshold is persisted and replaced by a preview + path; canonical home
-is ALWAYS host-side ``$HERMES_HOME/cache/spillover/{id}.txt`` (works for sessions that never
-ran a terminal), remote backends get the translated in-sandbox path (probed for readability)
-else a copy in the sandbox temp dir; (3) ``enforce_turn_budget``."""
+output over the tool's threshold is persisted and replaced by its first page + the marker that
+names the next one (``tool_result_pages``); canonical home is ALWAYS host-side
+``$HERMES_HOME/cache/spillover/{id}.txt`` (works for sessions that never ran a terminal), remote
+backends get the translated in-sandbox path (probed for readability) else a copy in the sandbox
+temp dir; (3) ``enforce_turn_budget``. ``read_file`` character pages are never persisted: (2) and
+(3) shorten them to the calling session's budget."""
 
 import hashlib
 import logging
@@ -15,10 +17,10 @@ import threading
 import time
 
 from tools.budget_config import DEFAULT_PREVIEW_SIZE_CHARS, BudgetConfig, DEFAULT_BUDGET
+from tools.tool_result_pages import (
+    fit_page, fit_turn, is_page_read, page_marker, redacted_view, saved_result_path)
 
 logger = logging.getLogger(__name__)
-PERSISTED_OUTPUT_TAG = "<persisted-output>"
-PERSISTED_OUTPUT_CLOSING_TAG = "</persisted-output>"
 STORAGE_DIR = os.path.join(tempfile.gettempdir(), "hermes-results")
 SPILLOVER_SUBDIR = "cache/spillover"
 SPILLOVER_MAX_AGE_HOURS = 24
@@ -87,7 +89,7 @@ def _is_host_side_env(env) -> bool:
 def _write_to_spillover(content: str, filename: str):
     """Write host-side to $HERMES_HOME/cache/spillover; returns path str or None.
 
-    The write is size-verified before the caller tells the model "Full output saved":
+    The write is size-verified before the caller tells the model where the rest is:
     a partially-flushed file (quota, ENOSPC race) fails closed to the bounded inline
     truncation instead of referencing an archive that silently lost bytes.
     """
@@ -179,17 +181,18 @@ def _write_to_sandbox(content: str, remote_path: str, env) -> bool:
     so a heredoc-in-command silently failed for exactly the oversized results this handles.
 
     The write is round-trip verified with ``wc -c`` (one extra exec RTT per oversized result):
-    a zero exit from ``cat`` does not prove the bytes landed (quota/ENOSPC races, API-body
+    a zero exit from ``head`` does not prove the bytes landed (quota/ENOSPC races, API-body
     truncation on payload backends). A measured mismatch removes the archive and fails closed;
     an unprobeable backend (no ``wc``, exec error, unparseable output) stays best-effort success.
-    Heredoc-mode backends append exactly one trailing newline by construction
-    (``BaseEnvironment._embed_stdin_heredoc``), so one extra byte is accepted there."""
+    ``head -c`` drops the newline heredoc-mode backends append
+    (``BaseEnvironment._embed_stdin_heredoc``): page one is cut from ``content`` and later pages
+    from the file, so the file must be byte-exact."""
     storage_dir = os.path.dirname(remote_path)
-    cmd = f"mkdir -p {shlex.quote(storage_dir)} && cat > {shlex.quote(remote_path)}"
+    expected = len(content.encode("utf-8", errors="replace"))
+    cmd = f"mkdir -p {shlex.quote(storage_dir)} && head -c {expected} > {shlex.quote(remote_path)}"
     if env.execute(cmd, timeout=30, stdin_data=content).get("returncode", 1) != 0:
         return False
 
-    expected = len(content.encode("utf-8", errors="replace"))
     try:
         probe = env.execute(f"wc -c < {shlex.quote(remote_path)}", timeout=15)
     except Exception as exc:
@@ -203,10 +206,6 @@ def _write_to_sandbox(content: str, remote_path: str, env) -> bool:
     persisted_size = int(raw[-1])
     if persisted_size == expected:
         return True
-    # Only heredoc mode may be +1; the payload backend (managed_modal) delivers stdin verbatim, so
-    # it is expected byte-exact and any drift there is a real loss.
-    if persisted_size == expected + 1 and getattr(env, "_stdin_mode", None) == "heredoc":
-        return True
     logger.warning("Sandbox spill for %s is not lossless (%d bytes in sandbox, expected %d) — discarding archive",
                    remote_path, persisted_size, expected)
     try:
@@ -216,52 +215,47 @@ def _write_to_sandbox(content: str, remote_path: str, env) -> bool:
     return False
 
 
-def _build_persisted_message(preview: str, has_more: bool, original_size: int,
-                             file_path: str) -> str:
-    """Build the <persisted-output> replacement block."""
-    size_kb = original_size / 1024
-    size_str = f"{size_kb / 1024:.1f} MB" if size_kb >= 1024 else f"{size_kb:.1f} KB"
-    return (
-        f"{PERSISTED_OUTPUT_TAG}\n"
-        f"This tool result was too large ({original_size:,} characters, {size_str}).\n"
-        f"Full output saved to: {file_path}\n"
-        "Use the read_file tool with offset and limit to access specific sections of this output.\n"
-        "Recovery: page through the saved file with read_file (offset/limit) or "
-        "process it with execute_code — do NOT re-request the same data from the "
-        "remote API; the full result is already on disk.\n\n"
-        f"Preview (first {len(preview)} chars):\n"
-        + preview + ("\n..." if has_more else "")
-        + f"\n{PERSISTED_OUTPUT_CLOSING_TAG}")
-
-
-_PERSISTED_PATH_RE = re.compile(r"^Full output saved to: (.+)$", re.MULTILINE)
+# Anchored to the start (or to the start of the untrusted block) because the tag alone
+# also appears in ordinary output, e.g. a search over stored conversations.
+_LEGACY_BLOCK_RE = re.compile(
+    r'(?:<untrusted_tool_result source="(?:.+\n)+\n)?'
+    r"<persisted-output>\nThis tool result was too large .+\nFull output saved to: (.+)")
 
 
 def extract_persisted_path(content: str) -> str | None:
-    """File path from a <persisted-output> block, or None (lets the result-reference stubbing
-    guard in agent/tool_guardrails.py carry the spillover path instead of leaving it dangling)."""
-    match = (_PERSISTED_PATH_RE.search(content)
-             if isinstance(content, str) and PERSISTED_OUTPUT_TAG in content else None)
-    return match.group(1).strip() if match else None
+    """Saved file behind a persisted result, or None (lets the result-reference stubbing guard in
+    agent/tool_guardrails.py carry the path instead of leaving it dangling). Conversations stored
+    before character pages hold a ``<persisted-output>`` block instead of a marker."""
+    if not isinstance(content, str):
+        return None
+    legacy = _LEGACY_BLOCK_RE.match(content)
+    return legacy.group(1).strip() if legacy else saved_result_path(content)
 
 
 def maybe_persist_tool_result(content: str, tool_name: str, tool_use_id: str, env=None,
                               config: BudgetConfig = DEFAULT_BUDGET,
                               threshold: int | float | None = None) -> str:
-    """Layer 2: persist an oversized result, return preview + path. ``threshold`` overrides
-    ``config.resolve_threshold(tool_name)``; falls back to inline truncation when no write
-    location succeeds."""
+    """Layer 2: persist an oversized result, return its first page + marker. ``threshold``
+    overrides ``config.resolve_threshold(tool_name)``; falls back to inline truncation when no
+    write location succeeds. A ``read_file`` character page is shortened instead."""
     if threshold is None:
         threshold = config.resolve_threshold(tool_name)
-    if threshold == float("inf") or len(content) <= threshold:
-        return content
+    if tool_name == "read_file" and threshold == float("inf"):
+        return fit_page(content, config.default_result_size)
+    if threshold == float("inf") or len(content) <= max(threshold, config.preview_size):
+        return content  # page one would be the whole result: there is no next page to name
     filename = _safe_result_filename(tool_use_id)
-    preview, has_more = generate_preview(content, max_chars=config.preview_size)
+
+    def _page_one(path: str, rest: str = "") -> str:
+        """What ``read_file`` shows first for this text at *path*; the saved bytes stay unredacted."""
+        view = redacted_view(content.encode("utf-8", errors="replace"), path)
+        preview, has_more = generate_preview(view, max_chars=config.preview_size)
+        return f"{preview}\n{rest or page_marker(1, len(preview), len(view), path)}" if has_more else preview
 
     def _persisted(path: str, host_suffix: str = "") -> str:
         logger.info("Persisted large tool result: %s (%s, %d chars -> %s%s)",
                     tool_name, tool_use_id, len(content), path, host_suffix)
-        return _build_persisted_message(preview, has_more, len(content), path)
+        return _page_one(path)
 
     # Always persist host-side first: cache/spillover is the single canonical home.
     host_path = _write_to_spillover(content, filename)
@@ -282,20 +276,27 @@ def maybe_persist_tool_result(content: str, tool_name: str, tool_use_id: str, en
             logger.warning("Sandbox write failed for %s: %s", tool_use_id, exc)
     logger.info("Inline-truncating large tool result: %s (%d chars, no sandbox write)",
                 tool_name, len(content))
-    return (f"{preview}\n\n[Truncated: tool response was {len(content):,} chars. "
-            "Full output could not be saved to sandbox.]")
+    return _page_one(filename, f"\n[Truncated: tool response was {len(content):,} chars. "
+                               "Full output could not be saved to sandbox.]")
+
+
+def is_paged(content) -> bool:
+    """Whether *content* already is one page of a larger text and says where the rest is.
+    Saving it again would hide that behind a second marker."""
+    return isinstance(content, str) and (extract_persisted_path(content) is not None or is_page_read(content))
 
 
 def enforce_turn_budget(tool_messages: list[dict], env=None,
                         config: BudgetConfig = DEFAULT_BUDGET) -> list[dict]:
-    """Layer 3: persist the largest non-persisted results first until the turn's aggregate is
-    under budget. Mutates the list in-place and returns it."""
+    """Layer 3: persist the largest results that are not pages already until the turn's aggregate
+    is under budget; if that is not enough, the turn's ``read_file`` character pages share what is
+    left. Mutates the list in-place and returns it."""
     sizes = [len(msg.get("content", "")) for msg in tool_messages]
     total_size = sum(sizes)
-    candidates = [(i, size) for i, size in enumerate(sizes)
-                  if PERSISTED_OUTPUT_TAG not in tool_messages[i].get("content", "")]
     if total_size <= config.turn_budget:
         return tool_messages
+    candidates = [(i, size) for i, size in enumerate(sizes)
+                  if not is_paged(tool_messages[i].get("content", ""))]
     for idx, size in sorted(candidates, key=lambda x: x[1], reverse=True):
         if total_size <= config.turn_budget:
             break
@@ -309,6 +310,10 @@ def enforce_turn_budget(tool_messages: list[dict], env=None,
             tool_messages[idx]["content"] = replacement
             logger.info("Budget enforcement: persisted tool result %s (%d chars)",
                         tool_use_id, size)
+    if total_size > config.turn_budget:
+        contents = [msg.get("content", "") for msg in tool_messages]
+        for msg, fitted in zip(tool_messages, fit_turn(contents, config.turn_budget)):
+            msg["content"] = fitted
     return tool_messages
 
 

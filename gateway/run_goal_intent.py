@@ -33,7 +33,7 @@ class GatewayGoalIntentMixin:
 
     def _spawn_goal_intent_task(
         self: "GatewayRunner", source, coro, session_key: str, *, park: bool
-    ) -> None:
+    ) -> asyncio.Task:
         """Create the off-path task inside this source's profile scope.
 
         ``create_task`` snapshots the contextvars here, so the worker (and its
@@ -50,6 +50,7 @@ class GatewayGoalIntentMixin:
             task.add_done_callback(consume_detached_task_result)
             if park:
                 self._auto_goal_pending_slot()[session_key] = task
+            return task
         except Exception:
             coro.close()
             raise
@@ -66,7 +67,7 @@ class GatewayGoalIntentMixin:
         return is_truthy_value(enabled, default=True)
 
     def _schedule_auto_goal_intent(
-        self: "GatewayRunner", event, session_key: str
+        self: "GatewayRunner", event, session_key: str, *, handoff_settled: bool = False
     ) -> None:
         """Classify an eligible inbound message off-path; park the decision.
 
@@ -77,6 +78,8 @@ class GatewayGoalIntentMixin:
         IS classified: quoting a notice is human speech, not autonomous
         recursion, so no prefix suppression exists here. The owning profile's
         ``goals.auto.enabled: false`` skips everything below; explicit ``/goal`` is unaffected.
+        While another process may still take the event, only the session key is held
+        on it; ``_release_held_goal_intent`` classifies once this process keeps it.
         """
         coro = None
         try:
@@ -89,6 +92,12 @@ class GatewayGoalIntentMixin:
                 or text.lstrip().startswith("/")
             ):
                 return
+            if not handoff_settled:
+                from gateway.overlap_restart import may_hand_off
+
+                if may_hand_off(self, source):
+                    event._goal_intent_held = session_key
+                    return
             if not self._auto_goals_enabled(source):
                 return
             platform = str(getattr(getattr(source, "platform", None), "value", "") or "")
@@ -104,12 +113,26 @@ class GatewayGoalIntentMixin:
                 return
             if suppression is not None:
                 return  # "just answer": no Jev call, no pending decision
+            classified = getattr(event, "_goal_intent_task", None)
+            if classified is not None and classified[0] == text:
+                # The message was queued and came back. An earlier turn may have taken its
+                # decision, so park the same one again instead of classifying twice.
+                self._auto_goal_pending_slot()[session_key] = classified[1]
+                return
             coro = self._run_auto_goal_evaluation(text, source, platform)
-            self._spawn_goal_intent_task(source, coro, session_key, park=True)
+            event._goal_intent_task = (
+                text, self._spawn_goal_intent_task(source, coro, session_key, park=True))
         except Exception as exc:
             if coro is not None:
                 coro.close()
             logger.debug("auto-goal intent scheduling failed: %s", exc)
+
+    def _release_held_goal_intent(self: "GatewayRunner", event) -> None:
+        """This process kept *event*: classify it if ``_schedule_auto_goal_intent`` held it."""
+        session_key = getattr(event, "_goal_intent_held", None)
+        if session_key:
+            event._goal_intent_held = None
+            self._schedule_auto_goal_intent(event, session_key, handoff_settled=True)
 
     async def _run_auto_goal_evaluation(
         self: "GatewayRunner", text: str, source, platform: str

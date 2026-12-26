@@ -414,6 +414,10 @@ class BrowserSidebarAdapter(HubOverlapClientMixin, BasePlatformAdapter):
                     task = asyncio.create_task(self._receive_event(message))
                     self._inbound_tasks.add(task)
                     task.add_done_callback(self._inbound_tasks.discard)
+                elif message.get("type") == "control":
+                    task = asyncio.create_task(self._receive_control(message))
+                    self._inbound_tasks.add(task)
+                    task.add_done_callback(self._inbound_tasks.discard)
                 elif message.get("type") == "browser_frame":
                     await self._receive_browser_frame(message.get("frame"))
                 elif message.get("type") == "browser_connection":

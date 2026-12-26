@@ -35,6 +35,7 @@ import pytest
 
 from agent.system_prompt import build_system_prompt_parts, reconstruct_static_prefix
 from agent.turn_context import build_turn_context
+from gateway.run import _format_context_injection_progress
 
 
 class _FakeTodoStore:
@@ -166,7 +167,7 @@ class TestMemoryCardEmission:
             "content": "MEMORY-BLOCK\n\nPROFILE-BLOCK",
             "injected_chars": len("MEMORY-BLOCK\n\nPROFILE-BLOCK"),
             "sources": ["memory"],
-            "recalled_count": None,
+            "kinds": ["saved_notes"],
         }
 
     def test_second_turn_with_unchanged_blocks_emits_nothing(self):
@@ -198,7 +199,7 @@ class TestMemoryCardEmission:
             "content": "MEMORY-BLOCK\n\nEDITED-BLOCK",
             "injected_chars": len("MEMORY-BLOCK\n\nEDITED-BLOCK"),
             "sources": ["memory"],
-            "recalled_count": None,
+            "kinds": ["saved_notes"],
         }
 
     # ── Cross-instance gating (api_server builds a fresh agent per turn) ──
@@ -374,7 +375,7 @@ class TestMemoryCardEmission:
             "content": "MEMORY-BLOCK",
             "injected_chars": len("MEMORY-BLOCK"),
             "sources": ["memory"],
-            "recalled_count": None,
+            "kinds": ["saved_notes"],
         }
         diff_args, _kwargs = agent.tool_progress_events[1]
         assert diff_args[:3] == ("context.injected", "context", None)
@@ -400,6 +401,26 @@ class TestMemoryCardEmission:
             "sources": ["plugin"],
             "kinds": ["plugin"],
         }
+
+    def test_recall_count_renders_only_on_the_recalled_memories_card(self):
+        """Standing notes and this turn's recalls are different cards: only the
+        one carrying the recalled memories may speak their count."""
+        agent = _FakeAgent()
+        agent._last_memory_blocks = ["MEMORY-BLOCK", "PROFILE-BLOCK"]
+        agent._memory_manager = types.SimpleNamespace(
+            on_turn_start=lambda *a, **k: None,
+            prefetch_all=lambda query, session_id=None: "fact one\nfact two",
+            recalled_count=lambda: 2,
+        )
+        with patch("hermes_cli.plugins.invoke_hook", return_value=[]):
+            _build(agent, user_message="what did we decide about the deploy pipeline?")
+        lines = [
+            line for args, _kwargs in agent.tool_progress_events
+            for message in _format_context_injection_progress(
+                **args[3], message_limit=4000, supports_code_blocks=True, include_content=False)
+            for line in message.splitlines()
+        ]
+        assert lines == ["📌 Injecting saved notes", "🧠 Injecting 2 memories"]
 
 
 # ---------------------------------------------------------------------------

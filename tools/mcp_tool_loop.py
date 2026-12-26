@@ -8,16 +8,34 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import contextvars
 import errno
 import logging
 import os
 import threading
 import time
 from typing import Any, Coroutine, Optional
+from tools.mcp_dashboard_oauth import contextvar_set
 from tools.mcp_tool_common import _core
 from tools import mcp_tool_lifecycle as _lifecycle
 
 logger = logging.getLogger("tools.mcp_tool")
+
+_discovery_stop: contextvars.ContextVar[Optional[threading.Event]] = contextvars.ContextVar(
+    "mcp_discovery_stop", default=None)
+
+
+def stoppable_discovery(stop: threading.Event):
+    """Let *stop* end the discovery passes started in this block, so one that outlives
+    ``shutdown_mcp_servers`` cannot bring the loop back. Scoped to the caller's context:
+    ``/reload-mcp`` rediscovery is unaffected."""
+    return contextvar_set(_discovery_stop, stop)
+
+
+def _raise_if_discovery_stopped() -> None:
+    stop = _discovery_stop.get()
+    if stop is not None and stop.is_set():
+        raise InterruptedError("MCP discovery was stopped by its owner")
 
 
 class _LockCookie:
@@ -250,6 +268,8 @@ def _ensure_mcp_loop():
     module (tests read and reset ``tools.mcp_tool._mcp_loop``), so they are written there."""
     from tools import mcp_tool as _origin
     with _core._lock:
+        # Under the lock ``_stop_mcp_loop`` takes: a stopped pass can never start a loop after it.
+        _raise_if_discovery_stopped()
         if _origin._mcp_loop is not None and _origin._mcp_loop.is_running():
             return
         loop = _origin._mcp_loop = asyncio.new_event_loop()

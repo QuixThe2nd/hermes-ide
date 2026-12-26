@@ -429,6 +429,11 @@ class ChannelOverride:
         return cls(**{f.name: data.get(f.name) for f in fields(cls)}) if data else cls()
 
 
+#: Default judge model for both Discord gates. A moving alias (latest preview, else the
+#: same as ``jev-latest``); a versioned ID in the gate's ``model`` key pins it.
+DEFAULT_JEV_MODEL = "jev-preview"
+
+
 @dataclass
 class ResponseGateConfig:
     """Opt-in per-channel response gate (``<platform>.response_gate``).
@@ -442,6 +447,8 @@ class ResponseGateConfig:
 
     #: Judge backend; ``jev`` (Jev Decisions via the litellm proxy) is the only one.
     provider: str = "jev"
+    #: Off switch: ``false`` keeps the block but turns the gate off.
+    enabled: bool = True
     #: Channel IDs (or exact channel names / ``#names``) opted in. Empty ⇒ gate off
     #: unless ``echo_channels`` is set.
     channels: tuple = ()
@@ -462,8 +469,8 @@ class ResponseGateConfig:
     context_messages: int = 10
     #: Total character budget for the buffered context block.
     context_chars: int = 8000
-    #: Judge model; fixed default, no fallback chain.
-    model: str = "jev-1.14.0"
+    #: Judge model; no fallback chain.
+    model: str = DEFAULT_JEV_MODEL
     #: Optional judge-facing identity. ``None`` follows the connected user on each Discord READY.
     bot_name: Optional[str] = None
     #: Optional loopback-only override for the Decisions endpoint, so judge calls can
@@ -486,8 +493,7 @@ class ResponseGateConfig:
     #: to seek its answer) shares the continuation cutoff — there is no separate knob.
     #: The defaults reproduce the gate's historical fixed
     #: cutoffs exactly; raising ``addresses_bot_min`` or ``continues_bot_thread_min``
-    #: narrows ambient admission, as does lowering ``noise_max``. Changes apply on the
-    #: next gateway start — the gate has no live reload.
+    #: narrows ambient admission, as does lowering ``noise_max``.
     addresses_bot_min: float = 0.5
     continues_bot_thread_min: float = 0.6
     noise_max: float = 0.4
@@ -524,12 +530,14 @@ class ResponseGateConfig:
             result["continues_bot_thread_min"] = self.continues_bot_thread_min
         if self.noise_max != 0.4:
             result["noise_max"] = self.noise_max
+        if not self.enabled:
+            result["enabled"] = self.enabled
         return result
 
     @property
-    def enabled(self) -> bool:
-        """True when the gate is configured AND has at least one opted-in channel."""
-        return self.provider == "jev" and bool(self.channels or self.echo_channels)
+    def active(self) -> bool:
+        """True when the gate is configured, switched on, and has at least one opted-in channel."""
+        return self.provider == "jev" and self.enabled and bool(self.channels or self.echo_channels)
 
     @classmethod
     def from_dict(cls, data: Any) -> "ResponseGateConfig":
@@ -566,7 +574,7 @@ class ResponseGateConfig:
         context_chars = _response_gate_int(
             data, "context_chars", 8000, 1, cls.MAX_CONTEXT_CHARS, "response_gate.context_chars",
         )
-        model = str(data.get("model", "jev-1.14.0")).strip()
+        model = str(data.get("model", DEFAULT_JEV_MODEL)).strip()
         if not model:
             raise ValueError("response_gate: model must be a non-empty model slug")
         bot_name = data.get("bot_name")
@@ -581,6 +589,7 @@ class ResponseGateConfig:
                 raise ValueError(
                     "response_gate.decisions_url must be a loopback http(s) URL"
                 )
+        enabled = _gate_bool(data, "enabled", True, "response_gate.enabled")
         threads_require_membership = _gate_bool(
             data, "threads_require_membership", True, "response_gate.threads_require_membership",
         )
@@ -594,7 +603,7 @@ class ResponseGateConfig:
             data, "noise_max", 0.4, 0.0, 1.0, "response_gate.noise_max",
         )
         return cls(
-            provider=provider, channels=channels, echo_channels=echo_channels, mode=mode,
+            provider=provider, enabled=enabled, channels=channels, echo_channels=echo_channels, mode=mode,
             threshold=threshold, timeout_seconds=timeout_seconds,
             context_messages=context_messages, context_chars=context_chars, model=model,
             bot_name=bot_name, decisions_url=decisions_url,
@@ -819,8 +828,8 @@ class ReactionGateConfig:
     context_messages: int = 10
     #: Total character budget for the buffered context block.
     context_chars: int = 8000
-    #: Judge model; fixed default, no fallback chain.
-    model: str = "jev-1.14.0"
+    #: Judge model; no fallback chain.
+    model: str = DEFAULT_JEV_MODEL
     #: Optional loopback-only override for the Decisions endpoint (see ResponseGateConfig).
     decisions_url: Optional[str] = None
     #: The decision rule: one Boolean expression over ``abstain``/``none``/``other``/
@@ -926,7 +935,7 @@ class ReactionGateConfig:
         context_chars = _response_gate_int(
             data, "context_chars", 8000, 1, cls.MAX_CONTEXT_CHARS, "reaction_gate.context_chars",
         )
-        model = str(data.get("model", "jev-1.14.0")).strip()
+        model = str(data.get("model", DEFAULT_JEV_MODEL)).strip()
         if not model:
             raise ValueError("reaction_gate: model must be a non-empty model slug")
         decisions_url = data.get("decisions_url")

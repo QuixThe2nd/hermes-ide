@@ -72,8 +72,8 @@ _HERMES_CORE_TOOLS = [
     # with a prerequisite check; the old delegate_claude_agent name is a
     # hidden dispatchable alias.
     "execute_code", "delegate_agent",
-    # MoA consultation (gated via check_fn on the default MoA preset)
-    "moa_ask", "moa_debate",
+    # MoE consultation (gated via check_fn on the default MoA preset)
+    "delegate_moe_answerers", "delegate_moe_debaters",
     # Cronjob management
     "cronjob_manage",
     # Home Assistant smart home control (gated on HASS_TOKEN via check_fn)
@@ -333,8 +333,8 @@ TOOLSETS = {
     },
 
     "moa": {
-        "description": "Consult configured Mixture-of-Agents advisors while the acting model retains control",
-        "tools": ["moa_ask", "moa_debate"],
+        "description": "Consult the configured Mixture-of-Experts lineup while the acting model retains control",
+        "tools": ["delegate_moe_answerers", "delegate_moe_debaters"],
         "includes": []
     },
 

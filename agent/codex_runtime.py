@@ -18,6 +18,7 @@ from agent.stream_single_writer import claim_stream_writer, stream_writer_is_cur
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
 from agent.sdk_transform_bypass import bypass_sdk_request_transform
 from agent.turn_timing import reset_turn_phase_times, timed_phase
+from agent.turn_usage_metrics import add_turn_usage, mark_request_start
 from agent.usage_anchor import set_usage_anchor
 
 logger = logging.getLogger(__name__)
@@ -80,15 +81,16 @@ def _codex_request_failure_details(error: BaseException) -> tuple[int | None, st
     return request_body_bytes, " <- ".join(exception_classes)
 
 
-def _prune_zero_event_retry_payload(api_kwargs: dict, attempt: int, attempts: int) -> dict:
+def _prune_zero_event_retry_payload(api_kwargs: dict, attempt: int, attempts: int, task_id: str | None) -> dict:
     """#95429 criterion 3: a reconnect after an attempt that produced no stream event must not resend
     a pathological payload unchanged. Inline ``function_call_output`` strings over the per-result
     threshold (results that escaped commit-time persistence) are spilled through the standard
-    policy -- bounded preview + recoverable ``<persisted-output>`` reference -- and ONE log line
-    records the size delta. When nothing is prunable the resend is logged as unchanged. The
-    caller's kwargs are never mutated; only the retried wire payload changes."""
+    policy -- first page + the marker naming the next one, on a path ``task_id``'s backend can read --
+    and ONE log line records the size delta. When nothing is prunable the resend is logged as
+    unchanged. The caller's kwargs are never mutated; only the retried wire payload changes."""
     from tools.budget_config import DEFAULT_BUDGET
-    from tools.tool_result_storage import maybe_persist_tool_result
+    from tools.terminal_tool_lifecycle import get_active_env
+    from tools.tool_result_storage import is_paged, maybe_persist_tool_result
 
     items = api_kwargs.get("input")
     if not isinstance(items, list):
@@ -96,12 +98,13 @@ def _prune_zero_event_retry_payload(api_kwargs: dict, attempt: int, attempts: in
     before = len(json.dumps(items, default=str).encode("utf-8"))
     if before <= DEFAULT_BUDGET.turn_budget:
         return api_kwargs
+    env = get_active_env(task_id) if task_id else None
     pruned_items, pruned = [], 0
     for item in items:
         output = item.get("output") if isinstance(item, dict) and item.get("type") == "function_call_output" else None
-        if isinstance(output, str):
+        if isinstance(output, str) and not is_paged(output):
             replaced = maybe_persist_tool_result(content=output, tool_name="codex_zero_event_retry",
-                                                 tool_use_id=str(item.get("call_id") or "call"),
+                                                 tool_use_id=str(item.get("call_id") or "call"), env=env,
                                                  config=DEFAULT_BUDGET, threshold=DEFAULT_BUDGET.default_result_size)
             if replaced != output:
                 item, pruned = {**item, "output": replaced}, pruned + 1
@@ -532,6 +535,11 @@ def _finish_codex_turn(agent, turn, messages: List[Dict[str, Any]], *, original_
     agent._iters_since_skill = getattr(agent, "_iters_since_skill", 0) + turn.tool_iterations
     _record_codex_app_server_compaction(agent, turn)
     usage_result = _record_codex_app_server_usage(agent, turn, messages=messages)
+    if usage_result:
+        # The protocol reports no request duration, so this runtime has no speed.
+        reported = isinstance(turn.token_usage_last.get("cachedInputTokens"), (int, float))
+        add_turn_usage(agent, prompt_tokens=usage_result["prompt_tokens"],
+                       cache_read_tokens=usage_result["cache_read_tokens"] if reported else None)
     # Skill nudge check AFTER iters were incremented (same as chat_completions).
     should_review_skills = (0 < agent._skill_nudge_interval <= agent._iters_since_skill
                             and "skill_manage" in agent.valid_tool_names)
@@ -805,9 +813,10 @@ class _CodexResponseAssembler:
             rstatus = _event_field(resp_obj, "status")
             if isinstance(rstatus, str):
                 self.terminal_status = rstatus
-            if event_type == "response.incomplete":
+            # The nested status is authoritative: some bridges wrap an incomplete response in response.completed.
+            if event_type == "response.incomplete" or rstatus == "incomplete":
                 self.terminal_incomplete_details = _event_field(resp_obj, "incomplete_details")
-            elif event_type == "response.failed":
+            if event_type == "response.failed":
                 self.terminal_error = _event_field(resp_obj, "error")
         self.saw_response_completed = self.saw_response_completed or event_type == "response.completed"
         self.terminal_status = self.terminal_status or event_type.removeprefix("response.")
@@ -1107,6 +1116,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
             # announced call: number its row on from the outer count.
             from agent.context_injection_cards import emit_llm_call_retry
             emit_llm_call_retry(agent, attempt)
+            mark_request_start(agent)
         writer_token["value"] = writer_token["raw_stream"] = event_stream = None
         try:
             try:
@@ -1138,7 +1148,8 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                     attempt + 1, max_stream_retries + 1, agent._client_log_context(), exc,
                 )
                 if not intercepted_events:  # zero-event attempt: never resend a pathological payload silently
-                    api_kwargs = _prune_zero_event_retry_payload(api_kwargs, attempt + 1, max_stream_retries + 1)
+                    api_kwargs = _prune_zero_event_retry_payload(
+                        api_kwargs, attempt + 1, max_stream_retries + 1, getattr(agent, "_current_task_id", None))
                 continue
             except RuntimeError:
                 # "No terminal response"; Relay may still hold a finalizer-assembled response.

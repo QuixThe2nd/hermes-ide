@@ -29,8 +29,14 @@ def notify(message: str) -> bool:
 
 
 def handover_main_pid(pid: int) -> bool:
-    """Move systemd's MainPID to the service-cgroup overlap successor."""
-    return notify(f"MAINPID={int(pid)}")
+    """Move systemd's MainPID to the service-cgroup overlap successor.
+
+    The datagram is also a watchdog ping. systemd counts WatchdogSec from the
+    last ping it accepted, so without one the successor inherits a countdown
+    that is already running (2026-12-25 incident; Go twin: HandoverDatagram).
+    """
+    ping = "" if watchdog_interval_seconds() is None else "\nWATCHDOG=1"
+    return notify(f"MAINPID={int(pid)}{ping}")
 
 
 def watchdog_interval_seconds() -> float | None:
@@ -49,7 +55,10 @@ class SystemdWatchdog:
         self.interval_seconds = watchdog_interval_seconds()
         self._lag_tolerance_seconds = lag_tolerance_seconds
         self._task: asyncio.Task[None] | None = None
-        self._unhealthy = self._stopping = self._stopping_notified = False
+        self._unhealthy = self._stopping = self._stopping_notified = self._ready_sent = False
+        # Set while boot work may hold the event loop: a late tick is then no fault, and the
+        # pings go on once the loop turns again. ready() ends the phase.
+        self.booting = False
 
     enabled = property(lambda self: self._config_enabled and self.interval_seconds is not None)
     unhealthy = property(lambda self: self._unhealthy)
@@ -76,8 +85,12 @@ class SystemdWatchdog:
         return True
 
     def ready(self, status: str = "Gateway running") -> bool:
-        safe_status = str(status or "Gateway running").replace("\n", " ")
-        return self.enabled and notify(f"READY=1\nSTATUS={safe_status}")
+        """Report readiness to systemd, at most once per process."""
+        self.booting = False
+        if not self._ready_sent:
+            safe_status = str(status or "Gateway running").replace("\n", " ")
+            self._ready_sent = self.enabled and notify(f"READY=1\nSTATUS={safe_status}")
+        return self._ready_sent
 
     def record_tick(self, *, scheduled_at: float, now: float) -> bool:
         """Feed systemd only when the event loop woke within its lag budget."""
@@ -95,20 +108,23 @@ class SystemdWatchdog:
         return True
 
     async def _run(self) -> None:
+        """Ping at once, then every half interval (Go twins: PingCadence, PingOnTick)."""
         if self.interval_seconds is None:
             return
         cadence = max(0.01, self.interval_seconds / 2.0)
         loop = asyncio.get_running_loop()
-        scheduled_at = loop.time() + cadence
+        scheduled_at = now = loop.time()
         with contextlib.suppress(asyncio.CancelledError):
-            while not self._stopping and not self._unhealthy:
-                await asyncio.sleep(max(0.0, scheduled_at - loop.time()))
-                now = loop.time()
-                if not self.record_tick(scheduled_at=scheduled_at, now=now):
-                    return
+            while self.record_tick(scheduled_at=scheduled_at, now=now):
                 scheduled_at += cadence
                 if scheduled_at < now:
                     scheduled_at = now + cadence
+                # The phase in which the wait began counts: boot work can end right before ready().
+                booting = self.booting
+                await asyncio.sleep(max(0.0, scheduled_at - loop.time()))
+                now = loop.time()
+                if booting:
+                    scheduled_at = now
 
     async def stop(self, *, notify_stopping: bool = True) -> None:
         """Stop feeding systemd; emit ``STOPPING=1`` at most once and only

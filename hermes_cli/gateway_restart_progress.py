@@ -17,7 +17,7 @@ from typing import Callable, Optional
 
 from gateway.control_socket import query_gateway_control
 from gateway.restart_drain_status import read_restart_drain_status
-from gateway.status import _pid_exists, read_runtime_status
+from gateway.status import WATCHDOG_EXIT_REASONS, _pid_exists, read_runtime_status
 from hermes_constants import get_hermes_home
 from hermes_cli.update_cmd_drain_report import describe_active_work_unit
 
@@ -135,14 +135,22 @@ def observe_gateway_restart(
         record = _read_status(home)
         record_pid = record.get("pid")
         state = record.get("gateway_state")
+        degraded = state == "degraded"
         if (
             isinstance(record_pid, int) and record_pid > 0 and record_pid != old_pid
-            and state == "running" and successor_pid != record_pid
+            and (state == "running" or degraded) and successor_pid != record_pid
+            # A watchdog stamps ``degraded`` on a process it is about to kill.
+            and not (degraded and record.get("exit_reason") in WATCHDOG_EXIT_REASONS)
         ):
             platforms = _connected_platforms(record)
+            if platforms is None and degraded:
+                # Startup is over and a platform is parked: no connect to wait for.
+                platforms = "no platforms connected"
             if platforms is not None:
                 successor_pid = record_pid
                 emit(f"✓ New gateway PID {record_pid} is up ({platforms})")
+                if degraded:
+                    emit(f"⚠ New gateway PID {record_pid} is DEGRADED — see `hermes gateway status`")
 
         drain_record = read_restart_drain_status(_state_path(home).parent)
         if not (

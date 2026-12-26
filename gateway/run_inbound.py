@@ -11,7 +11,6 @@ import logging
 from typing import TYPE_CHECKING
 import asyncio
 import concurrent.futures
-import dataclasses
 import json
 import os
 import re
@@ -110,7 +109,8 @@ class GatewayInboundMixin:
             if _action == "rewrite":
                 _new_text = _result.get("text")
                 if isinstance(_new_text, str):
-                    event = dataclasses.replace(event, text=_new_text)
+                    # In place: the adapter reads this event's outcome flags after the handler returns.
+                    event.text = _new_text
                 break
             if _action == "allow":
                 break
@@ -689,11 +689,15 @@ class GatewayInboundMixin:
         slot still holding only the sentinel) consumes the claim and becomes the turn; every
         other event keeps the queue/park behavior, and a real live agent is never bypassed.
         """
+        return bool(getattr(event, "internal", False)) and self._slot_holds_resume_claim_of(
+            event, session_key
+        )
+
+    def _slot_holds_resume_claim_of(self, event: "MessageEvent", session_key: str) -> bool:
+        """Whether the session slot holds only the startup pre-claim that was placed for *event*."""
         from gateway.run import _AGENT_PENDING_SENTINEL
 
-        if not getattr(event, "internal", False) or (
-            getattr(event, "_gateway_resume_claim", None) != session_key
-        ):
+        if getattr(event, "_gateway_resume_claim", None) != session_key:
             return False
         state = self._peek_session_state(session_key)
         return state is not None and state.turn.agent is _AGENT_PENDING_SENTINEL
@@ -1274,7 +1278,9 @@ class GatewayInboundMixin:
         from gateway.overlap_restart import admits_local_drain_turn
 
         if not admits_local_drain_turn(self, event.source):
-            return await self._handle_message_pipeline(event)
+            response = await self._handle_message_pipeline(event)
+            self._release_held_goal_intent(event)
+            return response
         self._drain_local_turns_inflight = getattr(self, "_drain_local_turns_inflight", 0) + 1
         try:
             return await self._handle_message_pipeline(event)
@@ -1317,6 +1323,15 @@ class GatewayInboundMixin:
         if _admitted is None:
             return None
         event, source, is_internal = _admitted
+
+        # A parked user message replayed after startup restore finds its own pre-claim in the slot.
+        # Free it before any busy check, or the message queues behind itself and re-enters here
+        # (one Goal Intent each time). The adapter guard keeps the session occupied, and the turn
+        # claims the slot, with its cross-process lease, like any other user turn.
+        if not is_internal and getattr(event, "_gateway_resume_claim", None) is not None:
+            _claim_key = self._session_key_for_source(source)
+            if self._slot_holds_resume_claim_of(event, _claim_key):
+                self._release_running_agent_state(_claim_key)
 
         # Global emergency stop (`hermes pause`): give new turns a brief
         # paused notice instead of starting an agent run. Internal events
@@ -1843,6 +1858,7 @@ class GatewayInboundMixin:
                 adapter = self._adapter_for_source(source)
                 if adapter:
                     merge_pending_message_event(adapter._pending_messages, _quick_key, event)
+                    event._gateway_processing_deferred = True
                 return None
 
 
@@ -1877,6 +1893,7 @@ class GatewayInboundMixin:
                         event,
                         merge_text=True,
                     )
+                    event._gateway_processing_deferred = True
                 return None
             if _drain_refuses:
                 return self._busy_drain_admission(event, _quick_key)
@@ -2569,6 +2586,7 @@ class GatewayInboundMixin:
             )
             return _limit_message
 
+        self._release_held_goal_intent(event)
         # ── FIFO orphan rescue (#99882) ────────────────────────────────
         # If this session went idle with a populated overflow (queued
         # during a busy window whose post-turn drain never promoted —

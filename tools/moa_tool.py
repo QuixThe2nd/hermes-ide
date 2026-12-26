@@ -28,17 +28,20 @@ _FAILURE_PREFIXES = ("[failed:", "[skipped:")
 
 
 MOA_ASK_SCHEMA = {
-    "name": "moa_ask",
+    "name": "delegate_moe_answerers",
     "description": (
-        "Default MoA quick Q&A path: one focused question in a single parallel "
-        "consultation round; independent advice as private input. Use for "
-        "questions, opinions, comparing options, and quick or reversible "
-        "decisions. This is NOT a debate — prefer moa_ask unless genuine "
-        "adversarial disagreement is worth the extra cost (then use moa_debate). "
-        "You remain the acting model and aggregator. Call automatically, without "
-        "asking the user to choose models or approve consultation. Skip routine "
-        "checks, known runbooks, and tasks already covered by a still-current "
-        "consultation. Do not pass secrets."
+        "Consult the configured Mixture-of-Experts lineup — the smartest "
+        "models available, chosen in config: every expert answers the "
+        "question independently, in parallel, once. Default for big decisions "
+        "and brainstorming: open-ended design problems, strategy, comparing "
+        "options, hard-to-reverse or high-impact choices. Example: \"I keep "
+        "asking you to track things and it feels inconsistent; think about "
+        "the problem and suggest ways to build a standard system.\" Skip "
+        "routine questions, simple lookups, known runbooks, and small "
+        "reversible choices. You remain the acting model and aggregator; "
+        "call automatically, without asking the user to choose models. For "
+        "contested questions where adversarial challenge is worth the extra "
+        "cost, use delegate_moe_debaters. Do not pass secrets."
     ),
     "parameters": {
         "type": "object",
@@ -46,8 +49,8 @@ MOA_ASK_SCHEMA = {
             "question": {
                 "type": "string",
                 "description": (
-                    "The focused technical or architectural question the advisors "
-                    "should answer."
+                    "The focused question the experts should answer — any "
+                    "subject, not only technical ones."
                 ),
             },
             "evidence": {
@@ -118,7 +121,7 @@ def _advisor_status(text: str) -> str:
     return "ok"
 
 
-def moa_ask(
+def delegate_moe_answerers(
     question: str,
     evidence: str | None = None,
     decision_needed: str | None = None,
@@ -129,7 +132,7 @@ def moa_ask(
     # task_id is turn-scoped, so the reporter mints its own per-invocation
     # correlation id and carries task_id only as turn context. No gateway
     # subscription (CLI, direct calls, tests) means no stage events at all.
-    report = tool_stage_reporter(session_id, task_id, "moa_ask")
+    report = tool_stage_reporter(session_id, task_id, "delegate_moe_answerers")
 
     clean_question = str(question or "").strip()
     clean_evidence = str(evidence or "").strip()
@@ -188,7 +191,7 @@ def moa_ask(
         try:
             preset_name, preset = _default_preset()
         except Exception as exc:
-            logger.warning("Could not load MoA config for moa_ask: %s", exc)
+            logger.warning("Could not load MoA config for delegate_moe_answerers: %s", exc)
             _terminal("failure")
             return tool_error("could not load the active MoA configuration", success=False)
 
@@ -255,7 +258,7 @@ def moa_ask(
                 progress_callback=_on_fanout_progress,
             )
         except Exception as exc:  # Defensive: individual references already fail soft.
-            logger.warning("moa_ask reference fan-out failed: %s", exc)
+            logger.warning("delegate_moe_answerers reference fan-out failed: %s", exc)
             _fail_unresolved_slots()
             _terminal("failure", advisors=len(reference_models), slots=_slots_payload())
             return tool_error("MoA reference fan-out failed", success=False)
@@ -334,10 +337,10 @@ def moa_ask(
 
 
 registry.register(
-    name="moa_ask",
+    name="delegate_moe_answerers",
     toolset="moa",
     schema=MOA_ASK_SCHEMA,
-    handler=lambda args, **kw: moa_ask(
+    handler=lambda args, **kw: delegate_moe_answerers(
         question=args.get("question", ""),
         evidence=args.get("evidence"),
         decision_needed=args.get("decision_needed"),

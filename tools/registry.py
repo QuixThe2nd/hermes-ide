@@ -399,6 +399,17 @@ def _memo_check(fn: Callable, memo: Dict[Callable, bool]) -> bool:
     return memo[fn]
 
 
+def oldest_check_fn_verdict_at() -> float:
+    """Probe time of the oldest verdict a pass starting now could reuse; now if there is none.
+    A caller memoizing a ``check_fn``-filtered result ages it from here, so replaying a cached
+    verdict cannot restart its TTL. Call BEFORE the pass: later probes can only be newer."""
+    now = time.monotonic()
+    scope = check_fn_cache_scope()
+    with _check_fn_cache_lock:
+        _prune_check_fn_caches(now)  # leaves only entries within TTL
+        return min([now, *(probed_at for (_, s), (probed_at, _) in _check_fn_cache.items() if s == scope)])
+
+
 def invalidate_check_fn_cache() -> None:
     """Drop all cached ``check_fn`` results (after config changes like ``hermes tools enable``)."""
     with _check_fn_cache_lock:

@@ -472,6 +472,51 @@ func TestBinaryDelegationBlockWireContract(t *testing.T) {
 	}
 }
 
+// TestBinaryStoppingPingWireContract pins the watchdog-ping answer: pings go
+// on exactly when stopping_notify keeps systemd in the dark about the stop.
+func TestBinaryStoppingPingWireContract(t *testing.T) {
+	bin := buildBinary(t)
+	requests := []struct {
+		name    string
+		stdin   string
+		wantOut string
+	}{
+		{
+			name: "live_successor_keeps_pinging",
+			stdin: `{"op":"stopping_ping","successor_identity":"live",` +
+				`"newer_live_generation":false,"systemd_managed":true,` +
+				`"mainpid_handover_done":false}`,
+			wantOut: `{"keep_pinging":true}`,
+		},
+		{
+			name: "unrecognized_identity_keeps_pinging",
+			stdin: `{"op":"stopping_ping","successor_identity":"",` +
+				`"newer_live_generation":false,"systemd_managed":false,` +
+				`"mainpid_handover_done":false}`,
+			wantOut: `{"keep_pinging":true}`,
+		},
+		{
+			name: "dead_successor_ends_the_pings",
+			stdin: `{"op":"stopping_ping","successor_identity":"dead",` +
+				`"newer_live_generation":false,"systemd_managed":false,` +
+				`"mainpid_handover_done":false}`,
+			wantOut: `{"keep_pinging":false}`,
+		},
+		{
+			name: "ordinary_stop_ends_the_pings",
+			stdin: `{"op":"stopping_ping","successor_identity":"none",` +
+				`"newer_live_generation":false,"systemd_managed":false,` +
+				`"mainpid_handover_done":false}`,
+			wantOut: `{"keep_pinging":false}`,
+		},
+	}
+	for _, tc := range requests {
+		t.Run(tc.name, func(t *testing.T) {
+			assertJSONOutput(t, bin, tc.stdin, tc.wantOut)
+		})
+	}
+}
+
 // TestBinaryCompletionHoldWireContract pins the completion_hold op: the
 // executable form of CompletionHoldLive, the window a finished-but-
 // undelivered completion may hold a restart open. The rows are the
@@ -513,6 +558,52 @@ func TestBinaryCompletionHoldWireContract(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assertJSONOutput(t, bin, tc.stdin, tc.want)
+		})
+	}
+}
+
+// TestBinaryHeldAdapterWireContract pins the held-adapter request fields and
+// the flat answer object, including the fail-safe for a missing connect state.
+func TestBinaryHeldAdapterWireContract(t *testing.T) {
+	bin := buildBinary(t)
+	requests := []struct {
+		name    string
+		stdin   string
+		wantOut string
+	}{
+		{
+			name: "serving_gateway_publishes",
+			stdin: `{"op":"held_adapter","restart_requested":false,"draining":false,` +
+				`"shutting_down":false,"connect_state":"finished"}`,
+			wantOut: `{"action":"connect","publish":true,"tear_down":false,"hold_again":false}`,
+		},
+		{
+			name: "drain_holds_an_unstarted_adapter",
+			stdin: `{"op":"held_adapter","restart_requested":true,"draining":true,` +
+				`"shutting_down":false,"connect_state":"not_started"}`,
+			wantOut: `{"action":"hold","publish":false,"tear_down":false,"hold_again":true}`,
+		},
+		{
+			name: "drain_tears_down_an_interrupted_connect",
+			stdin: `{"op":"held_adapter","restart_requested":true,"draining":true,` +
+				`"shutting_down":false,"connect_state":"interrupted"}`,
+			wantOut: `{"action":"hold","publish":false,"tear_down":true,"hold_again":true}`,
+		},
+		{
+			name: "shutdown_drops_a_finished_connect",
+			stdin: `{"op":"held_adapter","restart_requested":false,"draining":false,` +
+				`"shutting_down":true,"connect_state":"finished"}`,
+			wantOut: `{"action":"drop","publish":false,"tear_down":true,"hold_again":false}`,
+		},
+		{
+			name:    "missing_connect_state_never_publishes",
+			stdin:   `{"op":"held_adapter"}`,
+			wantOut: `{"action":"connect","publish":false,"tear_down":true,"hold_again":true}`,
+		},
+	}
+	for _, tc := range requests {
+		t.Run(tc.name, func(t *testing.T) {
+			assertJSONOutput(t, bin, tc.stdin, tc.wantOut)
 		})
 	}
 }
@@ -596,6 +687,64 @@ func TestBinaryCompletionHoldEdgeRows(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assertJSONOutput(t, bin, tc.stdin, tc.want)
+		})
+	}
+}
+
+// TestBinaryWatchdogWireContract pins the request fields and answers of the
+// watchdog ops, including what a request without its fields gets.
+func TestBinaryWatchdogWireContract(t *testing.T) {
+	bin := buildBinary(t)
+	requests := []struct {
+		name    string
+		stdin   string
+		wantOut string
+	}{
+		{
+			name:    "handover_pings",
+			stdin:   `{"op":"mainpid_datagram","successor_pid":77,"watchdog_enabled":true}`,
+			wantOut: `{"datagram":"MAINPID=77\nWATCHDOG=1"}`,
+		},
+		{
+			name:    "handover_without_watchdog",
+			stdin:   `{"op":"mainpid_datagram","successor_pid":77}`,
+			wantOut: `{"datagram":"MAINPID=77"}`,
+		},
+		{
+			name:    "successor_feeds_at_boot",
+			stdin:   `{"op":"feed_start","watchdog_enabled":true,"launched_as_successor":true}`,
+			wantOut: `{"start":"boot"}`,
+		},
+		{
+			name:    "unconfigured_watchdog_never_feeds",
+			stdin:   `{"op":"feed_start"}`,
+			wantOut: `{"start":"never"}`,
+		},
+		{
+			name:    "late_running_tick",
+			stdin:   `{"op":"watchdog_tick","interval_seconds":3,"lag_seconds":0.8}`,
+			wantOut: `{"cadence_seconds":1.5,"ping":false}`,
+		},
+		{
+			name:    "late_booting_tick",
+			stdin:   `{"op":"watchdog_tick","interval_seconds":3,"lag_seconds":0.8,"booting":true}`,
+			wantOut: `{"cadence_seconds":1.5,"ping":true}`,
+		},
+		{
+			name: "parked_exit_pings",
+			stdin: `{"op":"planned_exit_pass","successor_identity":"unknown",` +
+				`"successor_pid":77,"systemd_managed":true,"watchdog_enabled":true}`,
+			wantOut: `{"datagrams":["WATCHDOG=1"]}`,
+		},
+		{
+			name:    "silent_exit_answers_a_list",
+			stdin:   `{"op":"planned_exit_pass","successor_identity":"dead"}`,
+			wantOut: `{"datagrams":[]}`,
+		},
+	}
+	for _, tc := range requests {
+		t.Run(tc.name, func(t *testing.T) {
+			assertJSONOutput(t, bin, tc.stdin, tc.wantOut)
 		})
 	}
 }

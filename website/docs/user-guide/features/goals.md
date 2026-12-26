@@ -8,7 +8,7 @@ description: "Automatic standing goals: task-like messages start the loop, and H
 
 A standing goal gives Hermes an objective that survives across turns. Every
 eligible message is classified by a Jev Decisions model
-(`jev-1.14.0` via the litellm proxy): task-like messages **start a goal
+(`jev-preview` via the litellm proxy): task-like messages **start a goal
 automatically**, follow-up task messages extend it, approvals resume a paused
 loop, and chases reopen work that finished or stalled. A retrospective pass
 reclassifies the completed exchange and can recover a task missed at arrival.
@@ -329,11 +329,15 @@ classification while disabling only the retrospective pass. Likewise
 `display.jev_notices: false` stops that profile posting the `🔎 jev ...`
 arrival-classification lines; retrospective `🔍 Retrospective Intent` statuses
 remain visible while that pass is enabled. Each classification pass uses one
-Jev Decisions POST to the litellm Jev endpoint (`jev-1.14.0`, 8s timeout, one
+Jev Decisions POST to the litellm Jev endpoint (`jev-preview`, 8s timeout, one
 retry, then fails closed as `unknown`). The classifier needs `LITELLM_API_KEY`
 (a litellm virtual key) in `.env` or the platform's secret scope; without a
 key, goals simply never start automatically, while the retrospective failure
 status remains visible and auditable.
+`jev-preview` is a moving alias: the latest preview when one exists, otherwise
+the same model as `jev-latest`, so verdicts can shift without a Hermes update.
+Goal classification has no model setting; the Discord gates can be pinned to a
+versioned ID with [`model`](/user-guide/messaging/discord#discordresponse_gate).
 Internal/system events, bot-authored messages, blank
 messages, and slash commands are skipped. Recovery requires a retrospective
 `task` at confidence ≥ 0.6 after an initial `chat`/`unknown`, and no existing

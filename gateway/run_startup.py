@@ -156,6 +156,8 @@ class GatewayStartupMixin:
         # Bypasses the inbound restore gate (which would re-queue it here).
         try:
             setattr(event, "_hermes_startup_restore_replay", True)
+            # Parking deferred it; from here its outcome is whatever the replay does.
+            event._gateway_processing_deferred = False
         except Exception:
             pass
         # Pre-claim the runner slot exactly like _schedule_resume_pending_sessions:
@@ -1423,50 +1425,63 @@ class GatewayStartupMixin:
                 _pending_connects.append(pending)
         return False, enabled_platform_count, _multiplex_skipped_platforms, _pending_connects
 
-    async def _start_connect_pending(self, _pending_connects: list) -> Optional[list]:
-        """Connect the pre-filtered adapters concurrently. Returns the raw per-platform results, or
-        None when a restart/shutdown aborted startup mid-connect (adapters already torn down)."""
-        async def _connect_one_startup(p, p_cfg, adp):
-            """Connect a single platform; never let one block the others (#83791)."""
-            if await self._abort_startup_if_shutdown_requested(adp, p):
-                return (p, adp, p_cfg, "aborted", None)
-            logger.info("Connecting to %s...", p.value)
-            self._update_platform_runtime_status(
-                p.value, platform_state="connecting", error_code=None, error_message=None,
-            )
-            try:
-                ok = await self._connect_initial_adapter_with_timeout(adp, p)
-            except Exception as _exc:  # noqa: BLE001 - surfaced below as a retryable error
-                return (p, adp, p_cfg, "exception", _exc)
-            return (p, adp, p_cfg, "ok" if ok else "failed", None)
+    async def _start_connect_pending(self, _pending_connects: list) -> list:
+        """Connect held-back adapters concurrently; returns the per-platform results to aggregate.
 
-        if not _pending_connects:
-            return []
-        # Abort-aware concurrent wait: a restart/shutdown mid-connect cancels pending connects, tears down
-        # completed ones, and aborts startup.
-        _task_map = {
-            asyncio.ensure_future(_connect_one_startup(p, c, a)): (p, c, a) for (p, c, a) in _pending_connects
-        }
-        _pending_tasks = set(_task_map)
-        while _pending_tasks:
-            _done, _pending_tasks = await asyncio.wait(_pending_tasks, timeout=0.05)
-            if _pending_tasks and self._startup_should_abort():
-                break
-        else:
-            return [_t.exception() or _t.result() for _t in _task_map]
-        # Settle in-flight connects FIRST so a completed adapter's disconnect cannot unblock a sibling.
-        for _t in _pending_tasks:
-            _t.cancel()
-        await asyncio.gather(*_pending_tasks, return_exceptions=True)
-        # Then tear down adapters whose connect succeeded — never registered, so stop() won't reach them.
-        _connected_ok = [
-            _t for _t in _task_map
-            if _t not in _pending_tasks and not _t.cancelled() and _t.exception() is None and _t.result()[3] == "ok"
-        ]
-        for _t in [*_pending_tasks, *_connected_ok]:
-            await self._startup_teardown_adapter(_task_map[_t][2], _task_map[_t][0])
-        await self._abort_startup_if_shutdown_requested()
-        return None
+        Startup is over by now, so a restart or shutdown aborts nothing here: a drain keeps the adapters
+        held for a rollback (``settle_held_adapter``), and only the restart's own wait for work stops."""
+        from gateway.overlap_restart import (
+            HELD_ADAPTER_CONNECT, HELD_CONNECT_FINISHED, HELD_CONNECT_INTERRUPTED, HELD_CONNECT_NOT_STARTED,
+            connect_unless_draining, held_adapter_action, settle_held_adapter,
+        )
+
+        async def _connect_one_held(p, p_cfg, adp):
+            """Connect a single platform; never let one block the others (#83791)."""
+            if held_adapter_action(self) != HELD_ADAPTER_CONNECT:
+                return HELD_CONNECT_NOT_STARTED, None
+            logger.info("Connecting to %s...", p.value)
+            try:
+                self._update_platform_runtime_status(
+                    p.value, platform_state="connecting", error_code=None, error_message=None,
+                )
+                ok = await connect_unless_draining(self, adp, p)
+            except Exception as _exc:  # noqa: BLE001 - surfaced by the aggregate as a retryable error
+                return HELD_CONNECT_FINISHED, (p, adp, p_cfg, "exception", _exc)
+            if ok is None:
+                return HELD_CONNECT_INTERRUPTED, None
+            return HELD_CONNECT_FINISHED, (p, adp, p_cfg, "ok" if ok else "failed", None)
+
+        # Settle every connect FIRST so a completed adapter's disconnect cannot unblock a sibling.
+        outcomes = await asyncio.gather(*(_connect_one_held(*entry) for entry in _pending_connects))
+        action = held_adapter_action(self)
+        results = []
+        for (platform, platform_config, adapter), (state, result) in zip(_pending_connects, outcomes):
+            settlement = settle_held_adapter(action, state)
+            if settlement.publish:
+                results.append(result)
+                continue
+            if settlement.tear_down:
+                await self._startup_teardown_adapter(adapter, platform)
+                self._update_platform_runtime_status(
+                    platform.value, platform_state="disconnected", error_code=None, error_message=None,
+                )
+            if settlement.hold_again:
+                if settlement.tear_down:
+                    adapter = self._rebuild_held_adapter(platform, platform_config) or adapter
+                self._overlap_deferred_primary_adapters.append((platform, platform_config, adapter))
+                logger.info("%s held back: this gateway is draining", platform.value)
+        return results
+
+    def _rebuild_held_adapter(self, platform, platform_config) -> Optional[BasePlatformAdapter]:
+        """Fresh instance for a held adapter that was torn down (a disconnected one is never reused)."""
+        try:
+            adapter = self._create_adapter(platform, platform_config)
+        except Exception:
+            logger.exception("Could not rebuild the held-back %s adapter", platform.value)
+            return None
+        if adapter:
+            self._wire_adapter_handlers(adapter)
+        return adapter
 
     def _startup_queue_transient_failure(
         self, platform, adapter, platform_config, message: str, startup_retryable_errors: list
@@ -1485,13 +1500,7 @@ class GatewayStartupMixin:
         loop did); returns the connected adapter count."""
         connected_count = 0
         for _item in _raw:
-            if isinstance(_item, Exception):
-                # Unexpected escape from _connect_one_startup (shouldn't happen); log and skip.
-                logger.error("Unexpected startup connect error: %s", _item)
-                continue
             platform, adapter, platform_config, outcome, exc = _item
-            if outcome == "aborted":
-                continue
             if outcome == "exception":
                 logger.error("\u2717 %s error: %s", platform.value, exc)
                 # An adapter that raised mid-connect may still hold a ClientSession/subprocess; treat
