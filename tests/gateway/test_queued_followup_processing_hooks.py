@@ -245,7 +245,8 @@ async def test_queued_followup_failure_completes_the_hook(monkeypatch, tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_synthetic_followup_is_not_acknowledged(monkeypatch, tmp_path):
+@pytest.mark.parametrize("draining", [False, True])
+async def test_synthetic_followup_is_not_acknowledged(monkeypatch, tmp_path, draining):
     """Drains with no inbound platform message — /goal continuations, wake-ups,
     CLI hand-offs — carry no message_id and must stay silent: there is nothing
     on the platform to react to."""
@@ -254,6 +255,7 @@ async def test_synthetic_followup_is_not_acknowledged(monkeypatch, tmp_path):
 
     adapter = HookRecordingAdapter()
     runner = _make_runner(adapter)
+    runner._draining = adapter.supports_overlap_restart = draining
 
     adapter._pending_messages[SESSION_KEY] = MessageEvent(
         text="synthetic continuation",
@@ -261,6 +263,8 @@ async def test_synthetic_followup_is_not_acknowledged(monkeypatch, tmp_path):
         source=_source(),
         message_id=None,
     )
+    settled: list = []
+    adapter._pending_messages[SESSION_KEY]._gateway_replay_completion = settled.append
 
     result = await runner._run_agent(
         message="the first turn",
@@ -271,12 +275,16 @@ async def test_synthetic_followup_is_not_acknowledged(monkeypatch, tmp_path):
         session_key=SESSION_KEY,
     )
 
-    # It still ran — we only suppressed the acknowledgement, not the turn.
-    assert result["final_response"] == "done-2"
-    assert _TwoTurnAgent.calls == ["the first turn", "synthetic continuation"]
+    # It still ran — we only suppressed the acknowledgement, not the turn. A hub transport's
+    # follow-up is discarded while draining instead: its successor redelivers it.
+    turns = ["the first turn"] if draining else ["the first turn", "synthetic continuation"]
+    assert _TwoTurnAgent.calls == turns
+    assert result["final_response"] == f"done-{len(turns)}"
 
     assert adapter.started == []
     assert adapter.completed == []
+    # Base never processes this event, so the lane settles its durable claim itself.
+    assert settled == [ProcessingOutcome.DEFERRED if draining else ProcessingOutcome.SUCCESS]
 
 
 @pytest.mark.asyncio

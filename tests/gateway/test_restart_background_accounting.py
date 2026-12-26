@@ -27,7 +27,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import gateway.run as gateway_run
-from tests.gateway.restart_test_helpers import make_restart_runner
+from gateway.platforms.event import MessageEvent
+from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
 from tools import async_delegation as ad
 from tools import async_delegation_restart as adr
 from tools.process_registry import process_registry
@@ -411,6 +412,89 @@ async def test_delegation_probe_failure_keeps_the_drain_blocked_then_heals(
     )
 
 
+def _delivering_runner(monkeypatch):
+    """A restart runner that can claim and settle completions like a real one."""
+    monkeypatch.setattr(gateway_run, "_RESTART_WAIT_RETRY_SLEEP_S", 0.01)
+    runner, adapter = make_restart_runner()
+    runner._completion_delivery_lock = threading.Lock()
+    runner._completion_deliveries_inflight = set()
+    runner._completion_deliveries_delivered = OrderedDict()
+    runner._completion_delivery_retention = 16
+    return runner, adapter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "slow_hook", "batched", "queued", "refused", "session_cap", "starting_at_stop", "queued_at_stop"])
+async def test_accepted_result_settles_with_its_turn(_delegation_state, monkeypatch, case):
+    """Acceptance only schedules the turn. The restart waits until it starts, and a
+    result whose turn never starts is left pending for the next boot."""
+    runner, adapter = _delivering_runner(monkeypatch)
+    ids = ["deleg_a", "deleg_b"] if case == "batched" else ["deleg_a"]
+    refusals = ("refused", "session_cap")
+    starts = case not in refusals and not case.endswith("at_stop")
+    gate, turns, stopped = asyncio.Event(), [], []
+
+    async def turn(event, _source, session_key, _generation):
+        turns.append(event.text)
+        await runner._mark_durable_active_turn(event, session_key)
+
+    async def handler(event):
+        return await (runner._handle_message(event) if event.internal else gate.wait())
+
+    async def stop(**kwargs):
+        stopped.append(len(turns))
+        await real_stop(**kwargs)
+
+    real_stop, runner.stop, runner._handle_message_with_agent = runner.stop, stop, turn
+    adapter.set_message_handler(handler)
+    if case == "refused":  # a hub adapter with no successor to hand the result to
+        adapter.supports_overlap_restart = True
+        adapter.admits_owned_work_while_draining = lambda _source=None: False
+    elif case == "session_cap":
+        runner._claim_active_session_slot = lambda *_args: (None, "too many sessions")
+    elif case.startswith("queued"):
+        await adapter.handle_message(MessageEvent(text="hi", source=make_restart_source("4242")))
+    else:
+        adapter.on_processing_start = lambda _event: gate.wait()
+
+    releases, events = [_dispatch_controlled(i) for i in ids], []
+    assert runner.request_restart(detached=False, via_service=True, overlap=False) is True
+    for delegation_id, release in zip(ids, releases):
+        release.set()
+        events.append(await asyncio.to_thread(_drain_event_for, delegation_id))
+    assert await runner._deliver_async_delegation_group(events) is True
+    if case not in refusals:
+        await asyncio.sleep(0.3)
+        assert not stopped, "stopped before the turn started"
+        assert await runner._deliver_async_delegation_group(events) is None  # no second turn
+    if case.endswith("at_stop"):  # the turn never starts: the bound still frees the restart
+        monkeypatch.setattr(adr, "_hold_clock", lambda: time.monotonic() + adr._COMPLETION_HOLD_MAX_SECONDS)
+    else:
+        gate.set()
+    await asyncio.wait_for(runner._restart_task, timeout=20)
+    assert (stopped, len(turns)) == ([int(starts)], int(starts))
+    states = [ad.get_durable_delegation(i)["delivery_state"] for i in ids]
+    assert states == ["delivered" if starts else "pending"] * len(ids)
+    assert starts or ad.claim_completion_delivery("deleg_a", "next boot")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waits_in", ["_stop_delegation_typing", "on_processing_start"])
+async def test_result_cancelled_before_its_turn_is_handed_back(_delegation_state, monkeypatch, waits_in):
+    """Replacing an adapter cancels its scheduled turns while the gateway keeps running."""
+    runner, adapter = _delivering_runner(monkeypatch)
+    setattr(adapter, waits_in, lambda *_args, **_kwargs: asyncio.Event().wait())
+    _dispatch_controlled("deleg_a").set()
+    event = await asyncio.to_thread(_drain_event_for, "deleg_a")
+    assert await runner._deliver_async_delegation_group([event]) is True
+    await asyncio.sleep(0.05)
+    assert adr.completion_delivery_hold_count() == 1
+    await adapter.cancel_background_tasks()
+    assert adr.completion_delivery_hold_count() == 0
+    assert ad.claim_completion_delivery("deleg_a", "next boot")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("handover", [False, True], ids=["service_restart", "after_handover"])
 async def test_restart_waits_for_owned_delegation_and_admits_result_before_stop(
@@ -419,13 +503,8 @@ async def test_restart_waits_for_owned_delegation_and_admits_result_before_stop(
     """The child finishes uninterrupted and only its delivery lets stop() run,
     including after handover and the end of the parent turn: the overlap
     successor cannot resume a child that dies with this process."""
-    monkeypatch.setattr(gateway_run, "_RESTART_WAIT_RETRY_SLEEP_S", 0.01)
-    runner, adapter = make_restart_runner()
+    runner, adapter = _delivering_runner(monkeypatch)
     runner.stop = AsyncMock()
-    runner._completion_delivery_lock = threading.Lock()
-    runner._completion_deliveries_inflight = set()
-    runner._completion_deliveries_delivered = OrderedDict()
-    runner._completion_delivery_retention = 16
     adapter.supports_overlap_restart = handover
     adapter.spawn_overlap_successor = AsyncMock(return_value=os.getpid())  # a dead PID gets respawned
     parent_session = "agent:main:discord:dm:4242"

@@ -9,6 +9,7 @@ state (when available) is acknowledged through its authoritative SQLite API.
 import asyncio
 import json
 import queue
+import time
 from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -16,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from gateway.config import Platform
+from gateway.platforms.event import ProcessingOutcome
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
 from tools.process_registry import ProcessRegistry, ProcessSession
@@ -893,6 +895,37 @@ def test_sibling_claimed_by_other_consumer_is_not_double_delivered(
     assert "Result for deleg_owned_1" not in delivered.text
     row = async_delegation.get_durable_delegation(events[1]["delegation_id"])
     assert row["delivery_state"] == "pending"
+
+
+def test_waiting_claim_is_renewed_and_its_handed_back_row_is_retried(monkeypatch, isolated_registry):
+    """A result can wait behind a turn longer than the 300s claim. The successor's restored copy
+    must neither run beside it nor be forgotten: it runs once the holder hands the row back."""
+    accepted, event = [], _distinct_async_event("deleg_waiting")
+    _persist_pending_completion(event)
+
+    async def accept(synthetic):
+        synthetic._gateway_accepted = True
+        accepted.append(synthetic)
+
+    def tick(runner, elapsed):
+        monkeypatch.setattr("time.time", lambda: started + elapsed)
+        runner._running = True
+        _stop_after_sleeps(monkeypatch, runner, count=2)
+        asyncio.run(runner._async_delegation_watcher(interval=0))
+
+    started, handler = time.time(), AdmittingHandler()
+    holder = _runner(SimpleNamespace(handle_message=accept))
+    successor = _runner(SimpleNamespace(handle_message=handler))
+    isolated_registry.completion_queue.put(dict(event))
+    for elapsed in (0, 200, 400):
+        tick(holder, elapsed)
+    isolated_registry.completion_queue.put(dict(event, restored=True))
+    tick(successor, 401)
+    handler.assert_not_awaited()
+    accepted[0]._gateway_replay_completion(ProcessingOutcome.CANCELLED)
+    tick(successor, 402)
+    handler.assert_awaited_once()
+    assert len(accepted) == 1 and isolated_registry.completion_queue.empty()
 
 
 @pytest.mark.parametrize("unavailable", ["raw_adapter", "transport", "owner_db", "api_db"])

@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from gateway.platforms.event import MessageEvent
 from gateway.shutdown_flush import (
     _serialise_value,
     flush_overflow_to_file,
@@ -304,6 +305,14 @@ def test_flush_overflow_writes_one_payload_per_event_in_arrival_order(tmp_path, 
     assert [p["data"]["text"] for p in payloads] == ["follow-up B", "follow-up C"]
     assert {p["session_key"] for p in payloads} == {"agent:main:discord:dm:1"}
     assert all(p["reason"] == "shutdown" for p in payloads)
+
+
+def test_flush_leaves_a_background_result_to_its_ledger_row(tmp_path, monkeypatch):
+    """The row replays the result as a turn; a flushed copy would put it in the session twice."""
+    monkeypatch.setattr("gateway.shutdown_flush._get_flush_dir", lambda: _make_flush_dir(tmp_path))
+    event = MessageEvent(text="background result", internal=True)
+    event._gateway_replay_completion = lambda _outcome: None
+    assert flush_pending_to_file({"k": event}) + flush_overflow_to_file({"k": [event]}) == 0
 
 
 def test_flushed_overflow_is_replayed_by_recover_pending_to_db(tmp_path, monkeypatch):

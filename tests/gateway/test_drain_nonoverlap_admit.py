@@ -29,7 +29,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from gateway.config import Platform
-from gateway.platforms.base import MessageEvent, MessageType
+from gateway.platforms.base import MessageEvent, MessageType, ProcessingOutcome
 from gateway.session import SessionEntry, build_session_key
 from tests.gateway.restart_test_helpers import (
     RestartTestAdapter,
@@ -248,7 +248,9 @@ async def test_hub_and_unresolvable_pending_follow_ups_are_still_discarded():
         runner, adapter = _make_drain_runner(platform=platform)
         source = make_restart_source(platform=platform)
         key = build_session_key(source)
+        settled = []
         adapter._pending_messages[key] = _make_event("follow up", platform=platform)
+        adapter._pending_messages[key]._gateway_replay_completion = settled.append
         if hub:
             adapter.supports_overlap_restart = True
         else:
@@ -259,6 +261,7 @@ async def test_hub_and_unresolvable_pending_follow_ups_are_still_discarded():
         )
 
         assert pending_event is None and pending is None, (platform, hub)
+        assert settled == [ProcessingOutcome.DEFERRED]  # a background result goes back to its ledger
 
 
 @pytest.mark.asyncio

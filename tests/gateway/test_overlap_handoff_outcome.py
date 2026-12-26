@@ -235,6 +235,19 @@ async def test_only_the_generation_that_runs_the_turn_finishes_the_message(world
 
 
 @pytest.mark.asyncio
+async def test_confirmed_handoff_settles_a_background_result(world):
+    old, settled = world.generation("old").attach().drain(), []
+    event = MessageEvent(text="background result", source=SOURCE, internal=True)
+    event._gateway_replay_completion = settled.append
+
+    await old.adapter.handle_message(event)
+    await old.settle()
+
+    assert len(world.hub.server.router.undelivered) == 1
+    assert settled == [ProcessingOutcome.SUCCESS]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("busy", [False, True], ids=["idle-session", "running-session"])
 async def test_handed_off_slash_command_is_not_reported_as_answered(world, busy):
     old = world.generation("old").attach().drain()

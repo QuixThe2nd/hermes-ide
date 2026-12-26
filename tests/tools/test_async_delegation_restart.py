@@ -85,3 +85,21 @@ def test_failed_dispatch_pins_nothing_and_is_not_lost_work(monkeypatch, failure)
     monkeypatch.setattr("gateway.status._pid_exists", lambda _pid: False)
     assert ad.recover_abandoned_delegations() == 0
     assert ad.get_durable_delegation("d1") is None
+
+
+def test_returned_completion_frees_the_restart_on_a_locked_ledger(monkeypatch):
+    """A result whose turn was refused stops holding the restart even when its row cannot be written."""
+    open_db = sqlite_util.open_db
+    monkeypatch.setattr(sqlite_util, "open_db", lambda *a, **kw: open_db(*a, **{**kw, "busy_timeout_ms": 50}))
+    ad.dispatch_async_delegation(delegation_id="d1", runner=lambda: {"status": "completed"},
+                                 goal="g", context=None, toolsets=None, role="leaf", model=None, session_key="s")
+    ad._executor.shutdown(wait=True)
+    assert ad.claim_completion_delivery("d1", "claim") and adr.completion_delivery_hold_count() == 1
+    with contextlib.closing(sqlite3.connect(ad._db_path(), isolation_level=None)) as locker:
+        locker.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError):
+            ad.return_completion_delivery("d1", "claim")
+    assert adr.completion_delivery_hold_count() == 0
+    assert ad.return_completion_delivery("d1", "claim")
+    row = ad.get_durable_delegation("d1")
+    assert (row["delivery_state"], row["delivery_attempts"]) == ("pending", 0)
