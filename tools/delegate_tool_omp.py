@@ -153,6 +153,13 @@ def recoverable_lane_failure(error: Any, returncode: Optional[int], session_exis
     return error is None or not text.strip() or _MISSING_FINAL in lowered
 
 
+# The transcript already holds the task, so a resumed run is only told to go on.
+_CONTINUE_PROMPT = (
+    "The previous run was interrupted. Continue the task from where it stopped; "
+    "do not redo finished work."
+)
+
+
 def build_omp_argv(
     model: str,
     prompt: str,
@@ -170,14 +177,14 @@ def build_omp_argv(
     if session_dir is not None:
         argv.extend(["--session-dir", str(session_dir)])
     if restore is not None:
-        argv.extend(["--restore", str(restore)])
+        # omp accepts --restore only in an interactive terminal.
+        argv.extend(["--resume", str(restore)])
     if soul is not None:
         argv.extend(["--append-system-prompt", str(soul)])
     tools = [str(tool).strip() for tool in (tools_allowlist or []) if str(tool).strip()]
     if tools:
         argv.extend(["--tools", ",".join(tools)])
-    if restore is None:
-        argv.append(prompt)
+    argv.append(prompt if restore is None else _CONTINUE_PROMPT)
     return argv
 
 
@@ -556,13 +563,9 @@ def _write_live(workdir: Path, session_dir: Path, model: str) -> None:
         logger.debug("omp lane run registry record failed", exc_info=True)
 
 
-def _session_jsonl(session_dir: Path) -> Optional[Path]:
-    if not session_dir.is_dir():
-        return None
-    files = [path for path in session_dir.rglob("*.jsonl") if path.is_file()]
-    if not files:
-        return None
-    return max(files, key=lambda path: path.stat().st_mtime)
+def _session_transcripts(session_dir: Path) -> set[Path]:
+    """The lane's own transcripts; omp keeps its subagents' in subdirectories."""
+    return set(session_dir.glob("*.jsonl"))
 
 
 def _child_pids(completed) -> list[int]:
@@ -784,6 +787,8 @@ def run_omp_lane(
             env = build_subprocess_env(extra={"LITELLM_API_KEY": api_key})
             binary = str(config.get("binary") or "omp")
             timeout = int(timeout_seconds) if int(timeout_seconds) > 0 else 0
+            # Runs of the same model share a directory; never resume another run's session.
+            earlier = _session_transcripts(session_dir)
             restore_path = None
             restores = 0
             while True:
@@ -794,7 +799,10 @@ def run_omp_lane(
                 )
                 completed = _run_omp_process(argv, directory, env, timeout_seconds=timeout)
                 result = _result_from_completed(base, completed, started, mcp_path)
-                transcript = _session_jsonl(session_dir)
+                transcript = max(
+                    _session_transcripts(session_dir) - earlier,
+                    key=lambda path: path.stat().st_mtime, default=None,
+                )
                 if (
                     result["success"]
                     or restores >= _MAX_RESTORES
