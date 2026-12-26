@@ -315,6 +315,13 @@ class GatewayBusySessionMixin:
             overflow.insert(0, next_queued)
         return pending_event
 
+    def _requeue_next(self, session_key: str, adapter: Any, event: "MessageEvent") -> None:
+        """Put a dequeued event back first in line, ahead of the one its promotion staged."""
+        staged = adapter._pending_messages.get(session_key)
+        if staged is not None:
+            self._session_state(session_key).conversation.queued_events.insert(0, staged)
+        adapter._pending_messages[session_key] = event
+
     def _queue_depth(self, session_key: str, *, adapter: Any = None) -> int:
         """Total pending /queue items for a session — slot + overflow."""
         depth = len(self._overflow_queue(session_key) or ())

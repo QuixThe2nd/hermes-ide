@@ -214,6 +214,22 @@ async def test_queued_followup_fires_processing_hooks(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_depth_limit_keeps_every_queued_event_in_order(monkeypatch, tmp_path):
+    """At the recursion limit the next event goes back to the slot, where the drain had already staged its successor."""
+    _TwoTurnAgent.calls = []
+    _install_fake_agent(monkeypatch, tmp_path, _TwoTurnAgent)
+    adapter = HookRecordingAdapter()
+    runner = _make_runner(adapter)
+    events = [MessageEvent(text=text, source=_source(), message_id=text) for text in ("a", "b", "c")]
+    adapter._pending_messages[SESSION_KEY] = events[0]
+    runner._session_state(SESSION_KEY).conversation.queued_events.extend(events[1:])
+    await runner._run_agent(message="first", context_prompt="", history=[], source=_source(), session_id="sess-depth",
+                            session_key=SESSION_KEY, _interrupt_depth=runner._MAX_INTERRUPT_DEPTH)
+    assert _TwoTurnAgent.calls == ["first"]
+    assert [adapter._pending_messages[SESSION_KEY], *runner._overflow_queue(SESSION_KEY)] == events
+
+
+@pytest.mark.asyncio
 async def test_queued_followup_failure_completes_the_hook(monkeypatch, tmp_path):
     """A follow-up turn that blows up still closes its hook, so a platform
     never strands a 'still working' marker on the user's message."""
