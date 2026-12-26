@@ -245,3 +245,14 @@ def register_surviving_harness(*, command: str, pid: int, unit: str, cwd: str) -
         process_registry._running[session.id] = session
     process_registry._write_checkpoint()
     return session.id
+
+
+def finish_surviving_harness(unit: str, exit_code: Optional[int]) -> None:
+    """Stop listing a harness that ended. Its caller reports the result, so this queues no notice."""
+    from tools.process_registry import process_registry
+
+    with process_registry._lock:
+        session = next((s for s in process_registry._running.values() if s.systemd_unit == unit), None)
+    if session is not None:
+        session.notify_on_complete = False
+        process_registry._finish_exited(session, exit_code)

@@ -354,6 +354,29 @@ def test_two_lanes_in_one_directory_each_get_their_own_result(systemd, clock, tm
         "first": "first", "second": "second"}
 
 
+@pytest.mark.parametrize("code", [0, 3])
+def test_finished_omp_run_is_no_longer_listed_as_running(systemd, clock, tmp_path, registry, code):
+    listed = []
+    clock.at(5, lambda: listed.extend(session["status"] for session in registry.list_sessions()))
+    clock.at(60, lambda: _finish_omp(systemd, tmp_path, code))
+
+    omp._run_omp_process(["omp"], tmp_path, {}, timeout_seconds=0)
+
+    [session] = registry.list_sessions()
+    assert listed == ["running"]
+    assert (session["status"], session["exit_code"]) == ("exited", code)
+    assert json.loads((tmp_path / "procs.json").read_text()) == []
+    assert registry.completion_queue.empty()  # its caller has the result already
+
+
+def test_omp_run_that_timed_out_is_no_longer_listed_as_running(systemd, clock, tmp_path, registry):
+    with pytest.raises(subprocess.TimeoutExpired):
+        omp._run_omp_process(["omp"], tmp_path, {}, timeout_seconds=60)
+
+    assert [session["status"] for session in registry.list_sessions()] == ["exited"]
+    assert json.loads((tmp_path / "procs.json").read_text()) == []
+
+
 # --- run_agent_cli ---------------------------------------------------------
 
 

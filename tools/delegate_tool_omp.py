@@ -26,7 +26,9 @@ from tools.delegate_tool_config import _cfg
 from tools.environments.local import build_subprocess_env
 from tools.harness_persist import (
     caller_killed_service_cgroup,
+    finish_surviving_harness,
     launch_detached_service,
+    recorded_exit_code,
     register_surviving_harness,
     wait_service,
 )
@@ -682,16 +684,22 @@ def _run_omp_process(argv, directory: Path, env: dict, *, timeout_seconds: int, 
     register_surviving_harness(
         command=" ".join(argv[:8]), pid=wrapper_pid, unit=launched["unit"], cwd=str(directory),
     )
-    code = wait_service(
-        launched["unit"], timeout_seconds=timeout_seconds, code_path=Path(str(stdout_path) + ".code"),
-    )
-    return _Completed(
-        code,
-        stdout_path.read_text(encoding="utf-8-sig", errors="replace") if stdout_path.exists() else "",
-        stderr_path.read_text(encoding="utf-8-sig", errors="replace") if stderr_path.exists() else "",
-        pid=wrapper_pid,
-        pids=descendants,
-    )
+    return _collect_detached_run(
+        launched["unit"], stdout_path, timeout_seconds=timeout_seconds, pid=wrapper_pid, pids=descendants)
+
+
+def _collect_detached_run(unit: str, stdout_path: Path, *, timeout_seconds: int, pid=None, pids=()) -> _Completed:
+    """Wait for the omp run in *unit* and read what it left."""
+    code_path = Path(str(stdout_path) + ".code")
+    try:
+        code = wait_service(unit, timeout_seconds=timeout_seconds, code_path=code_path)
+    finally:
+        recorded = recorded_exit_code(code_path)
+        finish_surviving_harness(unit, recorded)
+    stdout, stderr = (
+        path.read_text(encoding="utf-8-sig", errors="replace") if path.exists() else ""
+        for path in (stdout_path, stdout_path.with_suffix(".stderr")))
+    return _Completed(code, stdout, stderr, pid=pid, pids=pids)
 
 
 def _result_from_completed(base, completed, started, mcp_path) -> Dict[str, Any]:
