@@ -8,7 +8,9 @@
 // Exit codes: 0 verdict delivered; 2 unreadable or malformed request — the
 // adapter treats that as "keep the legacy 4-provider behaviour this tick".
 //
-// Auxiliary mode: `-check-quota-endpoint -base-url URL -route-id ID
+// Auxiliary modes: `-quota-label` turns one modelaccounts.QuotaReset on stdin
+// into {"label": "2h/5h"} on stdout, with the exit codes above (2 keeps the
+// adapter's plain countdown). `-check-quota-endpoint -base-url URL -route-id ID
 // -key-env VAR` smoke-tests the proxy's mounted read-only quota endpoint
 // after a deploy (0 ok; 2 usage/transport; 3 auth rejected; 4 unknown
 // route; 5 mounted but not serving the GET contract).
@@ -32,23 +34,20 @@ func main() {
 
 // dispatch serves the auxiliary modes before the bridge: the adapter calls
 // `-print-env-vars` to learn the registry .env allowlist it filters bridge
-// inputs by, so unrelated secrets never enter this process; deploy tooling
-// calls `-check-quota-endpoint` to smoke-test the mounted quota endpoint.
+// inputs by, so unrelated secrets never enter this process, and `-quota-label`
+// to render a row's countdown; deploy tooling calls `-check-quota-endpoint` to
+// smoke-test the mounted quota endpoint.
 func dispatch(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) >= 1 && args[0] == "-check-quota-endpoint" {
 		return runQuotaProbe(args[1:], stdout, stderr)
 	}
 	if len(args) == 1 && args[0] == "-print-env-vars" {
-		out, err := json.Marshal(modelaccounts.RegistryEnvVars())
-		if err != nil {
-			fmt.Fprintf(stderr, "modelaccounts: encoding env var allowlist: %v\n", err)
-			return 2
-		}
-		if _, err := fmt.Fprintln(stdout, string(out)); err != nil {
-			fmt.Fprintf(stderr, "modelaccounts: writing env var allowlist: %v\n", err)
-			return 2
-		}
-		return 0
+		return reply(stdout, stderr, modelaccounts.RegistryEnvVars())
+	}
+	if len(args) == 1 && args[0] == "-quota-label" {
+		return exchange(stdin, stdout, stderr, func(reset modelaccounts.QuotaReset) any {
+			return map[string]string{"label": reset.Label()}
+		})
 	}
 	return run(stdin, stdout, stderr)
 }
@@ -93,23 +92,34 @@ func runQuotaProbe(args []string, stdout, stderr io.Writer) int {
 }
 
 func run(stdin io.Reader, stdout, stderr io.Writer) int {
+	return exchange(stdin, stdout, stderr, func(in modelaccounts.Inputs) any {
+		return modelaccounts.Discover(in)
+	})
+}
+
+// exchange answers one JSON request on stdin with one JSON reply on stdout.
+func exchange[T any](stdin io.Reader, stdout, stderr io.Writer, answer func(T) any) int {
 	raw, err := io.ReadAll(stdin)
 	if err != nil {
 		fmt.Fprintf(stderr, "modelaccounts: reading stdin: %v\n", err)
 		return 2
 	}
-	var in modelaccounts.Inputs
-	if err := json.Unmarshal(raw, &in); err != nil {
+	var request T
+	if err := json.Unmarshal(raw, &request); err != nil {
 		fmt.Fprintf(stderr, "modelaccounts: parsing request: %v\n", err)
 		return 2
 	}
-	out, err := json.Marshal(modelaccounts.Discover(in))
+	return reply(stdout, stderr, answer(request))
+}
+
+func reply(stdout, stderr io.Writer, value any) int {
+	out, err := json.Marshal(value)
 	if err != nil {
-		fmt.Fprintf(stderr, "modelaccounts: encoding verdict: %v\n", err)
+		fmt.Fprintf(stderr, "modelaccounts: encoding reply: %v\n", err)
 		return 2
 	}
 	if _, err := stdout.Write(append(out, '\n')); err != nil {
-		fmt.Fprintf(stderr, "modelaccounts: writing verdict: %v\n", err)
+		fmt.Fprintf(stderr, "modelaccounts: writing reply: %v\n", err)
 		return 2
 	}
 	return 0

@@ -90,12 +90,15 @@ func TestDispatchPrintEnvVars(t *testing.T) {
 }
 
 // The deploy-probe mode: one authenticated GET against the mounted quota
-// endpoint, verdict line on stdout, exit code classifying the outcome.
+// endpoint, verdict line on stdout, exit code classifying the outcome. The
+// kimi_usage an earlier proxy module still sends changes nothing.
 func TestDispatchCheckQuotaEndpoint(t *testing.T) {
 	t.Setenv("TEST_LITELLM_ADMIN_KEY", "sk-litellm-admin-TESTKEY")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"remaining": 92, "reset_seconds": 3600, "route_id": "dep-kimi-1"}`)
+		fmt.Fprint(w, `{"remaining": 92, "reset_seconds": 3600, "route_id": "dep-kimi-1", "kimi_usage": {
+			"usage": {"resetTime": "2030-01-05T00:00:00Z"}, "limits": [
+				{"window": {"duration": 300, "timeUnit": "TIME_UNIT_MINUTE"}, "detail": {"resetTime": "2030-01-05T00:00:00Z"}}]}}`)
 	}))
 	defer srv.Close()
 
@@ -106,8 +109,8 @@ func TestDispatchCheckQuotaEndpoint(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "remaining=92") {
-		t.Fatalf("stdout = %q, want the quota reading", stdout.String())
+	if want := "remaining=92 reset_seconds=3600\n"; !strings.HasSuffix(stdout.String(), want) {
+		t.Fatalf("stdout = %q, want the quota reading %q", stdout.String(), want)
 	}
 }
 
@@ -151,6 +154,30 @@ func TestDispatchCheckQuotaEndpointUsageErrors(t *testing.T) {
 	}
 	if stdout.Len() != 0 {
 		t.Fatalf("usage errors must not emit a verdict line, got %q", stdout.String())
+	}
+}
+
+// The adapter's row-label mode: one reset clock with its window in, one label
+// out. A malformed request exits 2 so the adapter keeps the plain countdown.
+func TestDispatchQuotaLabel(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	request := `{"reset_seconds": 7200, "source": "codex", "window": {"limit_window_seconds": 18000}}`
+	if code := dispatch([]string{"-quota-label"}, strings.NewReader(request), &stdout, &stderr); code != 0 {
+		t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
+	}
+	var reply struct {
+		Label string `json:"label"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &reply); err != nil {
+		t.Fatalf("stdout is not JSON: %v", err)
+	}
+	if reply.Label != "2h/5h" {
+		t.Fatalf("label = %q, want 2h/5h", reply.Label)
+	}
+
+	stdout.Reset()
+	if code := dispatch([]string{"-quota-label"}, strings.NewReader("{nope"), &stdout, &stderr); code != 2 || stdout.Len() != 0 {
+		t.Fatalf("malformed request: exit = %d, stdout = %q, want 2 and no label", code, stdout.String())
 	}
 }
 

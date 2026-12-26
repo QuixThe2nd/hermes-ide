@@ -42,7 +42,7 @@ The Models category is a quota wall. Hermes IDE automatically monitors configure
 
 `quota_frac × (168h / hours_to_reset) + one full wallet per pending usage-limit reset (Codex/Grok/z.ai), all × uptime_24h × uptime_1h`
 
-Codex and z.ai get automatic 7-day token enrichment. The channel names show what is left, when it resets, and which provider Hermes currently prefers.
+Codex and z.ai get automatic 7-day token enrichment. The channel names show what is left, when it resets, and which provider Hermes currently prefers. The countdown carries the length of the limit it belongs to, so `39m/5h` is a five-hour limit and `4d/7d` a weekly one. The length comes from the provider's own response; when a provider does not state it, the row reads `4d left`.
 
 `cache_trace` adds opt-in, metadata-only request tracing for cache and latency diagnosis. Enable it per profile with `hermes plugins enable cache_trace` to correlate request-component fingerprints, observed cache-field presence and API timing without storing prompt text, tool arguments or response content. Local traces are bounded and private; missing cache telemetry stays unknown rather than becoming a cache miss. See the [cache trace guide](plugins/cache_trace/README.md).
 
