@@ -63,6 +63,24 @@ func TestBinaryWireContract(t *testing.T) {
 			wantOut: `{"code":0,"special":false}`,
 		},
 		{
+			name:    "exit_code_newer_generation_owns_the_line",
+			stdin:   `{"op":"exit_code","restart_requested":true,"via_service":true,"supervised":true,"newer_live_generation":true}`,
+			exit:    0,
+			wantOut: `{"code":76,"special":true}`,
+		},
+		{
+			name:    "exit_code_failed_probe_cannot_change_a_started_handover",
+			stdin:   `{"op":"exit_code","restart_requested":true,"via_service":true,"successor_started":true,"supervised":true,"probe_failed":true}`,
+			exit:    0,
+			wantOut: `{"code":76,"special":true}`,
+		},
+		{
+			name:    "exit_code_failed_probe_cannot_change_an_ordinary_stop",
+			stdin:   `{"op":"exit_code","via_service":true,"supervised":true,"probe_failed":true}`,
+			exit:    0,
+			wantOut: `{"code":0,"special":false}`,
+		},
+		{
 			name:    "unknown_op",
 			stdin:   `{"op":"drain","trigger":"user"}`,
 			exit:    2,
@@ -664,6 +682,16 @@ func TestBinaryDelegationBlockEdgeRows(t *testing.T) {
 			"missing external key decodes false: an owned live record blocks",
 			`{"op": "delegation_block", "status": "running"}`,
 			`{"blocks": true}`,
+		},
+		{
+			"running child still blocks past the finalizing bound",
+			`{"op": "delegation_block", "status": "running", "age_seconds": 86400}`,
+			`{"blocks": true}`,
+		},
+		{
+			"finalizing child stops blocking when the clock moved back",
+			`{"op": "delegation_block", "status": "finalizing", "age_seconds": -1}`,
+			`{"blocks": false}`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

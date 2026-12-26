@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -1201,6 +1202,30 @@ func TestAcceptNeverExtendsTheBound(t *testing.T) {
 	}
 }
 
+// TestReturnedResultIsHeldAgainWhenReaccepted follows a result whose turn was
+// refused back onto the queue. The return frees the restart; accepting the
+// result again must hold the restart for the new turn, with a bound of its own.
+func TestReturnedResultIsHeldAgainWhenReaccepted(t *testing.T) {
+	l, setNow := holdTestLedger()
+	setNow(1000.0)
+	l.Register("deleg_refused")
+	if !l.Settle("deleg_refused", SettleAcceptedResult(TurnRefused, false)) || l.LiveCount() != 0 {
+		t.Fatal("a refused turn must hand the result back and free the restart")
+	}
+	setNow(1000.0 + CompletionHoldMaxSeconds - 1)
+	if !l.Accept("deleg_refused") {
+		t.Fatal("Accept took no pin — the retried turn would be invisible to the restart")
+	}
+	setNow(1000.0 + CompletionHoldMaxSeconds)
+	if got := l.LiveCount(); got != 1 {
+		t.Fatalf("LiveCount at the first publication's bound = %d, want 1 — the new pin has its own", got)
+	}
+	setNow(1000.0 + 2*CompletionHoldMaxSeconds - 1)
+	if got := l.LiveCount(); got != 0 {
+		t.Fatalf("LiveCount at the new pin's bound = %d, want 0", got)
+	}
+}
+
 // TestCompletionHoldLedgerExpiryForgetsOnlyThePin pins the bounded-hold
 // contract: an undeliverable completion ages out of the count — and the
 // expiry is what forgets it, so a late settle afterwards is a no-op (the
@@ -1284,5 +1309,36 @@ func TestCompletionHoldLedgerCountSamplesClockUnderTheLock(t *testing.T) {
 	}
 	if got := l.LiveCount(); got != 1 {
 		t.Fatalf("second LiveCount = %d, want 1 — the racing pin survives the count it raced", got)
+	}
+}
+
+// TestDefaultClockLedgerUnderConcurrentDelivery runs the ledger on its real
+// clock the way a gateway does: results are published and settled on several
+// threads while the restart wait counts. A pin swept by a racing count would
+// let the restart drop a result, and one left behind would delay the restart.
+func TestDefaultClockLedgerUnderConcurrentDelivery(t *testing.T) {
+	const workers, results = 8, 500
+	l := NewCompletionHoldLedger()
+	var wg sync.WaitGroup
+	for worker := range workers {
+		wg.Add(1)
+		go func(owed string) {
+			defer wg.Done()
+			l.Register(owed)
+			for i := range results {
+				id := fmt.Sprintf("%s_%d", owed, i)
+				l.Register(id)
+				if got := l.LiveCount(); got < 2 {
+					t.Errorf("LiveCount = %d with two results of this worker undelivered", got)
+				}
+				if !l.Settle(id, OutcomeDelivered) {
+					t.Errorf("%s lost its pin before it was delivered", id)
+				}
+			}
+		}(fmt.Sprintf("deleg_%d", worker))
+	}
+	wg.Wait()
+	if got := l.LiveCount(); got != workers {
+		t.Fatalf("LiveCount = %d, want %d — exactly the undelivered results hold the restart", got, workers)
 	}
 }
