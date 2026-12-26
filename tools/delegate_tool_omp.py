@@ -527,6 +527,7 @@ def _soul_file(soul: str):
 
 class _Completed:
     stopped = False  # the whole unit was ended from outside, before the run's exit code was recorded
+    interrupted = False  # it was ended because this delegation was told to stop
     ended_at: Optional[float] = None  # wall clock time of that exit code
 
     def __init__(self, returncode, stdout: str, stderr: str, pid: Optional[int] = None, pids=()) -> None:
@@ -744,17 +745,23 @@ def _run_omp_process(
         output_path=str(stdout_path),
     )
     return _collect_detached_run(
-        launched["unit"], stdout_path, timeout_seconds=timeout_seconds, pid=wrapper_pid, pids=descendants)
+        launched["unit"], stdout_path, timeout_seconds=timeout_seconds, pid=wrapper_pid, pids=descendants,
+        # Only a recorded run: a closing gateway interrupts the turns that wait for the others, whose run goes on.
+        interrupted=is_interrupted if recorded else lambda: False)
 
 
 def _collect_detached_run(
     unit: str, stdout_path: Path, *, timeout_seconds: int, elapsed_seconds: float = 0, pid=None, pids=(),
+    interrupted: Callable[[], bool] = is_interrupted,
 ) -> _Completed:
-    """Wait for the omp run in *unit* and read what it left. ``returncode`` is None if it left no exit code."""
+    """Wait for the omp run in *unit* and read what it left. ``returncode`` is None if it left no exit code.
+
+    The run is ended once *interrupted* says so."""
     code_path = Path(str(stdout_path) + ".code")
     try:
         code = wait_service(
-            unit, timeout_seconds=timeout_seconds, code_path=code_path, elapsed_seconds=elapsed_seconds)
+            unit, timeout_seconds=timeout_seconds, code_path=code_path, elapsed_seconds=elapsed_seconds,
+            interrupted=interrupted)
     finally:
         recorded = recorded_exit_code(code_path)
         finish_surviving_harness(unit, recorded)
@@ -764,6 +771,7 @@ def _collect_detached_run(
     completed = _Completed(code, stdout, stderr, pid=pid, pids=pids)
     if recorded is None:
         completed.stopped = True
+        completed.interrupted = interrupted()
         # systemd forgets a stopped unit, and answers 0 for the status of one it does not know.
         completed.returncode = code or None
     else:
@@ -786,7 +794,8 @@ def _result_from_completed(base, completed, parsed, started, mcp_path) -> Dict[s
     stdout = completed.stdout or ""
     stderr = completed.stderr or ""
     code = completed.returncode
-    error = parsed.get("error")
+    stopped = getattr(completed, "stopped", False)
+    error = "interrupted" if getattr(completed, "interrupted", False) else parsed.get("error")
     if not stdout.strip() and not stderr.strip() and code in (0, None) and not error:
         log_error = _log_error_for_pids(_child_pids(completed))
         if log_error:
@@ -804,8 +813,10 @@ def _result_from_completed(base, completed, parsed, started, mcp_path) -> Dict[s
         "final_report": parsed.get("final_report") or "",
         "error": error,
         "duration_seconds": round(time.monotonic() - started, 3),
-        "quota": bool(error) and is_quota_error({**parsed, "error": error}),
+        "quota": bool(error) and not stopped and is_quota_error({**parsed, "error": error}),
     }
+    if stopped:
+        result["stopped"] = True
     if parsed.get("errorStatus") is not None:
         result["errorStatus"] = parsed["errorStatus"]
     if mcp_path is not None:
@@ -931,7 +942,7 @@ def run_omp_lane(
                 result["success"]
                 or restores >= _MAX_RESTORES
                 # Whoever stopped a whole unit wants it to stay stopped.
-                or getattr(completed, "stopped", False)
+                or result.get("stopped")
                 or transcript is None
                 or not recoverable_lane_failure(error, completed.returncode, True, dropped=dropped)
             ):

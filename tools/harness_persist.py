@@ -214,22 +214,27 @@ def launch_detached_service(
 
 def wait_service(
     unit: str, timeout_seconds: float = 0, code_path: Optional[Path] = None, elapsed_seconds: float = 0,
+    interrupted: Callable[[], bool] = lambda: False,
 ) -> int:
     """Block until unit leaves the running state. Stop it once it has run for timeout_seconds.
 
     ``elapsed_seconds`` is how long it had been running before this call. An exit code recorded at
-    ``code_path`` proves the end even while no manager answers.
+    ``code_path`` proves the end even while no manager answers. Once ``interrupted`` says so the unit
+    is stopped; the wait then ends with it.
     """
+    from tools.process_registry import _stop_systemd_unit
+
     deadline = time.monotonic() + timeout_seconds - elapsed_seconds if timeout_seconds else None
     while True:
         code = recorded_exit_code(code_path)
         if code is not None:
             return code
+        if interrupted():
+            _stop_systemd_unit(unit)
         budget = 2 * _QUERY_TIMEOUT_SECONDS
         if deadline is not None:
             budget = min(budget, deadline - time.monotonic())
             if budget <= 0:
-                from tools.process_registry import _stop_systemd_unit
                 _stop_systemd_unit(unit)
                 raise subprocess.TimeoutExpired(unit, timeout_seconds)
         try:
