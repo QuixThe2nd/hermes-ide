@@ -32,8 +32,9 @@ from agent.model_metadata import (
     strip_opaque_replay_items,
 )
 from agent.redact import redact_sensitive_text
+from agent.todo_history import TODO_CARRY_KEY, carry_todo_result
 from agent.turn_context import drop_stale_api_content
-from tools.todo_tool import TODO_INJECTION_HEADER
+from tools.todo_tool import TODO_INJECTION_HEADER, TODO_TOOL_NAMES
 
 logger = logging.getLogger(__name__)
 
@@ -539,6 +540,8 @@ def salvage_grown_transcript(
         ):
             msg["content"] = (content[:_SALVAGE_SUMMARY_MAX_CHARS].rstrip()
                               + "\n…[summary truncated so compaction can shrink]\n\n" + _SUMMARY_END_MARKER)
+    # Restore the newest to-do list before the budget checks: a result it does not fit into is refused.
+    carry_todo_result(candidate, out)
     _prune_stale_reasoning_replay(out)
     if estimate_messages_tokens_rough(out) >= budget:
         _salvage_reduce_todo_snapshot(out)
@@ -1786,7 +1789,7 @@ _TOOL_RESULT_SUMMARIZERS = {
         f"[vision_analyze] '{_str_arg(args, 'question')[:50]}' ({content_len:,} chars)"
     ),
     "memory": _sum_template("[memory] {action} on {target}", action="?", target="?"),
-    "todo_list": lambda *a: "[todo] updated task list",
+    **dict.fromkeys(TODO_TOOL_NAMES, lambda *a: "[todo] updated task list"),
     "clarify": _sum_clarify,
     "cronjob_manage": _sum_template("[cronjob] {action}", action="?"),
     "process_manage": _sum_template("[process] {action} session={session_id}", action="?", session_id="?"),
@@ -3111,6 +3114,9 @@ class ContextCompressor(SummaryDispatchMixin, MicroCompactionMixin, ContextEngin
             pruned += self._pressure_demote_tail(
                 result, prune_boundary, protect_tail_tokens, call_id_to_tool, min_prune_chars,
             )
+        # The newest to-do result is the only copy a fresh agent can rebuild the list from.
+        if carry_todo_result(messages, result):
+            pruned -= 1
         return result, pruned
 
     def _reset_proactive_prune_rearm(self) -> None:
@@ -5320,7 +5326,7 @@ def reference_handoff_would_drive_next_model_call(messages: Optional[List[Dict[s
     if last_driving_handoff < 0:
         return False
     for message in messages[last_driving_handoff + 1 :]:
-        if not isinstance(message, dict):
+        if not isinstance(message, dict) or message.get(TODO_CARRY_KEY):
             continue
         role = message.get("role")
         if (

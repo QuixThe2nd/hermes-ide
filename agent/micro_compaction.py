@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional
 from prompts.load import load
 
 from agent.model_metadata import estimate_messages_tokens_rough, estimate_tokens_rough
+from agent.todo_history import latest_todo_result
 
 # Log name parity with the origin module.
 logger = logging.getLogger("agent.context_compressor")
@@ -291,7 +292,14 @@ class MicroCompactionMixin:
         if compress_start >= compress_end:
             return None
         cursor = self._resolve_compact_cursor(messages, compress_start, compress_end)
-        return None if cursor >= compress_end else self._find_one_exchange(messages, cursor, compress_end)
+        todo = latest_todo_result(messages)
+        while cursor < compress_end:
+            exchange = self._find_one_exchange(messages, cursor, compress_end)
+            if exchange is None or todo is None or not exchange[0] <= todo.index < exchange[1]:
+                return exchange
+            # Holds the only rebuildable copy of the to-do list: leave it for batch compaction.
+            cursor = self._micro_compact_cursor = exchange[1]
+        return None
 
     @staticmethod
     def _rolling_summary_from_marker(content: Any) -> str:

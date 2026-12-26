@@ -1927,6 +1927,39 @@ def test_bound_model_input_without_hygiene_is_deterministic_and_fail_closed():
     assert bound_model_input_without_hygiene(rows, len(rows) + 5) is rows
 
 
+def test_bounded_payload_still_rebuilds_the_todo_list():
+    """The cut may drop the only to-do result; a fresh agent rebuilds its list from this payload."""
+    from gateway.run_turn import bound_model_input_without_hygiene
+    from run_agent import AIAgent
+    from tools.todo_tool import TodoStore, todo_tool
+
+    live = TodoStore()
+    result = todo_tool([{"id": "a", "content": "First", "status": "completed"},
+                        {"id": "b", "content": "Second", "status": "pending"}], store=live)
+    rows = _make_bound_probe_transcript()
+    rows[2:2] = [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "todo-1", "function": {"name": "todo_list", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "todo-1", "content": result},
+    ]
+    snapshot = [dict(r) for r in rows]
+
+    bounded = bound_model_input_without_hygiene(rows, _HARD_LIMIT)
+
+    agent = AIAgent(api_key="k", base_url="https://openrouter.ai/api/v1", model="test/model", quiet_mode=True,
+                    skip_context_files=True, skip_memory=True)
+    agent._hydrate_todo_store(bounded)
+    assert agent._todo_store.snapshot() == live.snapshot()
+    assert len(bounded) <= _HARD_LIMIT
+    assert bounded[0] is rows[0]
+    assert bounded[-1] is rows[-1]
+    assert rows == snapshot
+    assert bound_model_input_without_hygiene(rows, _HARD_LIMIT) == bounded
+    # Payload-only rows: the append-only flush must not store them a second time.
+    known = {id(row) for row in rows}
+    assert all(row.get("_db_persisted") for row in bounded if id(row) not in known)
+
+
 @pytest.mark.asyncio
 async def test_hygiene_miss_bounds_the_model_payload(monkeypatch, tmp_path):
     """Turn-hold expiry without a landed summary must not feed the model the whole transcript

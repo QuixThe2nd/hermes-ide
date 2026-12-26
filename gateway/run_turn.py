@@ -122,22 +122,37 @@ def bound_model_input_without_hygiene(history: List[Any], limit: int) -> List[An
     transcript is never touched, so the agent's durable-prefix slice (``history_offset``) is
     unaffected. Returns ``history`` unchanged — same object — when nothing needs dropping, so the
     landed-compression and below-the-limit paths stay byte-identical.
+
+    A fresh agent rebuilds its to-do list from this payload, so when the cut drops the newest to-do
+    result two rows of the budget go to a copy of that call/result pair.
     """
     if len(history) <= limit:
         return history
-    head_end = 0
-    while (head_end < len(history) and isinstance(history[head_end], dict)
-           and history[head_end].get("role") in _HYGIENE_SETUP_ROLES):
-        head_end += 1
-    # Always leave room for the newest row: a setup-only payload would answer nothing.
-    head_end = min(head_end, limit - 1)
-    tail_start = len(history) - (limit - head_end)
-    # Never start the kept tail on a tool result: its parent assistant(tool_calls) row is dropped
-    # with it, and an orphaned tool result is an invalid sequence for every provider.
-    while (tail_start < len(history) and isinstance(history[tail_start], dict)
-           and history[tail_start].get("role") == "tool"):
-        tail_start += 1
-    return history[:head_end] + history[tail_start:]
+    setup_end = 0
+    while (setup_end < len(history) and isinstance(history[setup_end], dict)
+           and history[setup_end].get("role") in _HYGIENE_SETUP_ROLES):
+        setup_end += 1
+
+    def cut(budget: int) -> List[Any]:
+        # Always leave room for the newest row: a setup-only payload would answer nothing.
+        head_end = min(setup_end, budget - 1)
+        tail_start = len(history) - (budget - head_end)
+        # Never start the kept tail on a tool result: its parent assistant(tool_calls) row is dropped
+        # with it, and an orphaned tool result is an invalid sequence for every provider.
+        while (tail_start < len(history) and isinstance(history[tail_start], dict)
+               and history[tail_start].get("role") == "tool"):
+            tail_start += 1
+        return history[:head_end] + history[tail_start:]
+
+    from agent.context_compressor import stamp_db_persisted_markers
+    from agent.todo_history import carry_todo_result
+
+    bounded = cut(limit)
+    if limit > 2 and carry_todo_result(history, bounded):
+        bounded = cut(limit - 2)
+        # Already stored in their original place; the append-only flush must not write them again.
+        stamp_db_persisted_markers(carry_todo_result(history, bounded))
+    return bounded
 
 
 def hygiene_no_commit_reason(agent) -> str:
