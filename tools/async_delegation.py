@@ -1549,9 +1549,13 @@ def _interrupt_records(targets: List[Dict[str, Any]], caller: str, reason: str, 
 def interrupt_all(reason: str = "shutdown") -> int:
     """Signal every running async delegation to stop (``/stop``, shutdown). Returns how
     many. The child still emits a completion event (status='interrupted') via the
-    normal finalize path."""
+    normal finalize path.
+
+    Leaves out a run the next gateway takes over (async_delegation_handover): the signal would end
+    its wait before a resume, and with it the delegation."""
     with _records_lock:
-        targets = [r for r in _records.values() if r.get("status") in _ACTIVE_STATES]
+        targets = [r for r in _records.values()
+                   if r.get("status") in _ACTIVE_STATES and not r.get("_outlives_gateway")]
     return _interrupt_records(targets, "interrupt_all", reason, "Interrupted %d async delegation(s) (%s)")
 
 

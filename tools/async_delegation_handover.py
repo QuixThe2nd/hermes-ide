@@ -35,13 +35,17 @@ def record_detached_run(delegation_id: str, **run: Any) -> bool:
     if not delegation_id or not process_registry._is_gateway:
         return False
     try:
-        return _ad._update_delivery(
+        recorded = _ad._update_delivery(
             "UPDATE async_delegations SET task_json=json_set(task_json, '$.detached_run', json(?)), updated_at=? "
             "WHERE delegation_id=? AND state='running'", (json.dumps(run), time.time(), delegation_id))
     except Exception:
         logger.warning("Async delegation %s: a gateway that replaces this one will not know its run",
                        delegation_id, exc_info=True)
         return False
+    with _ad._records_lock:
+        if recorded and delegation_id in _ad._records:
+            _ad._records[delegation_id]["_outlives_gateway"] = True
+    return recorded
 
 
 def abandoned_runs() -> List[Dict[str, Any]]:
@@ -102,7 +106,7 @@ def _take_over(row: Dict[str, Any]) -> None:
         result_kind=task.get("result_kind") or "", interrupt_fn=None, progress_fn=None, startup_evidence=evidence,
         runner=partial(resume_lane, task["detached_run"], task["goal"], evidence),
         max_async_children=_get_max_async_children(), capacity_error=str,
-        adopted={"dispatched_at": row["dispatched_at"],
+        adopted={"dispatched_at": row["dispatched_at"], "_outlives_gateway": True,
                  **{key: task[key] for key in ("goal_id", *_ad._ROUTING_KEYS) if key in task}})
     if dispatch["status"] == "dispatched":
         logger.info("Took over async delegation %s; waiting for its run %s", delegation_id, task["detached_run"]["unit"])
