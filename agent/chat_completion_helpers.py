@@ -33,6 +33,7 @@ from agent.chat_completion_stream_monitor import StreamingWaitMonitor
 from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
 from agent.fast_mode import effective_request_overrides
 from agent.turn_context import substitute_api_content
+from agent.turn_usage_metrics import mark_request_start, note_request_usage, request_seconds
 from agent.gemini_native_adapter import is_native_gemini_base_url
 # Remote endpoints must never be fingerprinted: the probe waterfall is only valid for local/LM-Studio/Ollama
 # boxes. Non-Ollama remotes (sglang, vLLM, OpenAI-compat) expose Ollama-compat endpoints that can
@@ -2044,6 +2045,7 @@ def _summary_text(agent, response, **normalize_kwargs) -> str:
         # Router failure in a 200 envelope (#68396): an empty summary takes the retry slot.
         logger.warning("Iteration summary returned a router timeout shim; retrying")
         return ""
+    note_request_usage(agent, response, request_seconds(agent))
     normalized = agent._get_transport().normalize_response(response, **normalize_kwargs)
     if normalized.tool_calls:
         # No summary path executes tool calls; log so a tool-only response that falls into the
@@ -2124,6 +2126,7 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
         # One retry on an empty summary; a summary empty once its <think> block is stripped is NOT retried.
         final_response = _EMPTY_SUMMARY_RESPONSE
         for retry_count in (0, 1):
+            mark_request_start(agent)
             text = attempt(retry_count)
             if not text:
                 continue
@@ -3157,6 +3160,7 @@ class _StreamingCall(StreamingWaitMonitor):
                     # real HTTP request inside the announced call: row it.
                     from agent.context_injection_cards import emit_llm_call_retry
                     emit_llm_call_retry(self.agent, _stream_attempt)
+                    mark_request_start(self.agent)
                 try:
                     self.result["response"] = _with_stream_emitters(
                         self.agent, lambda: self._call_wire(stream_attempt_id))

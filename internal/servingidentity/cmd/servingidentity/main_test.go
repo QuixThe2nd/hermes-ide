@@ -96,6 +96,26 @@ func TestRequestMappingMatchesSharedTable(t *testing.T) {
 			if !reflect.DeepEqual(got, c.ExpectLines) {
 				t.Errorf("%s:\n got: %q\nwant: %q", c.Name, got, c.ExpectLines)
 			}
+		case "code_identity":
+			got, err := codeIdentityLinesFromRequest(request)
+			if err != nil || !reflect.DeepEqual(got, c.ExpectLines) {
+				t.Errorf("%s: %v\n got: %q\nwant: %q", c.Name, err, got, c.ExpectLines)
+			}
+		}
+	}
+}
+
+// TestCodeIdentityRejectsMalformedRequests: a request the binary cannot
+// replay must fail loudly, or the parity test would compare nothing.
+func TestCodeIdentityRejectsMalformedRequests(t *testing.T) {
+	for name, request := range map[string]map[string]any{
+		"no steps":         {"op": "code_identity", "version": "1.2.3"},
+		"steps not a list": {"op": "code_identity", "version": "1.2.3", "steps": "identity"},
+		"head not text": {"op": "code_identity", "version": "1.2.3",
+			"steps": []any{map[string]any{"ask": "identity", "head": 7}}},
+	} {
+		if lines, err := codeIdentityLinesFromRequest(request); err == nil {
+			t.Errorf("%s: want an error, got %q", name, lines)
 		}
 	}
 }

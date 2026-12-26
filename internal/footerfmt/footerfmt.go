@@ -24,6 +24,14 @@
 //     measured phase the legacy single "other" segment renders instead.
 //   - MergePhases folds the gateway's own setup/save spans into the agent's
 //     buckets by per-key sum before PhaseTail; negative values never count.
+//   - Speed ("45t/s") and cache share ("88% cache") come from one turn's
+//     summed main-model usage (Usage.Add). Speed is request throughput: the
+//     first-token wait counts, tools and failed attempts do not. The cache
+//     share covers only the calls that reported a cache counter: a reported
+//     miss renders "0% cache", an unreported counter is unknown rather than a
+//     miss, and a turn without any reported counter omits the field.
+//   - Context renders the measured prompt size with its share of the window:
+//     "66.6k ctx (12%)", or "66.6k ctx" when the window is unknown.
 package footerfmt
 
 import (
@@ -184,6 +192,7 @@ type LineInput struct {
 	ToolCalls     *int
 	APICalls      int
 	Phases        map[string]float64
+	Usage         Usage
 }
 
 // ContextPct renders the context-percentage field: 0–100, rounded, with "%".
@@ -193,14 +202,108 @@ func ContextPct(tokens, window int) string {
 	if window <= 0 || tokens < 0 {
 		return ""
 	}
-	pct := int(math.Round(float64(tokens) / float64(window) * 100))
-	if pct < 0 {
-		pct = 0
+	return percent(float64(tokens) / float64(window))
+}
+
+// percent renders a share as "0%" to "100%". Half-to-even matches the Python
+// twin's round(): 12.5 renders 12%.
+func percent(share float64) string {
+	return fmt.Sprintf("%.0f%%", math.Max(0, math.Min(100, math.RoundToEven(share*100))))
+}
+
+// TokenCount renders a token count: the plain integer below 1000, then one
+// decimal of k or M. A count that would round to "1000.0k" moves up to "1.0M".
+func TokenCount(tokens int) string {
+	if tokens < 1000 {
+		return fmt.Sprintf("%d", tokens)
 	}
-	if pct > 100 {
-		pct = 100
+	if text := fmt.Sprintf("%.1f", float64(tokens)/1e3); text != "1000.0" && tokens < 1e6 {
+		return text + "k"
 	}
-	return fmt.Sprintf("%d%%", pct)
+	return fmt.Sprintf("%.1fM", float64(tokens)/1e6)
+}
+
+// ContextField renders the prompt size and its share of the window. Without a
+// measured count it falls back to the bare ContextPct.
+func ContextField(tokens, window int) string {
+	pct := ContextPct(tokens, window)
+	if tokens <= 0 {
+		return pct
+	}
+	text := TokenCount(tokens) + " ctx"
+	if pct != "" {
+		text += " (" + pct + ")"
+	}
+	return text
+}
+
+// CallUsage is one successful main-model request as its provider reported it.
+// OutputTokens already includes reasoning; PromptTokens includes cached
+// tokens. A nil CacheReadTokens means the provider reported no cache data.
+type CallUsage struct {
+	PromptTokens    int
+	OutputTokens    int
+	CacheReadTokens *int
+	Seconds         float64
+}
+
+// Usage sums one turn's calls, mirroring agent/turn_usage_metrics.py.
+// PromptTokens and CacheReadTokens are the two sides of the cache share, so
+// both cover only the calls that reported a cache counter.
+type Usage struct {
+	OutputTokens    int
+	RequestSeconds  float64
+	PromptTokens    int
+	CacheReadTokens *int
+}
+
+// Add folds one call into the turn. Output tokens and seconds count only as a
+// pair, so a call missing either side cannot skew the speed. Prompt tokens
+// count only beside a reported cache counter, so a call without one cannot
+// pass for a miss.
+func (u *Usage) Add(call CallUsage) {
+	if call.OutputTokens > 0 && call.Seconds > 0 {
+		u.OutputTokens += call.OutputTokens
+		u.RequestSeconds += call.Seconds
+	}
+	if call.CacheReadTokens != nil {
+		u.PromptTokens += max(0, call.PromptTokens)
+		total := max(0, *call.CacheReadTokens)
+		if u.CacheReadTokens != nil {
+			total += *u.CacheReadTokens
+		}
+		u.CacheReadTokens = &total
+	}
+}
+
+// SpeedField renders tokens per request second: an integer from 10 up, one
+// decimal below. Unmeasured, non-finite and rounds-to-zero speeds render "".
+func SpeedField(tokens int, seconds float64) string {
+	if tokens <= 0 || !(seconds > 0) {
+		return ""
+	}
+	speed := float64(tokens) / seconds
+	if math.IsInf(speed, 0) {
+		return ""
+	}
+	text := fmt.Sprintf("%.1f", speed)
+	if text == "0.0" {
+		return ""
+	}
+	if speed >= 10 || text == "10.0" {
+		text = fmt.Sprintf("%.0f", speed)
+	}
+	return text + "t/s"
+}
+
+// CacheField renders the cached share of the prompt tokens of the calls that
+// reported a cache counter. A nil read count (no provider reported one) or an
+// empty prompt omits the field.
+func CacheField(read *int, prompt int) string {
+	if read == nil || prompt <= 0 {
+		return ""
+	}
+	return percent(float64(*read)/float64(prompt)) + " cache"
 }
 
 // APICallsField renders the call-count field: "1 call", "3 calls". Zero or
@@ -226,10 +329,10 @@ func overhead(turn, api, tool *float64) *float64 {
 }
 
 // FooterLine composes the full runtime-metadata footer in field order:
-// model (with effort), context %, turn/api/tool durations, the measured
-// phase tail, then the call count. Fields without data are skipped and the
-// non-empty segments join with " · " — the format_runtime_footer twin over
-// the default field set.
+// model (with effort), speed, context, cache share, turn/api/tool durations,
+// the measured phase tail, then the call counts. Fields without data are
+// skipped and the non-empty segments join with " · " — the
+// format_runtime_footer twin over the default field set.
 func FooterLine(in LineInput) string {
 	var segments []string
 	add := func(s string) {
@@ -238,7 +341,9 @@ func FooterLine(in LineInput) string {
 		}
 	}
 	add(ModelField(in.Model, in.Effort))
-	add(ContextPct(in.ContextTokens, in.ContextLength))
+	add(SpeedField(in.Usage.OutputTokens, in.Usage.RequestSeconds))
+	add(ContextField(in.ContextTokens, in.ContextLength))
+	add(CacheField(in.Usage.CacheReadTokens, in.Usage.PromptTokens))
 	if in.TurnTime != nil {
 		add(FormatDuration(*in.TurnTime))
 	}

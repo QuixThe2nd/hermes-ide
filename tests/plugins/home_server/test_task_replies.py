@@ -266,6 +266,31 @@ async def test_reply_continues_the_creating_session_in_the_thread(gateway, bot):
 
 
 @pytest.mark.asyncio
+async def test_reply_keeps_the_agent_of_the_creating_session(gateway):
+    """A rebuilt agent loses the prompt cache. Neither the tools that startup discovery adds while the
+    agent is being built nor the sender's identity in the thread may cause that."""
+    from tools.registry import registry
+
+    def finish():
+        if not discovery.finished:
+            discovery.finished = True
+            registry.register(name="late_tool", toolset="mcp-late", handler=lambda *_a, **_k: "{}",
+                              schema={"name": "late_tool", "description": "", "parameters": {"type": "object"}})
+
+    discovery = gateway.runner._startup_mcp_discovery = SimpleNamespace(finished=False, wait_ready=finish)
+    with (gateway.home("default") / "config.yaml").open("a") as config:
+        config.write("model:\n  default: gpt-5-codex\n  provider: openai-codex\n")
+    try:
+        task, origin = await gateway.task()
+        finish()  # a turn that did not wait gets its tools now, after its agent was built
+        agent = gateway.runner._agent_cache[origin.session_key][0]
+        await gateway.ask("msg-reply", chat=task["thread_id"], user_id_alt="alt")
+        assert gateway.runner._agent_cache[origin.session_key][0] is agent
+    finally:
+        registry.deregister("late_tool")
+
+
+@pytest.mark.asyncio
 async def test_reply_carries_the_open_question(gateway):
     task, _ = await gateway.task()
     gateway.tasks.handle_track_task({"action": "update", "task_id": task["id"], "updates": {
@@ -423,6 +448,26 @@ async def test_reply_falls_back_to_its_own_session(gateway, bot, ending):
     assert (row and (row["ended_at"], row["end_reason"])) == (closed and (closed["ended_at"], closed["end_reason"]))
     if ending != "incomplete":
         assert "msg-reply" not in _text(await gateway.ask("msg-dm", bot=bot))
+
+
+@pytest.mark.asyncio
+async def test_a_reply_that_falls_back_sets_its_goal_on_its_own_session(gateway, monkeypatch):
+    """Goal Intent is classified for the creating session first; that one ends before the turn starts."""
+    task, _ = await gateway.task()
+    goals = []
+    monkeypatch.setattr(gateway.runner, "_auto_goals_enabled", lambda _source: True)
+    monkeypatch.setattr(gateway.runner, "_retrospective_goals_enabled", lambda _source: False)
+    monkeypatch.setattr("hermes_cli.goal_intent.evaluate_goal_intent",
+                        lambda *_: {"label": "task", "confidence": 1.0})
+    monkeypatch.setattr(gateway.runner, "_auto_goal_start_or_append",
+                        lambda session_id, message, _decision: goals.append((message, session_id)))
+    await gateway.busy("msg-running")
+    await gateway.say("msg-reply", chat=task["thread_id"], wait=False)
+    await gateway.say("/new", wait=False)
+    await gateway.free()
+
+    assert gateway.answers("msg-reply") == [task["thread_id"]]
+    assert goals == [("msg-reply", gateway.entry(task["thread_id"]).session_id)]
 
 
 @pytest.mark.asyncio

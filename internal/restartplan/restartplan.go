@@ -351,6 +351,27 @@ func NotifyStoppingOnAction(action HardExitAction) bool {
 	return action == HardExitRequested
 }
 
+// KeepPingingOnAction reports whether a stopping gateway must keep sending
+// systemd WATCHDOG=1 until the stop has finished, given the hard-exit action
+// its successor evidence resolves to. The Python runtime applies it in
+// gateway/run_shutdown.py::_stop_systemd_watchdog.
+//
+// It is exactly the complement of NotifyStoppingOnAction, because systemd
+// disarms the unit's watchdog only when it learns that the unit is stopping:
+//
+//   - STOPPING=1 sent → systemd leaves the running state and TimeoutStopSec
+//     takes over. Pings mean nothing any more, so they end.
+//   - STOPPING=1 withheld → systemd still sees a running unit whose main PID
+//     is this process, and kills it after WatchdogSec without a ping. The stop
+//     waits for active work, which routinely takes longer than that, so the
+//     pings must go on for as long as the event loop turns.
+//
+// Ending the pings while withholding STOPPING=1 is the one combination that
+// turns a patient stop into a kill. The 2026-12-24 incident hit it.
+func KeepPingingOnAction(action HardExitAction) bool {
+	return !NotifyStoppingOnAction(action)
+}
+
 // ResolveRunnerNotifyStopping is the evidence-selection twin of the Python
 // runner gate (gateway/overlap_restart.py::stopping_notify_permitted):
 // whether THIS draining runner may tell systemd it is stopping. It derives

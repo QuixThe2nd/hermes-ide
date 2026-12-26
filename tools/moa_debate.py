@@ -1,13 +1,13 @@
 """Multi-agent debate tool: independent proposals + adversarial cross-critique.
 
-Debate variant of ``moa_ask``. Round 1 fans the question out to the
+Debate variant of ``delegate_moe_answerers``. Round 1 fans the question out to the
 configured MoA reference models for independent answers. Round 2 shows each
 advisor the *other* advisors' answers — anonymized, presentation-shuffled,
 truncated, and explicitly marked as untrusted data — and forces structured
 per-answer verdicts. An optional third round lets each advisor revise its own
 position after seeing the critiques aimed at it.
 
-Design constraints (from a moa_ask design review, Aug 2026):
+Design constraints (from a delegate_moe_answerers design review, Aug 2026):
 
 - The acting Hermes model remains the sole aggregator. No judge model call.
 - Fixed bounded rounds; never adaptive-until-convergence (no reliable signal,
@@ -63,26 +63,26 @@ _STANCE_RE = re.compile(r"STANCE:\s*(changed|unchanged)", re.IGNORECASE)
 _REASON_RE = re.compile(r"REASON:\s*(.+)", re.IGNORECASE)
 
 MOA_DEBATE_SCHEMA = {
-    "name": "moa_debate",
+    "name": "delegate_moe_debaters",
     "description": (
-        "Run a bounded multi-agent debate among the configured MoA reference "
-        "models: independent proposals, adversarial cross-critique with "
-        "structured verdicts, and an optional revision round. Use ONLY when "
-        "an actual debate helps — contested or high-stakes choices, "
-        "conflicting evidence, or material disagreement where adversarial "
-        "challenge is worth the cost. For ordinary Q&A, advice, opinion "
-        "gathering, and quick decisions, use moa_ask instead. You remain the "
-        "sole aggregator: the result contains the raw rounds plus mechanically "
-        "derived agreement data, never a manufactured consensus answer. "
-        "Post-critique agreement is weaker evidence than independent round-1 "
-        "agreement — weigh accordingly. Do not pass secrets."
+        "Run a bounded Mixture-of-Experts debate among the configured lineup "
+        "— the smartest models available, chosen in config: experts answer "
+        "independently, then critique each other's answers with structured "
+        "verdicts, with an optional revision round. Use for contested or "
+        "high-stakes choices where adversarial challenge is worth the extra "
+        "cost; for ordinary brainstorming and big decisions, use "
+        "delegate_moe_answerers instead. You remain the sole aggregator: the "
+        "result contains the raw rounds plus mechanically derived agreement "
+        "data, never a manufactured consensus answer. Post-critique agreement "
+        "is weaker evidence than independent round-1 agreement — weigh "
+        "accordingly. Do not pass secrets."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "question": {
                 "type": "string",
-                "description": "The contested question the advisors debate.",
+                "description": "The contested question the experts debate — any subject, not only technical ones.",
             },
             "evidence": {
                 "type": "string",
@@ -350,7 +350,7 @@ def _derived_max_tokens(preset: dict[str, Any], key: str, fraction: float, fallb
     return fallback
 
 
-def moa_debate(
+def delegate_moe_debaters(
     question: str,
     evidence: str | None = None,
     decision_needed: str | None = None,
@@ -360,9 +360,9 @@ def moa_debate(
     session_id: str | None = None,
 ) -> str:
     """Run a bounded debate among the MoA references; return rounds as JSON."""
-    # Same correlation contract as moa_ask: the reporter owns the
-    # per-invocation id, task_id rides along as turn context only.
-    report = tool_stage_reporter(session_id, task_id, "moa_debate")
+    # Same correlation contract as delegate_moe_answerers: the reporter owns
+    # the per-invocation id, task_id rides along as turn context only.
+    report = tool_stage_reporter(session_id, task_id, "delegate_moe_debaters")
 
     clean_question = str(question or "").strip()
     clean_evidence = str(evidence or "").strip()
@@ -456,7 +456,7 @@ def moa_debate(
         try:
             preset_name, preset = _default_preset()
         except Exception as exc:
-            logger.warning("Could not load MoA config for moa_debate: %s", exc)
+            logger.warning("Could not load MoA config for delegate_moe_debaters: %s", exc)
             _terminal("failure")
             return tool_error("could not load the active MoA configuration", success=False)
 
@@ -496,7 +496,7 @@ def moa_debate(
                 ),
             )
         except Exception as exc:  # Defensive: individual references already fail soft.
-            logger.warning("moa_debate proposal fan-out failed: %s", exc)
+            logger.warning("delegate_moe_debaters proposal fan-out failed: %s", exc)
             _fail_unresolved()
             _terminal("failure", advisors=len(reference_models), slots=_roster_rows())
             return tool_error("MoA debate proposal fan-out failed", success=False)
@@ -539,8 +539,8 @@ def moa_debate(
             return tool_error("all debate advisors failed in the proposal round", success=False)
 
         if len(ok_advisors) < 2:
-            # Degrade to a moa_ask-shaped single-advice result. A one-sided
-            # "debate" would manufacture false legitimacy.
+            # Degrade to a delegate_moe_answerers-shaped single-advice result.
+            # A one-sided "debate" would manufacture false legitimacy.
             only = ok_advisors[0]
             result = tool_result(
                 success=True,
@@ -556,7 +556,7 @@ def moa_debate(
                 agreement={},
                 guidance=(
                     "Only one advisor produced a proposal, so no debate round ran. "
-                    "Treat this as a single moa_ask-style opinion, not a "
+                    "Treat this as a single delegate_moe_answerers-style opinion, not a "
                     "debated position."
                 ),
             )
@@ -904,10 +904,10 @@ def _public_revision(revision: dict[str, Any], detail: str) -> dict[str, Any]:
 
 
 registry.register(
-    name="moa_debate",
+    name="delegate_moe_debaters",
     toolset="moa",
     schema=MOA_DEBATE_SCHEMA,
-    handler=lambda args, **kw: moa_debate(
+    handler=lambda args, **kw: delegate_moe_debaters(
         question=args.get("question", ""),
         evidence=args.get("evidence"),
         decision_needed=args.get("decision_needed"),

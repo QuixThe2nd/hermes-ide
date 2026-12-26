@@ -13,8 +13,8 @@ from tests.gateway.test_progress_codebox_lanes import (
     _progress_context,
 )
 
-FIRST = {"model": "gpt-5.2", "attempt": 1}
-RETRY = {"model": "gpt-5.2", "attempt": 2}
+FIRST = {"model": "gpt-5.2", "attempt": 1, "call": 1}
+RETRY = {"model": "gpt-5.2", "attempt": 2, "call": 2}
 
 
 def _run_ctx(grouping=None):
@@ -28,8 +28,8 @@ def test_rows_carry_the_model_and_number_retries():
     runner.progress_callback("llm.calling", "llm", None, FIRST)
     runner.progress_callback("llm.calling", "llm", None, RETRY)
     assert [ctx.progress_queue.get_nowait() for _ in range(2)] == [
-        "📤 Sending to LLM provider (gpt-5.2)",
-        "📤 Sending to LLM provider (gpt-5.2, retry 2)",
+        "📤 Sending to gpt-5.2",
+        "📤 Sending to gpt-5.2 (retry 2)",
     ]
 
 
@@ -37,6 +37,7 @@ def test_tool_progress_off_suppresses_the_line():
     runner, ctx = _run_ctx()
     ctx.tool_progress_enabled = False
     runner.progress_callback("llm.calling", "llm", None, FIRST)
+    runner.progress_callback("llm.served", "llm", None, FIRST)
     assert ctx.progress_queue.empty()
 
 
@@ -49,7 +50,7 @@ def test_junk_args_never_render():
 
 @pytest.mark.asyncio
 async def test_rows_join_the_accumulated_fenced_card():
-    """Same card as the injection lines: one message, edited in place."""
+    """Same card as the injection lines: one message, with only the newest call line, last."""
     runner, ctx = _run_ctx(grouping="accumulate")
     adapter = runner._runner._adapter
     runner.progress_callback("llm.calling", "llm", None, FIRST)
@@ -68,11 +69,19 @@ async def test_rows_join_the_accumulated_fenced_card():
             await task
         except asyncio.CancelledError:
             pass
-    # One message total — never a separate send per call; the final render
-    # of that one message is the shared 3-line box.
-    assert len(adapter.sent) == 1
-    assert adapter.sent[0].startswith("```\n📤 Sending to LLM provider")
-    final = adapter.edited[-1][1] if adapter.edited else adapter.sent[0]
-    assert final == ("```\n📤 Sending to LLM provider (gpt-5.2)\n"
-                     "🖥️ Injecting process info\n"
-                     "📤 Sending to LLM provider (gpt-5.2, retry 2)\n```")
+    # One message total — never a separate send per call, never two call lines.
+    assert adapter.sent == ["```\n🖥️ Injecting process info\n"
+                            "📤 Sending to gpt-5.2 (retry 2)\n```"]
+
+
+@pytest.mark.asyncio
+async def test_platform_without_edits_gets_no_message_from_a_correction():
+    class SendOnlyAdapter(FakeAdapter):
+        edit_message = None
+
+    runner, ctx = _run_ctx(grouping="accumulate")
+    adapter = runner._runner._adapter = SendOnlyAdapter()
+    runner.progress_callback("llm.calling", "llm", None, FIRST)
+    runner.progress_callback("llm.served", "llm", None, {**FIRST, "model": "claude-opus-5-6"})
+    await runner.send_progress_messages()
+    assert adapter.sent == [] and ctx.progress_queue.empty()

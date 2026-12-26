@@ -25,6 +25,7 @@ from agent.auxiliary_client import call_llm
 from agent.message_content import flatten_message_text
 from agent.moa_alternation import destination_key, is_role_alternation_rejection, merge_same_role_messages
 from agent.transports import get_transport
+from agent.turn_usage_metrics import request_stamper
 from agent.usage_pricing import CanonicalUsage
 
 from prompts.load import load
@@ -1220,6 +1221,9 @@ class MoAChatCompletions:
             reasoning_config=_aggregator_reasoning_config(aggregator),  # same policy as direct create()
             **stream_kwargs, **agg_runtime,
         )
+        if _agent is not None:
+            # Stamped here, after the advisor fan-out, and again by every send inside call_llm.
+            send = functools.partial(send, on_request_start=request_stamper(_agent))
         try:
             agg_response = send(messages=agg_messages)
         except Exception as exc:

@@ -47,6 +47,13 @@
 //	 "failed", "commits": …, "stat": …}
 //	  → prints the code-delta note ("" when nothing rides; a failed git
 //	    renders the could-not-compute form).
+//
+//	{"op": "code_identity", "version": "…", "steps": [{"ask": "identity" |
+//	 "version_info", "head": "…" | null, "stamp": {…install stamp…} | null,
+//	 "refresh": bool}, …]}
+//	  → prints the identity one process answers at each step, as a JSON
+//	    array of "source sha short-sha version" lines. head is what the
+//	    checkout's HEAD holds at that moment; null means no checkout.
 package main
 
 import (
@@ -79,6 +86,18 @@ func main() {
 		fmt.Println(servingidentity.CodeDeltaNote(
 			stringValue(request["stored"]), stringValue(request["code_sha"]),
 			deltaRenderFromRequest(request)))
+	case "code_identity":
+		lines, err := codeIdentityLinesFromRequest(request)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "servingidentity: %v\n", err)
+			os.Exit(2)
+		}
+		encoded, err := json.Marshal(lines)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "servingidentity: %v\n", err)
+			os.Exit(2)
+		}
+		fmt.Println(string(encoded))
 	case "owner_guard":
 		fmt.Println(servingidentity.OwnerAction(
 			intValue(request["serving_pid"]),
@@ -127,6 +146,25 @@ func main() {
 		fmt.Fprintf(os.Stderr, "servingidentity: unknown op: %q\n", op)
 		os.Exit(2)
 	}
+}
+
+// codeIdentityLinesFromRequest replays the request's steps as one process
+// lifetime. The steps are nested and typed, so they are decoded into the
+// library's own shape rather than picked out of the untyped request; a
+// request of the wrong shape is an error, never an empty answer.
+func codeIdentityLinesFromRequest(request map[string]any) ([]string, error) {
+	raw, err := json.Marshal(request)
+	if err != nil {
+		return nil, err
+	}
+	var replay servingidentity.CodeIdentityReplay
+	if err := json.Unmarshal(raw, &replay); err != nil {
+		return nil, fmt.Errorf("code_identity request: %w", err)
+	}
+	if len(replay.Steps) == 0 {
+		return nil, fmt.Errorf("code_identity request: no steps")
+	}
+	return replay.Lines(), nil
 }
 
 // snapshotFromRecord maps a persisted served-by record {pid, start_time}

@@ -863,7 +863,7 @@ def _memory_turn_start_and_prefetch(
     with timed_phase(agent, "mem"), suppress(Exception):
         if not is_trivial_prompt(_query):
             # Recall-start line: the prefetch below blocks the first model
-            # call for seconds; announce it on the lifecycle status rail.
+            # call for seconds; announce it before the lookup starts.
             # Best-effort — a broken presenter must never skip the recall.
             with suppress(Exception):
                 from gateway.context_injection_labels import (
@@ -1314,14 +1314,6 @@ def build_turn_context(
                     # already happened).
                     agent._memory_card_state = _mem_sha
                     remember_session_card_sha(getattr(agent, "session_id", None), _mem_sha)
-                    # Counted heading metadata, resolved like the card below. Incognito sessions
-                    # report no discrete count — "N memories recalled" over an incognito turn
-                    # would leak that recall happened at all.
-                    _recalled_count = None
-                    if not getattr(agent, "_incognito", False):
-                        with suppress(Exception):
-                            _count_fn = getattr(agent._memory_manager, "recalled_count", None)
-                            _recalled_count = _count_fn() if callable(_count_fn) else None
                     _progress_callback(
                         "context.injected",
                         "context",
@@ -1330,7 +1322,7 @@ def build_turn_context(
                             "content": _mem_content,
                             "injected_chars": len(_mem_content),
                             "sources": ["memory"],
-                            "recalled_count": _recalled_count,
+                            "kinds": ["saved_notes"],
                         },
                     )
         except Exception:

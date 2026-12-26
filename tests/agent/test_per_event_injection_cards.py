@@ -1,10 +1,11 @@
 """Per-event injection cards fire at each chokepoint that injects context.
 
-Goal/skill user messages, committed compaction summaries, mid-turn steers,
-spilled tool results and subdirectory AGENTS.md hints each card exactly once
-at the code path that lands them, and stay silent on the paths that inject
-nothing. Payload shapes are pinned against the Go twin by the shared table in
-tests/gateway/test_context_injection_labels.py; these assert the wiring.
+Goal/skill user messages, committed compaction summaries, mid-turn steers
+and subdirectory AGENTS.md hints each card exactly once at the code path that
+lands them, and stay silent on the paths that inject nothing, including an
+oversized result saved to disk. Payload shapes are pinned against the Go twin
+by the shared table in tests/gateway/test_context_injection_labels.py; these
+assert the wiring.
 """
 
 from __future__ import annotations
@@ -31,7 +32,6 @@ SKILL_MESSAGE = (
     "you to follow its instructions. The full skill content is loaded below.]\n"
     "# Research Skill\nDo the thing."
 )
-STUB = "<persisted-output>/tmp/spill-1.txt</persisted-output>\nOutput too large; read the file."
 HINTS = "[Subdirectory context discovered: pkg/AGENTS.md]"
 
 
@@ -166,7 +166,7 @@ def _tool_agent():
     return agent
 
 
-def _commit(agent, monkeypatch, *, result, hints="", spilled=None, persist_parts=None):
+def _commit(agent, monkeypatch, *, result, hints=""):
     from agent import tool_executor as te
     from tools.budget_config import DEFAULT_BUDGET
 
@@ -176,12 +176,8 @@ def _commit(agent, monkeypatch, *, result, hints="", spilled=None, persist_parts
     monkeypatch.setattr(te, "_flush_session_db_after_tool_progress", lambda *a, **k: True)
     monkeypatch.setattr(te, "_safe_callback", lambda *a, **k: None)
     agent._subdirectory_hints.check_tool_call = lambda name, args: hints
-    if spilled is not None:
-        monkeypatch.setattr(te, "maybe_persist_tool_result", lambda **kwargs: spilled)
-    if persist_parts is not None:
-        monkeypatch.setattr(te, "_persist_multimodal_text_parts", persist_parts)
     messages: list = []
-    ref = _ToolCallRef(name="read_file", args={"path": "x.py"}, task_id="default",
+    ref = _ToolCallRef(name="terminal", args={"command": "x"}, task_id="default",
                        call_id="c1", trace=[])
     _commit_tool_result(
         agent, messages, ref, result, budget=DEFAULT_BUDGET, tool_duration=0.1,
@@ -190,31 +186,31 @@ def _commit(agent, monkeypatch, *, result, hints="", spilled=None, persist_parts
     return messages
 
 
-def _stub_first_part(value, *_a, **_k):
-    value["content"][0]["text"] = STUB
-    return value
-
-
 @pytest.mark.parametrize(
     "commit_kwargs,expected",
     [
         pytest.param({"result": "file body"}, [], id="plain"),
-        pytest.param({"result": "small", "spilled": "small"}, [], id="unspilled_passthrough"),
         pytest.param({"result": "file body", "hints": HINTS}, [("subdirectory", HINTS)],
                      id="subdirectory_hint"),
-        pytest.param({"result": "x" * 9000, "spilled": STUB}, [("spillover", STUB)],
-                     id="spilled_string"),
-        pytest.param(
-            {"result": {"_multimodal": True, "content": [{"type": "text", "text": "y" * 9000}]},
-             "persist_parts": _stub_first_part},
-            [("spillover", STUB)], id="spilled_multimodal_part",
-        ),
     ],
 )
 def test_tool_result_chokepoint_cards(commit_kwargs, expected, monkeypatch):
     agent = _wire_cards(_tool_agent())
     _commit(agent, monkeypatch, **commit_kwargs)
     assert [(p["kinds"][0], p["content"]) for p in _cards(agent)] == expected
+
+
+@pytest.mark.parametrize("result", [
+    "x" * 150_000,
+    {"_multimodal": True, "content": [{"type": "text", "text": "y" * 150_000}]},
+], ids=["string", "multimodal_part"])
+def test_saving_an_oversized_result_shows_no_card(result, monkeypatch):
+    from tools.tool_result_storage import get_spillover_dir
+
+    agent = _wire_cards(_tool_agent())
+    _commit(agent, monkeypatch, result=result)
+    assert [f.stat().st_size for f in get_spillover_dir().iterdir()] == [150_000]
+    assert _cards(agent) == []
 
 
 def test_subdirectory_card_meta_names_the_loaded_files(monkeypatch):
@@ -250,7 +246,7 @@ def test_tool_message_bytes_identical_with_and_without_cards(monkeypatch):
     quiet = _tool_agent()
     quiet.tool_progress_callback = None
     wired = _wire_cards(_tool_agent())
-    kwargs = dict(result="x" * 9000, hints=HINTS, spilled=STUB)
+    kwargs = dict(result="x" * 9000, hints=HINTS)
     quiet_msgs = _commit(quiet, monkeypatch, **kwargs)
     wired_msgs = _commit(wired, monkeypatch, **kwargs)
 

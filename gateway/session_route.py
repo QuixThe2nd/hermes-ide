@@ -197,7 +197,7 @@ class GatewaySessionRouteMixin:
         """
         overflow = self._overflow_queue(session_key)
         if not overflow or not (
-                getattr(event, "_gateway_processing_deferred", False)
+                getattr(event, "_gateway_from_fifo", False)
                 or is_routed(event.source) or is_routed(overflow[0].source)):
             return False
         if session_key not in adapter._pending_messages:
@@ -218,6 +218,7 @@ class GatewaySessionRouteMixin:
             logger.info("Not resuming a turn of %s: that session ended", route.session_key)
             return False
         again = copy.copy(event)
+        again._goal_intent_task = None  # classified for the session that ended
         event._gateway_processing_deferred = True  # the copy is what gets processed
         await self._intake_adapter_for(source).handle_message(again)
         return False

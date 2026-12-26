@@ -736,6 +736,13 @@ func TestSharedTableCoversTheHonestyContract(t *testing.T) {
 		"code_delta_note_previous_not_recorded",
 		"code_delta_note_previous_unreadable",
 		"code_delta_note_capped_head_tail_with_marker",
+		// code identity: one resolution order, fixed until a refresh, and
+		// never at odds with the full version info
+		"code_identity_stamp_wins_over_git",
+		"code_identity_malformed_stamp_falls_through",
+		"code_identity_unreadable_head_has_no_commit",
+		"code_identity_fixed_until_refresh",
+		"code_identity_agrees_with_earlier_version_info",
 	} {
 		if !names[required] {
 			t.Errorf("shared table lost the %s case", required)

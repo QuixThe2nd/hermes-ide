@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -25,6 +26,7 @@ from unittest.mock import patch
 import pytest
 
 import gateway.serving_identity as si
+import hermes_cli.version_info as vi
 
 _REPO = Path(__file__).resolve().parents[2]
 _TABLE = _REPO / "internal" / "servingidentity" / "testdata" / "serving_cases.json"
@@ -92,6 +94,32 @@ def _parse_stored_record(stored):
     return parsed
 
 
+def _code_identity_lines(request: dict) -> list[str]:
+    """Ask the real module each step's question, with that step's stamp and HEAD on disk."""
+    lines = []
+    with tempfile.TemporaryDirectory() as root, \
+            patch.object(vi, "__version__", request["version"]), \
+            patch.object(vi, "_run_git", lambda *args: None), \
+            patch.object(vi, "_cached_version_info", None), \
+            patch.object(vi, "_cached_identity", None):
+        head, stamp = Path(root, ".git", "HEAD"), Path(root, "install-stamp.json")
+        head.parent.mkdir()
+        for step in request["steps"]:
+            head.write_text(step["head"] or "", encoding="utf-8")
+            stamp.write_text(json.dumps(step.get("stamp")), encoding="utf-8")
+            repo_dir = Path(root) if step["head"] else None
+            with patch.object(vi, "_resolve_repo_dir", lambda: repo_dir), \
+                    patch.object(vi, "_resolve_stamp_file", lambda: stamp):
+                if step["ask"] == "identity":
+                    got = vi.get_code_identity(refresh=step.get("refresh", False))
+                    answer = (got["source"], got["sha"], got["short_sha"], got["version"])
+                else:
+                    info = vi.get_version_info()
+                    answer = (info.source, info.commit, (info.commit or "")[:8], info.base_version)
+            lines.append(" ".join(part or "none" for part in answer))
+    return lines
+
+
 def _python_render(case: dict):
     if case["op"] == "note":
         with patch.object(si, "_static_identity_fields",
@@ -153,6 +181,8 @@ def _python_render(case: dict):
             runtime, transition = si.serving_turn_notes(
                 None, json.loads(request["stored"]) if request["stored"] else None)
         return [note for note in (runtime, transition) if note]
+    if case["op"] == "code_identity":
+        return _code_identity_lines(case["input"])
     request = case["input"]
     identify = request.get("identify")
     state = request.get("state") or {}
@@ -280,5 +310,12 @@ def test_shared_table_covers_the_honesty_contract():
         "code_delta_note_previous_not_recorded",
         "code_delta_note_previous_unreadable",
         "code_delta_note_capped_head_tail_with_marker",
+        # code identity: one resolution order, fixed until a refresh, and
+        # never at odds with the full version info
+        "code_identity_stamp_wins_over_git",
+        "code_identity_malformed_stamp_falls_through",
+        "code_identity_unreadable_head_has_no_commit",
+        "code_identity_fixed_until_refresh",
+        "code_identity_agrees_with_earlier_version_info",
     ):
         assert required in names, f"shared table lost the {required} case"

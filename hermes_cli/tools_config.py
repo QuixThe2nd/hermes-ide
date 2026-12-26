@@ -69,7 +69,7 @@ CONFIGURABLE_TOOLSETS = [
     ("connections",     "🔌 Connections",               "remote connector tools and account authorization"),
     ("clarify",         "❓ Clarifying Questions",      "clarify"),
     ("delegation",      "👥 Task Delegation",           "delegate_agent"),
-    ("moa",             "🧠 Mixture of Agents",        "moa_ask, moa_debate"),
+    ("moa",             "🧠 Mixture of Experts (MoE)", "delegate_moe_answerers, delegate_moe_debaters"),
     ("cronjob",         "⏰ Cron Jobs",                 "create/list/update/pause/resume/run, with optional attached skills"),
     ("discord",         "💬 Discord (read/participate)", "fetch messages, search members, create thread"),
     ("discord_admin",   "🛡️  Discord Server Admin",    "list channels/roles, pin, assign roles"),

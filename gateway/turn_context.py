@@ -38,7 +38,8 @@ class TurnContext:
     # Structured tool-stage events (MoA cards and automatic browser images).
     # The bus has a subscriber only while this turn owns a queue.
     stage_event_queue: Any = None
-    _stage_embed_adapter: Any = None
+    _stage_embed_adapter_snapshot: Any = None
+    _stage_embed_adapter_provider: Optional[Callable] = None
     _browser_progress_enabled: bool = False
 
     # --- mutable single-element containers (shared with the outer body) --
@@ -235,10 +236,10 @@ class TurnContext:
     # duplicate viewer event for the same call must not spawn a second card.
     _agent_viewer_cards_sent: set = field(default_factory=set)
 
-    @property
-    def _status_adapter(self):
-        """Re-resolve the status transport after a mid-turn hub reconnect; snapshot is turn-start fallback."""
-        provider = getattr(self, "_status_adapter_provider", None)
+    def _reconnectable_adapter(self, provider_attr: str, snapshot_attr: str):
+        """Live provider wins; the turn-start snapshot is the fallback when
+        the lookup misses or raises (hub reconnect in flight)."""
+        provider = getattr(self, provider_attr, None)
         if provider is not None:
             try:
                 live = provider()
@@ -246,7 +247,12 @@ class TurnContext:
                 live = None
             if live is not None:
                 return live
-        return getattr(self, "_status_adapter_snapshot", None)
+        return getattr(self, snapshot_attr, None)
+
+    @property
+    def _status_adapter(self):
+        """Re-resolve the status transport after a mid-turn hub reconnect; snapshot is turn-start fallback."""
+        return self._reconnectable_adapter("_status_adapter_provider", "_status_adapter_snapshot")
 
     @_status_adapter.setter
     def _status_adapter(self, value):
@@ -255,19 +261,28 @@ class TurnContext:
     @property
     def _live_status_adapter(self):
         """Re-resolve live-status transport after reconnect; snapshot preserves turn-start wiring."""
-        provider = getattr(self, "_live_status_adapter_provider", None)
-        if provider is not None:
-            try:
-                live = provider()
-            except Exception:
-                live = None
-            if live is not None:
-                return live
-        return getattr(self, "_live_status_adapter_snapshot", None)
+        return self._reconnectable_adapter("_live_status_adapter_provider", "_live_status_adapter_snapshot")
 
     @_live_status_adapter.setter
     def _live_status_adapter(self, value):
         self._live_status_adapter_snapshot = value
+
+    @property
+    def _stage_embed_adapter(self):
+        """Re-resolve the stage-card transport after a mid-turn hub reconnect.
+
+        A turn that started without stage-card support (snapshot None —
+        non-Discord, or tool progress off) never gains it mid-turn, even if a
+        capable adapter appears later."""
+        if getattr(self, "_stage_embed_adapter_snapshot", None) is None:
+            return None
+        return self._reconnectable_adapter(
+            "_stage_embed_adapter_provider", "_stage_embed_adapter_snapshot"
+        )
+
+    @_stage_embed_adapter.setter
+    def _stage_embed_adapter(self, value):
+        self._stage_embed_adapter_snapshot = value
 
     def mark_visible_progress(self) -> None:
         """Record a successful user-visible delivery for this turn (see

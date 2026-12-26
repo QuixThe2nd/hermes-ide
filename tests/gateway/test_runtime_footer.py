@@ -71,7 +71,7 @@ def test_format_footer_all_fields(monkeypatch, tmp_path):
         cwd=None,  # falls back to TERMINAL_CWD env var
         fields=("model", "context_pct", "cwd"),
     )
-    assert out == "gpt-5.4 · 68% · " + os.path.join("~", "projects", "hermes")
+    assert out == "gpt-5.4 · 68.0k ctx (68%) · " + os.path.join("~", "projects", "hermes")
 
 
 def test_format_footer_skips_missing_context_length():
@@ -82,10 +82,8 @@ def test_format_footer_skips_missing_context_length():
         cwd="/tmp/wd",
         fields=("model", "context_pct", "cwd"),
     )
-    # context_pct dropped silently; no "?%" artifact
-    assert "%" not in out
-    assert "gpt-5.4" in out
-    assert os.path.abspath("/tmp/wd") in out
+    # An unknown window drops the share, not the measured count; no "?%" artifact
+    assert out == "gpt-5.4 · 500 ctx · " + os.path.abspath("/tmp/wd")
 
 
 # ---------------------------------------------------------------------------
@@ -183,7 +181,7 @@ def test_format_footer_latency_in_field_order(monkeypatch, tmp_path):
         turn_seconds=65.0,
         fields=("model", "context_pct", "latency", "cwd"),
     )
-    assert out == "gpt-5.4 · 68% · 1m05s · ~"
+    assert out == "gpt-5.4 · 68.0k ctx (68%) · 1m05s · ~"
 
 
 # ---------------------------------------------------------------------------
@@ -192,7 +190,7 @@ def test_format_footer_latency_in_field_order(monkeypatch, tmp_path):
 # ---------------------------------------------------------------------------
 
 _DEFAULT_FOOTER_FIELDS = [
-    "model", "context_pct", "turn_time", "api_time", "tool_time", "overhead_time",
+    "model", "speed", "context_pct", "cache", "turn_time", "api_time", "tool_time", "overhead_time",
     "api_calls", "tool_calls",
 ]
 # An absolute path that survives _home_relative_cwd unchanged on every host
@@ -459,7 +457,7 @@ def test_enabled_without_fields_gives_timing():
         context_tokens=50_000, context_length=1_000_000,
         turn_time=20.0, api_time=12.0, tool_time=5.0, api_calls=3, tool_calls=9,
     )
-    assert out == "gpt-5.4 · 5% · 20s · api 12s · tools 5.0s · other 3.0s · 3 calls · 9 tools"
+    assert out == "gpt-5.4 · 50.0k ctx (5%) · 20s · api 12s · tools 5.0s · other 3.0s · 3 calls · 9 tools"
 
 
 def test_footer_compact_reference_case():
@@ -470,7 +468,7 @@ def test_footer_compact_reference_case():
         context_tokens=23_000, context_length=100_000,
         turn_time=14.9, api_time=11.0, tool_time=0.0, api_calls=1, tool_calls=0,
     )
-    expected = "opus-5-5 · 23% · 15s · api 11s · tools 0 · other 3.9s · 1 call"
+    expected = "opus-5-5 · 23.0k ctx (23%) · 15s · api 11s · tools 0 · other 3.9s · 1 call"
     assert build_footer_line(model="claude-opus-5-5", **common) == expected
     assert build_footer_line(model="anthropic/claude-opus-5-5", **common) == expected
 
@@ -501,22 +499,24 @@ def test_turn_metrics_keeps_timing_tool_calls_and_phase_times():
     result = {"api_time": 1.5, "tool_time": 2.5, "tool_calls": 4, "final_response": "x"}
     assert turn_metrics(result) == {
         "api_time": 1.5, "tool_time": 2.5, "tool_calls": 4,
-        "mem_time": None, "setup_time": None, "compress_time": None, "save_time": None,
+        "mem_time": None, "setup_time": None, "compress_time": None, "save_time": None, "turn_usage": None,
     }
     result["mem_time"] = 3.2
     assert turn_metrics(result)["mem_time"] == 3.2
     assert turn_metrics(None) == {
         "api_time": None, "tool_time": None, "tool_calls": None,
-        "mem_time": None, "setup_time": None, "compress_time": None, "save_time": None,
+        "mem_time": None, "setup_time": None, "compress_time": None, "save_time": None, "turn_usage": None,
     }
 
 
 @pytest.mark.parametrize(
     "model,tokens,window,cwd,expected",
     [
-        ("openai/gpt-5.4", 50_247, 1_000_000, _VAR_DATA, "gpt-5.4 · 5%"),
+        ("openai/gpt-5.4", 50_247, 1_000_000, _VAR_DATA, "gpt-5.4 · 50.2k ctx (5%)"),
         ("m", 0, None, _VAR_DATA, "m"),
-        ("", 10, 100, "", "10%"),
+        ("", 10, 100, "", "10 ctx (10%)"),
+        ("", 999_950, None, "", "1.0M ctx"),
+        ("", 120_000, 100_000, "", "120.0k ctx (100%)"),
     ],
 )
 def test_default_footer_omits_cwd_and_unmeasured_fields(
@@ -540,8 +540,21 @@ def test_default_build_footer_line_ignores_turn_seconds(monkeypatch):
     )
     baseline = build_footer_line(**common)
     with_timing = build_footer_line(**common, turn_seconds=125.0)
-    assert baseline == "gpt-5.4 · 5%"
+    assert baseline == "gpt-5.4 · 50.2k ctx (5%)"
     assert with_timing == baseline
+
+
+@pytest.mark.parametrize("usage,expected", [
+    ({"output_tokens": 996, "request_seconds": 100.0}, "10t/s"),  # never "10.0t/s"
+    ({"output_tokens": 1, "request_seconds": 1_000.0}, ""),
+    ({"output_tokens": 50, "request_seconds": 5e-324}, ""),
+    ({"output_tokens": 50, "request_seconds": float("nan")}, ""),
+    ({"prompt_tokens": 100, "cache_read_tokens": 120}, "100% cache"),
+    ({"prompt_tokens": 0, "cache_read_tokens": 5}, ""),
+])
+def test_usage_fields_edges(usage, expected):
+    """Edges shared with the Go twin; footerfmt_test.go holds the full tables."""
+    assert build_footer_line(model=None, context_tokens=0, context_length=None, usage=usage) == expected
 
 
 # ---------------------------------------------------------------------------

@@ -74,7 +74,7 @@ def _truncate_stdout_text(stdout_text: str) -> Tuple[str, Dict[str, Any]]:
         metadata["stdout_spill_path"] = spill_path
         metadata["warning"] = ("execute_code stdout was truncated (head/tail shown); the "
                                f"script did run. FULL output saved to {spill_path} — page it "
-                               f'with read_file(path="{spill_path}", offset=...) instead of re-running.')
+                               f'with read_file(path="{spill_path}", char_offset=1) instead of re-running.')
     return text, metadata
 
 
@@ -116,9 +116,9 @@ _TOOL_STUBS = {
     "web_extract": ("urls: list, char_limit: int = None",
         '"""Extract content from URLs (no LLM summarization). Returns dict with results list of {url, title, content, error}. Pages over char_limit (default 15000) are head+tail truncated with the full text stored on disk; the content footer gives the path. content is markdown."""',
         '{"urls": urls, "char_limit": char_limit}'),
-    "read_file": ("path: str, offset: int = 1, limit: int = 2000, description: str = None",
-        '"""Read a file (1-indexed lines). Returns dict with "content" and "total_lines". description: one short phrase saying WHY you are reading the file (progress display, like the terminal stub)."""',
-        '{"path": path, "offset": offset, "limit": limit, "description": description}'),
+    "read_file": ("path: str, offset: int = 1, limit: int = 2000, char_offset: int = None, description: str = None",
+        '"""Read a file (1-indexed lines). Returns dict with "content" and "total_lines". char_offset: return raw text from that 1-indexed character instead; "content" then ends in a line naming the next char_offset, or End. description: one short phrase saying WHY you are reading the file (progress display, like the terminal stub)."""',
+        '{"path": path, "offset": offset, "limit": limit, "char_offset": char_offset, "description": description}'),
     "write_file": ("path: str, content: str, cross_profile: bool = False, description: str = None",
         '"""Write content to a file (always overwrites). Returns dict with status. description: one short phrase saying WHY (progress display)."""',
         '{"path": path, "content": content, "cross_profile": cross_profile, "description": description}'),
@@ -790,7 +790,7 @@ _TOOL_DOC_LINES = [
     ("web_extract", "  web_extract(urls: list[str], char_limit: int = None) -> dict\n"
      "    Returns {\"results\": [{\"url\", \"title\", \"content\", \"error\"}, ...]} where content is markdown.\n"
      "    No LLM summarization. Pages over char_limit (default 15000) are head+tail truncated; full text stored on disk (path in the content footer)."),
-    ("read_file", "  read_file(path: str, offset: int = 1, limit: int = 2000) -> dict\n"
+    ("read_file", "  read_file(path: str, offset: int = 1, limit: int = 2000, char_offset: int = None) -> dict\n"
      "    Lines are 1-indexed. Returns {\"content\": \"...\", \"total_lines\": N}"),
     ("write_file", "  write_file(path: str, content: str) -> dict\n    Always overwrites the entire file."),
     ("search_files", "  search_files(pattern: str, target=\"content\", path=\".\", file_glob=None, limit=50, order=\"discovery\") -> dict\n"

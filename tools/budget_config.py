@@ -6,9 +6,9 @@ from typing import Dict
 
 from agent.model_metadata import CHARS_PER_TOKEN
 
-# Never overridden; read_file=inf prevents infinite persist->read->persist loops,
-# skill_view=inf keeps instructional content inline and complete (spilled
-# preview+path stubs would paginate what must be read in full).
+# Never overridden; read_file=inf because it is how saved results are read back (saving
+# a page would only start another; tool_result_pages.fit_page shortens it), skill_view=inf keeps
+# instructional content inline and complete (paging it would let the model stop after page one).
 PINNED_THRESHOLDS: Dict[str, float] = {"read_file": float("inf"), "skill_view": float("inf")}
 
 # Single source of truth for the defaults; tool_result_storage.py imports these.
@@ -54,15 +54,15 @@ def _configured_mcp_result_size() -> int:
 
 
 def _configured_result_size() -> int:
-    """Read ``tool_budget.result_size_chars`` — the general per-result spillover
-    threshold; any error, missing key or non-positive value returns the default."""
+    """Read ``tool_budget.result_size_chars`` — the general per-result spillover threshold and the
+    largest later ``char_offset`` page; any error, missing key or non-positive value returns the default."""
     return _positive_int_or_default(
         _tool_budget_block().get("result_size_chars"), DEFAULT_RESULT_SIZE_CHARS)
 
 
 def _configured_preview_size() -> int:
-    """Read ``tool_budget.preview_chars`` — the inline snippet kept when a result
-    spills; any error, missing key or non-positive value returns the default."""
+    """Read ``tool_budget.preview_chars`` — the size of page one, kept inline when a result
+    is saved; any error, missing key or non-positive value returns the default."""
     return _positive_int_or_default(
         _tool_budget_block().get("preview_chars"), DEFAULT_PREVIEW_SIZE_CHARS)
 

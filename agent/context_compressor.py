@@ -1762,7 +1762,11 @@ def _sum_template(template: str, **defaults):
 # tool_name -> (name, args, content, content_len, line_count) -> one-line summary.
 _TOOL_RESULT_SUMMARIZERS = {
     "terminal": _sum_terminal,
-    "read_file": _sum_template("[read_file] read {path} from line {offset} ({content_len:,} chars)", path="?", offset=1),
+    "read_file": lambda name, args, content, content_len, line_count: (
+        f"[read_file] read {args.get('path', '?')} from "
+        + (f"char {args['char_offset']}" if args.get("char_offset") else f"line {args.get('offset', 1)}")
+        + f" ({content_len:,} chars)"
+    ),
     "write_file": _sum_write_file,
     "search_files": _sum_search_files,
     "patch": _sum_template("[patch] {mode} in {path} ({content_len:,} chars result)", mode="replace", path="?"),

@@ -1917,9 +1917,9 @@ class TestExecuteToolCalls:
         big_result = "x" * 150_000
         with patch("model_tools.handle_function_call", return_value=big_result):
             agent._execute_tool_calls(mock_msg, messages, "task-1")
-        # Content should be replaced with persisted-output or truncation
+        # Content should be replaced with its first page or truncated
         assert len(messages[0]["content"]) < 150_000
-        assert ("Truncated" in messages[0]["content"] or "<persisted-output>" in messages[0]["content"])
+        assert ("Truncated" in messages[0]["content"] or "Next page: read_file(" in messages[0]["content"])
 
     def test_quiet_tool_output_suppressed_when_progress_callback_present(self, agent):
         tc = _mock_tool_call(name="web_search", arguments='{"q":"test"}', call_id="c1")

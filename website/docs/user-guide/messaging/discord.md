@@ -489,6 +489,7 @@ An opt-in judge for *ambient* traffic — messages that ping no one. In the chan
 ```yaml
 discord:
   response_gate:
+    enabled: true             # default; false keeps the block but turns the gate off
     provider: jev             # only provider; anything else refuses to load
     channels:                 # explicit opt-in list — no "*"
       - 1234567890
@@ -500,16 +501,18 @@ discord:
     timeout_seconds: 3.0      # per-request budget; over budget means deny
     context_messages: 10      # recent same-channel messages sent as evidence
     context_chars: 8000       # total character budget for that evidence block
-    model: jev-1.14.0  # judge model; fixed default, no fallback chain
+    model: jev-preview  # judge model; moving alias (see below), no fallback chain
     # bot_name: Huhn            # optional judge-facing name; default: connected bot identity
     threads_require_membership: true  # threads stay silent until the bot has participated (default)
 ```
 
 **Bot identity.** The optional `bot_name` is a non-empty string used for the judge's assistant identity and its address examples; surrounding whitespace is trimmed. When it is unset or `null`, the gate uses the connected Discord bot's display name, then its username/name, then `assistant`. Automatic identity is refreshed on every Discord READY before message processing resumes, keeping question examples and judge state aligned across reconnects; a configured `bot_name` remains fixed.
 
+**Judge model.** The default, `jev-preview`, is a moving alias: the latest preview when one exists, otherwise the same model as `jev-latest`. Verdicts can therefore shift without a config change or a Hermes update. To pin the gate, set `model` to a versioned ID such as `jev-1.16.0`; use the bare name, because a `typesafe/` prefix is rejected.
+
 **Modes.** `shadow` runs the judge and logs the verdict but never changes behavior — use it to see what the gate *would* have done before trusting it. `enforce` makes the verdict binding: an approved ambient message wakes the bot normally, and every other message in the gated channels stays silent.
 
-**The decision.** Each candidate is judged in one bounded request that asks three `noul` questions (each scored `0..1`): `addresses_bot` — does the message speak directly to the bot by name; `continues_bot_thread` — does it follow up on a conversation the bot was recently part of; `noise` — is it conversational noise with nothing to answer. The verdict is composed from the three components: **allow when `addresses_bot > addresses_bot_min`, or when `continues_bot_thread > continues_bot_thread_min` and `noise < noise_max`** — a direct address always admits, and a genuine thread follow-up admits unless the message is noise. The three cutoffs default to `0.5`, `0.6` and `0.4` (the historical fixed values, so an existing config behaves exactly as before) and each is settable per profile — for example `addresses_bot_min: 0.85`, `continues_bot_thread_min: 0.90`, `noise_max: 0.20` admits only much more confident candidates. Each must be a finite number in `0..1`; anything else refuses to load. The comparisons stay strict, so a score exactly on a cutoff never admits through that branch. Changes apply on the next gateway restart — unlike the reaction gate, this block has no live reload. A missing or invalid component fails closed (deny). The `threshold` key is still accepted and validated so existing configs keep loading, but it no longer influences the verdict.
+**The decision.** Each candidate is judged in one bounded request that asks four `noul` questions (each scored `0..1`): `addresses_bot` — does the message speak directly to the bot by name; `continues_bot_thread` — does it follow up on a conversation the bot was recently part of; `joins_bot_thread` — is someone else joining an exchange the bot is part of and asking for its answer; `noise` — is it conversational noise with nothing to answer. The verdict is composed from the four components: **allow when `addresses_bot > addresses_bot_min`, or when `noise < noise_max` and either `continues_bot_thread` or `joins_bot_thread` is above `continues_bot_thread_min`** — a direct address always admits, and a genuine thread follow-up admits unless the message is noise. The three cutoffs default to `0.5`, `0.6` and `0.4` (the historical fixed values, so an existing config behaves exactly as before) and each is settable per profile — for example `addresses_bot_min: 0.85`, `continues_bot_thread_min: 0.90`, `noise_max: 0.20` admits only much more confident candidates. Each must be a finite number in `0..1`; anything else refuses to load. The comparisons stay strict, so a score exactly on a cutoff never admits through that branch. A missing or invalid component fails closed (deny). The `threshold` key is still accepted and validated so existing configs keep loading, but it no longer influences the verdict.
 
 **Explicit triggers never consult it.** `@mentions`, replies to the bot, `mention_patterns` wake words, slash commands, and DMs all keep their existing paths with no judge round-trip. Only unprompted text is judged, and text that pings another human is judged rather than preempted — it may be meant for someone else and still be worth answering.
 
@@ -518,6 +521,8 @@ discord:
 **Evidence.** The judge sees the candidate message plus a bounded window of recent messages from the same channel or thread — up to `context_messages` messages and `context_chars` characters. Nothing from other channels, and nothing beyond that window.
 
 **Fail-closed.** A timeout, a malformed answer, or a missing `LITELLM_API_KEY` (a litellm virtual key) means a silent deny in `enforce`; the gate never admits on failure. Because a silent deny is easy to miss, `enforce` without a usable key also logs one loud warning at startup — `shadow` does not. The key is read once at connect time from the profile environment, so it must be set before the gateway starts; it is not a `config.yaml` key.
+
+**Live reload.** Edits to this block apply within a few seconds, with no restart; the rules are the ones under **Live reload** in [`reaction_gate`](#discordreaction_gate). The gate keeps the recent messages it has already seen across an edit, so follow-ups are still recognized.
 
 Values outside the documented ranges (threshold or any of the three cutoffs outside `0..1`, `timeout_seconds` above `30`, oversized context bounds) refuse to load rather than quietly degrading into "admit everything".
 
@@ -547,11 +552,13 @@ discord:
     timeout_seconds: 3.0       # per-request budget; over budget means no reaction
     context_messages: 10       # recent same-channel messages sent as evidence
     context_chars: 8000        # total character budget for that evidence block
-    model: jev-1.14.0  # judge model; fixed default, no fallback chain
+    model: jev-preview  # judge model; moving alias (see below), no fallback chain
     decision_formula: 'abstain < 0.5 or (emoji_count >= 2 and top > 5 * second)'  # the default rule, spelled out
     include_threads: true            # a listed parent channel id also selects its threads (default)
     threads_require_membership: true  # in-scope threads stay silent until the bot has participated (default)
 ```
+
+**Judge model.** `model` defaults to the moving alias `jev-preview` and can be pinned to a versioned ID, exactly as in [`response_gate`](#discordresponse_gate). Each gate has its own `model`, so pin both if both should stay fixed.
 
 **The decision rule.** The judge returns a probability for every offered option. The bot reacts with the highest-probability whitelisted emoji when **either** `P(None) + P(Other)` is **strictly below `0.5`**, **or** the top emoji's probability is **strictly greater than `5`×** the second-highest emoji's (`None` and `Other` are ignored for that ratio; exactly `5`× does not fire). At `0.5` or above it does nothing unless the runaway-winner branch fires; the reaction is still the argmax emoji. An abstention option is allowed to top the distribution on its own under the first branch: with `None = 0.30`, `Other = 0.19` and `👍 = 0.31` the sum is `0.49`, so the bot reacts with 👍. Under the second branch, with `None = 0.74`, `Other = 0.03`, `👍 = 0.20` and `❤️ = 0.03` the sum is `0.77`, yet the bot reacts with 👍 because `0.20 > 5 × 0.03`. An exact tie between emojis resolves to the one listed first in `emojis`.
 
@@ -573,9 +580,9 @@ discord:
 
 **Fail-closed.** A missing `LITELLM_API_KEY` (a litellm virtual key), timeout, transport error, malformed answer, unknown option, or an incoherent probability distribution means *no reaction* — never a fallback emoji and never a text reply. Like the speaking gate, the key is read once at connect time from the profile environment, not from `config.yaml`.
 
-**Live reload.** Edits to the `reaction_gate` block in `config.yaml` are picked up by the running adapter within a few seconds — no restart needed. The reload resolves the block exactly like startup does (including the [managed-scope](/user-guide/managed-scope) overlay and the nested `gateway.platforms.discord` / `platforms.discord` / `gateway.discord` spellings), so a live edit has the same effect as a restart, and administrator-pinned values cannot be bypassed by editing the user file. An invalid edit — broken YAML, a non-mapping document (including an empty file mid-save), or a block that fails validation — keeps the active gate; removing the block from an otherwise valid file, or setting `enabled: false`, turns it off. That includes `decision_formula`: changing thresholds or flipping `or` to `and` applies on the next decision after the reload, with no restart or reconnect.
+**Live reload.** Edits to the `reaction_gate` and [`response_gate`](#discordresponse_gate) blocks in `config.yaml` are picked up by the running adapter within a few seconds — no restart needed. The reload resolves each block exactly like startup does (including the [managed-scope](/user-guide/managed-scope) overlay and the nested `gateway.platforms.discord` / `platforms.discord` / `gateway.discord` spellings), so a live edit has the same effect as a restart, and administrator-pinned values cannot be bypassed by editing the user file. An invalid edit — broken YAML, a non-mapping document (including an empty file mid-save), or a block that fails validation — keeps the active gate; removing the block from an otherwise valid file, or setting `enabled: false`, turns it off, and adding a block turns its gate on. That includes `decision_formula`: changing thresholds or flipping `or` to `and` applies on the next decision after the reload, with no restart or reconnect. The two blocks are applied separately, so a mistake in one never holds back or disables the other gate. A message already being judged finishes under the settings it started with, and the judge key is never re-read.
 
-**Shared-hub reconnects.** When profiles share one Discord bot token, the hub keeps one transport but lets a named profile adopt a default-owned reaction-gate watcher. The adoption refreshes the watcher’s config path, managed overlay, and reaction-judge credential. A later default or unscoped reconnect cannot overwrite that named profile’s watcher; a same-profile reconnect refreshes it.
+**Shared-hub reconnects.** When profiles share one Discord bot token, the hub keeps one transport but lets a named profile adopt a default-owned gate watcher, which serves both gates. The adoption refreshes the watcher’s config path, managed overlay, and judge credential. A later default or unscoped reconnect cannot overwrite that named profile’s watcher; a same-profile reconnect refreshes it.
 
 Values outside the documented ranges (`timeout_seconds` above `30`, more than `32` emojis, emojis longer than `32` characters, criteria text above `500` characters, oversized context bounds, a `None`/`Other` entry in `emojis` — those two options are fixed — or an invalid `decision_formula`) refuse to load or leave the gate off rather than quietly degrading.
 

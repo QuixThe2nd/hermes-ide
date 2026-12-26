@@ -1190,6 +1190,13 @@ class GatewayAdapterLifecycleMixin:
                     profile_name,
                 )
                 continue
+            from gateway.overlap_restart import (
+                HELD_ADAPTER_CONNECT, connect_unless_draining, defer_adapter_until_authoritative,
+                defer_secondary_adapter, held_adapter_action, hold_secondary_adapter,
+            )
+            if held_adapter_action(self) != HELD_ADAPTER_CONNECT:
+                hold_secondary_adapter(self, profile_name, platform)
+                continue
             try:
                 with _profile_runtime_scope(profile_home, hydrate_secrets=False):
                     adapter = self._create_adapter(platform, platform_config)
@@ -1273,17 +1280,17 @@ class GatewayAdapterLifecycleMixin:
                     continue
 
             self._configure_profile_adapter(adapter, profile_name, platform)
-            from gateway.overlap_restart import defer_adapter_until_authoritative, defer_secondary_adapter
             if defer_adapter_until_authoritative(self, adapter):
                 defer_secondary_adapter(self, profile_name, platform)
                 continue
 
             try:
                 with _profile_runtime_scope(profile_home, hydrate_secrets=False):
-                    success = await self._connect_initial_adapter_with_timeout(
-                        adapter, platform
-                    )
-                if success:
+                    success = await connect_unless_draining(self, adapter, platform)
+                if success is None:
+                    await self._startup_teardown_adapter(adapter, platform)
+                    hold_secondary_adapter(self, profile_name, platform)
+                elif success:
                     profile_map[platform] = adapter
                     if credential_claim is not None:
                         claimed[credential_claim] = profile_name

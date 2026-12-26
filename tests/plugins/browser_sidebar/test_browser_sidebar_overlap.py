@@ -22,6 +22,7 @@ import json
 import os
 import socket
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -495,3 +496,44 @@ async def test_status_rpc_reports_nonsecret_generation_state(short_af_unix_path)
         assert status["current_generation"] == successor.adapter._generation_id
         assert TOKEN not in json.dumps(status)
         await ws.close()
+
+
+async def test_forwarded_restart_reaches_the_newest_sidebar_generation(short_af_unix_path):
+    """Live incident: the newest generation's sidebar client dropped the hub's
+    ``restart_request`` control, so the predecessor's restart timed out."""
+    async with _HubSidebar(short_af_unix_path) as hub:
+        old, newest = hub.add_gateway("old"), hub.add_gateway("newest")
+        await old.connect()
+        await newest.connect()
+        requester = {"platform": "discord", "chat_id": "42"}
+        calls = []
+
+        async def _handler(**kwargs):
+            # Only a free read loop can deliver this RPC's own reply.
+            await newest.adapter._call("ping")
+            calls.append(kwargs)
+            return {"status": "restarting", "active_agents": 0}
+
+        newest.adapter.set_restart_request_handler(_handler)
+        result = await old.adapter.forward_restart_to_newest(
+            restart_hub=True, requester=requester, timeout=3)
+        assert result == {"status": "restarting", "active_agents": 0}
+        assert calls == [{"restart_hub": True, "requester": requester}]
+
+
+@pytest.mark.parametrize("method, failure, named", [
+    ("no_such_control", None, "unknown"),
+    ("restart_request", None, "not wired"),
+    ("restart_request", TimeoutError(), "TimeoutError"),
+])
+async def test_sidebar_refuses_controls_with_a_named_error(
+    short_af_unix_path, method, failure, named,
+):
+    async with _HubSidebar(short_af_unix_path) as hub:
+        gateway = hub.add_gateway("only")
+        await gateway.connect()
+        if failure is not None:
+            gateway.adapter.set_restart_request_handler(AsyncMock(side_effect=failure))
+        with pytest.raises(RuntimeError, match=named):
+            await hub.server._request_generation_control(
+                gateway.adapter._generation_id, method, {}, timeout=3)

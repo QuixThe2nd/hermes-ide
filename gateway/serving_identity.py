@@ -57,9 +57,8 @@ _identity_cache: Optional[dict[str, Any]] = None
 def _static_identity_fields() -> dict[str, Any]:
     """pid / start fingerprint / code sha of this process, computed once.
 
-    These never change for the life of the process, and
-    ``_get_code_identity_fields`` shells out to git — far too slow to repeat
-    per turn. Re-derived if the process pid changes (tests monkeypatch
+    These never change for the life of the process, so they are read once
+    rather than per turn. Re-derived if the process pid changes (tests monkeypatch
     ``os.getpid``), so a stale cache can never name the wrong process.
     """
     global _identity_cache

@@ -282,44 +282,18 @@ class MatrixHubClientAdapter(HubOverlapClientMixin, MatrixAdapter):
                 self.name, exc,
             )
 
-    async def _receive_control(self, message: Dict[str, Any]) -> None:
-        try:
-            method = message.get("method")
-            params = message.get("params") or {}
-            if method == "restart_request":
-                response = {
-                    "type": "control_result", "id": message.get("id"),
-                    "result": await self._restart_request_control(params),
-                }
-                if self._writer is not None:
-                    async with self._write_lock:
-                        self._writer.write((json.dumps(response, separators=(",", ":")) + "\n").encode())
-                        await self._writer.drain()
-                return
-            if method != "matrix_reaction":
-                raise ValueError("unknown Matrix hub control method")
-            event = SimpleNamespace(**(params.get("event") or {}))
-            await MatrixAdapter._on_reaction(self, event)
-            content = getattr(event, "content", {})
-            relates_to = (content.get("m.relates_to", {}) if isinstance(content, dict)
-                          else getattr(content, "relates_to", {}))
-            prompt_event_id = (relates_to.get("event_id", "") if isinstance(relates_to, dict)
-                               else str(getattr(relates_to, "event_id", "") or ""))
-            registries = (
-                self._model_picker_prompts_by_event,
-                self._choice_picker_prompts_by_event,
-            )
-            response = {
-                "type": "control_result", "id": message.get("id"),
-                "result": {"prompt_pending": any(
-                    prompt_event_id in registry for registry in registries)},
-            }
-        except Exception as exc:
-            response = {"type": "control_result", "id": message.get("id"), "error": str(exc)}
-        if self._writer is not None:
-            async with self._write_lock:
-                self._writer.write((json.dumps(response, separators=(",", ":")) + "\n").encode())
-                await self._writer.drain()
+    async def _platform_control(self, method: Any, params: Dict[str, Any]) -> Any:
+        if method != "matrix_reaction":
+            return await super()._platform_control(method, params)
+        event = SimpleNamespace(**(params.get("event") or {}))
+        await MatrixAdapter._on_reaction(self, event)
+        content = getattr(event, "content", {})
+        relates_to = (content.get("m.relates_to", {}) if isinstance(content, dict)
+                      else getattr(content, "relates_to", {}))
+        prompt_event_id = (relates_to.get("event_id", "") if isinstance(relates_to, dict)
+                           else str(getattr(relates_to, "event_id", "") or ""))
+        registries = (self._model_picker_prompts_by_event, self._choice_picker_prompts_by_event)
+        return {"prompt_pending": any(prompt_event_id in registry for registry in registries)}
 
     async def _rpc(self, method: str, *args: Any, **kwargs: Any) -> Any:
         return await self._call("rpc", {

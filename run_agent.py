@@ -154,6 +154,7 @@ from agent.usage_pricing import normalize_usage  # noqa: F401
 from agent.interrupt_compat import request_hard_interrupt  # noqa: F401
 from agent.compression_facade import CompressionFacadeMixin
 from agent.turn_facade import TurnFacadeMixin
+from agent.turn_usage_metrics import turn_usage_result
 from agent.vision_message_prep import VisionMessagePrepMixin
 from agent.reasoning_params import ReasoningParamsMixin
 from agent.lazy_forward import forward as _forward, forward_static as _forward_static
@@ -4616,6 +4617,8 @@ class AIAgent(
                     for key, seconds in _phase_t.items():
                         if seconds:
                             result.setdefault(f"{key}_time", seconds)
+                if (_usage := turn_usage_result(self)) is not None:
+                    result.setdefault("turn_usage", _usage)
             return result
         except BaseException as exc:
             if isinstance(exc, (KeyboardInterrupt, InterruptedError)) or (

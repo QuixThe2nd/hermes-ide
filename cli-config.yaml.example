@@ -788,18 +788,19 @@ compression:
 # =============================================================================
 # Tool-result budget (optional)
 # =============================================================================
-# Controls when a large tool result is spilled to disk (full output saved to
-# $HERMES_HOME/cache/spillover, preview + path kept in context). MCP tool
-# results (tools named mcp_*) spill at a tighter 50,000-char threshold than
+# Controls when a large tool result is saved to $HERMES_HOME/cache/spillover.
+# The first page stays in context and ends with the exact read_file call for
+# the next one, so the agent can page through the whole result. MCP tool
+# results (tools named mcp_*) are saved at a tighter 50,000-char threshold than
 # the generic 100K default: MCP servers routinely return un-paginated 20-50K
-# payloads that bloat context and slow every subsequent turn. Nothing is
-# lost — the full result is on disk and readable with read_file.
+# payloads that bloat context and slow every subsequent turn.
 # Small-context models scale these down automatically: the smaller of the
-# configured value and the context-scaled value wins.
+# configured value and the context-scaled value wins. Later pages scale down
+# too, and pages read in one turn share that turn's limit.
 #
 # tool_budget:
-#   result_size_chars: 100000   # per-result spillover threshold (all tools)
-#   preview_chars: 1500         # inline snippet kept when a result spills
+#   result_size_chars: 100000   # per-result threshold (all tools), and the most a later page may take
+#   preview_chars: 1500         # size of the first page, kept in context
 #   mcp_result_size_chars: 50000   # per-result spillover threshold for mcp_* tools
 
 # =============================================================================

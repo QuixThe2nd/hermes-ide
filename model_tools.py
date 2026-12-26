@@ -18,8 +18,10 @@ import threading
 import time
 from typing import Dict, Any, List, Optional, Tuple
 
-from tools.registry import CHECK_FN_CACHE_BYPASS, check_fn_cache_scope, discover_builtin_tools, registry, tool_error
-from tools.registry import _MAX_TOOL_ERROR_CHARS as _TOOL_ERROR_MAX_LEN
+from tools.registry import (
+    CHECK_FN_CACHE_BYPASS, check_fn_cache_scope, discover_builtin_tools, oldest_check_fn_verdict_at, registry, tool_error,
+)
+from tools.registry import _CHECK_FN_TTL_SECONDS, _MAX_TOOL_ERROR_CHARS as _TOOL_ERROR_MAX_LEN
 from toolsets import resolve_toolset, validate_toolset
 from tools.arg_coercion import coerce_tool_args
 from utils import file_signature
@@ -195,10 +197,12 @@ _LEGACY_TOOLSET_MAP = {
 # --- get_tool_definitions (the main schema provider) --------------------------
 # Memo for get_tool_definitions(), active only with quiet_mode=True (the
 # non-quiet path prints). Hot callers (gateway runner, AIAgent.__init__) hit it
-# every turn; a miss costs ~7 ms of registry walk + check_fn probing. The key
+# every turn; a miss walks the registry and re-probes expired check_fns (can exceed 100 ms). The key
 # includes registry._generation (bumped on register/deregister/alias) so
-# invalidation is transparent; check_fn drift is handled by registry.py's 30 s TTL.
-_tool_defs_cache: Dict[tuple, List[Dict[str, Any]]] = {}
+# invalidation is transparent. A hit never re-runs check_fns, so each entry is
+# (as_of, definitions) and expires with the oldest check_fn verdict it could have
+# reused: a check that starts passing shows up within the registry's check TTL.
+_tool_defs_cache: Dict[tuple, Tuple[float, List[Dict[str, Any]]]] = {}
 _tool_defs_cache_lock = threading.Lock()
 # FIFO cap: 8 covers a long-lived gateway's warm set of platform/toolset combos.
 # Hard cap on memoized get_tool_definitions() results. A long-lived Gateway process sees many distinct
@@ -234,24 +238,27 @@ def get_tool_definitions(enabled_toolsets: Optional[List[str]] = None, disabled_
     # Mirrors the cache-hit path above. (issue #17335) Bound the cache with LRU eviction so a long-lived
     # Gateway process doesn't accumulate entries unboundedly across the many distinct toolset/config
     # fingerprints it sees over its lifetime (#19251).
+    if cache_key is None:
+        return list(compute())
     with _tool_defs_cache_lock:
-        cached = _tool_defs_cache.get(cache_key) if cache_key is not None else None
-    if cached is None:
+        entry = _tool_defs_cache.get(cache_key)
+    if entry is None or time.monotonic() - entry[0] >= _CHECK_FN_TTL_SECONDS:
+        as_of = oldest_check_fn_verdict_at()
         result = compute()
-        if cache_key is None:
-            return list(result)
         with _tool_defs_cache_lock:
-            cached = _tool_defs_cache.get(cache_key)  # another thread may have filled it meanwhile
-            if cached is None:
+            entry = _tool_defs_cache.get(cache_key)
+            # Replace an expired entry, but keep one from an overlapping pass that is at least as fresh.
+            if entry is None or entry[0] < as_of:
+                _tool_defs_cache.pop(cache_key, None)
                 if len(_tool_defs_cache) >= _TOOL_DEFS_CACHE_MAX:
                     _tool_defs_cache.pop(next(iter(_tool_defs_cache)))
-                _tool_defs_cache[cache_key] = cached = result
+                _tool_defs_cache[cache_key] = entry = (as_of, result)
     else:
         global _last_resolved_tool_names
-        _last_resolved_tool_names = [t["function"]["name"] for t in cached]
+        _last_resolved_tool_names = [t["function"]["name"] for t in entry[1]]
     # Always a shallow copy: run_agent appends memory/LCM schemas to its list; a
     # shared list would accumulate duplicate names (HTTP 400 from DeepSeek/Kimi/MiMo).
-    return list(cached)
+    return list(entry[1])
 
 
 def _tool_defs_cache_key(
@@ -261,7 +268,7 @@ def _tool_defs_cache_key(
 
     Covers every argument plus everything that changes the result without one:
     registry generation, config.yaml stat signature (dynamic schemas), delegated-child
-    context, and profile scope. check_fn results are TTL-cached in the registry.
+    context, and profile scope. check_fn verdicts are not in the key; entries expire with them.
     """
     profile_scope = check_fn_cache_scope()
     if profile_scope == CHECK_FN_CACHE_BYPASS:

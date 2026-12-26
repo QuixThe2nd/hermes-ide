@@ -15,7 +15,6 @@ const (
 	KindCompaction   = "compaction"
 	KindSteer        = "steer"
 	KindSubdir       = "subdirectory"
-	KindSpillover    = "spillover"
 	SourceUser       = "user"
 	SourceSession    = "session"
 	SourceToolResult = "tool_result"
@@ -62,13 +61,6 @@ func newCard(kind, content, source string, meta map[string]string) Card {
 // is the user — the steer text is theirs even though the gateway staged it.
 func SteerCard(text string) Card {
 	return newCard(KindSteer, text, SourceUser, nil)
-}
-
-// SpilloverCard cards the persisted-output stub an oversized tool result
-// left behind: the model reads the stub, not the spilled bytes, so the
-// stub IS the injection. Source is the tool result it replaced.
-func SpilloverCard(stub string) Card {
-	return newCard(KindSpillover, stub, SourceToolResult, nil)
 }
 
 // SubdirectoryCard cards a directory AGENTS.md hint appended to a tool

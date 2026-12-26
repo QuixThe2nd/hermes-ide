@@ -288,6 +288,7 @@ class GatewayBusySessionMixin:
             self._session_state(session_key).conversation.queued_events.append(queued_event)
         else:
             pending_slot[session_key] = queued_event
+        queued_event._gateway_from_fifo = True
         queued_event._gateway_processing_deferred = True
         queued_event._gateway_accepted = True
         return queued_event
@@ -639,7 +640,10 @@ class GatewayBusySessionMixin:
             and MessageType.PHOTO in merge_types
             and merge_types <= {MessageType.TEXT, MessageType.PHOTO}
         ):
-            # Preserve photo-burst / media-merge semantics for the head slot.
+            # Preserve photo-burst / media-merge semantics for the head slot. The event it joins
+            # is answered later, exactly like one the FIFO holds.
+            event._gateway_processing_deferred = True
+            event._gateway_accepted = True
             return merge_pending_message_event(
                 adapter._pending_messages,
                 session_key,

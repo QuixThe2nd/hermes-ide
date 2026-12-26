@@ -19,9 +19,12 @@ var ErrReactionGateConfigPath = errors.New("hubframe: reaction_gate_reload.confi
 var ErrHermesHomeEmpty = errors.New("hubframe: hermes_home must be non-empty when supplied")
 
 // ReactionGateReloadScope is the immutable connect-time state captured by the
-// owning gateway profile for a hub-created Discord adapter. Nil ManagedDir and
-// ManagedEnv values represent an unmanaged scope; an empty, non-nil ManagedEnv
-// is a managed scope whose snapshot currently contains no variables.
+// owning gateway profile for a hub-created Discord adapter. The adapter's one
+// watcher reloads the response gate and the reaction gate from it; the wire key
+// keeps its original name so older gateways and hubs still understand it. Nil
+// ManagedDir and ManagedEnv values represent an unmanaged scope; an empty,
+// non-nil ManagedEnv is a managed scope whose snapshot currently contains no
+// variables.
 type ReactionGateReloadScope struct {
 	ConfigPath string            `json:"config_path"`
 	ManagedDir *string           `json:"managed_dir"`
@@ -64,7 +67,7 @@ func DecodeAttachParams(frame []byte) (AttachParams, error) {
 }
 
 // ShouldAdoptReactionGateScope reports whether a cached Discord adapter may
-// replace its reaction-gate watcher with an explicitly supplied owner scope.
+// replace its gate-config watcher with an explicitly supplied owner scope.
 // Legacy attaches without a scope never rebind. A named profile may take over
 // a default-owned adapter (including a legacy adapter with no captured name),
 // while default and sibling-profile reconnects cannot steal a named owner.

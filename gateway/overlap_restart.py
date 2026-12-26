@@ -12,7 +12,7 @@ import inspect
 import logging
 import os
 import time
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, NamedTuple, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -173,25 +173,125 @@ def defer_secondary_adapter(runner: Any, profile_name: str, platform: Any) -> No
     )
 
 
-async def start_deferred_adapters(runner: Any) -> None:
-    """Start adapters held back during the non-authoritative overlap window.
+# Go twin: internal/restartplan/held_adapters.go (contract rows in its testdata).
+HELD_ADAPTER_CONNECT = "connect"  # serving: connect held adapters
+HELD_ADAPTER_HOLD = "hold"        # draining: keep them for a rollback
+HELD_ADAPTER_DROP = "drop"        # stopping: nothing will connect them
+HELD_CONNECT_NOT_STARTED = "not_started"
+HELD_CONNECT_FINISHED = "finished"
+HELD_CONNECT_INTERRUPTED = "interrupted"
+_HELD_CONNECT_POLL_SECONDS = 0.05
 
-    Called at claim. Singleton listeners (api_server, webhook, whatsapp —
-    ``owns_singleton_listener``) start immediately: every draining
-    predecessor stopped its listener at authority release, so the ports are
-    ours. Shared-credential transports (Telegram, Feishu, … — no hub) start
-    only once no live ancestor still holds their platform locks; until then
-    they stay queued and ``watch_deferred_shared_adapters`` finishes them.
+
+class HeldAdapterSettlement(NamedTuple):
+    publish: bool     # hand the outcome to the ordinary connect bookkeeping
+    tear_down: bool   # disconnect: it is not registered, so stop() cannot find it
+    hold_again: bool  # a later pass connects this platform
+
+
+def resolve_held_adapter_action(
+    *, restart_requested: bool, draining: bool, shutting_down: bool,
+) -> str:
+    """May held-back adapters connect? No answer means "stop the gateway"."""
+    if shutting_down:
+        return HELD_ADAPTER_DROP
+    return HELD_ADAPTER_HOLD if restart_requested or draining else HELD_ADAPTER_CONNECT
+
+
+def settle_held_adapter(action: str, connect_state: str) -> HeldAdapterSettlement:
+    """What becomes of a held adapter, given the action in force once its connect settled."""
+    publish = action == HELD_ADAPTER_CONNECT and connect_state == HELD_CONNECT_FINISHED
+    return HeldAdapterSettlement(
+        publish=publish,
+        tear_down=not publish and connect_state != HELD_CONNECT_NOT_STARTED,
+        hold_again=not publish and action != HELD_ADAPTER_DROP,
+    )
+
+
+def held_adapter_action(runner: Any) -> str:
+    return resolve_held_adapter_action(
+        restart_requested=bool(getattr(runner, "_restart_requested", False)),
+        draining=bool(getattr(runner, "_draining", False)),
+        shutting_down=(_shutdown_requested(runner)
+                       or getattr(runner, "_stop_task", None) is not None),
+    )
+
+
+def publish_claimed_status(runner: Any) -> None:
+    """Replace the predecessor's ``handoff`` stamp with this generation's own state.
+
+    A predecessor stamps ``handoff`` before it frees the lock and PID file, so the
+    claim always comes after the stamp, even when this process had already written
+    ``running``. The state is read from the runner because both processes were
+    writing the record until now. Startup and stop publish their own states, so
+    nothing is written before the one ends or after the other begins. A generation
+    that has itself released the record stays muted by ``gateway.status``.
     """
-    pending = list(getattr(runner, "_overlap_deferred_primary_adapters", []))
-    runner._overlap_deferred_primary_adapters = []
+    action = held_adapter_action(runner)
+    if not runner._running or action == HELD_ADAPTER_DROP:
+        return
+    draining = action == HELD_ADAPTER_HOLD or getattr(runner, "_external_drain_active", False)
+    runner._update_runtime_status("draining" if draining else runner._serving_state())
+
+
+async def connect_unless_draining(runner: Any, adapter: Any, platform: Any) -> Optional[bool]:
+    """Connect one adapter; None when a drain or shutdown interrupted it.
+
+    After None the connect is no longer running and the caller owns the
+    teardown, including when it succeeded in the same instant the drain began.
+    """
+    connect = asyncio.ensure_future(
+        runner._connect_initial_adapter_with_timeout(adapter, platform))
+    try:
+        while held_adapter_action(runner) == HELD_ADAPTER_CONNECT:
+            if connect.done():
+                return bool(connect.result())
+            await asyncio.wait({connect}, timeout=_HELD_CONNECT_POLL_SECONDS)
+    finally:
+        if not connect.done():
+            connect.cancel()
+            await asyncio.wait({connect})
+    if not connect.cancelled() and connect.exception() is not None:
+        logger.info("%s failed to connect as the gateway began draining: %s",
+                    platform.value, connect.exception())
+    return None
+
+
+def hold_secondary_adapter(runner: Any, profile_name: str, platform: Any) -> None:
+    """Keep a profile's platform for after a drain; a stopping gateway forgets it."""
+    if held_adapter_action(runner) == HELD_ADAPTER_DROP:
+        return
+    runner._overlap_deferred_secondary_adapters = True
+    logger.info("%s held back for profile '%s': this gateway is draining",
+                platform.value, profile_name)
+    _ensure_held_adapter_watch(runner)
+
+
+def _holds_adapters(runner: Any) -> bool:
+    return bool(getattr(runner, "_overlap_deferred_primary_adapters", None)
+                or getattr(runner, "_overlap_deferred_secondary_adapters", False))
+
+
+def _ensure_held_adapter_watch(runner: Any) -> None:
+    if getattr(runner, "_overlap_shared_adapter_watch_task", None) is None:
+        runner._overlap_shared_adapter_watch_task = asyncio.create_task(
+            watch_deferred_shared_adapters(runner),
+            name="overlap-shared-adapter-watch",
+        )
+
+
+async def _connect_held_adapters(runner: Any) -> None:
+    """Connect the held-back adapters that may connect now; the rest stay held."""
+    if not _holds_adapters(runner) or held_adapter_action(runner) != HELD_ADAPTER_CONNECT:
+        return
     array = await generation_array_for_runner(runner)
     may_shared = array.may_start_shared_adapters(os.getpid())
     start_now: list = []
     held: list = []
-    for entry in pending:
+    for entry in getattr(runner, "_overlap_deferred_primary_adapters", None) or ():
         (start_now if may_shared or getattr(entry[2], "owns_singleton_listener", False)
          else held).append(entry)
+    runner._overlap_deferred_primary_adapters = held
     if start_now:
         raw = await runner._start_connect_pending(start_now)
         if raw:
@@ -200,53 +300,62 @@ async def start_deferred_adapters(runner: Any) -> None:
             await runner._start_aggregate_connect_results(raw, retryable, nonretryable)
             for message in (*retryable, *nonretryable):
                 logger.error("Deferred platform startup after overlap handoff: %s", message)
-    if held or getattr(runner, "_overlap_deferred_secondary_adapters", False):
-        if may_shared:
-            if held:
-                raw = await runner._start_connect_pending(held)
-                if raw:
-                    retryable2: list[str] = []
-                    nonretryable2: list[str] = []
-                    await runner._start_aggregate_connect_results(raw, retryable2, nonretryable2)
-                    for message in (*retryable2, *nonretryable2):
-                        logger.error("Deferred shared-credential startup after overlap handoff: %s", message)
-            if getattr(runner, "_overlap_deferred_secondary_adapters", False):
-                runner._overlap_deferred_secondary_adapters = False
-                await runner._start_secondary_profile_adapters()
-        else:
-            if held:
-                runner._overlap_deferred_primary_adapters = held
-            if getattr(runner, "_overlap_shared_adapter_watch_task", None) is None:
-                runner._overlap_shared_adapter_watch_task = asyncio.create_task(
-                    watch_deferred_shared_adapters(runner),
-                    name="overlap-shared-adapter-watch",
-                )
+    if may_shared and getattr(runner, "_overlap_deferred_secondary_adapters", False):
+        runner._overlap_deferred_secondary_adapters = False
+        try:
+            await runner._start_secondary_profile_adapters()
+        except Exception:
+            # The claim answers a raise with stop(), which only the restart's
+            # own wait for active work may do once a drain has begun.
+            if held_adapter_action(runner) == HELD_ADAPTER_CONNECT:
+                raise
+            logger.exception("Held-back profile adapters failed to start during a drain")
+            runner._overlap_deferred_secondary_adapters = True
+
+
+async def feed_watchdog_during_successor_boot(runner: Any) -> None:
+    """Start an overlap successor's watchdog pings before its long boot work.
+
+    The predecessor can hand MAINPID over at any moment of that work, and
+    from then on systemd hears only this process. ``_launched_as_overlap_successor``
+    decides, not ``_overlap_successor_pending``: a predecessor frees the lock
+    when its drain starts, so its successor may own the lock before booting
+    and still be handed MAINPID in the middle of it. READY=1 stays with
+    ``_start_systemd_watchdog`` (Go twin: ResolveFeedStart).
+    """
+    if not runner._launched_as_overlap_successor or runner.config.systemd_watchdog_seconds <= 0:
+        return
+    if runner._start_watchdog_feed(booting=True):
+        await asyncio.sleep(0)  # let the first ping out before boot work can hold the loop
+
+
+async def start_deferred_adapters(runner: Any) -> None:
+    """Start adapters held back during the non-authoritative overlap window.
+
+    Called at claim. Singleton listeners (api_server, webhook, whatsapp —
+    ``owns_singleton_listener``) start immediately: every draining
+    predecessor stopped its listener at authority release, so the ports are
+    ours. Shared-credential transports (Telegram, Feishu, … — no hub) start
+    only once no live ancestor still holds their platform locks. Whatever may
+    not start yet, or not while this gateway is itself draining, stays held
+    and ``watch_deferred_shared_adapters`` finishes it.
+    """
+    await _connect_held_adapters(runner)
+    if _holds_adapters(runner):
+        _ensure_held_adapter_watch(runner)
 
 
 async def watch_deferred_shared_adapters(
     runner: Any, *, poll_seconds: float = 2.0,
 ) -> None:
-    """Start shared-credential adapters once every ancestor generation exited."""
-    while not _shutdown_requested(runner):
-        await asyncio.sleep(poll_seconds)
-        array = await generation_array_for_runner(runner)
-        if not array.may_start_shared_adapters(os.getpid()):
-            continue
-        pending = list(getattr(runner, "_overlap_deferred_primary_adapters", []))
-        runner._overlap_deferred_primary_adapters = []
-        if pending:
-            raw = await runner._start_connect_pending(pending)
-            if raw:
-                retryable: list[str] = []
-                nonretryable: list[str] = []
-                await runner._start_aggregate_connect_results(raw, retryable, nonretryable)
-                for message in (*retryable, *nonretryable):
-                    logger.error("Deferred shared-credential startup after overlap handoff: %s", message)
-        if getattr(runner, "_overlap_deferred_secondary_adapters", False):
-            runner._overlap_deferred_secondary_adapters = False
-            await runner._start_secondary_profile_adapters()
+    """Connect held adapters once every ancestor exited and no drain is in progress."""
+    runner._overlap_shared_adapter_watch_task = asyncio.current_task()
+    try:
+        while _holds_adapters(runner) and held_adapter_action(runner) != HELD_ADAPTER_DROP:
+            await asyncio.sleep(poll_seconds)
+            await _connect_held_adapters(runner)
+    finally:
         runner._overlap_shared_adapter_watch_task = None
-        return
 
 
 def _shutdown_requested(runner: Any) -> bool:
@@ -510,6 +619,13 @@ def _overlap_adapter(runner: Any, source: Any) -> Optional[Any]:
     return adapter if getattr(adapter, "supports_overlap_restart", False) is True else None
 
 
+def may_hand_off(runner: Any, source: Any) -> bool:
+    """True while another process may still take *source*'s events (either direction of an overlap)."""
+    return bool(
+        getattr(runner, "_draining", False) or getattr(runner, "_overlap_successor_pending", False)
+    ) and _overlap_adapter(runner, source) is not None
+
+
 def admits_owned_work(runner: Any, source: Any) -> bool:
     adapter = _overlap_adapter(runner, source)
     if adapter is None:
@@ -570,6 +686,10 @@ async def handoff_overlap_event(
     successor-attach deadline; after that deadline the event may fall through
     to the caller's durable drain queue — the crash-only fallback for a hub
     that will never route it.
+
+    An accepted handoff leaves the event unfinished here: the receiver owns its
+    tick, its recovery record and its Goal Intent. The marks are set after the
+    record was serialized and are process-local, so the receiver starts clean.
     """
     adapter = _overlap_adapter(runner, event.source)
     if adapter is None:
@@ -593,6 +713,8 @@ async def handoff_overlap_event(
     retry_delay = 0.05
     while True:
         if await handoff(event, session_key, target_pid=target_pid) is True:
+            event._gateway_processing_deferred = True
+            event._goal_intent_held = None
             return True
         event._gateway_accepted = False
         if not require_successor_ready:
@@ -714,6 +836,7 @@ def handover_systemd_overlap_successor(runner: Any, planned_exit_code: Optional[
     supervisor replacement by returning False.
     """
     from gateway.restart import GATEWAY_OVERLAP_RESTART_EXIT_CODE
+    from gateway.systemd_notify import handover_main_pid, notify, watchdog_interval_seconds
 
     if planned_exit_code != GATEWAY_OVERLAP_RESTART_EXIT_CODE:
         return False
@@ -744,8 +867,6 @@ def handover_systemd_overlap_successor(runner: Any, planned_exit_code: Optional[
         if identity == "live":
             if not managed:
                 return True
-            from gateway.systemd_notify import handover_main_pid
-
             if handover_main_pid(successor_pid):
                 # Close the check/notify race: a successor that died during the
                 # transfer must not authorize the predecessor's exit 76.
@@ -773,6 +894,10 @@ def handover_systemd_overlap_successor(runner: Any, planned_exit_code: Optional[
         watchdog_done = getattr(runner, "_shutdown_watchdog_done", None)
         if watchdog_done is not None:
             watchdog_done.set()
+        # This wait holds the event loop, so the watchdog's ping task cannot run while
+        # this process is still the unit's main PID (Go twin: PlannedExitPass).
+        if watchdog_interval_seconds() is not None:
+            notify("WATCHDOG=1")
         time.sleep(0.2)
 
 

@@ -2090,6 +2090,26 @@ class TestMatrixReactions:
             "processing complete",
         )
 
+    @pytest.mark.asyncio
+    async def test_on_processing_complete_leaves_a_deferred_message_unmarked(self):
+        """DEFERRED means another process or a later replay answers: neither tick nor cross."""
+        from gateway.platforms.event import MessageEvent, ProcessingOutcome
+
+        self.adapter._reactions_enabled = True
+        self.adapter._reaction_redaction_delay_seconds = 0
+        self.adapter._pending_reactions = {("!room:ex", "$msg1"): "$eyes_reaction_123"}
+        self.adapter._redact_reaction = AsyncMock(return_value=True)
+        self.adapter._send_reaction = AsyncMock(return_value="$reaction_456")
+
+        source = MagicMock()
+        source.chat_id = "!room:ex"
+        event = MessageEvent(text="hello", source=source, message_id="$msg1")
+        await self.adapter.on_processing_complete(event, ProcessingOutcome.DEFERRED)
+        await asyncio.gather(*self.adapter._reaction_redaction_tasks)
+
+        self.adapter._send_reaction.assert_not_awaited()
+        self.adapter._redact_reaction.assert_awaited_once_with(
+            "!room:ex", "$eyes_reaction_123", "processing complete")
 
 
 # ---------------------------------------------------------------------------
