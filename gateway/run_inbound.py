@@ -2542,6 +2542,9 @@ class GatewayInboundMixin:
             from gateway.overlap_restart import drop_inbound_session_refusal_during_overlap
 
             if drop_inbound_session_refusal_during_overlap(self, _limit_message, _quick_key):
+                if awaits_turn(event):  # the predecessor is stopping and would only hand it back
+                    settle_replay_completion(event, ProcessingOutcome.DEFERRED)
+                    return None
                 from gateway.overlap_restart import handoff_to_overlap_predecessor
 
                 if await handoff_to_overlap_predecessor(self, event, _quick_key):
