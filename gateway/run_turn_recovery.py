@@ -569,8 +569,10 @@ def prepare_turn_message(
         is_forced_interruption_reason,
     )
     from gateway.serving_identity import serving_identity_clause
+    from gateway.serving_transition import active_profile_gets_serving_notes
 
-    serving_identity = serving_identity_clause(turn._runner)
+    serving_identity = (
+        serving_identity_clause(turn._runner) if active_profile_gets_serving_notes() else "")
 
     ctx = turn._ctx
     preparation = TurnMessagePreparation(

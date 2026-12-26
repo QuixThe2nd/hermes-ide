@@ -13,7 +13,9 @@ the predecessor's terminals and PIDs as if they were current.
 
 from __future__ import annotations
 
+import asyncio
 import json
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -249,10 +251,11 @@ def _seam_ctx(session_id):
     return ctx
 
 
-def _wire(runner, ctx):
+def _wire(runner, ctx, tool_names=()):
     from gateway.run_turn_runner import TurnRunner
 
     agent = _SeamAgent()
+    agent.valid_tool_names = set(tool_names)
     TurnRunner(runner, ctx)._wire_turn_agent_callbacks(
         agent, {}, None, None, None, False)
     return agent
@@ -589,3 +592,74 @@ def test_persist_sidecar_stamp_settles_the_delta_channel(tmp_path, monkeypatch):
     record = json.loads(db.get_meta("served_by:sess-1"))
     assert record["note"] == note
     assert record["code_sha"] == _NEW_BUILD
+
+
+# ── only the main profile's turns get serving notes ────────────────────────
+
+
+def _profile_turn(home, runner, session_id, tool_names=()):
+    """Wire one turn as a multiplexed gateway does: the profile scope is entered
+    on the event loop and the wiring runs on an executor thread."""
+    from gateway.run import GatewayRunner, _profile_runtime_scope
+
+    home.mkdir(parents=True, exist_ok=True)
+    with ThreadPoolExecutor(1) as pool, _profile_runtime_scope(home):
+        return asyncio.run(GatewayRunner._run_in_executor_with_context(
+            SimpleNamespace(_get_executor=lambda: pool),
+            _wire, runner, _seam_ctx(session_id), tool_names))
+
+
+def test_one_runner_gives_serving_notes_to_main_turns_and_none_to_named_ones(
+        tmp_path, monkeypatch):
+    from gateway import serving_transition
+    from gateway.context_injection_labels import tag_turn_note
+    from hermes_cli.profiles import get_profile_dir
+
+    db = _db(tmp_path)
+    monkeypatch.setattr(si, "_static_identity_fields", lambda: _current_identity())
+    stored = json.dumps(_handoff_record())
+    for session_id in ("before", "named", "after"):
+        db.set_meta(f"served_by:{session_id}", stored)
+    runner = _runner(session_store=db, _consume_pending_turn_sidecar_notes=lambda _key: [
+        tag_turn_note("session_reset", "reset note"), "legacy plain note"])
+    main, coder = get_profile_dir("default"), get_profile_dir("coder")
+    with _canned_delta(), patch.object(
+            serving_transition, "session_turn_notes",
+            wraps=serving_transition.session_turn_notes) as staged:
+        before = _profile_turn(main, runner, "before")
+        named = _profile_turn(coder, runner, "named", ("terminal", "restart"))
+        after = _profile_turn(main, runner, "after")
+    assert [call.args[1] for call in staged.call_args_list] == ["before", "after"]
+    for agent in (before, after):
+        assert agent._gateway_turn_note_kinds == [
+            "session_reset", None, "process", "restart", "code_delta"]
+    # The named profile keeps the notes that are about its own conversation.
+    assert named._gateway_turn_context_notes == "reset note\n\nlegacy plain note"
+    assert named._gateway_turn_note_kinds == ["session_reset", None]
+    assert named._gateway_continuation_note == ""
+    assert named._gateway_serving_note_pending is None
+    assert db.get_meta("served_by:named") == stored
+
+
+@pytest.mark.parametrize("tool_names", [(), ("terminal", "restart")])
+@pytest.mark.parametrize("install", ["default", "custom", "lookup fails"])
+def test_main_install_gets_the_full_notes_whatever_its_tools(
+        tmp_path, monkeypatch, install, tool_names):
+    from gateway.serving_transition import session_turn_notes
+    from hermes_cli import profiles
+
+    db = _db(tmp_path)
+    monkeypatch.setattr(si, "_static_identity_fields", lambda: _current_identity())
+    for session_id in ("expected", "wired"):
+        db.set_meta(f"served_by:{session_id}", json.dumps(_handoff_record()))
+    home = tmp_path / "elsewhere" if install == "custom" else profiles.get_profile_dir("default")
+    if install == "lookup fails":
+        home = profiles.get_profile_dir("coder")
+        monkeypatch.setattr(profiles, "get_active_profile_name", MagicMock(side_effect=OSError))
+    with _canned_delta():
+        *notes, pending = session_turn_notes(db, "expected", _runner())
+        agent = _profile_turn(home, _runner(session_store=db), "wired", tool_names)
+    assert agent._gateway_turn_context_notes == "\n\n".join(notes)
+    assert agent._gateway_continuation_note == "\n\n".join(notes)
+    assert agent._gateway_serving_note_pending == pending
+    assert db.get_meta("served_by:wired") == db.get_meta("served_by:expected")

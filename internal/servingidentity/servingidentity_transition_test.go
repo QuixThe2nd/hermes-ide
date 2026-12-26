@@ -370,6 +370,93 @@ func TestStageServedByDegradesGracefully(t *testing.T) {
 	}
 }
 
+// TestStageForProfileFollowsEachTurnsProfile: one gateway serves main, named
+// and main turns in a row. The named turn stages nothing AND claims nothing
+// (no read, no git render, no write), and the main turns around it get the
+// full handoff notes.
+func TestStageForProfileFollowsEachTurnsProfile(t *testing.T) {
+	stored := EncodeRecord(Snapshot{PID: 709505, StartTime: 3001234}, "",
+		"a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4")
+	current := Snapshot{PID: 1531038, StartTime: 3005678,
+		BuildSHA: "e5f60718e5f60718e5f60718e5f60718e5f60718"}
+	store := newMapStore(map[string]string{
+		MetaKey("before"): stored, MetaKey("named"): stored, MetaKey("after"): stored,
+	})
+	reads, renders := 0, 0
+	get := func(key string) string { reads++; return store.get(key) }
+	render := func(string, string) (string, string, bool) {
+		renders++
+		return "abc123 fix gateway", " 1 file changed", true
+	}
+	for _, turn := range []struct {
+		profile, sessionID string
+		staged             bool
+	}{
+		{"default", "before", true},
+		{"coder", "named", false},
+		{"default", "after", true},
+	} {
+		reads, renders, store.setCalls = 0, 0, 0
+		notes, delta, pending := StageForProfile(
+			turn.profile, turn.sessionID, current, get, store.set, render)
+		if !turn.staged {
+			if len(notes) != 0 || delta != "" || pending != "" {
+				t.Errorf("%s: got notes %q, delta %q, pending %q; want nothing",
+					turn.sessionID, notes, delta, pending)
+			}
+			if reads != 0 || renders != 0 || store.setCalls != 0 ||
+				store.records[MetaKey(turn.sessionID)] != stored {
+				t.Errorf("%s: record touched: %d reads, %d renders, %d writes, record %q",
+					turn.sessionID, reads, renders, store.setCalls,
+					store.records[MetaKey(turn.sessionID)])
+			}
+			continue
+		}
+		if len(notes) != 2 || !strings.Contains(notes[1], "replaced pid 709505, start 3001234") {
+			t.Errorf("%s: want the identity and transition notes, got %q", turn.sessionID, notes)
+		}
+		if !strings.Contains(delta, "abc123 fix gateway") {
+			t.Errorf("%s: want the build change, got %q", turn.sessionID, delta)
+		}
+		if pending != RuntimeNote(current) {
+			t.Errorf("%s: pending must be the emitted runtime note, got %q", turn.sessionID, pending)
+		}
+		if record, ok := ParseRecord(store.records[MetaKey(turn.sessionID)]); !ok ||
+			record.PID != current.PID {
+			t.Errorf("%s: the record must name the serving process, got %v", turn.sessionID, record)
+		}
+	}
+}
+
+// TestStageForProfileAddsNothingOnTheMainInstall: for every name that means
+// the main install, a failed lookup included, the gated decision returns the
+// same notes, delta, pending note and stored record as the ungated one.
+func TestStageForProfileAddsNothingOnTheMainInstall(t *testing.T) {
+	current := Snapshot{PID: 1531038, StartTime: 3005678}
+	key := MetaKey("s")
+	for name, stored := range map[string]string{
+		"first turn": "",
+		"handoff":    EncodeRecord(Snapshot{PID: 709505, StartTime: 3001234}, "", ""),
+		"settled":    EncodeRecord(current, RuntimeNote(current), ""),
+	} {
+		plain := newMapStore(map[string]string{key: stored})
+		wantNotes, wantDelta, wantPending := StageServedBy("s", current, plain.get, plain.set, nil)
+		for _, profile := range []string{"default", "custom", ""} {
+			gated := newMapStore(map[string]string{key: stored})
+			notes, delta, pending := StageForProfile(profile, "s", current, gated.get, gated.set, nil)
+			if strings.Join(notes, "|") != strings.Join(wantNotes, "|") ||
+				delta != wantDelta || pending != wantPending {
+				t.Errorf("%s %q: got (%q, %q, %q) want (%q, %q, %q)", name, profile,
+					notes, delta, pending, wantNotes, wantDelta, wantPending)
+			}
+			if gated.records[key] != plain.records[key] || gated.setCalls != plain.setCalls {
+				t.Errorf("%s %q: record %q after %d writes, want %q after %d", name, profile,
+					gated.records[key], gated.setCalls, plain.records[key], plain.setCalls)
+			}
+		}
+	}
+}
+
 // TestStatusLinesAmbiguityBranches pins each new never-green branch of the
 // status ladder as a unit (the shared table drives the same branches through
 // both twins; these characterize the inputs that produce them):
