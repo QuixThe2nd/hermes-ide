@@ -218,7 +218,8 @@ def _write_fake_omp(tmp_path: Path) -> Path:
 
     Objective markers pick the transcript: ``REFUSE`` answers the create with
     a failed response, ``BUDGET`` ends the goal ``budget-limited`` after the
-    turns, ``EXIT`` quits right after an accepted create; anything else plays
+    turns, ``EXIT`` quits right after an accepted create, ``NOISY`` first fills
+    a stderr pipe nobody reads; anything else plays
     ready + accepted create + two assistant turns + goal ``complete`` and then
     idles until terminated (as the real RPC server does).
     """
@@ -265,6 +266,8 @@ for line in sys.stdin:
         emit({"id": command["id"], "type": "response", "command": "goal",
               "success": False, "message": "goal mode disabled"})
         break
+    if "NOISY" in objective:
+        sys.stderr.write("x" * 1_000_000)
     emit({"type": "goal_updated", "goal": {"id": "g1", "objective": objective,
                                            "status": "active"}})
     emit({"id": command["id"], "type": "response", "command": "goal",
@@ -393,6 +396,16 @@ def test_goal_lane_process_exit_before_completion_is_not_success(
     )
     assert result["success"] is False
     assert "before the goal completed" in result["error"]
+
+
+def test_goal_lane_goes_on_whatever_omp_writes_to_stderr(monkeypatch, tmp_path, workdir):
+    config, mcp_source = _goal_lane_config(monkeypatch, tmp_path, workdir)
+    config["binary"] = str(_write_fake_omp(tmp_path))
+    spec = resolve_lane_spec("reverse_engineer", {"reverse_engineer": {"mcp": str(mcp_source)}})
+    result = omp.run_omp_lane(
+        spec, "Analyze the NOISY firmware", str(workdir), "provider/model", omp_config=config, timeout_seconds=20,
+    )
+    assert result["success"] is True, result
 
 
 def test_explicit_goal_false_and_one_shot_lanes_stay_print_mode(monkeypatch, tmp_path, workdir):

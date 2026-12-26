@@ -343,7 +343,7 @@ def _run_omp_goal_process(
     env = build_subprocess_env(extra={"LITELLM_API_KEY": api_key})
     process = subprocess.Popen(
         argv, cwd=str(directory), env=env,
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         text=True, encoding="utf-8", errors="replace", bufsize=1,
     )
     state = {"final_report": "", "error": None, "completed": False, "active": False}
