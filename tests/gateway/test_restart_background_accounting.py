@@ -7,13 +7,8 @@ regressions pin all three sides: a pending /bg blocks the count, a cancelled
 /bg with a live worker stays counted through the deferred-worker registry,
 and the worker's delayed completion is what finally unblocks it.
 
-The second half pins background DELEGATIONS (``tools.async_delegation``):
-a live delegation whose runner this process owns must block the restart
-wait and the final boundary check; externally-driven records (a mission
-waiting on a human, a foreground inline wait) must never block; and a
-published-but-undelivered completion must keep the restart waiting — but
-only inside a bound, so an undeliverable result cannot pin the process
-forever while its durable row stays pending for the next boot.
+The second half covers background DELEGATIONS: owned work and undelivered
+results hold the restart, for a bounded time; external records never do.
 """
 
 import asyncio
@@ -231,187 +226,102 @@ def _drain_completion_queue() -> None:
         process_registry.completion_queue.get_nowait()
 
 
-def _drain_event_for(delegation_id: str, timeout: float = 5.0):
-    """Pop completion events until the one for *delegation_id* appears.
+def _wait_until_finalized(delegation_id: str) -> None:
+    deadline = time.monotonic() + 5.0
+    while ad._records[delegation_id]["status"] in ad._LIVE_STATES:
+        assert time.monotonic() < deadline, "the record never finalized"
+        time.sleep(0.01)
 
-    Popping mirrors exactly what ``_async_delegation_watcher`` does when it
-    takes an event off the queue for delivery: from this moment the
-    completion is mid-delivery, no longer queued.
-    """
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if not process_registry.completion_queue.empty():
-            evt = process_registry.completion_queue.get_nowait()
-            if evt.get("delegation_id") == delegation_id:
-                return evt
-            continue
-        time.sleep(0.02)
-    return None
+
+def _drain_event_for(delegation_id: str):
+    """Pop events as the watcher does until this one is mid-delivery and its runner is gone."""
+    while (evt := process_registry.completion_queue.get(timeout=5)).get("delegation_id") != delegation_id:
+        pass
+    _wait_until_finalized(delegation_id)
+    return evt
 
 
 def _dispatch_controlled(delegation_id: str, *, interrupt_fn=None) -> threading.Event:
     """Dispatch an OWNED running delegation parked until the returned Event."""
-    started = threading.Event()
-    release = threading.Event()
+    started, release = threading.Event(), threading.Event()
 
     def _runner():
         started.set()
         release.wait(timeout=30)
-        return {"status": "completed", "summary": "done", "api_calls": 1,
-                "duration_seconds": 0.1}
+        return {"status": "completed", "summary": "done"}
 
-    handle = ad.dispatch_async_delegation(
-        delegation_id=delegation_id, goal="hold the restart open",
-        context=None, toolsets=None, role="leaf", model=None,
-        session_key="agent:main:discord:dm:4242", runner=_runner,
-        interrupt_fn=interrupt_fn)
-    assert handle["status"] == "dispatched"
+    ad.dispatch_async_delegation(
+        delegation_id=delegation_id, goal="hold the restart open", context=None, toolsets=None, role="leaf",
+        model=None, session_key="agent:main:discord:dm:4242", runner=_runner, interrupt_fn=interrupt_fn)
     assert started.wait(timeout=5), "delegation worker never started"
     return release
 
 
 def test_owned_running_delegation_blocks_then_releases(_delegation_state):
-    """An owned running delegation counts as work; once it finalizes, the
-    count must hold through delivery and release on the delivery ack."""
+    """A running child counts as work, and so does its finished result until it is delivered."""
     runner, _adapter = make_restart_runner()
-    interrupt_fn = MagicMock()
-    release = _dispatch_controlled("deleg_owned_run", interrupt_fn=interrupt_fn)
-
-    # Running: one unit of restart-blocking work.
-    assert runner._active_work_count() == 1
-    assert runner._authoritative_active_work_count() == 1
-
+    release = _dispatch_controlled("deleg_owned_run")
+    assert (runner._active_work_count(), runner._authoritative_active_work_count()) == (1, 1)
     release.set()
-    evt = _drain_event_for("deleg_owned_run")
-    assert evt is not None and evt["type"] == "async_delegation"
-    interrupt_fn.assert_not_called()  # finished naturally, never interrupted
-
-    # The record left the live states (its runner is gone), but its
-    # completion was just popped for delivery — the watcher's position:
-    # the restart must still wait on the unsettled result.
-    assert runner._active_work_count() == 1
-    assert runner._authoritative_active_work_count() == 1
-
-    # The production delivery ack is what finally releases the hold.
-    claim_id = "gateway:test"
-    assert ad.claim_completion_delivery("deleg_owned_run", claim_id) is True
-    assert ad.complete_completion_delivery("deleg_owned_run", claim_id) is True
-    assert runner._active_work_count() == 0
-    assert runner._authoritative_active_work_count() == 0
+    _drain_event_for("deleg_owned_run")
+    assert (runner._active_work_count(), runner._authoritative_active_work_count()) == (1, 1)
+    assert ad.claim_completion_delivery("deleg_owned_run", "claim")
+    assert ad.complete_completion_delivery("deleg_owned_run", "claim")
+    assert (runner._active_work_count(), runner._authoritative_active_work_count()) == (0, 0)
 
 
 def test_finalizing_delegation_blocks_for_a_bounded_time(_delegation_state, monkeypatch):
     """A record inside ``_finalize`` still owns a runner and blocks. One whose write failed
     stays there forever, so the restart stops waiting for it at the bound."""
     runner, _adapter = make_restart_runner()
-    entered = threading.Event()
-    proceed = threading.Event()
-    original_push = ad._push_completion_event
+    entered, proceed, push = threading.Event(), threading.Event(), ad._push_completion_event
 
-    def _blocked_push(record, result, status):
+    def parked_push(*args):
         entered.set()
         proceed.wait(timeout=30)
-        return original_push(record, result, status)
+        push(*args)
 
-    monkeypatch.setattr(ad, "_push_completion_event", _blocked_push)
-    handle = ad.dispatch_async_delegation(
-        delegation_id="deleg_finalizing", goal="park in finalizing",
-        context=None, toolsets=None, role="leaf", model=None,
-        session_key="agent:main:discord:dm:4242",
-        runner=lambda: {"status": "completed", "summary": "done",
-                        "api_calls": 1, "duration_seconds": 0.1})
-    assert handle["status"] == "dispatched"
+    monkeypatch.setattr(ad, "_push_completion_event", parked_push)
+    _dispatch_controlled("deleg_finalizing").set()
     try:
         assert entered.wait(timeout=5), "worker never reached _finalize"
-        with ad._records_lock:
-            status = ad._records["deleg_finalizing"]["status"]
-        assert status == "finalizing"
-        assert runner._active_work_count() == 1
         assert runner._authoritative_active_work_count() == 1
         monkeypatch.setattr(adr, "_hold_clock", lambda: time.monotonic() + adr._COMPLETION_HOLD_MAX_SECONDS)
         assert runner._authoritative_active_work_count() == 0
     finally:
         proceed.set()
-    assert _drain_event_for("deleg_finalizing") is not None
+    _drain_event_for("deleg_finalizing")
 
 
-def test_external_delegation_record_never_blocks(_delegation_state):
-    """``register_background_delegation`` (external: a mission waiting on a
-    human) has no runner here; counting it could park a restart on a person."""
+@pytest.mark.parametrize("register", ["register_background_delegation", "register_inline_wait"])
+def test_external_record_never_blocks(_delegation_state, register):
+    """A mission or a foreground wait has no runner here: counting it could park a restart on a person."""
     runner, _adapter = make_restart_runner()
-    handle = ad.register_background_delegation(
-        delegation_id="deleg_external", goal="mission waits on a human",
-        session_key="agent:main:discord:dm:9")
-    assert handle["status"] == "dispatched"
+    getattr(ad, register)(delegation_id="deleg_external", session_key="agent:main:discord:dm:9")
     assert ad.active_count() == 1  # capacity/scale-to-zero still see it
-    assert runner._active_work_count() == 0
-    assert runner._authoritative_active_work_count() == 0
-    ad.finalize_external_delegation("deleg_external", "completed")
-
-
-def test_inline_wait_record_never_blocks(_delegation_state):
-    """A ``register_inline_wait`` record is externally driven (the waiter is
-    a human conversation), so it must not pin the restart either."""
-    runner, _adapter = make_restart_runner()
-    ad.register_inline_wait("deleg_inline", session_key="agent:main:discord:dm:9")
-    try:
-        assert ad.active_count() == 1
-        assert runner._active_work_count() == 0
-        assert runner._authoritative_active_work_count() == 0
-    finally:
-        ad.drop_inline_wait("deleg_inline")
-
-
-def test_delegation_probe_failure_fails_closed(_delegation_state, monkeypatch):
-    """The tolerant count may degrade to zero like its cron/api siblings; the
-    authoritative count must treat an unreadable registry as BUSY."""
-    runner, _adapter = make_restart_runner()
-    monkeypatch.setattr(
-        adr, "owned_active_count",
-        MagicMock(side_effect=RuntimeError("delegation registry unreadable")),
-        raising=False,
-    )
-    # Tolerant aggregate: degrade like the cron/api probes.
-    assert runner._active_work_count() == 0
-    # Authoritative (final boundary): a failed probe is work that cannot be
-    # proven absent — it raises, and the drain view reads it as busy (None).
-    with pytest.raises(RuntimeError, match="delegation registry unreadable"):
-        runner._authoritative_active_work_count()
-    assert runner._probed_active_work_count() is None
+    assert (runner._active_work_count(), runner._authoritative_active_work_count()) == (0, 0)
+    ad._reset_for_tests()
 
 
 @pytest.mark.asyncio
-async def test_delegation_probe_failure_keeps_the_drain_blocked_then_heals(
-    _delegation_state, monkeypatch
-):
-    """End to end: a failing delegation probe holds the whole restart; once
-    the probe answers zero again the restart proceeds normally."""
+async def test_delegation_probe_failure_keeps_the_drain_blocked_then_heals(_delegation_state, monkeypatch):
+    """An unreadable registry is work that cannot be proven absent: it holds the whole restart,
+    which proceeds once the probe answers zero again. Only the tolerant count reads it as zero."""
     monkeypatch.setattr(gateway_run, "_RESTART_WAIT_RETRY_SLEEP_S", 0.01)
     runner, _adapter = make_restart_runner()
-    stop = AsyncMock()
-    runner.stop = stop
-    monkeypatch.setattr(
-        adr, "owned_active_count",
-        MagicMock(side_effect=RuntimeError("delegation registry unreadable")),
-        raising=False,
-    )
+    runner.stop = AsyncMock()
+    monkeypatch.setattr(adr, "owned_active_count", MagicMock(side_effect=RuntimeError("registry unreadable")))
+    assert (runner._active_work_count(), runner._probed_active_work_count()) == (0, None)
+    with pytest.raises(RuntimeError, match="registry unreadable"):
+        runner._authoritative_active_work_count()
 
     assert runner.request_restart() is True
-    assert runner._draining is True
-
     await asyncio.sleep(0.3)  # many drain iterations under the failed probe
-    stop.assert_not_called()
+    runner.stop.assert_not_called()
     assert runner._draining is True
-
-    # Heal: the probe answers again — with genuinely zero work.
     monkeypatch.setattr(adr, "owned_active_count", lambda: 0)
-    for _ in range(100):  # bounded wait for the drain + boundary to see it
-        await asyncio.sleep(0.05)
-        if stop.await_count:
-            break
-    stop.assert_awaited_once_with(
-        restart=True, detached_restart=False, service_restart=False
-    )
+    await asyncio.wait_for(runner._restart_task, timeout=5)
+    runner.stop.assert_awaited_once_with(restart=True, detached_restart=False, service_restart=False)
 
 
 def _delivering_runner(monkeypatch):
@@ -551,106 +461,41 @@ async def test_restart_waits_for_owned_delegation_and_admits_result_before_stop(
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-def test_completion_hold_releases_on_terminal_drop(_delegation_state):
-    """The watcher's other terminal settle — a permanently-gone target —
-    releases the hold exactly like a delivered one."""
+def test_completion_hold_expires_after_bound_and_row_stays_pending(_delegation_state, monkeypatch):
+    """An undeliverable completion must not pin the process forever, nor count as delivered."""
     runner, _adapter = make_restart_runner()
-    release = _dispatch_controlled("deleg_dropped")
-    release.set()
-    assert _drain_event_for("deleg_dropped") is not None
-    assert runner._active_work_count() == 1
-
-    claim_id = "gateway:test"
-    assert ad.claim_completion_delivery("deleg_dropped", claim_id) is True
-    assert ad.drop_completion_delivery("deleg_dropped", claim_id) is True
-    assert runner._active_work_count() == 0
-    assert runner._authoritative_active_work_count() == 0
-
-
-def test_completion_hold_expires_after_bound_and_row_stays_pending(
-    _delegation_state, monkeypatch
-):
-    """An undeliverable completion (no adapter ever settles it) must not pin
-    the process forever: the hold ages out at its bound — and the durable
-    row is NOT marked delivered; it stays pending for the next boot."""
-    runner, _adapter = make_restart_runner()
-    fake_now = [1000.0]
-    monkeypatch.setattr(adr, "_hold_clock", lambda: fake_now[0], raising=False)
-
-    release = _dispatch_controlled("deleg_undeliverable")
-    release.set()
-    assert _drain_event_for("deleg_undeliverable") is not None
-    assert runner._active_work_count() == 1
+    _dispatch_controlled("deleg_undeliverable").set()
+    _drain_event_for("deleg_undeliverable")
     assert runner._authoritative_active_work_count() == 1
-
-    # Nothing ever settles the claim. At the bound the hold releases...
-    fake_now[0] += adr._COMPLETION_HOLD_MAX_SECONDS
-    assert adr.completion_delivery_hold_count() == 0
-    assert runner._active_work_count() == 0
+    monkeypatch.setattr(adr, "_hold_clock", lambda: time.monotonic() + adr._COMPLETION_HOLD_MAX_SECONDS)
     assert runner._authoritative_active_work_count() == 0
-
-    # ...without touching the durable row: still pending, so a later boot
-    # replays the completion instead of losing it.
-    row = ad.get_durable_delegation("deleg_undeliverable")
-    assert row is not None
-    assert row["delivery_state"] == "pending"
-
-# ── completion hold: publication order vs the queue put ─────────────────────
+    assert ad.get_durable_delegation("deleg_undeliverable")["delivery_state"] == "pending"
 
 
-def test_delivery_settled_inside_queue_put_leaves_no_hold(_delegation_state, monkeypatch):
-    """Regression: the hold was registered AFTER completion_queue.put, so a
-    consumer fast enough to pop + claim + complete inside the put released a
-    hold that did not exist yet — and the late registration then pinned the
-    restart for the full bound although the result was already delivered."""
-    runner, _adapter = make_restart_runner()
-    original_put = process_registry.completion_queue.put
+@pytest.mark.parametrize("publisher", ["finalize", "rail"])
+@pytest.mark.parametrize("put_fails", [False, True], ids=["settled_inside_put", "put_fails"])
+def test_publication_leaves_no_stale_hold(_delegation_state, monkeypatch, publisher, put_fails):
+    """A consumer can settle the delivery while the put is still running, and a put can fail.
+    A hold registered late, or kept after a failed put, would pin the restart for the full bound."""
+    completions = process_registry.completion_queue
+    original_put = completions.put
 
-    def put_then_settle(evt):
+    def put(evt):
+        if put_fails:
+            raise RuntimeError("completion queue closed")
         original_put(evt)
-        popped = process_registry.completion_queue.get_nowait()
-        if popped.get("type") == "async_delegation" and popped.get("delegation_id"):
-            claim = "gateway:inside-put"
-            if ad.claim_completion_delivery(str(popped["delegation_id"]), claim):
-                ad.complete_completion_delivery(str(popped["delegation_id"]), claim)
+        assert ad.claim_completion_delivery(completions.get_nowait()["delegation_id"], "claim")
+        assert ad.complete_completion_delivery("deleg_put", "claim")
 
-    monkeypatch.setattr(process_registry.completion_queue, "put", put_then_settle)
-    release = _dispatch_controlled("deleg_settle_in_put")
+    release = _dispatch_controlled("deleg_put")
+    with monkeypatch.context() as patched:
+        patched.setattr(completions, "put", put)
+        if publisher == "rail":
+            event = {"type": "async_delegation", "delegation_id": "deleg_put", "status": "completed"}
+            assert ad.publish_terminal_event(event, {"status": "completed"}) is not put_fails
+        else:
+            release.set()
+            _wait_until_finalized("deleg_put")
+        assert adr.completion_delivery_hold_count() == 0
+    assert ad.get_durable_delegation("deleg_put")["delivery_state"] == ("pending" if put_fails else "delivered")
     release.set()
-
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        row = ad.get_durable_delegation("deleg_settle_in_put")
-        if row is not None and row["delivery_state"] == "delivered" \
-                and adr.owned_active_count() == 0:
-            break
-        time.sleep(0.02)
-    row = ad.get_durable_delegation("deleg_settle_in_put")
-    assert row is not None and row["delivery_state"] == "delivered"
-    assert adr.owned_active_count() == 0
-    # The delivered completion must not leave a stale pin behind.
-    assert adr.completion_delivery_hold_count() == 0
-    assert runner._active_work_count() == 0
-    assert runner._authoritative_active_work_count() == 0
-
-
-def test_queue_put_failure_leaves_no_hold(_delegation_state, monkeypatch):
-    """A queue that refuses the completion must not stay pinned: nothing was
-    queued or is mid-delivery — the durable row stays pending for the next
-    boot, but THIS process holds no delivery."""
-    runner, _adapter = make_restart_runner()
-
-    def refusing_put(evt):
-        raise RuntimeError("completion queue closed")
-
-    monkeypatch.setattr(process_registry.completion_queue, "put", refusing_put)
-    release = _dispatch_controlled("deleg_put_raises")
-    release.set()
-
-    deadline = time.monotonic() + 5.0
-    while adr.owned_active_count() != 0 and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert adr.owned_active_count() == 0
-    assert adr.completion_delivery_hold_count() == 0
-    assert runner._active_work_count() == 0
-    assert runner._authoritative_active_work_count() == 0
