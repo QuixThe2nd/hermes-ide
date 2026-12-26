@@ -20,10 +20,12 @@ import pytest
 
 from gateway.config import PlatformConfig
 from plugins.platforms.discord.hub_client import DiscordHubClientAdapter
+from plugins.platforms.matrix.hub_client import MatrixHubClientAdapter
 
 
 @pytest.mark.platforms("posix")
-def test_hub_reader_accepts_frame_over_64kib():
+@pytest.mark.parametrize("client_type", [DiscordHubClientAdapter, MatrixHubClientAdapter])
+def test_hub_reader_accepts_frame_over_64kib(client_type):
     async def scenario(socket_dir: str) -> None:
         payload = {"type": "control", "data": "x" * 200_000}
         frame = (json.dumps(payload) + "\n").encode("utf-8")
@@ -35,7 +37,7 @@ def test_hub_reader_accepts_frame_over_64kib():
 
         socket_path = str(Path(socket_dir) / "hub.sock")
         server = await asyncio.start_unix_server(fake_hub, path=socket_path)
-        client = DiscordHubClientAdapter(PlatformConfig(token="fake-token"))
+        client = client_type(PlatformConfig(token="fake-token"))
         client._socket_path = socket_path
         try:
             await client._open_socket()

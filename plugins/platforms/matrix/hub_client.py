@@ -3,22 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import json
 import logging
-import os
-import uuid
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
 
-from gateway.config import Platform, PlatformConfig
 from gateway.overlap_restart import overlap_attachment
 from gateway.platforms.base import SendResult
-from gateway.platforms.event import MessageEvent
 from hermes_constants import get_hermes_home
-from plugins.platforms.discord.hub import default_socket_path
-from plugins.platforms.discord.hub_client import DiscordHubClientAdapter, HubOverlapClientMixin
+from plugins.platforms.discord.hub_client import HubSocketClientMixin
 from plugins.platforms.matrix.adapter import MatrixAdapter
 
 logger = logging.getLogger(__name__)
@@ -38,40 +30,12 @@ _MATRIX_SCOPE_KEYS = (
 )
 
 
-class MatrixHubClientAdapter(HubOverlapClientMixin, MatrixAdapter):
+class MatrixHubClientAdapter(HubSocketClientMixin, MatrixAdapter):
     """Keep prompt/session state locally; never open Matrix sync or crypto locally."""
 
     _hub_label = "Matrix hub"
     _hub_version_field = "_matrix_hub_version"
     _hub_version_handoff_field = "_matrix_hub_version_handoffs"
-
-    def __init__(self, config: PlatformConfig):
-        super().__init__(config)
-        self._reader: Optional[asyncio.StreamReader] = None
-        self._writer: Optional[asyncio.StreamWriter] = None
-        self._read_task: Optional[asyncio.Task] = None
-        self._requests: Dict[str, asyncio.Future] = {}
-        self._write_lock = asyncio.Lock()
-        self._generation_id = f"{os.getpid()}-{uuid.uuid4().hex}"
-        self._socket_path = default_socket_path()
-        self._token_key = ""
-        self.hub_pid: Optional[int] = None
-        self._release_tasks: set[asyncio.Task] = set()
-        self._inbound_tasks: set[asyncio.Task] = set()
-        self._overlap_successor_ready = False
-        self._session_versions: Dict[str, int] = {}
-
-    async def _open_socket(self) -> None:
-        try:
-            self._reader, self._writer = await asyncio.open_unix_connection(str(self._socket_path))
-        except (FileNotFoundError, ConnectionRefusedError, OSError):
-            if not await self._start_hub():
-                raise
-            self._reader, self._writer = await asyncio.open_unix_connection(str(self._socket_path))
-
-    async def _start_hub(self) -> bool:
-        # The existing hub process and its supervisor own both transports.
-        return await DiscordHubClientAdapter._start_hub(self)
 
     @staticmethod
     def _attach_secret_scope() -> Dict[str, str]:
@@ -160,127 +124,11 @@ class MatrixHubClientAdapter(HubOverlapClientMixin, MatrixAdapter):
             return False
 
     async def disconnect(self) -> None:
-        self._running = False
-        self._overlap_successor_ready = False
-        if self._release_tasks:
-            await asyncio.gather(*list(self._release_tasks), return_exceptions=True)
-        await self._close_socket()
+        await super().disconnect()
         await MatrixAdapter.disconnect(self)
-        logger.info("[%s] Detached from Matrix hub", self.name)
 
-    async def _close_socket(self) -> None:
-        task, self._read_task = self._read_task, None
-        if task is not None and task is not asyncio.current_task():
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
-        writer, self._writer = self._writer, None
-        self._reader = None
-        if writer is not None:
-            writer.close()
-            with contextlib.suppress(Exception):
-                await writer.wait_closed()
-        for future in self._requests.values():
-            if not future.done():
-                future.set_exception(ConnectionError("Matrix hub connection closed"))
-        self._requests.clear()
-
-    async def _call(self, method: str, params: Optional[Dict[str, Any]] = None) -> Any:
-        if self._writer is None:
-            raise ConnectionError("Matrix hub is not attached")
-        request_id = uuid.uuid4().hex
-        future = asyncio.get_running_loop().create_future()
-        self._requests[request_id] = future
-        payload = {"id": request_id, "method": method, "params": params or {}}
-        try:
-            async with self._write_lock:
-                self._writer.write((json.dumps(payload, separators=(",", ":")) + "\n").encode())
-                await self._writer.drain()
-            return await future
-        finally:
-            self._requests.pop(request_id, None)
-
-    async def _read_loop(self) -> None:
-        try:
-            while self._reader is not None:
-                line = await self._reader.readline()
-                if not line:
-                    break
-                message = json.loads(line)
-                request_id = message.get("id")
-                if request_id in self._requests:
-                    future = self._requests[request_id]
-                    if not future.done():
-                        if message.get("error"):
-                            future.set_exception(RuntimeError(message["error"]))
-                        else:
-                            future.set_result(message.get("result"))
-                elif message.get("type") == "event":
-                    task = asyncio.create_task(self._receive_event(message))
-                    self._inbound_tasks.add(task)
-                    task.add_done_callback(self._inbound_tasks.discard)
-                elif message.get("type") == "control":
-                    task = asyncio.create_task(self._receive_control(message))
-                    self._inbound_tasks.add(task)
-                    task.add_done_callback(self._inbound_tasks.discard)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            if self._running:
-                logger.error("[%s] Matrix hub receive loop failed: %s", self.name, exc)
-        finally:
-            unexpected = self._running
-            self._running = False
-            self._overlap_successor_ready = False
-            self._client = None
-            if unexpected:
-                self._set_fatal_error(
-                    "matrix_hub_disconnected", "Matrix hub connection closed", retryable=True)
-                try:
-                    await self._notify_fatal_error()
-                except Exception:
-                    logger.exception("[%s] Could not report Matrix hub disconnect", self.name)
-
-    async def handle_message(self, event: MessageEvent) -> None:
-        """Claim locally-started turns without losing process-local replay callbacks."""
-        if getattr(event, "_hub_delivered", False) is True:
-            await super().handle_message(event)
-            return
-        from gateway.run_drain_queue import serialize_drain_event
-
-        event._gateway_accepted = False
-        try:
-            session_key = self._event_session_key(event)
-            registration = await self._call("register", {"session_key": session_key})
-            if not isinstance(registration, dict):
-                return
-            owner = registration.get("owner")
-            if owner != self._generation_id:
-                if owner and not callable(getattr(event, "_gateway_replay_completion", None)):
-                    record = serialize_drain_event(session_key, event)
-                    generation = await self._call("route", {
-                        "session_key": session_key,
-                        "record": record,
-                    })
-                    event._gateway_accepted = generation is not None
-                return
-            version = registration.get("version")
-            if version is None:
-                return
-            self._session_versions[session_key] = int(version)
-            await super().handle_message(event)
-            if (
-                not event._gateway_accepted
-                and session_key not in self._active_sessions
-                and session_key not in self._pending_messages
-                and session_key not in self._session_tasks
-            ):
-                await self._release_ownership(session_key, int(version))
-        except (ConnectionError, OSError, RuntimeError, ValueError) as exc:
-            logger.error(
-                "[%s] Could not route locally-started Matrix turn: %s",
-                self.name, exc,
-            )
+    def _on_hub_connection_lost(self) -> None:
+        self._client = None
 
     async def _platform_control(self, method: Any, params: Dict[str, Any]) -> Any:
         if method != "matrix_reaction":
@@ -295,29 +143,10 @@ class MatrixHubClientAdapter(HubOverlapClientMixin, MatrixAdapter):
         registries = (self._model_picker_prompts_by_event, self._choice_picker_prompts_by_event)
         return {"prompt_pending": any(prompt_event_id in registry for registry in registries)}
 
-    async def _rpc(self, method: str, *args: Any, **kwargs: Any) -> Any:
-        return await self._call("rpc", {
-            "token_key": self._token_key,
-            "method": method,
-            "args": list(args),
-            "kwargs": kwargs,
-        })
-
-    @staticmethod
-    def _value(data: Any) -> Any:
-        return data.get("value") if isinstance(data, dict) and set(data) == {"value"} else data
-
-    @staticmethod
-    def _send_result(data: Dict[str, Any]) -> SendResult:
-        values = dict(data)
-        if "continuation_message_ids" in values:
-            values["continuation_message_ids"] = tuple(values["continuation_message_ids"] or ())
-        return SendResult(**values)
-
     def get_diagnostics(self) -> Dict[str, Any]:
         if self._writer is None or not self._running:
             return MatrixAdapter.get_diagnostics(self)
-        value = DiscordHubClientAdapter._sync_rpc(self, "get_diagnostics", platform="matrix")
+        value = self._sync_rpc("get_diagnostics")
         return dict(self._value(value) or {})
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
