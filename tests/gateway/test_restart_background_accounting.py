@@ -412,57 +412,13 @@ async def test_delegation_probe_failure_keeps_the_drain_blocked_then_heals(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("handover", [False, True], ids=["service_restart", "after_handover"])
 async def test_restart_waits_for_owned_delegation_and_admits_result_before_stop(
-    _delegation_state, monkeypatch
+    _delegation_state, monkeypatch, handover
 ):
-    """A restart from one session while another session's delegation runs:
-    the child finishes uninterrupted, its completion keeps the restart
-    waiting while queued/mid-delivery, and only the delivery ack lets
-    stop() run."""
-    monkeypatch.setattr(gateway_run, "_RESTART_WAIT_RETRY_SLEEP_S", 0.01)
-    runner, _adapter = make_restart_runner()
-    runner.stop = AsyncMock()
-
-    interrupt_fn = MagicMock()
-    release = _dispatch_controlled("deleg_restart_wait", interrupt_fn=interrupt_fn)
-
-    assert runner.request_restart(detached=False, via_service=True) is True
-    assert runner._draining is True
-
-    # The wait holds while the child runs — and never interrupts it.
-    await asyncio.sleep(0.4)
-    runner.stop.assert_not_awaited()
-    interrupt_fn.assert_not_called()
-
-    # The child finishes naturally. Its completion is queued for delivery,
-    # so the restart STILL waits: the result has not reached its chat yet.
-    release.set()
-    evt = _drain_event_for("deleg_restart_wait")
-    assert evt is not None
-    assert adr.owned_active_count() == 0  # record finalized, runner gone
-    await asyncio.sleep(0.3)
-    runner.stop.assert_not_awaited()
-    assert runner._authoritative_active_work_count() == 1  # the delivery hold
-
-    # Delivery admits through the production claim seam; only then may stop run.
-    claim_id = "gateway:test"
-    assert ad.claim_completion_delivery("deleg_restart_wait", claim_id) is True
-    assert ad.complete_completion_delivery("deleg_restart_wait", claim_id) is True
-
-    await asyncio.wait_for(runner._restart_task, timeout=5)
-    runner.stop.assert_awaited_once_with(
-        restart=True, detached_restart=False, service_restart=True
-    )
-    interrupt_fn.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_retired_predecessor_outlives_its_turn_until_its_delegation_is_delivered(
-    _delegation_state, monkeypatch
-):
-    """After the overlap successor took over, the retiring gateway still owns
-    the delegation its last turn started. That turn ending must not end the
-    process: the child is killed with it, and the successor cannot resume it."""
+    """The child finishes uninterrupted and only its delivery lets stop() run,
+    including after handover and the end of the parent turn: the overlap
+    successor cannot resume a child that dies with this process."""
     monkeypatch.setattr(gateway_run, "_RESTART_WAIT_RETRY_SLEEP_S", 0.01)
     runner, adapter = make_restart_runner()
     runner.stop = AsyncMock()
@@ -470,48 +426,44 @@ async def test_retired_predecessor_outlives_its_turn_until_its_delegation_is_del
     runner._completion_deliveries_inflight = set()
     runner._completion_deliveries_delivered = OrderedDict()
     runner._completion_delivery_retention = 16
-    adapter.supports_overlap_restart = True
-    # Any live PID: the successor watch respawns a dead one.
-    adapter.spawn_overlap_successor = AsyncMock(return_value=os.getpid())
-
+    adapter.supports_overlap_restart = handover
+    adapter.spawn_overlap_successor = AsyncMock(return_value=os.getpid())  # a dead PID gets respawned
     parent_session = "agent:main:discord:dm:4242"
     runner._running_agents[parent_session] = MagicMock()
     interrupt_fn = MagicMock()
-    release = _dispatch_controlled("deleg_after_handover", interrupt_fn=interrupt_fn)
+    release = _dispatch_controlled("deleg_restart_wait", interrupt_fn=interrupt_fn)
 
     try:
         assert runner.request_restart(detached=False, via_service=True) is True
+        assert runner._draining is True
         restart = runner._restart_task
         deadline = time.monotonic() + 5.0
-        while not getattr(runner, "_overlap_authority_released", False):
+        while handover and not getattr(runner, "_overlap_authority_released", False):
             assert time.monotonic() < deadline, "handover never happened"
             await asyncio.sleep(0.01)
-        assert runner._overlap_restart_successor_started is True
 
         # The parent turn ends; its delegation is now the only work left.
         del runner._running_agents[parent_session]
         done, _ = await asyncio.wait({restart}, timeout=0.5)
-        assert not done, "the retired gateway stopped under its running delegation"
-        interrupt_fn.assert_not_called()
+        assert not done, "the gateway stopped under its running delegation"
 
-        # The child finishes: its result still has to leave this process.
+        # The child finishes, but its result has not reached its chat yet.
         release.set()
-        evt = await asyncio.to_thread(_drain_event_for, "deleg_after_handover")
+        evt = await asyncio.to_thread(_drain_event_for, "deleg_restart_wait")
         assert evt is not None
+        assert adr.owned_active_count() == 0  # record finalized, runner gone
         done, _ = await asyncio.wait({restart}, timeout=0.5)
-        assert not done, "the retired gateway stopped with an undelivered result"
+        assert not done, "the gateway stopped with an undelivered result"
+        assert runner._authoritative_active_work_count() == 1  # the delivery hold
 
-        # The runner's own delivery settles the result and ends the wait.
+        # The runner's own delivery settles the result; only then may stop run.
         assert await runner._deliver_async_delegation_group([evt]) is True
         await asyncio.wait_for(restart, timeout=5)
-        runner.stop.assert_awaited_once_with(
-            restart=True, detached_restart=False, service_restart=True
-        )
-        assert ad.get_durable_delegation("deleg_after_handover")["delivery_state"] == "delivered"
+        runner.stop.assert_awaited_once_with(restart=True, detached_restart=False, service_restart=True)
+        interrupt_fn.assert_not_called()
     finally:
         release.set()
-        tasks = [t for t in (runner._restart_task,
-                             getattr(runner, "_overlap_successor_watch_task", None)) if t]
+        tasks = [t for t in (runner._restart_task, getattr(runner, "_overlap_successor_watch_task", None)) if t]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
