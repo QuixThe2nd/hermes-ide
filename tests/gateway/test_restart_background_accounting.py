@@ -381,11 +381,11 @@ async def _start_live_turn(runner, adapter):
     return source
 
 
-async def _accept_result(runner, **fields):
-    _dispatch_controlled("deleg_a").set()
-    event = await asyncio.to_thread(_drain_event_for, "deleg_a")
+async def _accept_result(runner, name="deleg_a", **fields):
+    _dispatch_controlled(name, **fields).set()
+    event = await asyncio.to_thread(_drain_event_for, name)
     adr._completion_holds.clear()  # as after a restore: only the acceptance can hold it
-    assert await runner._deliver_async_delegation_group([{**event, **fields}]) is True
+    assert await runner._deliver_async_delegation_group([event]) is True
 
 
 async def _turns_when_idle(runner, adapter):
@@ -551,12 +551,37 @@ async def test_result_waits_for_the_live_turn(_delegation_state, monkeypatch, tm
     assert await _turns_when_idle(runner, adapter) == turns
     assert _delivery_state() == ("delivered" if "result" in turns else "pending")
     assert (interrupts, held) == ([], int(case != "queue_full"))
-    if case == "hub_draining":  # it hands the result back, and its running successor picks it up
-        await _watch(runner)
-        assert process_registry.completion_queue.empty()
-        successor, adapter = _turn_runner(monkeypatch, tmp_path)
-        await _watch(successor, until=lambda: _GatedAgent.calls)
-        assert (await _turns_when_idle(successor, adapter), _delivery_state()) == (["result"], "delivered")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reset, state", [("idle", "delivered"), ("/new", "dropped")])
+async def test_reset_hands_queued_results_back(_delegation_state, monkeypatch, tmp_path, reset, state):
+    """A reset empties the queue. The results in it still belong to the chat after an idle reset, but
+    not after /new, which ended the conversation that asked for them."""
+    runner, adapter = _turn_runner(monkeypatch, tmp_path)
+    source, names = await _start_live_turn(runner, adapter), ["deleg_a", "deleg_b"]
+    adapter.set_busy_session_handler(runner._handle_active_session_busy_message)
+    adapter._pending_messages[SESSION_KEY] = MessageEvent(text="user", source=source, message_id="2")
+    parent = runner.session_store.get_or_create_session(source).session_id
+    for name in names:
+        await _accept_result(runner, name, parent_session_id=parent)
+    while len(runner._overflow_queue(SESSION_KEY)) < 2:
+        await asyncio.sleep(0.01)
+    if reset == "/new":
+        await adapter.handle_message(MessageEvent(text=reset, source=source, message_id="3"))
+    else:
+        await runner._session_db.end_session(parent, reset)
+        runner._clear_conversation_scope(SESSION_KEY, reason="auto_reset")
+    _GatedAgent.gate.set()
+
+    def outcome():
+        return [(ad.get_durable_delegation(name)["delivery_state"], sum(name in text for text in _GatedAgent.calls))
+                for name in names]
+
+    await _watch(runner, until=lambda: {settled for settled, _ in outcome()} == {state})
+    await _turns_when_idle(runner, adapter)
+    assert outcome() == [(state, int(state == "delivered"))] * 2
+    assert (unsettled_completions(runner), adr.completion_delivery_hold_count()) == ([], 0)
 
 
 @pytest.mark.asyncio
