@@ -27,6 +27,12 @@ from hermes_cli import doctor_platform
 from hermes_cli import doctor_config
 
 
+@pytest.fixture(autouse=True)
+def _temp_home(monkeypatch, tmp_path):
+    """doctor --fix rewrites ~/.local/bin/hermes; Path.home() and subprocesses both read HOME."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+
 def _tls_out_normalized(out: str) -> str:
     """Doctor print matcher for TLS rows: key on words, not spacing."""
     return " ".join(out.lower().split())
@@ -1431,6 +1437,7 @@ class TestDoctorStaleMaxIterationsDrift:
         assert "HERMES_MAX_ITERATIONS=90" in (hermes_home / ".env").read_text(encoding="utf-8")
 
     def test_fix_removes_ghost(self, monkeypatch, tmp_path):
+        assert Path.home() == tmp_path / "home"  # --fix must never reach the real ~/.local/bin
         out, hermes_home = self._run_config_section(
             monkeypatch, tmp_path, fix=True, ghost=90, cfg_turns=400,
             os_environ_value=400,
