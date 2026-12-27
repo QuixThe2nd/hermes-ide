@@ -1610,43 +1610,11 @@ class GatewayInboundMixin:
                                     exc_info=True,
                                 )
 
-        # Intercept replies to a pending slash-confirm prompt. Recognized replies
-        # include /approve, /always, /cancel and short aliases; the registry rejects
-        # choices not offered by the individual prompt. Anything else falls through
-        # to normal dispatch — a stale pending confirm does NOT block other commands.
-        from tools import slash_confirm as _slash_confirm_mod
-        _pending_confirm = _slash_confirm_mod.get_pending(_quick_key)
-        if allow_gateway_control and _pending_confirm:
-            _raw_reply = (event.text or "").strip()
-            # Accept bang-prefixed replies (`!always`, `!cancel`) verbatim.
-            # Slack/Matrix instruction text shows the `!` prefix (typed `/`
-            # is blocked in Slack threads), but the adapters only rewrite
-            # `!<known-command>` — `always`/`cancel` are confirm keywords,
-            # not registered commands, so the `!` survives to here.
-            _norm_reply = _raw_reply.lstrip("!/").lower()
-            _cmd_reply = event.get_command()
-            _confirm_choice = None
-            if _cmd_reply in {"approve", "yes", "ok", "confirm"}:
-                _confirm_choice = "once"
-            elif _cmd_reply in {"always", "remember"}:
-                _confirm_choice = "always"
-            elif _cmd_reply in {"cancel", "no", "deny", "nevermind"}:
-                _confirm_choice = "cancel"
-            elif _norm_reply in {"approve", "approve once", "once"}:
-                _confirm_choice = "once"
-            elif _norm_reply in {"always", "always approve"}:
-                _confirm_choice = "always"
-            elif _norm_reply in {"cancel", "nevermind", "no"}:
-                _confirm_choice = "cancel"
-            if _confirm_choice is not None:
-                _resolved = await _slash_confirm_mod.resolve(
-                    _quick_key, _pending_confirm.get("confirm_id"), _confirm_choice,
-                )
-                return _resolved or ""
-            # Stale pending + unrelated command: drop the pending state so
-            # the confirm doesn't block normal usage indefinitely.  The user
-            # clearly moved on.
-            _slash_confirm_mod.clear_if_stale(_quick_key)
+        # A stale pending confirm does NOT block other commands.
+        if allow_gateway_control:
+            _confirm_reply = await self._hm_slash_confirm_reply(event, _quick_key)
+            if _confirm_reply is not None:
+                return _confirm_reply
 
         # PRIORITY handling when an agent is already running for this session.
         # Default behavior is to interrupt immediately so user text/stop messages
