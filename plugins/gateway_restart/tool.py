@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 RESTART_SCHEMA = {
     "name": "restart",
     "description": (
-        "Restart hermes-ide through the same path as the /restart slash "
+        "Restart Mesmer through the same path as the /restart slash "
         "command. New turns and other sessions' long running turns "
         "continue in a new instance. A success reply here only means the "
         "restart was queued (status restarting/already_in_progress/forwarded), "

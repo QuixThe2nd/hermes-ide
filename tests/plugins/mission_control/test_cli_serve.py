@@ -282,7 +282,7 @@ def test_real_serve_path_root_session_feeds_and_clean_shutdown(
         status, root = _get_text(proc.url("/"))
         assert status == 200
         assert "Serve smoke session" in root
-        assert "Hermes" in root
+        assert "Mesmer" in root
         assert "<img" not in root
         assert 'src="/static' not in root
 

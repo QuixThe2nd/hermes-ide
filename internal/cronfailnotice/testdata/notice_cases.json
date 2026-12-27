@@ -388,7 +388,7 @@
       "fallback_chain_exhausted": false,
       "will_run_again": true,
       "owner_mention": "<@366829983294816258> ",
-      "blocked_config_notice": "⛔ Cron 'Morning brief' did not run: provider credential missing: no key. Nothing was charged. Hermes will try again at the next scheduled time and will not repeat this alert; check with `hermes cron doctor`."
+      "blocked_config_notice": "⛔ Cron 'Morning brief' did not run: provider credential missing: no key. Nothing was charged. Mesmer will try again at the next scheduled time and will not repeat this alert; check with `hermes cron doctor`."
     }
   },
   {
@@ -405,7 +405,7 @@
       "fallback_chain_exhausted": false,
       "will_run_again": true,
       "owner_mention": "<@366829983294816258> ",
-      "blocked_config_notice": "⛔ Cron 'Morning brief' did not run: mcp server is down! Nothing was charged. Hermes will try again at the next scheduled time and will not repeat this alert; check with `hermes cron doctor`."
+      "blocked_config_notice": "⛔ Cron 'Morning brief' did not run: mcp server is down! Nothing was charged. Mesmer will try again at the next scheduled time and will not repeat this alert; check with `hermes cron doctor`."
     }
   }
 ]

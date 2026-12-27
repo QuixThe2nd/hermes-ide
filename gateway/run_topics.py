@@ -23,7 +23,7 @@ logger = logging.getLogger("gateway.run")
 
 
 def _collapse_title(title: str) -> str:
-    return re.sub(r"\s+", " ", str(title or "")).strip() or "Hermes Chat"
+    return re.sub(r"\s+", " ", str(title or "")).strip() or "Mesmer Chat"
 
 
 class GatewayTopicThreadsMixin:

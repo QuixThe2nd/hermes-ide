@@ -317,8 +317,44 @@ def step_report_runtime_drift() -> dict:
     return {"ok": True, "drift": problems}
 
 
+def cli_exposure_enabled() -> bool:
+    """``cli.expose_on_path`` (default true): may this install maintain launchers on PATH?"""
+    try:
+        from hermes_cli.config import load_config
+
+        cli_cfg = (load_config() or {}).get("cli", {})
+        return not isinstance(cli_cfg, dict) or bool(cli_cfg.get("expose_on_path", True))
+    except Exception as exc:  # noqa: BLE001 — config trouble must not kill the step
+        logger.debug("Could not read cli.expose_on_path: %s", exc)
+        return True
+
+
 def step_expose_cli() -> dict:
-    """Keep the user-facing ``hermes`` launchers alive across updates.
+    """Keep the user-facing launchers alive across updates: repair ``hermes`` / ``hermes-agent``,
+    then add the ``mesmer`` command beside every ``hermes`` that starts this install.
+
+    ``mesmer`` follows the ``hermes`` found on disk, whichever installer or layout wrote it, so it
+    also reaches the layouts whose wrappers this step does not own.
+
+    Config-gated by ``cli.expose_on_path`` (default true).
+    """
+    if not cli_exposure_enabled():
+        return {"ok": True, "skipped": "config-disabled"}
+    from hermes_cli.mesmer_command import ensure_mesmer_command
+
+    root = _install_root()
+    result = _repair_launchers(root)
+    created, skipped = ensure_mesmer_command(root)
+    if created:
+        result["mesmer_created"] = created
+    if skipped:
+        logger.warning("mesmer command: %s", "; ".join(skipped))
+        result["mesmer_skipped"] = skipped
+    return result
+
+
+def _repair_launchers(root: Path) -> dict:
+    """Rewrite the ``hermes`` / ``hermes-agent`` wrappers whenever they drift.
 
     The installers write POSIX wrapper scripts into the link dir
     (``~/.local/bin`` and friends) exactly once, at install time — so a
@@ -329,21 +365,7 @@ def step_expose_cli() -> dict:
     their recorded shape drifts from what this tree would write today.
     First-time PATH bootstrapping (shell-rc edits) stays installer-side on
     purpose — a boot-time step must not edit rc files on every update.
-
-    Config-gated by ``cli.expose_on_path`` (default true).
     """
-
-    try:
-        from hermes_cli.config import load_config
-
-        cli_cfg = (load_config() or {}).get("cli", {})
-        if isinstance(cli_cfg, dict) and not bool(cli_cfg.get("expose_on_path", True)):
-            return {"ok": True, "skipped": "config-disabled"}
-    except Exception as exc:  # noqa: BLE001 — config trouble must not kill the step
-        logger.debug("Could not read cli.expose_on_path: %s", exc)
-
-    root = _install_root()
-
     # pm-store-managed install: the launchers are owned by the store layout
     # (staged by the installer — boot the STORE python with a repo-first
     # PYTHONPATH, never venv/Scripts|bin python). This step's venv-wrapper

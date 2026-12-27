@@ -72,7 +72,7 @@ _TERMINAL_BACKEND_SETUP = {
 def setup_terminal_backend(config: dict):
     """Configure the terminal execution backend."""
     _setup.print_header("Terminal Backend")
-    _setup._info("Choose where Hermes runs shell commands and code.",
+    _setup._info("Choose where Mesmer runs shell commands and code.",
                  "This affects tool execution, file access, and isolation.",
                  f"   Guide: {_setup._DOCS_BASE}/user-guide/configuration#terminal-backend-configuration", None)
     current_backend = _setup.cfg_get(config, "terminal", "backend", default="local")

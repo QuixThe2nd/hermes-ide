@@ -1185,7 +1185,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         return _BasePlatformAdapter.strip_media_directives_for_display(text)
 
     # ── fork overrides on the transport mixin (reply-ping only on the final answer,
-    # ── QuixThe2nd/hermes-ide #48) ─────────────────────────────────────────
+    # ── QuixThe2nd/mesmer #48) ─────────────────────────────────────────────
     # Discord notifies the referenced user on every MessageReference, and cannot
     # attach one via message.edit at all: interim previews / segment preambles must
     # stay standalone (no notify metadata, no reply anchor) and the completed answer

@@ -131,7 +131,8 @@ def test_local_delivery_falls_back_to_bare_name(tmp_path, monkeypatch):
     assert argv[1:3] == ["-p", "ops"]
 
 
-def test_delivery_lock_recognizes_resolved_cli_paths(tmp_path, monkeypatch):
+@pytest.mark.parametrize("command", ["hermes", "mesmer"])
+def test_delivery_lock_recognizes_resolved_cli_paths(tmp_path, monkeypatch, command):
     """The #93091 per-profile turn lock must keep matching delivery argvs
     now that argv[0] may be a resolved absolute path (or hermes.exe)."""
     acquired = []
@@ -148,14 +149,14 @@ def test_delivery_lock_recognizes_resolved_cli_paths(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
 
     with bot_mode_dm._delivery_lock(
-        [str(tmp_path / "venv" / "bin" / "hermes"), "-p", "ops", "chat"],
+        [str(tmp_path / "venv" / "bin" / command), "-p", "ops", "chat"],
         stdin_file=False,
     ):
         pass
-    with bot_mode_dm._delivery_lock(["hermes", "-p", "ops", "chat"], stdin_file=False):
+    with bot_mode_dm._delivery_lock([command, "-p", "ops", "chat"], stdin_file=False):
         pass
     with bot_mode_dm._delivery_lock(
-        ["C:\\venv\\Scripts\\hermes.exe", "-p", "ops", "chat"], stdin_file=False
+        [f"C:\\venv\\Scripts\\{command}.exe", "-p", "ops", "chat"], stdin_file=False
     ):
         pass
     assert acquired == ["locked", "locked", "locked"]

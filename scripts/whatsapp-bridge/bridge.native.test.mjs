@@ -13,17 +13,33 @@ import path from 'node:path';
 import { getAggregateVotesInPollMessage } from '@whiskeysockets/baileys';
 
 import {
+  DEFAULT_REPLY_PREFIX,
   addMentions,
   buildPollPayload,
   buildTextSendPayload,
   createBoundedMessageStore,
   appendMediaFailureNote,
   extractBridgeEvent,
+  hasOwnReplyPrefix,
   inboundReadReceiptKeys,
   mediaPayloadForFile,
   pollCreationMessageFromPayload,
   pollUpdateForAggregation,
 } from './bridge_helpers.js';
+
+// -- own-reply echoes in self-chat ----------------------------------------
+{
+  const oldDefault = '☤ *Hermes Agent*\n────────────\n';
+  assert.equal(DEFAULT_REPLY_PREFIX.startsWith('☤ *Mesmer*\n'), true);
+  assert.equal(hasOwnReplyPrefix(`${DEFAULT_REPLY_PREFIX}hi`, DEFAULT_REPLY_PREFIX), true);
+  // A reply sent before the upgrade to Mesmer can echo back after it.
+  assert.equal(hasOwnReplyPrefix(`${oldDefault}hi`, DEFAULT_REPLY_PREFIX), true);
+  assert.equal(hasOwnReplyPrefix('[bot] hi', '[bot] '), true);
+  // The user's own message is not an echo, also when the prefix is switched off.
+  assert.equal(hasOwnReplyPrefix('hi Mesmer', DEFAULT_REPLY_PREFIX), false);
+  assert.equal(hasOwnReplyPrefix('hi', ''), false);
+  console.log('  ✓ own replies are recognised by the current, configured and pre-Mesmer prefix');
+}
 
 // -- inbound read receipts ------------------------------------------------
 {

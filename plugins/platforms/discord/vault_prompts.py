@@ -157,12 +157,12 @@ class DiscordVaultSaveModal(discord.ui.Modal):
                 answer.clear()
                 await self._ack(
                     interaction,
-                    "This login prompt already closed. Nothing was submitted to Hermes.",
+                    "This login prompt already closed. Nothing was submitted to Mesmer.",
                 )
                 return
             await self._ack(
                 interaction,
-                "Submitted to Hermes for vault storage. No login values were posted to chat or model history.",
+                "Submitted to Mesmer for vault storage. No login values were posted to chat or model history.",
             )
         except Exception:
             self._clear_fields()
@@ -171,7 +171,7 @@ class DiscordVaultSaveModal(discord.ui.Modal):
             binding.finish(request, VaultPromptState.FAILED)
             await self._ack(
                 interaction,
-                "The login prompt failed closed. No values were retained by Hermes.",
+                "The login prompt failed closed. No values were retained by Mesmer.",
             )
 
 
@@ -225,7 +225,7 @@ class DiscordVaultSaveView(discord.ui.View):
             binding.finish(request, VaultPromptState.FAILED)
             await self._ack(
                 interaction,
-                "The login prompt failed closed. No values were retained by Hermes.",
+                "The login prompt failed closed. No values were retained by Mesmer.",
             )
 
     async def _cancel(self, interaction: discord.Interaction) -> None:
@@ -242,7 +242,7 @@ class DiscordVaultSaveView(discord.ui.View):
             if request.binding.finish(request, VaultPromptState.CANCELLED):
                 await self._ack(
                     interaction,
-                    "Login prompt cancelled. No values were sent to Hermes.",
+                    "Login prompt cancelled. No values were sent to Mesmer.",
                 )
             else:
                 await self._ack(interaction, "This login prompt is already closed.")
@@ -250,7 +250,7 @@ class DiscordVaultSaveView(discord.ui.View):
             request.binding.finish(request, VaultPromptState.FAILED)
             await self._ack(
                 interaction,
-                "The login prompt failed closed. No values were retained by Hermes.",
+                "The login prompt failed closed. No values were retained by Mesmer.",
             )
 
     async def on_timeout(self) -> None:
@@ -421,7 +421,7 @@ class DiscordVaultPromptBinding:
             "⚠️ **Discord text inputs are unmasked, and Discord processes your submission.** "
             "Use this only if that transport is acceptable for this password.\n"
             "Private local alternatives: `hermes vault add` or **Desktop → Settings → Passwords & Logins**.\n\n"
-            "Hermes sends the fields directly to the existing vault callback, not through chat, the model, or history. "
+            "Mesmer sends the fields directly to the existing vault callback, not through chat, the model, or history. "
             "Select **Open unmasked modal** to continue, **Cancel** to stop, or let this prompt expire in five minutes."
         )
         view = DiscordVaultSaveView(request, timeout=_VAULT_PROMPT_TIMEOUT_SECONDS)
@@ -518,11 +518,11 @@ class DiscordVaultPromptBinding:
         if view is None:
             return
         notices = {
-            VaultPromptState.SUBMITTED: "Login submitted to Hermes; this prompt is closed.",
-            VaultPromptState.CANCELLED: "Login prompt cancelled; no values were retained by Hermes.",
-            VaultPromptState.EXPIRED: "Login prompt expired; no values were retained by Hermes.",
+            VaultPromptState.SUBMITTED: "Login submitted to Mesmer; this prompt is closed.",
+            VaultPromptState.CANCELLED: "Login prompt cancelled; no values were retained by Mesmer.",
+            VaultPromptState.EXPIRED: "Login prompt expired; no values were retained by Mesmer.",
             VaultPromptState.DISCONNECTED: "Discord disconnected; the login prompt closed without saving.",
-            VaultPromptState.FAILED: "Login prompt failed closed; no values were retained by Hermes.",
+            VaultPromptState.FAILED: "Login prompt failed closed; no values were retained by Mesmer.",
         }
 
         async def render():

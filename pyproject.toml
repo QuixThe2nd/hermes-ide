@@ -315,6 +315,7 @@ build-backend = "setuptools.build_meta"
 
 [project.scripts]
 hermes = "hermes_cli.main:main"
+mesmer = "hermes_cli.main:main"
 hermes-agent = "run_agent:main"
 
 # Per-extra platform gates (settled 2026-09-02): an extra listed here is

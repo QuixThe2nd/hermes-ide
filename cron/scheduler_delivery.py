@@ -231,7 +231,7 @@ def _open_continuable_cron_thread(
     if not callable(create_thread) or loop is None:
         return None
     if thread_name is None:
-        thread_name = f"Hermes — {_cron_display_name(job)}"
+        thread_name = f"Mesmer — {_cron_display_name(job)}"
     try:
         from agent.async_utils import safe_schedule_threadsafe
         coro = create_thread(str(chat_id), thread_name)
@@ -716,7 +716,7 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *, deferred: Opt
     else:
         hermes_bin = shutil.which("hermes")
         if not hermes_bin:
-            return ("Hermes could not deliver this result to Bot Chat: the `hermes` command was not found. "
+            return ("Mesmer could not deliver this result to Bot Chat: the `hermes` command was not found. "
                     "The result is saved; run `hermes cron runs` to see it, or `hermes doctor` if this keeps happening")
         argv = [hermes_bin]
 
@@ -757,7 +757,7 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *, deferred: Opt
                 "Job '%s': bot-chat delivery to profile '%s' failed at %s: %s",
                 job_id, profile_label, home, tail)
             return (
-                f"Hermes could not deliver this result to Bot Chat (profile '{profile_label}'). "
+                f"Mesmer could not deliver this result to Bot Chat (profile '{profile_label}'). "
                 "The result is saved; run `hermes cron runs` to see it, or `hermes doctor` if this keeps happening"
                 f". Details: {tail}")
         logger.info("Job '%s': delivered to Bot Chat of profile '%s'", job_id, profile_label)
@@ -773,7 +773,7 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *, deferred: Opt
             "Job '%s': bot-chat delivery to profile '%s' failed: %s", job_id, profile_label,
             str(e) or type(e).__name__, exc_info=True)
         return (
-            f"Hermes could not deliver this result to Bot Chat (profile '{profile_label}'). "
+            f"Mesmer could not deliver this result to Bot Chat (profile '{profile_label}'). "
             "The result is saved; run `hermes cron runs` to see it, or `hermes doctor` if this keeps happening")
     finally:
         if query_file:

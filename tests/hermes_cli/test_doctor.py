@@ -90,7 +90,7 @@ class TestDoctorPlatformHints:
         hint = doctor_platform._sqlite_upgrade_hint()
 
         assert "docker pull nousresearch/hermes-agent:latest" in hint
-        assert "recreate all Hermes containers" in hint
+        assert "recreate all Mesmer containers" in hint
         assert "hermes update" not in hint
 
     def test_sqlite_upgrade_hint_keeps_git_runtime_repair(self):
@@ -1658,3 +1658,18 @@ class TestStagedRuntimeVenv:
         out = capsys.readouterr().out
         assert "Runtime venv staged" not in out
         assert "Not in virtual environment" in out
+
+
+def test_fix_seeds_the_same_mesmer_persona_as_a_new_install(monkeypatch, tmp_path, capsys):
+    """A file seeded here must also be one a later default-persona upgrade recognises as unedited."""
+    home = tmp_path / ".hermes"
+    monkeypatch.setattr(doctor_mod, "HERMES_HOME", home)
+
+    doctor_state._check_directory_structure(True)
+    seeded = (home / "SOUL.md").read_text(encoding="utf-8")
+    capsys.readouterr()
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "new-install"))
+    config_mod.ensure_hermes_home()
+    assert seeded == (tmp_path / "new-install" / "SOUL.md").read_text(encoding="utf-8")
+    assert "You are Mesmer, a fork of Hermes Agent by Nous Research." in seeded

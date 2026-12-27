@@ -98,7 +98,7 @@ def _pm_npm(*, quiet: bool = False) -> str | None:
     """Install the pm-pinned node/npm packages and return pm's npm path."""
     if not quiet:
         print(
-            "→ Provisioning the Hermes-pinned Node.js runtime "
+            "→ Provisioning the Mesmer-pinned Node.js runtime "
             "(the resolved npm belongs to your system and is left alone)…",
             flush=True,
         )
@@ -121,7 +121,7 @@ def _print_manual_fix(npm: str, npm_range: str, actual: str | None) -> None:
     print(
         f"\n✗ {have}does not satisfy the range this project requires: {npm_range}\n"
         f"  Resolved npm: {npm}\n"
-        "  Hermes could not provision its own Node.js runtime and never\n"
+        "  Mesmer could not provision its own Node.js runtime and never\n"
         "  modifies a system/nvm/brew/Nix npm. Upgrade yours yourself with:\n"
         f'      npm install -g npm@"{npm_range}"',
         file=sys.stderr,

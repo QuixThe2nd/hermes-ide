@@ -155,7 +155,7 @@ class TestPluginDiscovery:
         assert loaded == []
         assert not state.enabled
         assert state.error is not None
-        assert "Relay lifecycle is owned by Hermes core" in state.error
+        assert "Relay lifecycle is owned by Mesmer core" in state.error
         assert RELAY_PLUGINS_CONFIG_ENV in state.error
         assert "Refusing to load removed Hermes Relay plugin" in caplog.text
 

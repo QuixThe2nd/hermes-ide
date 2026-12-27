@@ -1436,7 +1436,7 @@ def main() -> None:
 
     # Read before anything slow: an update may move the checkout under this process.
     build_sha = get_code_identity()["sha"]
-    parser = argparse.ArgumentParser(description="Own shared platform transports for attached Hermes gateways")
+    parser = argparse.ArgumentParser(description="Own shared platform transports for attached Mesmer gateways")
     parser.add_argument("--socket", type=Path, default=default_socket_path())
     args = parser.parse_args()
     setup_logging()

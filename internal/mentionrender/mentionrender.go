@@ -52,7 +52,7 @@ const (
 	maxTitleRunes   = 80
 	titleEllipsisAt = 77
 	titleEllipsis   = "..."
-	emptyTitle      = "Hermes"
+	emptyTitle      = "Mesmer"
 )
 
 // Request is one render job. Names maps a mentioned user's ID to the display

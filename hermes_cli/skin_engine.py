@@ -40,12 +40,12 @@ class SkinConfig:
                 if isinstance(pair, (list, tuple)) and len(pair) == 2]
 
 
-def _branding(who: str, symbol: str, goodbye: str, prompt: str = "", help_header: str = "") -> Dict[str, str]:
-    """Branding block for a "<who> Agent" persona keyed by its glyph."""
+def _branding(name: str, symbol: str, goodbye: str, prompt: str = "", help_header: str = "") -> Dict[str, str]:
+    """Branding block for *name*, keyed by its glyph. Replies are labelled without a trailing "Agent"."""
     return {
-        "agent_name": f"{who} Agent",
-        "welcome": f"Welcome to {who} Agent! Type your message or /help for commands.",
-        "goodbye": goodbye, "response_label": f" {symbol} {who} ", "prompt_symbol": prompt or symbol,
+        "agent_name": name,
+        "welcome": f"Welcome to {name}! Type your message or /help for commands.",
+        "goodbye": goodbye, "response_label": f" {symbol} {name.removesuffix(' Agent')} ", "prompt_symbol": prompt or symbol,
         "help_header": help_header or f"({symbol}) Available Commands"}
 
 
@@ -55,13 +55,13 @@ def _wings(*glyphs) -> List[List[str]]:
             for g in glyphs]
 
 
-# Branding shared by every Hermes-named built-in (mono/daylight override help_header).
-_HERMES_BRANDING: Dict[str, str] = _branding(
-    "Hermes", "☤", "Goodbye! ☤", prompt="❯", help_header="(^_^)? Available Commands")
+# Product branding shared by the built-ins that have no persona (mono/daylight override help_header).
+_PRODUCT_BRANDING: Dict[str, str] = _branding(
+    "Mesmer", "☤", "Goodbye! ☤", prompt="❯", help_header="(^_^)? Available Commands")
 
 _BUILTIN_SKINS: Dict[str, Dict[str, Any]] = {
     "default": {
-        "name": "default", "description": "Classic Hermes — gold and kawaii",
+        "name": "default", "description": "Classic Mesmer — gold and kawaii",
         # Dark-authored; values match the TUI's DARK_THEME so both render the same gold.
         "colors": {
             "banner_border": "#CD7F32", "banner_title": "#FFD700", "banner_accent": "#FFBF00",
@@ -91,7 +91,7 @@ _BUILTIN_SKINS: Dict[str, Dict[str, Any]] = {
             "completion_menu_bg": "#F5F5F5", "completion_menu_current_bg": "#E0D1BF",
             "selection_bg": "#D4E4F7", "status_bar_bg": "#F5F5F5"},
         "spinner": {},  # empty = hardcoded defaults in display.py
-        "branding": _HERMES_BRANDING,
+        "branding": _PRODUCT_BRANDING,
         "tool_prefix": "┊"},
     "ares": {
         "name": "ares", "description": "War-god theme — crimson and bronze",
@@ -114,7 +114,7 @@ _BUILTIN_SKINS: Dict[str, Dict[str, Any]] = {
                 "forging", "marching", "sizing the field", "holding the line",
                 "hammering plans", "tempering steel", "plotting impact", "raising the shield"],
             "wings": _wings("⚔", "▲", ("╸", "╺"), "⛨")},
-        "branding": _branding("Ares", "⚔", "Farewell, warrior! ⚔"),
+        "branding": _branding("Ares Agent", "⚔", "Farewell, warrior! ⚔"),
         "tool_prefix": "╎",
         "banner_logo": """[bold #A3261F] █████╗ ██████╗ ███████╗███████╗       █████╗  ██████╗ ███████╗███╗   ██╗████████╗[/]
 [bold #B73122]██╔══██╗██╔══██╗██╔════╝██╔════╝      ██╔══██╗██╔════╝ ██╔════╝████╗  ██║╚══██╔══╝[/]
@@ -152,7 +152,7 @@ _BUILTIN_SKINS: Dict[str, Dict[str, Any]] = {
             "completion_menu_current_bg": "#464646", "selection_bg": "#505050",
             "shell_dollar": "#aaaaaa"},
         "spinner": {},
-        "branding": {**_HERMES_BRANDING, "help_header": "[?] Available Commands"},
+        "branding": {**_PRODUCT_BRANDING, "help_header": "[?] Available Commands"},
         "tool_prefix": "┊"},
     "slate": {
         "name": "slate", "description": "Cool blue — developer-focused",
@@ -168,7 +168,7 @@ _BUILTIN_SKINS: Dict[str, Dict[str, Any]] = {
             "session_border": "#545E6B", "completion_menu_bg": "#151C2F",
             "completion_menu_current_bg": "#324867", "selection_bg": "#3A5375",
             "shell_dollar": "#7eb8f6"},
-        "spinner": {}, "branding": _HERMES_BRANDING, "tool_prefix": "┊"},
+        "spinner": {}, "branding": _PRODUCT_BRANDING, "tool_prefix": "┊"},
     "daylight": {
         "name": "daylight",
         "description": "Light theme for bright terminals with dark text and cool blue accents",
@@ -186,7 +186,7 @@ _BUILTIN_SKINS: Dict[str, Dict[str, Any]] = {
             "completion_menu_meta_current_bg": "#BFDBFE", "selection_bg": "#D3E0FB",
             "shell_dollar": "#2563EB"},
         "spinner": {},
-        "branding": {**_HERMES_BRANDING, "help_header": "[?] Available Commands"},
+        "branding": {**_PRODUCT_BRANDING, "help_header": "[?] Available Commands"},
         "tool_prefix": "│"},
     "warm-lightmode": {
         "name": "warm-lightmode",
@@ -204,7 +204,7 @@ _BUILTIN_SKINS: Dict[str, Dict[str, Any]] = {
             "completion_menu_current_bg": "#E8DCC8", "completion_menu_meta_bg": "#F0E8D8",
             "completion_menu_meta_current_bg": "#DFCFB0", "selection_bg": "#E8DAD0",
             "shell_dollar": "#8B4513"},
-        "spinner": {}, "branding": _HERMES_BRANDING, "tool_prefix": "┊"},
+        "spinner": {}, "branding": _PRODUCT_BRANDING, "tool_prefix": "┊"},
     "poseidon": {
         "name": "poseidon", "description": "Ocean-god theme — deep blue and seafoam",
         "colors": {
@@ -227,7 +227,7 @@ _BUILTIN_SKINS: Dict[str, Dict[str, Any]] = {
                 "steering the trident", "tracking undertow", "plotting sea lanes",
                 "calling the swell", "measuring pressure"],
             "wings": _wings("≈", "Ψ", "∿", "◌")},
-        "branding": _branding("Poseidon", "Ψ", "Fair winds! Ψ"),
+        "branding": _branding("Poseidon Agent", "Ψ", "Fair winds! Ψ"),
         "tool_prefix": "│",
         "banner_logo": """[bold #B8E8FF]██████╗  ██████╗ ███████╗███████╗██╗██████╗  ██████╗ ███╗   ██╗       █████╗  ██████╗ ███████╗███╗   ██╗████████╗[/]
 [bold #97D6FF]██╔══██╗██╔═══██╗██╔════╝██╔════╝██║██╔══██╗██╔═══██╗████╗  ██║      ██╔══██╗██╔════╝ ██╔════╝████╗  ██║╚══██╔══╝[/]
@@ -271,7 +271,7 @@ _BUILTIN_SKINS: Dict[str, Dict[str, Any]] = {
                 "counting the ascent", "testing leverage", "setting the shoulder",
                 "pushing uphill", "enduring the loop"],
             "wings": _wings("◉", "◬", "◌", "⬤")},
-        "branding": _branding("Sisyphus", "◉", "The boulder waits. ◉"),
+        "branding": _branding("Sisyphus Agent", "◉", "The boulder waits. ◉"),
         "tool_prefix": "│",
         "banner_logo": """[bold #F5F5F5]███████╗██╗███████╗██╗   ██╗██████╗ ██╗  ██╗██╗   ██╗███████╗       █████╗  ██████╗ ███████╗███╗   ██╗████████╗[/]
 [bold #E7E7E7]██╔════╝██║██╔════╝╚██╗ ██╔╝██╔══██╗██║  ██║██║   ██║██╔════╝      ██╔══██╗██╔════╝ ██╔════╝████╗  ██║╚══██╔══╝[/]
@@ -317,7 +317,7 @@ _BUILTIN_SKINS: Dict[str, Dict[str, Any]] = {
                 "tracking ember fall", "setting wing angle", "holding the flame core",
                 "plotting a hot landing", "coiling for lift"],
             "wings": _wings("✦", "▲", "◌", "◇")},
-        "branding": _branding("Charizard", "✦", "Flame out! ✦"),
+        "branding": _branding("Charizard Agent", "✦", "Flame out! ✦"),
         "tool_prefix": "│",
         "banner_logo": """[bold #FFF0D4] ██████╗██╗  ██╗ █████╗ ██████╗ ██╗███████╗ █████╗ ██████╗ ██████╗        █████╗  ██████╗ ███████╗███╗   ██╗████████╗[/]
 [bold #FFD39A]██╔════╝██║  ██║██╔══██╗██╔══██╗██║╚══███╔╝██╔══██╗██╔══██╗██╔══██╗      ██╔══██╗██╔════╝ ██╔════╝████╗  ██║╚══██╔══╝[/]

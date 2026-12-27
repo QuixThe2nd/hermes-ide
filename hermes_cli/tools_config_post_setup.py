@@ -123,7 +123,7 @@ def _post_setup_langfuse() -> None:
     except Exception as exc:
         _print_warning(f"    Could not enable plugin automatically: {exc}")
         _info_lines("Run manually: hermes plugins enable observability/langfuse")
-    _info_lines("Restart Hermes for tracing to take effect.", "Verify: hermes plugins list")
+    _info_lines("Restart Mesmer for tracing to take effect.", "Verify: hermes plugins list")
 
 
 def _run_xai_oauth_login_from_setup() -> bool:

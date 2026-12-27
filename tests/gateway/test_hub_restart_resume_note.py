@@ -140,7 +140,7 @@ def test_restart_note_composed_from_event_info():
     note = _note(event)
     assert note is not None
     assert note.startswith(
-        "[System note: Hermes restarted since your last message in this chat —"
+        "[System note: Mesmer restarted since your last message in this chat —"
     )
     assert "new gateway instance" in note
     assert "pid 4242" in note
