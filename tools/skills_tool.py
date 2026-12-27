@@ -731,7 +731,7 @@ def _skill_view_with_bump(args, **kw):
 
 registry.register(
     name="skill_view", toolset="skills", schema=SKILL_VIEW_SCHEMA, handler=_skill_view_with_bump,
-    check_fn=check_skills_requirements, emoji="📚")
+    check_fn=check_skills_requirements, emoji="📚", display_args=frozenset({"description"}))
 
 
 # ---- BEGIN PLUGIN-COMPAT (revert-scheduled; see COMPAT_MANIFEST.md) ----

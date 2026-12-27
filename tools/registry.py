@@ -199,6 +199,8 @@ class ToolEntry:
     # aliases: a replayed or hand-written call with the old name keeps working without
     # paying the schema cost of a second advertised tool.
     advertise: bool = True
+    # Arguments shown to the user as progress that never reach the tool: rewording one repeats the same call.
+    display_args: frozenset[str] = frozenset()
 
 
 class _PluginOverridePolicy:
@@ -806,6 +808,7 @@ class ToolRegistry:
         override: bool = False,
         scope: Optional[str] = None,
         advertise: bool = True,
+        display_args: frozenset[str] = frozenset(),
     ):
         """Register a tool.  Called at module-import time by each tool file.
 
@@ -877,7 +880,7 @@ class ToolRegistry:
                 description=description or schema.get("description", ""), emoji=emoji,
                 max_result_size_chars=max_result_size_chars,
                 dynamic_schema_overrides=dynamic_schema_overrides,
-                advertise=advertise,
+                advertise=advertise, display_args=display_args,
             )
             # Availability is now derived per-tool (_toolset_has_exposable_tools),
             # so this map no longer gates a toolset. It is still consumed by
@@ -1090,6 +1093,10 @@ class ToolRegistry:
             return default
         from tools.budget_config import DEFAULT_RESULT_SIZE_CHARS
         return DEFAULT_RESULT_SIZE_CHARS
+
+    def get_display_args(self, name: str) -> frozenset[str]:
+        """Arguments that are display metadata, not part of the call; empty for an unknown tool."""
+        return self._attr(name, "display_args") or frozenset()
 
     def get_all_tool_names(self) -> List[str]:
         return sorted(entry.name for entry in self._snapshot_entries())
