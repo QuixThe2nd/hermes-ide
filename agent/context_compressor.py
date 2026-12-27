@@ -33,7 +33,7 @@ from agent.model_metadata import (
 )
 from agent.redact import redact_sensitive_text
 from agent.turn_context import drop_stale_api_content
-from hermes_cli.goals import drop_drafted_contract
+from hermes_cli.goals import ORIGIN_DRAFTED, ORIGIN_TYPED, ORIGIN_UNKNOWN, drop_drafted_contract
 from tools.todo_tool import TODO_INJECTION_HEADER
 
 logger = logging.getLogger(__name__)
@@ -926,7 +926,8 @@ def _build_verbatim_user_section(turns: List[Dict[str, Any]]) -> str:
         + "\n\n".join(collected)
         + "\n(Every real user message from the compacted region, quoted "
         "verbatim. These are the user's actual words and override any "
-        "paraphrase of them above.)"
+        f"paraphrase of them above, except goal fields marked \"{ORIGIN_DRAFTED}\" "
+        f"or \"{ORIGIN_UNKNOWN}\".)"
     )
 
 
@@ -1911,10 +1912,11 @@ If no outstanding task exists, write "None."]""",
             "[User preferences, coding style, constraints, important decisions. Any security or safety constraint "
             "the user stated (files/data to avoid, operations that must not be performed, credential-handling rules) "
             "MUST be quoted VERBATIM here so it continues to apply after compaction — never paraphrase those. "
-            "Quote as a user constraint only what the user wrote themselves, including the goal and extra criteria "
-            "shown in a goal continuation. Completion contract fields (Outcome, Verification, Constraints, "
-            "Boundaries, Stop when blocked) and limits the assistant proposed or repeated are not the user's: leave "
-            "them out even if an earlier summary listed them, unless the user also wrote them. If the user later "
+            "Quote as a user constraint only what the user wrote themselves: their messages, and in a goal "
+            f"continuation the goal, the extra criteria and contract fields marked \"{ORIGIN_TYPED}\". Leave out "
+            f"contract fields marked \"{ORIGIN_DRAFTED}\" and limits the assistant proposed or repeated, even if an "
+            "earlier summary listed them, unless the user also wrote them. Keep contract fields marked "
+            f"\"{ORIGIN_UNKNOWN}\", with that mark and not as the user's words. If the user later "
             "relaxed a limit or said to stop asking, record that as the current instruction and drop only the limit "
             "it lifts; keep every other user-stated limit.]"
         ),

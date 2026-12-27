@@ -156,8 +156,10 @@ overrides the outcome verbatim and is what the 🎯 line announces.
 Contracts persist in `SessionDB.state_meta` alongside the goal, so they
 survive `/resume`. Contracts and `/subgoal` criteria compose: subgoals fold
 into the contract as extra criteria the judge must also satisfy.
-When a long session is compacted, the drafted fields are left out of the summary;
-your own message, the goal text, and your `/subgoal` criteria are kept.
+When a long session is compacted, the fields you typed are kept word for word,
+along with your own message, the goal text, and your `/subgoal` criteria.
+Drafted fields are left out of the summary. A goal stored before Hermes recorded
+who wrote each field keeps its fields, marked as possibly model-drafted.
 
 ## Adding criteria mid-goal: `/subgoal`
 

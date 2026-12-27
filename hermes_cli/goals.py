@@ -197,6 +197,11 @@ _CONTRACT_LABELS = {
     "boundaries": "Boundaries", "stop_when": "Stop when blocked",
 }
 
+# Who wrote a contract field, as shown to the agent and to compaction in a goal continuation.
+ORIGIN_TYPED = "typed by the user"
+ORIGIN_DRAFTED = "model-drafted"
+ORIGIN_UNKNOWN = "possibly model-drafted"
+
 # Inline-input aliases the user may type before a value (`verify: tests pass`, `done when: ...`).
 _CONTRACT_ALIASES = {
     "outcome": "outcome", "goal": "outcome", "done": "outcome", "done when": "outcome",
@@ -219,6 +224,8 @@ class GoalContract:
     constraints: str = ""
     boundaries: str = ""
     stop_when: str = ""
+    # Fields the user typed; the others are model-drafted. None: stored before origins were recorded.
+    user_fields: Optional[List[str]] = field(default_factory=list)
 
     def is_empty(self) -> bool:
         return not any(getattr(self, f).strip() for f in _CONTRACT_FIELDS)
@@ -230,11 +237,33 @@ class GoalContract:
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> "GoalContract":
         if not isinstance(data, dict):
             return cls()
-        return cls(**{f: str(data.get(f) or "").strip() for f in _CONTRACT_FIELDS})
+        typed = data.get("user_fields")
+        return cls(
+            **{f: str(data.get(f) or "").strip() for f in _CONTRACT_FIELDS},
+            user_fields=[f for f in _CONTRACT_FIELDS if f in typed] if isinstance(typed, list) else None,
+        )
 
     def render_block(self) -> str:
         """Non-empty fields as a labelled block; empty contract → empty string."""
         return "\n".join(f"- {_CONTRACT_LABELS[f]}: {getattr(self, f).strip()}" for f in _CONTRACT_FIELDS if getattr(self, f).strip())
+
+    def render_continuation_block(self) -> str:
+        """``render_block`` with each field's origin, for compaction to tell the user's limits from drafted ones.
+
+        Typed fields lead and a value takes one line, so a drafted one cannot pass for another field.
+        """
+        typed = self.user_fields
+        lines = []
+        for f in sorted(_CONTRACT_FIELDS, key=lambda f: f not in (typed or ())):
+            value = " ".join(getattr(self, f).strip().splitlines())
+            if not value:
+                continue
+            if typed is None:
+                origin = ORIGIN_UNKNOWN
+            else:
+                origin = ORIGIN_TYPED if f in typed else ORIGIN_DRAFTED
+            lines.append(f"- {_CONTRACT_LABELS[f]} ({origin}): {value}")
+        return "\n".join(lines)
 
 
 def parse_contract(text: str) -> Tuple[str, GoalContract]:
@@ -258,7 +287,7 @@ def parse_contract(text: str) -> Tuple[str, GoalContract]:
                 fields[key].append(value.strip())
                 continue
         headline_parts.append(line)
-    contract = GoalContract(**{f: " ".join(v).strip() for f, v in fields.items()})
+    contract = GoalContract(**{f: " ".join(v).strip() for f, v in fields.items()}, user_fields=[f for f, v in fields.items() if v])
     return " ".join(headline_parts).strip(), contract
 
 def extract_done_when(text: str) -> str:
@@ -279,22 +308,30 @@ def _render_extra_criteria(subgoals: List[str]) -> str:
 
 
 def drop_drafted_contract(text: str) -> str:
-    """``text`` with contract continuations cut down to what the user wrote: the goal and extra criteria.
+    """``text`` with contract continuations cut down to what the user wrote or may have written.
 
-    Contract fields can be model-drafted, so compaction must not quote them as the user's words.
+    Compaction must not quote a model-drafted field as the user's words, nor lose a field they typed.
+    ``internal/goalcontract`` drops the drafted fields; without it every field stays, marked with its origin.
     """
-    head, tail = CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE.split("{contract_block}")
-    opening, contract_heading = head.split("{goal}")
-    *continuations, rest = text.split(tail)
-    kept: List[str] = []
-    for part in continuations:
-        goal_end = part.find(contract_heading, part.rfind(opening))
-        if goal_end < 0:
-            kept += (part, tail)
-            continue
-        _, criteria_heading, criteria = part[goal_end:].partition("\n" + _render_extra_criteria([""]))
-        kept += (part[:goal_end], criteria_heading, criteria)
-    return "".join([*kept, rest])
+    template = CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE
+    pattern = re.escape(template)
+    for slot in ("{goal}", "{contract_block}"):
+        pattern = pattern.replace(re.escape(slot), "(.*?)")
+    continuation = re.compile(pattern, re.DOTALL)
+    if not continuation.search(text):
+        return text
+    from hermes_cli.goal_contract_bridge import reduce_continuations
+
+    reduced = reduce_continuations(
+        text=text, template=template, fields=list(_CONTRACT_LABELS.values()),
+        criterion=_render_extra_criteria([""]), drafted=ORIGIN_DRAFTED, unknown=ORIGIN_UNKNOWN,
+    )
+    if reduced is not None:
+        return reduced
+    # Contract first: compaction cuts long messages at the end, and the goal can be longer than the cut.
+    title = template.partition("\n")[0]
+    heading = f"Completion contract (unmarked fields are {ORIGIN_UNKNOWN}):"
+    return continuation.sub(lambda m: f"{title}\n{heading}\n{m[2]}\nGoal: {m[1]}", text)
 
 
 # ── Quality gates ─────────────────────────────────────────────────────
@@ -1058,7 +1095,7 @@ def draft_contract(objective: str, *, timeout: Optional[float] = None) -> Option
     if not isinstance(data, dict):
         logger.debug("goal draft: reply was not JSON: %r", _truncate(raw, 200))
         return None
-    contract = GoalContract.from_dict(data)
+    contract = GoalContract.from_dict({**data, "user_fields": []})
     return None if contract.is_empty() else contract
 
 
@@ -1604,7 +1641,7 @@ class GoalManager:
             return None
         # Contract first (it carries the verification surface); subgoals fold in as extra criteria.
         if s.has_contract():
-            contract_block = s.contract.render_block()
+            contract_block = s.contract.render_continuation_block()
             if s.subgoals:
                 contract_block = f"{contract_block}\n{_render_extra_criteria(s.subgoals)}"
             return CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE.format(goal=s.goal, contract_block=contract_block)
