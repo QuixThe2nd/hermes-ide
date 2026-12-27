@@ -167,6 +167,16 @@ class TestProvisionedInboxState:
 
         assert provisioned_inbox() is None
 
+    @pytest.mark.parametrize(
+        "state", ['{"channels": ["1"]}', '{"channels": null}', "[" * 200_000], ids=["list", "null", "too-deep"])
+    def test_oddly_shaped_home_server_state_never_raises(self, hermes_home, state):
+        path = hermes_home / "home_server" / "state.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(state, "utf-8")
+        from plugins.hermes_starts import provisioned_inbox
+
+        assert provisioned_inbox() is None
+
 
 # ---------------------------------------------------------------------------
 # (c) Resolution at fire time

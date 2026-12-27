@@ -292,6 +292,32 @@ async def test_connect_clears_previous_fatal_error(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("hub_home, expected", [(None, {"200"}), ("", set())], ids=["in-process", "hub-without-home"])
+async def test_connect_keeps_the_outbox_of_the_owning_profile(tmp_path, monkeypatch, hub_home, expected):
+    """The profile scope is only active during connect(); later messages must still use its home."""
+    from gateway.run import _profile_runtime_scope
+
+    for profile, outbox in (("launch", "100"), ("owner", "200")):
+        state = tmp_path / profile / "home_server" / "state.json"
+        state.parent.mkdir(parents=True)
+        state.write_text(json.dumps({"channels": {"chat": {"outbox": outbox}}}), encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "launch"))
+    monkeypatch.setattr("gateway.status.acquire_scoped_lock", lambda scope, identity, metadata=None: (True, None))
+    monkeypatch.setattr("gateway.status.release_scoped_lock", lambda scope, identity: None)
+    monkeypatch.setattr(discord_platform.Intents, "default", lambda: SimpleNamespace())
+    monkeypatch.setattr(discord_platform.commands, "Bot", FakeBot)
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="test-token"))
+    monkeypatch.setattr(adapter, "_resolve_allowed_usernames", AsyncMock())
+    assert adapter._discord_free_response_channels() == {"100"}, "before connect: the current home"
+
+    adapter._profile_home = hub_home
+    with _profile_runtime_scope(tmp_path / "owner", prepared_secret_scope={}):
+        assert await adapter.connect() is True
+    assert adapter._discord_free_response_channels() == expected
+    await adapter.disconnect()
+
+
+@pytest.mark.asyncio
 async def test_connect_timeout_cancels_bot_task(monkeypatch):
     """Regression: connect() timeout must cancel _bot_task so the zombie
     Discord client cannot fire on_message after the adapter is discarded.

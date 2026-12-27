@@ -6,6 +6,8 @@ reconcile must issue zero creates and zero message posts.
 
 from __future__ import annotations
 
+import pytest
+
 from plugins.home_server.core import (
     CHANNEL_TYPE_CATEGORY,
     MODULE_KEYS,
@@ -179,6 +181,39 @@ def test_state_persists_the_template_fingerprint(hermes, make_discord, state):
     stored = state()["template_fingerprint"]
     assert stored == template_fingerprint()
     assert len(stored) == 64  # sha256 hex digest
+
+
+def test_a_newly_provisioned_outbox_is_not_owed_the_notice(hermes, make_discord, monkeypatch):
+    from plugins.home_server import core, notice_record
+
+    def interrupted(state):
+        raise core.HomeServerError("disk full")
+
+    with monkeypatch.context() as crash:
+        crash.setattr(core, "save_state", interrupted)
+        with pytest.raises(core.HomeServerError):
+            reconcile(http_fn=make_discord())
+    assert notice_record.is_recorded(hermes), "a bot must never see the outbox before the record"
+    reconcile(http_fn=make_discord())
+    assert notice_record.is_recorded(hermes)
+
+
+def test_reprovisioning_an_existing_outbox_keeps_its_notice_owed(hermes, make_discord):
+    from plugins.home_server import notice_record
+
+    state_file = hermes / "home_server" / "state.json"
+    state_file.parent.mkdir()
+    state_file.write_text('{"channels": {"chat": {"outbox": "42"}}}', encoding="utf-8")
+    reconcile(http_fn=make_discord())
+    assert not notice_record.is_recorded(hermes)
+
+
+def test_an_outbox_is_not_saved_when_the_notice_record_cannot_be(hermes, make_discord):
+    from plugins.home_server.core import HomeServerError
+
+    (hermes / "home_server").write_text("in the way", encoding="utf-8")
+    with pytest.raises(HomeServerError, match="outbox_notice.json"):
+        reconcile(http_fn=make_discord())
 
 
 def test_existing_channels_are_discovered_not_recreated(
