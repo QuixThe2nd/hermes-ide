@@ -10,7 +10,7 @@ conversation as a type='async_delegation' completion event.
 Sync fallbacks preserved:
   - no routable session (direct Python callers, `hermes cron run`)
   - async delivery unsupported (one-shot runners, cron child sessions)
-  - dispatch pool at capacity (claim already taken — must not strand it)
+  - dispatch rejected (claim already taken — must not strand it)
 """
 import json
 import threading
@@ -29,7 +29,7 @@ _JOB = {"id": "job-bg-1", "name": "bg run", "prompt": "hi",
 def _job(job_id):
     """Per-test job dict with a UNIQUE id.
 
-    Background workers outlive their test (daemon executor) and hold the id
+    Background workers outlive their test (daemon threads) and hold the id
     in the scheduler's shared running set until the run finishes; reusing one
     id across tests makes the in-flight dedupe guard see a phantom
     'already running' from a previous test's straggler worker.
@@ -179,12 +179,12 @@ class TestSyncFallbacks:
                 res = _try_dispatch_background_run(_job('job-bg-06'))
         assert res is None
 
-    def test_pool_at_capacity_runs_inline(self):
+    def test_rejected_dispatch_runs_inline(self):
         """A rejected dispatch must not strand the already-taken claim."""
         with _bound_session_key():
             with patch("tools.cronjob_tools.claim_job_for_fire", side_effect=lambda jid, **kw: {**_job(jid), "fire_claim": {"by": "bg-owner"}}), \
                  patch("tools.async_delegation.dispatch_async_delegation",
-                       return_value={"status": "rejected", "error": "capacity"}), \
+                       return_value={"status": "rejected", "error": "can't start new thread"}), \
                  patch("cron.scheduler.run_one_job", return_value=True) as m_run, \
                  patch("tools.cronjob_tools.get_job",
                        return_value={"last_status": "ok", "last_error": None}):

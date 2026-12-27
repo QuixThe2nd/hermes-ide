@@ -226,56 +226,43 @@ func TestResolveInternalBackground(t *testing.T) {
 // Owned refusal strings
 // ---------------------------------------------------------------------------
 
-func TestCapacityErrorNamesCountAndActions(t *testing.T) {
-	msg := CapacityError(3)
-	for _, fragment := range []string{
-		"capacity reached (3 running)",
-		"then retry",
-		"delegation.max_concurrent_children",
-	} {
-		if !strings.Contains(msg, fragment) {
-			t.Errorf("CapacityError(3) missing %q: %q", fragment, msg)
-		}
-	}
-}
-
 func TestLaneRejectionErrorActionable(t *testing.T) {
-	msg := LaneRejectionError("pool at capacity")
+	msg := LaneRejectionError("can't start new thread")
 	for _, fragment := range []string{
 		"NO WORK WAS STARTED",
-		"pool at capacity",
+		"can't start new thread",
 		"retry the lane call",
 	} {
 		if !strings.Contains(msg, fragment) {
 			t.Errorf("LaneRejectionError missing %q: %q", fragment, msg)
 		}
 	}
-	// An empty reason falls back to the pool default rather than a blank.
+	// An empty reason says so rather than leaving a blank.
 	def := LaneRejectionError("")
-	if !strings.Contains(def, defaultPoolReason) {
+	if !strings.Contains(def, unknownReason) {
 		t.Errorf("LaneRejectionError(\"\") missing default reason: %q", def)
 	}
 }
 
 func TestClaudeRejectionErrorActionable(t *testing.T) {
-	msg := ClaudeRejectionError("pool at capacity")
-	for _, fragment := range []string{"NO WORK WAS STARTED", "pool at capacity", "then retry"} {
+	msg := ClaudeRejectionError("can't start new thread")
+	for _, fragment := range []string{"NO WORK WAS STARTED", "can't start new thread", "then retry"} {
 		if !strings.Contains(msg, fragment) {
 			t.Errorf("ClaudeRejectionError missing %q: %q", fragment, msg)
 		}
 	}
 	def := ClaudeRejectionError("")
-	if !strings.Contains(def, defaultPoolReason) {
+	if !strings.Contains(def, unknownReason) {
 		t.Errorf("ClaudeRejectionError(\"\") missing default reason: %q", def)
 	}
 }
 
 func TestMissionRejectionErrorActionable(t *testing.T) {
-	msg := MissionRejectionError("capacity reached (3 running)")
+	msg := MissionRejectionError("the ledger is locked")
 	for _, fragment := range []string{
 		"rolled back",
 		"nothing is running",
-		"capacity reached (3 running)",
+		"the ledger is locked",
 		"then retry",
 	} {
 		if !strings.Contains(msg, fragment) {
@@ -296,7 +283,7 @@ func TestDecideLane(t *testing.T) {
 	capable := InteractiveSession()
 	finite := Session{ContextAvailable: true, AsyncDeliverySupported: false}
 	dispatched := DispatchResult{Status: "dispatched"}
-	rejected := DispatchResult{Status: "rejected", Error: "pool at capacity"}
+	rejected := DispatchResult{Status: "rejected", Error: "can't start new thread"}
 
 	cases := []struct {
 		name      string
@@ -319,12 +306,12 @@ func TestDecideLane(t *testing.T) {
 			dispatch:  rejected,
 			wantMode:  LaneModeError,
 			wantWork:  false,
-			wantError: LaneRejectionError("pool at capacity"),
+			wantError: LaneRejectionError("can't start new thread"),
 		},
 		{
-			name:     "finite session runs inline regardless of pool",
+			name:     "finite session runs inline regardless of the dispatch verdict",
 			session:  finite,
-			dispatch: rejected, // never consulted: the pool is not reached
+			dispatch: rejected, // never consulted: nothing is dispatched
 			wantMode: LaneModeInline,
 			wantWork: true,
 		},
@@ -351,7 +338,7 @@ func TestDecideLaneRejectionNeverFallsBackInline(t *testing.T) {
 	// execute the lane at all.
 	outcome := DecideLane(
 		InteractiveSession(),
-		DispatchResult{Status: "rejected", Error: CapacityError(4)},
+		DispatchResult{Status: "rejected", Error: "can't start new thread"},
 	)
 	if outcome.Mode == LaneModeInline {
 		t.Fatal("rejected interactive dispatch fell back inline")

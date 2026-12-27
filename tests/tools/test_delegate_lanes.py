@@ -455,7 +455,7 @@ def _write_profile_config(body):
 
 @pytest.mark.parametrize("config_body", [
     None,
-    "delegation:\n  max_concurrent_children: 3\n",
+    "delegation:\n  max_spawn_depth: 1\n",
     "delegation:\n  lanes: {}\n",
     "delegation:\n  lanes: false\n",
 ], ids=["absent", "delegation-without-lanes", "empty-mapping", "false"])

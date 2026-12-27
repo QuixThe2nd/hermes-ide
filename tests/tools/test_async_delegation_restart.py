@@ -2,6 +2,7 @@
 
 import contextlib
 import sqlite3
+import threading
 
 import pytest
 
@@ -23,6 +24,12 @@ def _clean_state(monkeypatch):
 def _dispatch(delegation_id, runner=lambda: {"status": "completed"}):
     return ad.dispatch_async_delegation(delegation_id=delegation_id, runner=runner, goal="g", context=None,
                                         toolsets=None, role="leaf", model=None, session_key="s")
+
+
+def _join_workers():
+    for thread in threading.enumerate():
+        if thread.name.startswith("async-delegate-d"):
+            thread.join(10)
 
 
 def test_hold_registered_during_clock_sample_is_not_pruned(monkeypatch):
@@ -53,7 +60,7 @@ def test_settling_a_result_frees_the_restart(settle, args, state, holds):
         assert (ad.get_durable_delegation("d1")["delivery_state"], adr.completion_delivery_hold_count()) == ("dropped", 0)
 
 
-@pytest.mark.parametrize("failure", ["ledger_locked", "_prune_durable_records", "_get_executor", "_adjust_thread_count"])
+@pytest.mark.parametrize("failure", ["ledger_locked", "_prune_durable_records", "thread", "thread_and_ledger_locked"])
 def test_failed_dispatch_pins_nothing_and_is_not_lost_work(monkeypatch, failure):
     """A dispatch that fails before its runner starts leaves no live record (it would hold every
     later restart) and no stored row (the next start would report it as lost work), even when the
@@ -62,14 +69,14 @@ def test_failed_dispatch_pins_nothing_and_is_not_lost_work(monkeypatch, failure)
     ad.recover_abandoned_delegations()  # create state.db before anything locks it
     with contextlib.closing(sqlite3.connect(ad._db_path(), isolation_level=None)) as locker, monkeypatch.context() as broken:
         def fail(*_args, **_kwargs):
-            if failure == "_adjust_thread_count":
+            if failure == "thread_and_ledger_locked":
                 locker.execute("BEGIN IMMEDIATE")
             raise RuntimeError("original error")
 
         if failure == "ledger_locked":
             locker.execute("BEGIN IMMEDIATE")
         else:
-            broken.setattr(ad._get_executor(1) if failure == "_adjust_thread_count" else ad, failure, fail)
+            broken.setattr(*((threading.Thread, "start") if failure.startswith("thread") else (ad, failure)), fail)
         try:
             error = _dispatch("d1", lambda: ran.append(1))["error"]
         except Exception as exc:
@@ -78,7 +85,7 @@ def test_failed_dispatch_pins_nothing_and_is_not_lost_work(monkeypatch, failure)
     assert (adr.owned_active_count(), ad.active_count()) == (0, 0)
     # The next dispatch works, and whatever the failed one queued never runs beside it.
     ok = _dispatch("d2")
-    ad._executor.shutdown(wait=True)
+    _join_workers()
     assert (ok["status"], ran) == ("dispatched", [])
     monkeypatch.setattr("gateway.status._pid_exists", lambda _pid: False)
     assert ad.recover_abandoned_delegations() == 0
@@ -98,7 +105,7 @@ def test_failed_mission_registration_can_be_retried(monkeypatch):
 def test_returned_completion_frees_the_restart_on_a_locked_ledger():
     """A result whose turn was refused stops holding the restart even when its row cannot be written."""
     _dispatch("d1")
-    ad._executor.shutdown(wait=True)
+    _join_workers()
     assert ad.claim_completion_delivery("d1", "claim") and adr.completion_delivery_hold_count() == 1
     with contextlib.closing(sqlite3.connect(ad._db_path(), isolation_level=None)) as locker:
         locker.execute("BEGIN IMMEDIATE")

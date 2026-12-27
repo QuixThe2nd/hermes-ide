@@ -11,7 +11,6 @@ package workstart
 //	resolve           ResolveInternalBackground (explicit may be absent)
 //	work_start        WorkStartBackground
 //	delivery_gate     DeliverySupported
-//	capacity_message  CapacityError
 //	lane_outcome      DecideLane
 //	claude_rejection  ClaudeRejectionError
 //	mission_rejection MissionRejectionError
@@ -23,7 +22,6 @@ type Case struct {
 	// HasExplicit distinguishes "absent" from an explicit JSON null.
 	Explicit    any            `json:"explicit,omitempty"`
 	HasExplicit bool           `json:"has_explicit,omitempty"`
-	Running     int            `json:"running,omitempty"`
 	Reason      string         `json:"reason,omitempty"`
 	Dispatch    DispatchResult `json:"dispatch,omitempty"`
 	// Want is the transcript BOTH implementations must produce.
@@ -63,8 +61,6 @@ func Replay(c Case) Transcript {
 	case "delivery_gate":
 		ok, reason := DeliverySupported(session)
 		return Transcript{Supported: boolp(ok), Reason: reason}
-	case "capacity_message":
-		return Transcript{Error: CapacityError(c.Running)}
 	case "lane_outcome":
 		outcome := DecideLane(session, c.Dispatch)
 		return Transcript{

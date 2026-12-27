@@ -3709,43 +3709,6 @@ class AIAgent(
     _drop_thinking_only_and_merge_users = _forward_static("agent.agent_runtime_helpers", "drop_thinking_only_and_merge_users")
 
     @staticmethod
-    def _cap_delegate_agent_calls(tool_calls: list) -> list:
-        """Truncate excess delegate_agent calls to max_concurrent_children.
-
-        The delegate_tool caps the task list inside a single call, but the
-        model can emit multiple separate delegate_agent tool_calls in one
-        turn.  This truncates the excess, preserving all non-delegate calls.
-
-        Returns the original list if no truncation was needed.
-        """
-        from tools.delegate_tool import _get_max_concurrent_children
-        max_children = _get_max_concurrent_children()
-        # Both spellings count: a legacy ``delegate_task`` call is the same spawn.
-        delegate_count = sum(
-            1 for tc in tool_calls
-            if tc.function.name in ("delegate_agent", "delegate_task")
-        )
-        if delegate_count <= max_children:
-            return tool_calls
-        kept_delegates, truncated = 0, []
-        for tc in tool_calls:
-            if tc.function.name in ("delegate_agent", "delegate_task"):
-                if kept_delegates < max_children:
-                    truncated.append(tc)
-                    kept_delegates += 1
-            else:
-                truncated.append(tc)
-        logger.warning(
-            "Truncated %d excess delegate_agent call(s) to enforce "
-            "max_concurrent_children=%d limit",
-            delegate_count - max_children, max_children,
-        )
-        return truncated
-
-    # Upstream's pre-rename alias (agent/turn_tool_round.py still calls this spelling).
-    _cap_delegate_task_calls = _cap_delegate_agent_calls
-
-    @staticmethod
     def _deduplicate_tool_calls(tool_calls: list) -> list:
         """Drop duplicate (tool_name, arguments) pairs in one turn (first wins). Valid JSON arguments are
         canonicalized so key order/whitespace can't evade dedup; returns the original list when nothing was removed."""

@@ -2,7 +2,7 @@
 """Async (background) delegation registry behind ``delegate_task(background=true)``.
 
 Backs ``delegate_agent(background=true)``: the parent agent dispatches a
-subagent that runs on a module-level daemon executor and returns a handle
+subagent that runs on its own daemon thread and returns a handle
 immediately, so the user and the model can keep working while the child runs.
 
 When the child finishes, a completion event is pushed onto the SHARED
@@ -45,7 +45,7 @@ the session alone (:func:`resolve_work_start_background`):
 * A finite session with no later result consumer (cron jobs, one-shot runs,
   stateless HTTP endpoints with no declared server-history consumer) keeps
   the safe fallback: the work BLOCKS to completion inline and returns the
-  final result in the same call. A foreground executor-owned run never
+  final result in the same call. A foreground run never
   touches this registry: no record, no durable row, no completion event.
   (The one exception is the foreground mission wait — an externally-driven
   unit — which registers an inline record plus an ``external`` durable row
@@ -75,28 +75,20 @@ import sqlite3
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional
 
 from hermes_constants import get_hermes_home, hermes_home_key
-from tools.daemon_pool import DaemonThreadPoolExecutor
+from tools.daemon_pool import spawn_daemon
 from tools.thread_context import propagate_context_to_thread
 from utils import is_truthy_value
 
 logger = logging.getLogger(__name__)
 
 # ── Module-level state ──────────────────────────────────────────────────────
-# Persistent daemon executor (never a `with ThreadPoolExecutor()` block, which
-# would join on exit and defeat async); daemon workers can't hang a hard exit.
-_executor: Optional[ThreadPoolExecutor] = None
-_executor_lock = threading.Lock()
-_executor_max_workers: int = 0
-
 _records_lock = threading.Lock()
 # delegation_id -> record dict; kept for the run plus a short completed tail.
 _records: Dict[str, Dict[str, Any]] = {}
 
-_DEFAULT_MAX_ASYNC_CHILDREN = 3
 # Completed records retained (in memory and in the ledger) for status queries.
 _MAX_RETAINED_COMPLETED = 50
 _DURABLE_RETENTION_SECONDS = 7 * 24 * 60 * 60
@@ -769,20 +761,6 @@ def get_durable_delegation(delegation_id: str) -> Optional[Dict[str, Any]]:
 
 
 # ── In-memory registry queries ──────────────────────────────────────────────
-def _get_executor(max_workers: int) -> ThreadPoolExecutor:
-    """Lazily create (or grow in place, never shrink) the shared daemon executor. Raising
-    ``_max_workers`` is enough: the next ``submit`` spawns threads up to the new cap."""
-    global _executor, _executor_max_workers
-    with _executor_lock:
-        if _executor is None:
-            _executor = DaemonThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="async-delegate")
-            _executor_max_workers = max_workers
-        elif max_workers > _executor_max_workers:
-            _executor._max_workers = max_workers
-            _executor_max_workers = max_workers
-        return _executor
-
-
 def active_count() -> int:
     """Number of live async delegation UNITS (one per completion message: a task group or an ungrouped task)."""
     with _records_lock:
@@ -791,7 +769,7 @@ def active_count() -> int:
 
 def active_task_count() -> int:
     """Number of running child subagents (a batch of N contributes N; a batch with
-    no goal list counts 1) — the truthful observability figure, unlike slots."""
+    no goal list counts 1) — the truthful observability figure, unlike units."""
     with _records_lock:
         return sum(
             len(r.get("task_indexes") or r["goals"])
@@ -897,17 +875,12 @@ def _dispatch_admitted(
     *, delegation_id: str, goal: str, goals: Optional[List[str]], context: Optional[str],
     toolsets: Optional[List[str]], role: str, model: Optional[str], session_key: str,
     parent_session_id: Optional[str], runner: Callable[[], Dict[str, Any]], origin_ui_session_id: str,
-    origin_session_id: str, interrupt_fn: Optional[Callable[[], None]], max_async_children: int,
-    progress_fn: Optional[Callable[[], tuple]], capacity_error: Callable[[], str], slot_key: Optional[str] = None,
+    origin_session_id: str, interrupt_fn: Optional[Callable[[], None]], progress_fn: Optional[Callable[[], tuple]],
     task_indexes: Optional[List[int]] = None, tool: str = "", result_kind: str = "",
     startup_evidence: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Shared dispatch core for single (``goals is None``) and batch units. Capacity check +
-    record insert happen under ONE lock hold so concurrent dispatches can't both pass the check
-    and exceed the cap. At capacity the dispatch is REJECTED (never queued) so a runaway model
-    can't pile up unbounded background work. ``slot_key`` names the pool slot the unit occupies
-    (default: its own id); the units of one delegate_task call share the first unit's id so
-    splitting a call into per-group completions never consumes more capacity than the call did."""
+    """Shared dispatch core for single (``goals is None``) and batch units. Every unit starts at once on
+    its own thread; how many already run never matters. REJECTED means the unit could not be started."""
     is_batch = goals is not None
     label = " batch" if is_batch else ""
     classify = _batch_status if is_batch else (lambda r: r.get("status") or "completed")
@@ -938,7 +911,6 @@ def _dispatch_admitted(
         # unfiltered view). Control-plane _session_records semantics unchanged.
         "owner_home_key": _dispatch_home_key(),
         "goal_id": _dispatch_goal_id(parent_session_id),
-        "slot_key": slot_key or delegation_id,
         # Which of the call's ``goals`` this unit runs (None = all of them).
         **({"task_indexes": list(task_indexes)} if task_indexes is not None else {}),
         # Delivery-mode bookkeeping (see DELIVERY_MODE_*). ``runner_tid`` is
@@ -964,13 +936,7 @@ def _dispatch_admitted(
             # unit is already live — never start a second
             # runner for the same handle.
             return {"status": "duplicate", "delegation_id": delegation_id}
-        active_slots = {r.get("slot_key") or r["delegation_id"] for r in _records.values() if r.get("status") in _ACTIVE_STATES}
-        if record["slot_key"] not in active_slots and len(active_slots) >= max_async_children:
-            # Lazily rendered: the owned string is only computed when the
-            # refusal is actually returned (the common path pays nothing).
-            return {"status": "rejected", "error": capacity_error()}
         _records[delegation_id] = record
-        live_units = sum(1 for r in _records.values() if r.get("status") in _LIVE_STATES)
     launched = threading.Event()  # set once the ledger row is committed, or the dispatch is withdrawn
 
     def _worker() -> None:
@@ -984,17 +950,15 @@ def _dispatch_admitted(
         with _records_lock:
             rec = _records.get(delegation_id)
             if rec is not None:
-                # The stall clock starts when the runner starts; a unit queued behind a full pool is not stalled.
+                # The stall clock starts when the runner starts, not while the ledger row is being written.
                 rec.update(_started=True, _progress_ts=time.time())
         try:
             with _records_lock:
                 record["runner_tid"] = threading.current_thread().ident
-            # Recycled-thread hygiene: the daemon pool reuses this thread for
-            # later delegations, and the interrupt bit is a process-global
-            # per-thread flag. A previous delegation's /stop or gateway
-            # shutdown may have left it set HERE, which would make the next
-            # runner begin already interrupted. Clear only the CURRENT
-            # thread's bit — another runner's thread is never touched.
+            # The interrupt bit is a process-global flag keyed by thread ident, and the OS
+            # reuses idents: a finished thread's /stop or gateway shutdown may have left it
+            # set for THIS ident, which would make the runner begin already interrupted.
+            # Clear only the CURRENT thread's bit — another runner's thread is never touched.
             clear_current_thread_interrupt()
             result = runner() or {}
             status = classify(result)
@@ -1007,11 +971,9 @@ def _dispatch_admitted(
             finally:
                 # Post-finalize the record is terminal, so no interrupt path
                 # can re-target this thread through it — wipe the bit again
-                # so the next delegation scheduled onto this recycled worker
-                # starts clean even if a set landed mid-run and went
-                # unobserved. Nested try/finally (not one flat block): a
-                # raising _finalize must not skip this wipe, or the pooled
-                # thread carries a set interrupt bit into its NEXT task.
+                # so the next thread with this ident starts clean even if a
+                # set landed mid-run and went unobserved. Nested try/finally
+                # (not one flat block): a raising _finalize must not skip this.
                 clear_current_thread_interrupt()
 
     from hermes_cli.backend_retirement import retirement
@@ -1021,10 +983,9 @@ def _dispatch_admitted(
     retirement.acquire()
     future = None
     try:
-        # Units of one call share a slot, so live units can exceed slots: size the pool by units or a
-        # unit queues behind a full pool and the stale monitor kills it before its child ever starts.
-        executor = _get_executor(max(max_async_children, live_units))
-        future = executor.submit(propagate_context_to_thread(_worker))
+        if progress_fn is not None:
+            _ensure_stale_monitor()
+        future = spawn_daemon(propagate_context_to_thread(_worker), name=f"async-delegate-{delegation_id}")
         future.add_done_callback(lambda _: retirement.release())
         # Last, so every failure before the runner starts leaves no row to delete from a locked ledger.
         _persist_dispatch(record)
@@ -1039,8 +1000,6 @@ def _dispatch_admitted(
         raise
     finally:
         launched.set()
-    if progress_fn is not None:
-        _ensure_stale_monitor()
     return {"status": "dispatched", "delegation_id": delegation_id}
 
 
@@ -1048,11 +1007,11 @@ def dispatch_async_delegation(
     *, goal: str, context: Optional[str], toolsets: Optional[List[str]], role: str, model: Optional[str],
     session_key: str, parent_session_id: Optional[str] = None, runner: Callable[[], Dict[str, Any]],
     origin_ui_session_id: str = "", origin_session_id: str = "", interrupt_fn: Optional[Callable[[], None]] = None,
-    max_async_children: int = _DEFAULT_MAX_ASYNC_CHILDREN, delegation_id: Optional[str] = None,
+    delegation_id: Optional[str] = None,
     tool: str = "", result_kind: str = "", progress_fn: Optional[Callable[[], tuple]] = None,
     startup_evidence: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Spawn ``runner`` on the daemon executor and return a handle immediately.
+    """Start ``runner`` on its own daemon thread and return a handle immediately.
     ``session_key``/``parent_session_id`` are captured on the parent thread (the worker carries
     no contextvars) and route the completion back to the spawning session. A caller-minted
     ``delegation_id`` is honored as-is;
@@ -1065,10 +1024,9 @@ def dispatch_async_delegation(
         toolsets=toolsets, role=role, model=model, session_key=session_key,
         parent_session_id=parent_session_id, runner=runner,
         origin_ui_session_id=origin_ui_session_id, origin_session_id=origin_session_id,
-        interrupt_fn=interrupt_fn, max_async_children=max_async_children,
+        interrupt_fn=interrupt_fn,
         tool=tool, result_kind=result_kind, progress_fn=progress_fn,
-        startup_evidence=startup_evidence,
-        capacity_error=lambda: _capacity_error_text(max_async_children))
+        startup_evidence=startup_evidence)
     if handle["status"] == "dispatched":
         logger.info("Dispatched async delegation %s (session_key=%s): %s",
                     delegation_id, session_key or "<cli>", (goal or "")[:80])
@@ -1079,16 +1037,15 @@ def dispatch_async_delegation_batch(
     *, goals: List[str], context: Optional[str], toolsets: Optional[List[str]], role: str, model: Optional[str],
     session_key: str, parent_session_id: Optional[str] = None, runner: Callable[[], Dict[str, Any]],
     origin_ui_session_id: str = "", origin_session_id: str = "", interrupt_fn: Optional[Callable[[], None]] = None,
-    max_async_children: int = _DEFAULT_MAX_ASYNC_CHILDREN, delegation_id: Optional[str] = None,
+    delegation_id: Optional[str] = None,
     tool: str = "", result_kind: str = "", progress_fn: Optional[Callable[[], tuple]] = None,
-    slot_key: Optional[str] = None, task_indexes: Optional[List[int]] = None,
+    task_indexes: Optional[List[int]] = None,
     startup_evidence: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Dispatch a fan-out unit (a whole batch, or one ``group`` of a delegate_task call) as ONE
     background unit: ``runner`` runs its tasks and returns the combined ``{"results": [...],
-    "total_duration_seconds": N}`` dict. The unit occupies ONE async slot — or joins the slot named
-    by ``slot_key`` (in-unit parallelism is bounded separately) — and produces a SINGLE completion
-    event carrying per-task ``results``."""
+    "total_duration_seconds": N}`` dict. The unit produces a SINGLE completion event carrying
+    per-task ``results``."""
     delegation_id = delegation_id or _new_delegation_id()
     # ``goals`` is the whole call (result task_index indexes it); the unit's own goals label the record.
     unit_goals = [goals[i] for i in task_indexes] if task_indexes is not None else list(goals)
@@ -1099,10 +1056,9 @@ def dispatch_async_delegation_batch(
         toolsets=toolsets, role=role, model=model, session_key=session_key,
         parent_session_id=parent_session_id, runner=runner,
         origin_ui_session_id=origin_ui_session_id, origin_session_id=origin_session_id,
-        interrupt_fn=interrupt_fn, max_async_children=max_async_children,
-        tool=tool, result_kind=result_kind, progress_fn=progress_fn, slot_key=slot_key,
-        task_indexes=task_indexes, startup_evidence=startup_evidence,
-        capacity_error=lambda: _batch_capacity_error_text(max_async_children))
+        interrupt_fn=interrupt_fn,
+        tool=tool, result_kind=result_kind, progress_fn=progress_fn,
+        task_indexes=task_indexes, startup_evidence=startup_evidence)
     if handle["status"] == "dispatched":
         logger.info("Dispatched async delegation batch %s (%d task(s), session_key=%s)",
                     delegation_id, n, session_key or "<cli>")
@@ -1227,7 +1183,7 @@ def _push_completion_event(record: Dict[str, Any], result: Dict[str, Any], statu
     _stamp_event_provenance(evt, record)
     try:
         _persist_completion(evt, result)
-    except Exception as exc:  # noqa: BLE001 — a lost durable row is recoverable; a lost result + leaked slot is not
+    except Exception as exc:  # noqa: BLE001 — a lost durable row is recoverable; a lost result + phantom live unit is not
         logger.error(f"Async delegation{label} %s: durable completion write failed; delivering in-memory "
                      "only (a restart may report this unit as unknown): %s", record.get("delegation_id"), exc)
     from tools.async_delegation_restart import enqueue_held
@@ -1326,7 +1282,7 @@ def _sweep_stale_locked(now: float):
             continue
         any_monitorable = True
         if not record.get("_started"):
-            continue  # queued behind a full pool: not stalled, but keep the monitor alive for when it starts
+            continue  # not launched yet: not stalled, but keep the monitor alive for when it starts
         try:
             token, in_tool = progress_fn()
         except Exception:
@@ -1618,20 +1574,6 @@ def build_background_acceptance_envelope(
     return payload
 
 
-def _capacity_error_text(running: int) -> str:
-    """The at-capacity refusal, owned by internal/workstart via the bridge."""
-    from tools import workstart_bridge
-
-    return workstart_bridge.capacity_error(running)
-
-
-def _batch_capacity_error_text(running: int) -> str:
-    """The batch unit's at-capacity refusal, owned by internal/workstart."""
-    from tools import workstart_bridge
-
-    return workstart_bridge.batch_capacity_error(running)
-
-
 def background_delivery_supported() -> tuple:
     """Whether THIS session can receive a late background completion.
 
@@ -1809,7 +1751,7 @@ def register_inline_wait(
         record["inline_result"] = None
         record["inline_claimed"] = False
     try:
-        # INSERT OR IGNORE: an executor-owned delegation's dispatch row (or a
+        # INSERT OR IGNORE: a dispatched delegation's row (or a
         # terminal-side row the closing process just inserted) is never
         # overwritten — only a missing row is created.
         _persist_dispatch(record, replace=False)
@@ -1903,7 +1845,7 @@ def drop_inline_wait(delegation_id: str) -> None:
     process's inline record, so it published the outcome on its own
     completion rail. Nothing will ever be published for this id here, and
     keeping the record live would pin a phantom ``running`` delegation
-    against ``active_count()`` (capacity accounting, scale-to-zero) forever.
+    against ``active_count()`` (restart accounting, scale-to-zero) forever.
     Idempotent; never touches a record that is not an inline wait.
     """
     with _records_lock:
@@ -1976,10 +1918,10 @@ def finalize_external_delegation(delegation_id: str, status: str) -> None:
     have no worker of ours, so nothing ever runs ``_finalize`` for
     them: whoever publishes the terminal event must also retire the record
     here, or it pins a phantom ``running`` unit against ``active_count()``
-    (capacity accounting, scale-to-zero) for the life of the process.
+    (restart accounting, scale-to-zero) for the life of the process.
 
     Mirrors the end of ``_finalize``: terminal status, then the same
-    bounded-retention prune executor-owned records get.
+    bounded-retention prune dispatched records get.
     """
     with _records_lock:
         record = _records.get(delegation_id)
@@ -2010,7 +1952,7 @@ def register_background_delegation(
 
     Used by delegations whose work is not a callable we own — the assistant
     mission, whose "runner" is a human conversation in another session. The
-    record is live in the registry (so capacity accounting, the typing
+    record is live in the registry (so restart accounting, the typing
     supervisor, and scale-to-zero see it) and has a durable row, so its
     completion is claimable/dedup-able and replays after a restart. The
     terminal event is delivered by whatever finishes the work calling
@@ -2096,7 +2038,7 @@ def ensure_durable_delegation(
     UPDATEs it. Inserting it here, idempotently and never clobbering an
     existing row, gives the completion the same durability,
     ``claim_completion_delivery`` dedup, and restart replay every
-    executor-owned delegation gets. No in-memory record is created: the
+    dispatched delegation gets. No in-memory record is created: the
     closing process must not hold a phantom live delegation.
     """
     _persist_dispatch(
@@ -2132,7 +2074,6 @@ def dispatch_background_delegation(
     origin_ui_session_id: str = "",
     origin_session_id: str = "",
     interrupt_fn: Optional[Callable[[], None]] = None,
-    max_async_children: int = _DEFAULT_MAX_ASYNC_CHILDREN,
     goals: Optional[List[str]] = None,
     context: Optional[str] = None,
     role: str = "",
@@ -2146,7 +2087,7 @@ def dispatch_background_delegation(
     """Thin single chokepoint for a background dispatch + acceptance envelope.
 
     Wraps :func:`dispatch_async_delegation` / ``_batch`` (they own the record,
-    the durable row, the executor slot, and the terminal publisher) and
+    the durable row, the worker thread, and the terminal publisher) and
     returns the shared acceptance envelope on success. On rejection the raw
     ``{"status": "rejected", ...}`` dict is returned unchanged so the caller
     can fail clearly WITHOUT having started any work.
@@ -2164,7 +2105,6 @@ def dispatch_background_delegation(
             origin_ui_session_id=origin_ui_session_id,
             origin_session_id=origin_session_id,
             interrupt_fn=interrupt_fn,
-            max_async_children=max_async_children,
             delegation_id=delegation_id,
             tool=tool,
             result_kind=result_kind,
@@ -2184,7 +2124,6 @@ def dispatch_background_delegation(
             origin_ui_session_id=origin_ui_session_id,
             origin_session_id=origin_session_id,
             interrupt_fn=interrupt_fn,
-            max_async_children=max_async_children,
             delegation_id=delegation_id,
             tool=tool,
             result_kind=result_kind,
@@ -2205,13 +2144,8 @@ def dispatch_background_delegation(
 
 
 def _reset_for_tests() -> None:
-    """Test-only: clear all state and tear down the executor + monitor."""
-    global _executor, _executor_max_workers, _monitor_thread
-    with _executor_lock:
-        if _executor is not None:
-            _executor.shutdown(wait=False)
-        _executor = None
-        _executor_max_workers = 0
+    """Test-only: clear all state and tear down the monitor."""
+    global _monitor_thread
     _monitor_stop.set()
     with _monitor_lock:
         thread, _monitor_thread = _monitor_thread, None

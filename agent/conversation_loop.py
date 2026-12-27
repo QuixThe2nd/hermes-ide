@@ -7402,10 +7402,7 @@ def _run_conversation_inlined(
                 # Reset retry counter on successful JSON validation
                 agent._invalid_json_retries = 0
 
-                # ── Post-call guardrails ──────────────────────────
-                assistant_message.tool_calls = agent._cap_delegate_agent_calls(
-                    assistant_message.tool_calls
-                )
+                # ── Post-call guardrail ───────────────────────────
                 assistant_message.tool_calls = agent._deduplicate_tool_calls(
                     assistant_message.tool_calls
                 )
