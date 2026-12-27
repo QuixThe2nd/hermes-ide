@@ -42,8 +42,8 @@ func (r QuotaReset) windowSeconds() float64 {
 }
 
 // windowReaders maps a source to its reader: the window's length in seconds,
-// or 0 when the response does not state one. Kimi has no reader: it never
-// states the length of the limit it displays.
+// or 0 when the response does not state one. Kimi has no reader: its reading is
+// whichever of its limits has the least left, and does not say which that was.
 var windowReaders = map[string]func(json.RawMessage) float64{
 	"anthropic": windowReader(anthropicWindowSeconds),
 	"codex":     windowReader(func(w codexWindow) float64 { return w.LimitWindowSeconds }),

@@ -539,56 +539,6 @@ def format_codex_name(
     return name
 
 
-def parse_kimi_usage(text: str, now_fn: NowFn = time.time) -> Tuple[int, float]:
-    """(remaining, reset_secs) of the displayed ``usage`` limit. Kimi does not
-    state its length; a ``limits`` entry resetting with it is another limit."""
-    try:
-        payload = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise QuotaChannelsError("kimi: invalid usage payload JSON") from exc
-    if not isinstance(payload, dict):
-        raise QuotaChannelsError("kimi: invalid usage payload JSON")
-    usage = payload.get("usage")
-    if not usage:
-        raise QuotaChannelsError(f"no usage object in kimi payload: {text[:200]}")
-    if not isinstance(usage, dict):
-        raise QuotaChannelsError("kimi: invalid usage object in payload")
-    if "remaining" in usage:
-        # legacy shape: a ready-made remaining percentage
-        try:
-            remaining = int(usage["remaining"])
-        except (TypeError, ValueError) as exc:
-            raise QuotaChannelsError("kimi: invalid remaining in usage payload") from exc
-    else:
-        # current shape: no `remaining`, derive it from limit/used (numbers or
-        # numeric strings). used beyond the limit clamps to 0% left.
-        try:
-            limit = float(usage["limit"])
-            used = float(usage["used"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise QuotaChannelsError("kimi: invalid limit/used in usage payload") from exc
-        if not (math.isfinite(limit) and math.isfinite(used)) or limit <= 0:
-            raise QuotaChannelsError("kimi: invalid limit/used in usage payload")
-        remaining = min(100, max(0, round((limit - used) / limit * 100)))
-    reset_raw = usage.get("resetTime")
-    if not isinstance(reset_raw, str):
-        raise QuotaChannelsError("kimi: invalid resetTime in usage payload")
-    try:
-        if reset_raw.endswith("Z"):
-            reset_raw = reset_raw[:-1] + "+00:00"
-        reset_at = datetime.fromisoformat(reset_raw)
-    except ValueError as exc:
-        raise QuotaChannelsError("kimi: invalid resetTime in usage payload") from exc
-    if reset_at.tzinfo is None or reset_at.utcoffset() is None:
-        raise QuotaChannelsError("kimi: invalid resetTime in usage payload")
-    now = datetime.fromtimestamp(now_fn(), tz=timezone.utc)
-    try:
-        reset_secs = max(0.0, (reset_at - now).total_seconds())
-    except TypeError as exc:
-        raise QuotaChannelsError("kimi: invalid resetTime in usage payload") from exc
-    return remaining, reset_secs
-
-
 def format_kimi_name(remaining: int, reset_secs: float) -> str:
     return f"Kimi: {remaining}% \u2022 {format_reset_left(reset_secs)}"
 
@@ -1433,7 +1383,9 @@ def _kimi_quota_metrics(
     status, text = fetch_kimi_usage(key, http_fn=http_fn)
     if status != 200:
         raise QuotaChannelsError(f"kimi usage endpoint returned {status}: {text[:200]}")
-    return parse_kimi_usage(text, now_fn=now_fn)
+    from plugins.quota_channels import modelaccounts
+
+    return modelaccounts.read_kimi_quota(text, now_fn)
 
 
 def fetch_anthropic_usage(

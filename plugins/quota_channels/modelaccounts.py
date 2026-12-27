@@ -652,6 +652,21 @@ def _account_metrics(
     raise KeyError(f"no quota reader for provider {provider!r}")
 
 
+def read_kimi_quota(text: str, now_fn: NowFn) -> Tuple[int, float]:
+    """(remaining, reset_secs) of the limit Kimi's usage reply has the least
+    left of. The Go helper is the only reader: without it there is no reading,
+    because a guess can show quota that Kimi already refuses to serve."""
+    from plugins.quota_channels.core import QuotaChannelsError
+
+    binary = _go_binary()
+    reply = binary and _run_binary(binary, {"body": text, "now": now_fn()}, "-kimi-quota")
+    if reply and "error" in reply:
+        raise QuotaChannelsError(reply["error"])
+    if not reply or "remaining" not in reply:  # a helper without the mode sends accounts
+        raise QuotaChannelsError("kimi: quota helper unavailable")
+    return reply["remaining"], float(reply["reset_seconds"])
+
+
 def _route_quota_metrics(
     route_id: str,
     admin: Optional[Tuple[str, str]],
@@ -678,6 +693,9 @@ def _route_quota_metrics(
     text = body.decode(errors="replace") if isinstance(body, (bytes, bytearray)) else str(body)
     try:
         payload = json.loads(text)
+        if "usage" in payload:
+            return *read_kimi_quota(text, now_fn), None, None
+        # A proxy module deployed before it relayed `usage` sends its own reading.
         remaining = int(payload["remaining"])
         reset_secs = float(payload["reset_seconds"])
     except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
