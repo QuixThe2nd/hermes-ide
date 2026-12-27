@@ -20,6 +20,9 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from hermes_cli import setup_platforms
+from hermes_cli.service_checkout import (
+    automatic_refresh, foreign_checkout, refreshing_automatically, refuse_checkout_move,
+)
 
 # UV's bundled Python ships a minimal PATH; ensure launchctl/systemctl are discoverable.
 if os.name == "posix":
@@ -2249,7 +2252,8 @@ def ensure_gateway_service(context: str = "setup") -> bool:
                 return False
             print_info("  Installing the gateway background service ...")
             if supports_systemd:
-                systemd_install(force=False, non_interactive=True)
+                with automatic_refresh():
+                    systemd_install(force=False, non_interactive=True)
             else:
                 launchd_install(force=False)
         if supports_systemd:
@@ -2811,7 +2815,10 @@ def _ensure_discord_hub_systemd_unit(
     new_unit = generate_discord_hub_systemd_unit(system=system, run_as_user=run_as_user)
     if _refuse_temp_home_service_write(new_unit, "Discord hub systemd unit"):
         return
-    if not unit_path.exists() or unit_path.read_text(encoding="utf-8-sig") != new_unit:
+    installed = unit_path.read_text(encoding="utf-8-sig") if unit_path.exists() else ""
+    if refreshing_automatically.get() and refuse_checkout_move(installed, new_unit, "Discord hub systemd unit"):
+        return
+    if installed != new_unit:
         unit_path.parent.mkdir(parents=True, exist_ok=True)
         unit_path.write_text(new_unit, encoding="utf-8")
         _run_systemctl(["daemon-reload"], system=system, check=True, timeout=30)
@@ -2921,6 +2928,9 @@ def refresh_systemd_unit_if_needed(system: bool = False) -> bool:
 
     # Structural variant: refuse ANY temp-dir HERMES_HOME (manual E2E homes lack the pytest markers).
     if _refuse_temp_home_service_write(new_unit, "systemd unit"):
+        return False
+
+    if refuse_checkout_move(unit_path.read_text(encoding="utf-8-sig"), new_unit, "systemd unit"):
         return False
 
     unit_path.write_text(new_unit, encoding="utf-8")
@@ -3145,13 +3155,23 @@ def systemd_install(
     _ensure_discord_hub_systemd_unit(
         system=system, run_as_user=run_as_user, enable_on_startup=enable_on_startup)
 
+    if unit_path.exists() and not force and not refreshing_automatically.get():
+        installed = unit_path.read_text(encoding="utf-8-sig")
+        installed_user = _read_systemd_user_from_unit(unit_path) if system else None
+        # A refresh refuses to move the unit between checkouts; an explicit install asks for the move.
+        # Generating looks up the target account, so only do it for a unit that names another checkout.
+        if foreign_checkout(installed, "") and foreign_checkout(
+                installed, generate_systemd_unit(system=system, run_as_user=installed_user)):
+            force, run_as_user = True, run_as_user or installed_user
+
     if unit_path.exists() and not force:
         if not systemd_unit_is_current(system=system):
             print(f"↻ Repairing outdated {scope_label} systemd service at: {unit_path}")
-            refresh_systemd_unit_if_needed(system=system)
+            refreshed = refresh_systemd_unit_if_needed(system=system)
             if enable_on_startup:
                 _run_systemctl(["enable", get_service_name()], system=system, check=True, timeout=30)
-            print(f"✓ {scope_label.capitalize()} service definition updated")
+            if refreshed:
+                print(f"✓ {scope_label.capitalize()} service definition updated")
         else:
             print(f"Service already installed at: {unit_path}")
             print("Use --force to reinstall")
@@ -3917,6 +3937,9 @@ def refresh_launchd_plist_if_needed() -> bool:
     if _refuse_temp_home_service_write(new_plist, "launchd plist"):
         return False
 
+    if refuse_checkout_move(plist_path.read_text(encoding="utf-8"), new_plist, "launchd plist"):
+        return False
+
     plist_path.write_text(new_plist, encoding="utf-8")
     label = get_launchd_label()
     domain = _launchd_domain()
@@ -3972,6 +3995,10 @@ def refresh_launchd_plist_if_needed() -> bool:
 
 def launchd_install(force: bool = False):
     plist_path = get_launchd_plist_path()
+
+    if plist_path.exists() and not force and not refreshing_automatically.get():
+        # A refresh refuses to move the plist between checkouts; an explicit install asks for the move.
+        force = foreign_checkout(plist_path.read_text(encoding="utf-8"), generate_launchd_plist()) is not None
 
     if plist_path.exists() and not force:
         if not launchd_plist_is_current():

@@ -937,6 +937,7 @@ def maybe_auto_migrate_after_update() -> None:
     ``gateway.auto_multiplex_migration: false`` on the default profile opts out; a secondary behind a
     service-domain / UNIX-user / HERMES_HOME boundary blocks this path only (the explicit command decides)."""
     from hermes_cli.gateway_migrate_guards import auto_migration_blockers, auto_migration_opted_out
+    from hermes_cli.service_checkout import automatic_refresh
     if _host_supports_migration() is not None or auto_migration_opted_out(_default_home()):
         return
     plan = build_migration_plan()
@@ -949,4 +950,5 @@ def maybe_auto_migrate_after_update() -> None:
         return
     print("→ Migrating per-profile gateways onto one multiplexed default gateway...")
     _print(format_plan(plan, dry_run=False))
-    apply_migration(plan)
+    with automatic_refresh():
+        apply_migration(plan)
