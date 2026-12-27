@@ -1,0 +1,553 @@
+package editrollback
+
+import (
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// chat is a small conversation that behaves the way the gateway does: a turn
+// saves its message some time after it starts, tool calls and replies follow,
+// and a message sent meanwhile waits or is steered into the running reply.
+type chat struct {
+	rows    []Row
+	nextID  int64
+	reply   *Running
+	replyID string
+	replies int
+	saved   bool // whether the running reply has saved its message
+
+	said     []string
+	released int
+	ran      []Edit
+
+	// faults
+	stuck       bool // the reply cannot be stopped
+	unreadable  bool
+	unwritable  bool
+	whileEnding func(*chat) // what the reply still does before it stops
+
+	current Edit // the edit being rolled back to
+}
+
+const author = "7"
+
+func (c *chat) add(row Row) int64 {
+	c.nextID++
+	row.ID, row.Active = c.nextID, true
+	c.rows = append(c.rows, row)
+	return row.ID
+}
+
+// start begins a reply to a message without saving anything yet.
+func (c *chat) start(id, text string) {
+	c.replies++
+	c.replyID = fmt.Sprintf("reply-%d", c.replies)
+	c.reply = &Running{
+		MessageID: id, Parts: map[string]string{id: Digest(text)}, Steered: map[string]string{}, Author: author,
+	}
+	c.saved = false
+}
+
+func (c *chat) save(text string) {
+	if c.reply == nil || c.saved {
+		return
+	}
+	c.saved = true
+	c.add(Row{
+		Turn: true, MessageID: c.reply.MessageID, Parts: c.reply.Parts, Author: author, Text: text,
+	})
+}
+
+func (c *chat) useTool() {
+	c.reply.Tools = true
+	c.add(Row{Tools: true, Text: "tool call"})
+}
+
+func (c *chat) steer(id, text string) {
+	c.reply.Steered[id] = Digest(text)
+	c.add(Row{Turn: true, Steered: map[string]string{id: Digest(text)}, Text: text})
+}
+
+func (c *chat) finish(text string) {
+	c.save(text)
+	c.add(Row{Text: "answer to " + text})
+	c.reply, c.replyID = nil, ""
+}
+
+// turn runs one message from start to end.
+func (c *chat) turn(id, text string, tools bool) {
+	c.start(id, text)
+	c.save(text)
+	if tools {
+		c.useTool()
+	}
+	c.finish(text)
+}
+
+// notice is a background turn: bookkeeping, not a message a person sent.
+func (c *chat) notice(text string) {
+	c.add(Row{Text: text})
+	c.add(Row{Text: "answer to the notice"})
+}
+
+// compact folds every active row into one summary.
+func (c *chat) compact() {
+	for i := range c.rows {
+		c.rows[i].Active = false
+	}
+	c.add(Row{Text: "summary"})
+}
+
+func (c *chat) active() []string {
+	var texts []string
+	for _, row := range c.rows {
+		if row.Active {
+			texts = append(texts, row.Text)
+		}
+	}
+	return texts
+}
+
+func (c *chat) Stop() bool {
+	if c.stuck {
+		return false
+	}
+	if c.whileEnding != nil {
+		c.whileEnding(c)
+	}
+	c.reply, c.replyID = nil, ""
+	return true
+}
+
+func (c *chat) Load() ([]Row, error) {
+	if c.unreadable {
+		return nil, errors.New("unreadable")
+	}
+	return append([]Row(nil), c.rows...), nil
+}
+
+func (c *chat) Rewind(rowID int64) error {
+	if c.unwritable {
+		return errors.New("unwritable")
+	}
+	for i, row := range c.rows {
+		if row.ID == rowID && row.Active {
+			kept := append([]Row(nil), c.rows[:i]...)
+			c.rows = kept
+			return nil
+		}
+	}
+	return errors.New("no such row")
+}
+
+func (c *chat) Say(text string) { c.said = append(c.said, text) }
+func (c *chat) Release()        { c.released++ }
+
+func (c *chat) Run() {
+	c.ran = append(c.ran, c.current)
+	c.start(c.current.MessageID, c.current.Text)
+}
+
+func newEdit(id, text string) Edit {
+	return Edit{MessageID: id, Author: author, Digest: Digest(text), Text: text}
+}
+
+// pending is a decision together with the conversation it was made on.
+type pending struct {
+	edit     Edit
+	decision Decision
+	seen     Snapshot
+	running  *Running
+	turn     string
+}
+
+func (c *chat) decide(edit Edit) pending {
+	decision := Decide(edit, c.rows, c.reply)
+	return pending{edit: edit, decision: decision, seen: Take(c.rows, decision, c.replyID)}
+}
+
+// apply is the gateway's side of a rollback: refuse a conversation that has
+// changed before stopping anything, then carry it out.
+func (c *chat) apply(p pending) bool {
+	if p.seen.Changed(c.rows, Decide(p.edit, c.rows, c.reply), c.replyID) {
+		c.Say(ChangedText(false))
+		return false
+	}
+	c.current = p.edit
+	return Rollback(p.edit, p.seen, c.reply, c.replyID, c)
+}
+
+func (c *chat) editNow(t *testing.T, id, text string) {
+	t.Helper()
+	p := c.decide(newEdit(id, text))
+	if p.decision.Action != RollBack {
+		t.Fatalf("edit of %s is not applied at once: %+v", id, p.decision)
+	}
+	if !c.apply(p) {
+		t.Fatalf("edit of %s was refused: %q", id, c.said)
+	}
+}
+
+func wantTexts(t *testing.T, c *chat, want ...string) {
+	t.Helper()
+	if got := c.active(); !reflect.DeepEqual(got, want) {
+		t.Errorf("conversation is %q, want %q", got, want)
+	}
+}
+
+func TestEditingTheSameMessageTwice(t *testing.T) {
+	c := &chat{}
+	c.turn("9", "first", false)
+	c.turn("10", "old", true)
+
+	c.editNow(t, "10", "better")
+	c.finish("better")
+	c.editNow(t, "10", "best")
+	c.finish("best")
+
+	wantTexts(t, c, "first", "answer to first", "best", "answer to best")
+	if want := []string{DoneText(true), DoneText(false)}; !reflect.DeepEqual(c.said, want) {
+		t.Errorf("said %q, want %q", c.said, want)
+	}
+	if again := c.decide(newEdit("10", "best")); again.decision.Action != Ignore {
+		t.Errorf("the same edit delivered again is acted on: %+v", again.decision)
+	}
+}
+
+func TestEditingWhileTheReplyRuns(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		before    func(*chat)
+		meanwhile func(*chat)
+		tools     bool
+	}{
+		{"before anything was saved", func(*chat) {}, nil, false},
+		{"after the message was saved", func(c *chat) { c.save("old") }, nil, false},
+		{"while a tool runs", func(c *chat) { c.save("old"); c.useTool() }, nil, true},
+		{
+			"the message is saved while the reply stops",
+			func(*chat) {},
+			func(c *chat) { c.save("old"); c.useTool() },
+			true,
+		},
+		{
+			"the answer is saved while the reply stops",
+			func(c *chat) { c.save("old") },
+			func(c *chat) { c.add(Row{Text: "partial answer"}) },
+			false,
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := &chat{whileEnding: c.meanwhile}
+			s.turn("9", "first", false)
+			s.start("10", "old")
+			c.before(s)
+			s.editNow(t, "10", "new")
+			s.whileEnding = nil
+			s.finish("new")
+			wantTexts(t, s, "first", "answer to first", "new", "answer to new")
+			if want := []string{DoneText(c.tools)}; !reflect.DeepEqual(s.said, want) {
+				t.Errorf("said %q, want %q", s.said, want)
+			}
+		})
+	}
+}
+
+func TestOlderTurnWaitsForTheAuthor(t *testing.T) {
+	build := func() (*chat, pending) {
+		c := &chat{}
+		c.turn("10", "old", false)
+		c.turn("11", "second", true)
+		c.notice("[process finished]")
+		c.turn("12", "third", false)
+		return c, c.decide(newEdit("10", "new"))
+	}
+
+	t.Run("asking changes nothing", func(t *testing.T) {
+		c, p := build()
+		fresh, _ := build()
+		want := Decision{Action: Confirm, RowID: 1, Later: 2, Tools: true}
+		if p.decision != want {
+			t.Fatalf("decision %+v, want %+v", p.decision, want)
+		}
+		if !reflect.DeepEqual(c, fresh) {
+			t.Error("deciding changed the conversation")
+		}
+	})
+
+	t.Run("confirmed", func(t *testing.T) {
+		c, p := build()
+		if !c.apply(p) {
+			t.Fatalf("refused: %q", c.said)
+		}
+		c.finish("new")
+		wantTexts(t, c, "new", "answer to new")
+	})
+
+	for name, change := range map[string]func(*chat){
+		"another message was sent":    func(c *chat) { c.turn("13", "fourth", false) },
+		"another message is running":  func(c *chat) { c.start("13", "fourth") },
+		"a notice was handled":        func(c *chat) { c.notice("[process finished]") },
+		"the last turn was undone":    func(c *chat) { c.rows = c.rows[:7] },
+		"the message was undone":      func(c *chat) { c.rows = nil },
+		"the message was summarised":  func(c *chat) { c.compact() },
+		"a newer edit was applied":    func(c *chat) { c.apply(c.decide(newEdit("12", "other"))) },
+		"a saved message was changed": func(c *chat) { c.rows[2].Text = "rewritten" },
+	} {
+		t.Run("refused after "+name, func(t *testing.T) {
+			c, p := build()
+			change(c)
+			before, ran, running := c.active(), len(c.ran), c.reply
+			if c.apply(p) {
+				t.Fatal("a stale confirmation was carried out")
+			}
+			if len(c.ran) != ran || !slices.Equal(c.active(), before) {
+				t.Error("a refused confirmation changed the conversation")
+			}
+			if c.reply != running {
+				t.Error("a refused confirmation stopped the reply in progress")
+			}
+			if last := c.said[len(c.said)-1]; last != ChangedText(false) {
+				t.Errorf("said %q", last)
+			}
+		})
+	}
+}
+
+func TestConfirmingWhileTheSameReplyRuns(t *testing.T) {
+	c := &chat{}
+	c.turn("10", "old", false)
+	c.start("11", "second")
+	p := c.decide(newEdit("10", "new"))
+	if p.decision.Action != Confirm || p.decision.Later != 1 {
+		t.Fatalf("decision %+v", p.decision)
+	}
+	// The reply goes on while the author reads the question.
+	c.save("second")
+	c.useTool()
+	if !c.apply(p) {
+		t.Fatalf("refused: %q", c.said)
+	}
+	c.finish("new")
+	wantTexts(t, c, "new", "answer to new")
+	if want := []string{DoneText(true)}; !reflect.DeepEqual(c.said, want) {
+		t.Errorf("said %q, want %q", c.said, want)
+	}
+}
+
+func TestMessagesThatCannotBeCutOut(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		build  func(*chat)
+		reason string
+	}{
+		{"folded into a summary", func(c *chat) { c.turn("10", "old", false); c.compact() }, Compacted},
+		{"steered into the running reply", func(c *chat) { c.start("9", "x"); c.steer("10", "old") }, Steered},
+		{"steered into a finished reply", func(c *chat) {
+			c.start("9", "x")
+			c.save("x")
+			c.steer("10", "old")
+			c.finish("x")
+		}, Steered},
+		{"merged with another message", func(c *chat) {
+			c.add(Row{Turn: true, MessageID: "9", Parts: map[string]string{"9": "a", "10": "b"}, Text: "x\nold"})
+		}, Merged},
+	} {
+		s := &chat{}
+		c.build(s)
+		got := s.decide(newEdit("10", "new")).decision
+		if want := (Decision{Action: Explain, Reason: c.reason}); got != want {
+			t.Errorf("%s: %+v, want %+v", c.name, got, want)
+		}
+		if text := ExplainText(got.Reason); !strings.Contains(text, "Nothing was changed.") || strings.Contains(text, ": ,") {
+			t.Errorf("%s: explained as %q", c.name, text)
+		}
+	}
+}
+
+func TestFailuresNeverRunTheEditOnOldHistory(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		break_  func(*chat)
+		running bool
+		said    string
+	}{
+		{"the reply will not stop", func(c *chat) { c.stuck = true }, true, FailedText(false)},
+		{"reading fails when idle", func(c *chat) { c.unreadable = true }, false, FailedText(false)},
+		{"reading fails after stopping", func(c *chat) { c.unreadable = true }, true, FailedText(true)},
+		{"rewinding fails when idle", func(c *chat) { c.unwritable = true }, false, FailedText(false)},
+		{"rewinding fails after stopping", func(c *chat) { c.unwritable = true }, true, FailedText(true)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := &chat{}
+			s.turn("9", "first", false)
+			s.start("10", "old")
+			s.save("old")
+			if !c.running {
+				s.finish("old")
+			}
+			before := s.active()
+			p := s.decide(newEdit("10", "new"))
+			c.break_(s)
+			if s.apply(p) || len(s.ran) != 0 {
+				t.Fatal("the edited text ran after a failure")
+			}
+			if !slices.Equal(s.active(), before) {
+				t.Error("a failed rollback changed the conversation")
+			}
+			if !reflect.DeepEqual(s.said, []string{c.said}) || s.released != 1 {
+				t.Errorf("said %q, released %d times", s.said, s.released)
+			}
+		})
+	}
+}
+
+// TestRandomConversations drives long random conversations and checks what must
+// hold after every edit, whatever came before it.
+func TestRandomConversations(t *testing.T) {
+	outcomes := map[string]int{}
+	for seed := range uint64(400) {
+		random := rand.New(rand.NewPCG(seed, 0))
+		c := &chat{}
+		texts := map[string]string{} // newest text of every message
+		var asked []pending
+		for step := range 60 {
+			id := fmt.Sprintf("%d", 100+step)
+			text := "message " + id
+			switch random.IntN(9) {
+			case 0, 1:
+				if c.reply == nil {
+					texts[id] = text
+					c.start(id, text)
+				}
+			case 2:
+				if c.reply != nil {
+					c.save(texts[c.reply.MessageID])
+				}
+			case 3:
+				if c.reply != nil && c.saved {
+					c.useTool()
+				}
+			case 4:
+				if c.reply != nil && c.saved {
+					texts[id] = text
+					c.steer(id, text)
+				}
+			case 5:
+				if c.reply != nil {
+					c.finish(texts[c.reply.MessageID])
+				}
+			case 6:
+				if c.reply == nil && random.IntN(4) == 0 {
+					c.compact()
+				}
+			case 7:
+				if len(asked) > 0 {
+					p := asked[random.IntN(len(asked))]
+					outcomes[checkApply(t, seed, step, c, p, texts, random)]++
+				}
+			case 8:
+				target := anyMessage(random, texts)
+				if target == "" {
+					continue
+				}
+				edit := newEdit(target, fmt.Sprintf("edit %d of %s", step, target))
+				before := c.active()
+				p := c.decide(edit)
+				if !slices.Equal(c.active(), before) {
+					t.Fatalf("seed %d step %d: deciding changed the conversation", seed, step)
+				}
+				outcomes[p.decision.Action]++
+				switch p.decision.Action {
+				case RollBack:
+					outcomes[checkApply(t, seed, step, c, p, texts, random)]++
+				case Confirm:
+					asked = append(asked, p)
+				}
+			}
+			checkConversation(t, seed, step, c)
+		}
+	}
+	for _, outcome := range []string{Ignore, Explain, Confirm, RollBack, "applied", "refused", "failed"} {
+		if outcomes[outcome] == 0 {
+			t.Errorf("no random conversation reached %q: %v", outcome, outcomes)
+		}
+	}
+}
+
+func anyMessage(random *rand.Rand, texts map[string]string) string {
+	var ids []string
+	for id := 100; id < 160; id++ {
+		if name := fmt.Sprintf("%d", id); texts[name] != "" {
+			ids = append(ids, name)
+		}
+	}
+	if len(ids) == 0 {
+		return ""
+	}
+	return ids[random.IntN(len(ids))]
+}
+
+// checkApply carries out a decision, sometimes with a fault, and checks that
+// the conversation is either rolled back to the message or left alone.
+func checkApply(t *testing.T, seed uint64, step int, c *chat, p pending, texts map[string]string, random *rand.Rand) string {
+	t.Helper()
+	fault := random.IntN(12)
+	c.stuck, c.unreadable, c.unwritable = fault == 0, fault == 1, fault == 2
+	defer func() { c.stuck, c.unreadable, c.unwritable = false, false, false }()
+
+	before, ran, said := c.active(), len(c.ran), len(c.said)
+	later := Decide(p.edit, c.rows, c.reply).Later
+	applied := c.apply(p)
+	if len(c.said) != said+1 {
+		t.Fatalf("seed %d step %d: an edit was answered %d times", seed, step, len(c.said)-said)
+	}
+	if !applied {
+		if len(c.ran) != ran || !slices.Equal(c.active(), before) {
+			t.Fatalf("seed %d step %d: a refused edit changed the conversation", seed, step)
+		}
+		if strings.HasPrefix(c.said[said], ChangedText(false)) {
+			return "refused"
+		}
+		return "failed"
+	}
+	if later != p.decision.Later {
+		t.Fatalf("seed %d step %d: removed %d later turns after asking about %d", seed, step, later, p.decision.Later)
+	}
+	after := c.active()
+	if len(after) > len(before) || !slices.Equal(after, before[:len(after)]) {
+		t.Fatalf("seed %d step %d: what came before the message changed", seed, step)
+	}
+	for _, row := range c.rows {
+		if row.Active && row.holds(p.edit.MessageID) {
+			t.Fatalf("seed %d step %d: the old message is still in the conversation", seed, step)
+		}
+	}
+	if c.reply == nil || c.reply.Parts[p.edit.MessageID] != p.edit.Digest {
+		t.Fatalf("seed %d step %d: the edited message is not running", seed, step)
+	}
+	texts[p.edit.MessageID] = p.edit.Text
+	return "applied"
+}
+
+// checkConversation holds at every moment: the model never sees two copies of
+// one message.
+func checkConversation(t *testing.T, seed uint64, step int, c *chat) {
+	t.Helper()
+	copies := map[string]int{}
+	for _, row := range c.rows {
+		if row.Active && row.Turn && row.MessageID != "" {
+			copies[row.MessageID]++
+		}
+	}
+	for id, count := range copies {
+		if count > 1 {
+			t.Fatalf("seed %d step %d: message %s is in the conversation %d times", seed, step, id, count)
+		}
+	}
+}

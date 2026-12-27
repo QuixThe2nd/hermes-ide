@@ -1,0 +1,264 @@
+"""What the gateway does when the author of a message edits it after Hermes has taken it.
+
+Runtime twin of internal/editrollback, which states the contract and explains the rules. Both sides
+assert internal/editrollback/testdata/cases.json (tests/gateway/test_edit_rollback_contract.py).
+"""
+
+import hashlib
+import logging
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
+
+CONFIRM_TITLE = "Roll back to your edited message?"
+_STOPPED = " The reply in progress was stopped."
+_EXPLANATIONS = {
+    "compacted": "that message is now part of a summary",
+    "merged": "that message was handled together with others",
+    "steered": "that message was added to a reply already in progress",
+}
+
+
+def digest(text: str) -> str:
+    return hashlib.sha256(text.strip().encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
+def plain_text(text: str, bot_id: str) -> str:
+    if bot_id:
+        text = text.replace(f"<@{bot_id}>", "").replace(f"<@!{bot_id}>", "")
+    return text.strip()
+
+
+def newer(edit_id: str, seen: str) -> bool:
+    return _edit_time(edit_id) > _edit_time(seen)
+
+
+def _edit_time(edit_id: str) -> int:
+    try:
+        return int(edit_id.partition(":")[2])
+    except ValueError:
+        return 0
+
+
+def admit_raw_edit(message_id: str, micros: int, text: Optional[str], cached: Optional[str], *,
+                   from_bot: bool, bot_id: str) -> str:
+    """The edit's id, or "" when the update is not an author's edit."""
+    if from_bot or text is None or not micros:
+        return ""
+    if cached is not None and plain_text(cached, bot_id) == plain_text(text, bot_id):
+        return ""
+    return f"{message_id}:{micros}"
+
+
+def frame_type(edit_id: Optional[str], applied: bool) -> str:
+    return "edit" if edit_id and not applied else "event"
+
+
+def event_identity(edit_id: Optional[str], message_id: Optional[str], text: str) -> Tuple[str, str]:
+    if edit_id:
+        return "edit_id", str(edit_id)
+    return ("message_id", str(message_id)) if message_id else ("text", text)
+
+
+Part = List[str]  # [message id, digest, text]
+
+
+def merge_parts(parts: List[Part], text: str, incoming: List[Part], incoming_text: str) -> List[Part]:
+    if not parts and not incoming:
+        return []
+    return _filled(parts, text) + _filled(incoming, incoming_text)
+
+
+def _filled(parts: List[Part], text: str) -> List[Part]:
+    if len(parts) > 1:
+        return [list(part) for part in parts]
+    return [[*parts[0][:2], text] if parts else ["", "", text]]
+
+
+def _joined(parts: List[Part]) -> str:
+    return "\n".join(part[2] for part in parts if part[2])
+
+
+def replace_part(parts: List[Part], text: str, edited: Part) -> Optional[Tuple[List[Part], str]]:
+    if len(parts) == 1 and parts[0][0] == edited[0]:
+        return [[edited[0], edited[1], ""]], edited[2]
+    if _joined(parts) != text or all(part[0] != edited[0] for part in parts):
+        return None
+    replaced = [list(edited) if part[0] == edited[0] else list(part) for part in parts]
+    return replaced, _joined(replaced)
+
+
+@dataclass(frozen=True)
+class Edit:
+    message_id: str
+    author: str
+    digest: str
+    text: str
+
+
+@dataclass
+class Row:
+    """One stored message; not ``active`` means it was folded into a summary."""
+
+    id: int
+    active: bool = True
+    turn: bool = False
+    message_id: str = ""
+    parts: Dict[str, str] = field(default_factory=dict)
+    steered: Dict[str, str] = field(default_factory=dict)
+    author: str = ""
+    text: str = ""
+    tools: bool = False
+
+    def holds(self, message_id: str) -> bool:
+        return self.turn and (message_id in self.parts or self.message_id == message_id)
+
+    def unchanged(self, edit: Edit) -> bool:
+        stored = self.parts.get(edit.message_id)
+        return stored == edit.digest if stored else self.text == edit.text
+
+
+@dataclass
+class Running:
+    """The reply in progress. Its messages may not be saved yet."""
+
+    message_id: str = ""
+    parts: Dict[str, str] = field(default_factory=dict)
+    steered: Dict[str, str] = field(default_factory=dict)
+    author: str = ""
+    tools: bool = False
+
+
+@dataclass(frozen=True)
+class Decision:
+    action: str
+    reason: str = ""
+    row_id: int = 0
+    later: int = 0
+    tools: bool = False
+
+
+_IGNORE = Decision("ignore")
+
+
+def _explain(reason: str, unchanged: bool) -> Decision:
+    return _IGNORE if unchanged else Decision("explain", reason)
+
+
+def _held_turn(edit: Edit, parts: Dict[str, str], author: str, unchanged: bool, active: bool = True) -> Optional[Decision]:
+    """The answer for a turn holding the message, or None when it can be acted on."""
+    if author not in ("", edit.author) or unchanged:
+        return _IGNORE
+    if not active:
+        return Decision("explain", "compacted")
+    return Decision("explain", "merged") if len(parts) > 1 else None
+
+
+def decide(edit: Edit, rows: List[Row], running: Optional[Running]) -> Decision:
+    message_id = edit.message_id
+    if running and message_id in running.parts:
+        return _held_turn(edit, running.parts, running.author, running.parts[message_id] == edit.digest) or _act(
+            edit, rows, next((i for i in reversed(range(len(rows))) if rows[i].active and rows[i].holds(message_id)), -1),
+            running)
+    if running and message_id in running.steered:
+        return _explain("steered", running.steered[message_id] == edit.digest)
+    for active in (True, False):
+        for i in reversed(range(len(rows))):
+            row = rows[i]
+            if row.active != active:
+                continue
+            if message_id in row.steered:
+                return _explain("steered", row.steered[message_id] == edit.digest)
+            if row.holds(message_id):
+                return _held_turn(edit, row.parts, row.author, row.unchanged(edit), active) or _act(edit, rows, i, running)
+    return _IGNORE
+
+
+def _act(edit: Edit, rows: List[Row], target: int, running: Optional[Running]) -> Decision:
+    saved, later, tools = {edit.message_id}, 0, False
+    for i, row in enumerate(rows):
+        if not row.active:
+            continue
+        saved |= {row.message_id, *row.steered}
+        if 0 <= target <= i:
+            tools = tools or row.tools
+            later += i > target and (row.turn or bool(row.steered))
+    if running:
+        tools = tools or running.tools
+        later += len(({running.message_id} - {""} - saved)) + len(set(running.steered) - saved)
+    return Decision("confirm" if later else "rollback", "", rows[target].id if target >= 0 else 0, later, tools)
+
+
+def _stamps(rows: List[Row]) -> List[Tuple[int, str]]:
+    return [(row.id, digest(row.text)) for row in rows if row.active]
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    rows: List[Tuple[int, str]]
+    later: int
+    turn: str
+
+    def changed(self, rows: List[Row], decision: Decision, turn: str) -> bool:
+        if decision.action not in ("confirm", "rollback") or decision.later != self.later or turn not in ("", self.turn):
+            return True
+        now = _stamps(rows)
+        if now[:len(self.rows)] != self.rows:
+            return True
+        return len(now) > len(self.rows) and (not turn or not decision.row_id)
+
+
+def take(rows: List[Row], decision: Decision, turn: str) -> Snapshot:
+    return Snapshot(_stamps(rows), decision.later, turn)
+
+
+async def rollback(edit: Edit, seen: Snapshot, running: Optional[Running], turn: str, session) -> bool:
+    """Carry out a rollback; every step that can fail comes before the edited text runs."""
+    stopped = running is not None
+
+    async def refuse(text: str) -> bool:
+        await session.say(text)
+        await session.release()
+        return False
+
+    if not await session.stop():
+        return await refuse(failed_text(False))
+    try:
+        decision = decide(edit, rows := await session.load(), running)
+        if seen.changed(rows, decision, turn):
+            return await refuse(changed_text(stopped))
+        if decision.row_id:
+            await session.rewind(decision.row_id)
+    except Exception:
+        logger.warning("Could not roll back to edited message %s", edit.message_id, exc_info=True)
+        return await refuse(failed_text(stopped))
+    await session.say(done_text(decision.tools))
+    await session.run()
+    return True
+
+
+def confirm_text(later: int, tools: bool) -> str:
+    text = (f"This removes {later} later {'message' if later == 1 else 'messages'} and the replies from the "
+            "conversation, then runs your edited message.")
+    return text + (" Actions already taken are not undone." if tools else "")
+
+
+def done_text(tools: bool) -> str:
+    return "Rolled back to your edited message." + (
+        " Actions taken by the removed replies were not undone." if tools else "")
+
+
+def explain_text(reason: str) -> str:
+    return (f"Your edit was not applied: {_EXPLANATIONS[reason]}, so the conversation cannot be rolled back to it. "
+            "Nothing was changed.")
+
+
+def changed_text(stopped: bool) -> str:
+    return ("The conversation changed after your edit, so nothing was rolled back. Edit the message again to retry."
+            + (_STOPPED if stopped else ""))
+
+
+def failed_text(stopped: bool) -> str:
+    return ("The conversation could not be rolled back, so your edited message was not run."
+            + (_STOPPED if stopped else ""))

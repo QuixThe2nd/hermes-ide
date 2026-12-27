@@ -1,0 +1,281 @@
+{
+  "digests": [
+    {"name": "plain text", "text": "hello", "digest": "2cf24dba5fb0a30e"},
+    {"name": "outer whitespace does not count", "text": "  hello\n", "digest": "2cf24dba5fb0a30e"},
+    {"name": "no text", "text": "", "digest": "e3b0c44298fc1c14"}
+  ],
+  "newer": [
+    {"name": "a later edit", "edit": "10:200", "seen": "10:100", "newer": true},
+    {"name": "times compare as numbers", "edit": "10:1000", "seen": "10:999", "newer": true},
+    {"name": "the same edit again", "edit": "10:200", "seen": "10:200", "newer": false},
+    {"name": "an older edit arriving late", "edit": "10:100", "seen": "10:200", "newer": false},
+    {"name": "nothing seen yet", "edit": "10:100", "seen": "", "newer": true},
+    {"name": "a malformed id is never newer", "edit": "10", "seen": "", "newer": false}
+  ],
+  "raw_edits": [
+    {"name": "changed text", "message_id": "10", "micros": 5, "text": "new", "cached": "old", "edit_id": "10:5"},
+    {"name": "a message absent from the cache", "message_id": "10", "micros": 5, "text": "new", "cached": null, "edit_id": "10:5"},
+    {"name": "a link preview on a message never edited", "message_id": "10", "micros": 0, "text": "old", "cached": null, "edit_id": ""},
+    {"name": "a link preview on a message edited before", "message_id": "10", "micros": 5, "text": "old", "cached": "old", "edit_id": ""},
+    {"name": "an update that carries no text", "message_id": "10", "micros": 5, "text": null, "cached": "old", "edit_id": ""},
+    {"name": "a bot rewriting its own message", "message_id": "10", "micros": 5, "text": "new", "cached": "old", "from_bot": true, "edit_id": ""},
+    {"name": "the cached copy has lost its mention", "message_id": "10", "micros": 5, "text": "<@99> old", "cached": "old", "edit_id": ""},
+    {"name": "only the ping was added", "message_id": "10", "micros": 5, "text": "old <@!99>", "cached": "old", "edit_id": ""},
+    {"name": "a mention of somebody else is text", "message_id": "10", "micros": 5, "text": "<@98> old", "cached": "old", "edit_id": "10:5"},
+    {"name": "all text removed", "message_id": "10", "micros": 5, "text": "", "cached": "old", "edit_id": "10:5"}
+  ],
+  "events": [
+    {"name": "an ordinary message", "edit_id": "", "applied": false, "message_id": "10", "text": "hi", "frame": "event", "identity": ["message_id", "10"]},
+    {"name": "an edit not applied yet", "edit_id": "10:5", "applied": false, "message_id": "10", "text": "hi", "frame": "edit", "identity": ["edit_id", "10:5"]},
+    {"name": "an edited message after the rewind", "edit_id": "10:5", "applied": true, "message_id": "10", "text": "hi", "frame": "event", "identity": ["edit_id", "10:5"]},
+    {"name": "an event without ids", "edit_id": "", "applied": false, "message_id": "", "text": "hi", "frame": "event", "identity": ["text", "hi"]}
+  ],
+  "merges": [
+    {"name": "platforms that track no messages stay untracked", "parts": [], "text": "a", "incoming": [], "incoming_text": "b", "merged": []},
+    {"name": "two messages", "parts": [["1", "d1", ""]], "text": "a", "incoming": [["2", "d2", ""]], "incoming_text": "b", "merged": [["1", "d1", "a"], ["2", "d2", "b"]]},
+    {"name": "a third message", "parts": [["1", "d1", "a"], ["2", "d2", "b"]], "text": "a\nb", "incoming": [["3", "d3", ""]], "incoming_text": "c", "merged": [["1", "d1", "a"], ["2", "d2", "b"], ["3", "d3", "c"]]},
+    {"name": "an untracked event joins", "parts": [["1", "d1", ""]], "text": "a", "incoming": [], "incoming_text": "b", "merged": [["1", "d1", "a"], ["", "", "b"]]},
+    {"name": "a tracked message joins an untracked event", "parts": [], "text": "a", "incoming": [["2", "d2", ""]], "incoming_text": "b", "merged": [["", "", "a"], ["2", "d2", "b"]]}
+  ],
+  "replacements": [
+    {"name": "a single message", "parts": [["1", "d1", ""]], "text": "a", "edited": ["1", "d9", "new"], "result": [["1", "d9", ""]], "new_text": "new"},
+    {"name": "one message of two", "parts": [["1", "d1", "a"], ["2", "d2", "b"]], "text": "a\nb", "edited": ["2", "d9", "new"], "result": [["1", "d1", "a"], ["2", "d9", "new"]], "new_text": "a\nnew"},
+    {"name": "a part without text adds no blank line", "parts": [["1", "d1", ""], ["2", "d2", "b"]], "text": "b", "edited": ["2", "d9", "new"], "result": [["1", "d1", ""], ["2", "d9", "new"]], "new_text": "new"},
+    {"name": "captions are not joined line by line", "parts": [["1", "d1", "a"], ["2", "d2", "b"]], "text": "a\n\nb", "edited": ["2", "d9", "new"], "result": null, "new_text": ""},
+    {"name": "a message the event does not hold", "parts": [["1", "d1", "a"], ["2", "d2", "b"]], "text": "a\nb", "edited": ["3", "d9", "new"], "result": null, "new_text": ""}
+  ],
+  "decisions": [
+    {
+      "name": "the latest turn rolls back at once",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}, "author": "7"}, {"id": 2}],
+      "decision": {"action": "rollback", "row_id": 1}
+    },
+    {
+      "name": "bookkeeping rows after the turn are not later turns",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}}, {"id": 2, "tools": true}, {"id": 3, "text": "[process finished]"}, {"id": 4}],
+      "decision": {"action": "rollback", "row_id": 1, "tools": true}
+    },
+    {
+      "name": "tools used before the message do not count",
+      "rows": [{"id": 1, "turn": true, "message_id": "9"}, {"id": 2, "tools": true}, {"id": 3, "turn": true, "message_id": "10"}],
+      "decision": {"action": "rollback", "row_id": 3}
+    },
+    {
+      "name": "later turns need a confirmation",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}}, {"id": 2}, {"id": 3, "turn": true, "message_id": "11"}, {"id": 4, "tools": true}, {"id": 5, "turn": true, "message_id": "12"}],
+      "decision": {"action": "confirm", "row_id": 1, "later": 2, "tools": true}
+    },
+    {
+      "name": "a running later turn counts before it is saved",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}}, {"id": 2}],
+      "running": {"message_id": "11", "parts": {"11": "x"}, "tools": true},
+      "decision": {"action": "confirm", "row_id": 1, "later": 1, "tools": true}
+    },
+    {
+      "name": "a running later turn counts once when it is saved",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}}, {"id": 2}, {"id": 3, "turn": true, "message_id": "11"}],
+      "running": {"message_id": "11", "parts": {"11": "x"}},
+      "decision": {"action": "confirm", "row_id": 1, "later": 1}
+    },
+    {
+      "name": "a running background turn is not a later turn",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}}, {"id": 2}],
+      "running": {"message_id": "", "tools": true},
+      "decision": {"action": "rollback", "row_id": 1, "tools": true}
+    },
+    {
+      "name": "the running turn before it is saved",
+      "rows": [{"id": 1, "turn": true, "message_id": "9"}],
+      "running": {"message_id": "10", "parts": {"10": "old"}, "author": "7"},
+      "decision": {"action": "rollback", "row_id": 0}
+    },
+    {
+      "name": "the running turn once it is saved",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}}, {"id": 2, "tools": true}],
+      "running": {"message_id": "10", "parts": {"10": "old"}, "author": "7"},
+      "decision": {"action": "rollback", "row_id": 1, "tools": true}
+    },
+    {
+      "name": "a message steered into the running turn is a later turn",
+      "rows": [],
+      "running": {"message_id": "10", "parts": {"10": "old"}, "steered": {"11": "x"}},
+      "decision": {"action": "confirm", "row_id": 0, "later": 1}
+    },
+    {
+      "name": "a saved steer counts once",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}}, {"id": 2, "turn": true, "steered": {"11": "x"}}],
+      "running": {"message_id": "10", "parts": {"10": "old"}, "steered": {"11": "x"}},
+      "decision": {"action": "confirm", "row_id": 1, "later": 1}
+    },
+    {
+      "name": "another person's edit of a saved message",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}, "author": "8"}],
+      "decision": {"action": "ignore"}
+    },
+    {
+      "name": "another person's edit of a running message",
+      "rows": [],
+      "running": {"message_id": "10", "parts": {"10": "old"}, "author": "8"},
+      "decision": {"action": "ignore"}
+    },
+    {
+      "name": "unchanged text of a saved message",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "new"}, "author": "7"}],
+      "decision": {"action": "ignore"}
+    },
+    {
+      "name": "unchanged text of a running message",
+      "rows": [],
+      "running": {"message_id": "10", "parts": {"10": "new"}, "author": "7"},
+      "decision": {"action": "ignore"}
+    },
+    {
+      "name": "unchanged text of a message saved without a digest",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "text": "new text"}],
+      "decision": {"action": "ignore"}
+    },
+    {
+      "name": "a message Hermes never took",
+      "rows": [{"id": 1, "turn": true, "message_id": "9"}, {"id": 2}],
+      "decision": {"action": "ignore"}
+    },
+    {
+      "name": "a notice that borrows the message id is not the message",
+      "rows": [{"id": 1, "turn": false, "message_id": "10", "text": "[process finished]"}],
+      "decision": {"action": "ignore"}
+    },
+    {
+      "name": "a message folded into a summary",
+      "rows": [{"id": 1, "compacted": true, "turn": true, "message_id": "10", "parts": {"10": "old"}}, {"id": 2, "text": "summary"}],
+      "decision": {"action": "explain", "reason": "compacted"}
+    },
+    {
+      "name": "unchanged text of a summarised message",
+      "rows": [{"id": 1, "compacted": true, "turn": true, "message_id": "10", "parts": {"10": "new"}}],
+      "decision": {"action": "ignore"}
+    },
+    {
+      "name": "a kept copy counts before the summarised one",
+      "rows": [{"id": 1, "compacted": true, "turn": true, "message_id": "10", "parts": {"10": "old"}}, {"id": 2, "text": "summary"}, {"id": 3, "turn": true, "message_id": "10", "parts": {"10": "old"}}],
+      "decision": {"action": "rollback", "row_id": 3}
+    },
+    {
+      "name": "a message saved together with another",
+      "rows": [{"id": 1, "turn": true, "message_id": "9", "parts": {"9": "x", "10": "old"}}],
+      "decision": {"action": "explain", "reason": "merged"}
+    },
+    {
+      "name": "a message running together with another",
+      "rows": [],
+      "running": {"message_id": "10", "parts": {"10": "old", "11": "x"}},
+      "decision": {"action": "explain", "reason": "merged"}
+    },
+    {
+      "name": "a message steered into the running turn",
+      "rows": [{"id": 1, "turn": true, "message_id": "9"}],
+      "running": {"message_id": "9", "parts": {"9": "x"}, "steered": {"10": "old"}},
+      "decision": {"action": "explain", "reason": "steered"}
+    },
+    {
+      "name": "a message steered into an earlier turn",
+      "rows": [{"id": 1, "turn": true, "message_id": "9"}, {"id": 2, "turn": true, "steered": {"10": "old"}}, {"id": 3}],
+      "decision": {"action": "explain", "reason": "steered"}
+    },
+    {
+      "name": "unchanged text of a steered message",
+      "rows": [{"id": 1, "turn": true, "message_id": "9"}, {"id": 2, "turn": true, "steered": {"10": "new"}}],
+      "decision": {"action": "ignore"}
+    }
+  ],
+  "sequences": [
+    {
+      "name": "an idle conversation",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}}, {"id": 2, "text": "reply"}],
+      "ran": true,
+      "steps": ["stop", "load", "rewind 1", "say Rolled back to your edited message.", "run"]
+    },
+    {
+      "name": "the running turn had used a tool",
+      "rows": [{"id": 1, "text": "earlier"}],
+      "running": {"message_id": "10", "parts": {"10": "old"}, "tools": true},
+      "after": [{"id": 1, "text": "earlier"}, {"id": 2, "turn": true, "message_id": "10", "parts": {"10": "old"}}, {"id": 3, "tools": true}],
+      "ran": true,
+      "steps": ["stop", "load", "rewind 2", "say Rolled back to your edited message. Actions taken by the removed replies were not undone.", "run"]
+    },
+    {
+      "name": "the running turn had saved nothing",
+      "rows": [{"id": 1, "text": "earlier"}],
+      "running": {"message_id": "10", "parts": {"10": "old"}},
+      "ran": true,
+      "steps": ["stop", "load", "say Rolled back to your edited message.", "run"]
+    },
+    {
+      "name": "the reply cannot be stopped",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}}],
+      "running": {"message_id": "10", "parts": {"10": "old"}},
+      "stop_fails": true,
+      "ran": false,
+      "steps": ["stop", "say The conversation could not be rolled back, so your edited message was not run.", "release"]
+    },
+    {
+      "name": "the conversation cannot be read",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}}],
+      "load_fails": true,
+      "ran": false,
+      "steps": ["stop", "load", "say The conversation could not be rolled back, so your edited message was not run.", "release"]
+    },
+    {
+      "name": "the rewind fails",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}}],
+      "running": {"message_id": "10", "parts": {"10": "old"}},
+      "rewind_fails": true,
+      "ran": false,
+      "steps": ["stop", "load", "rewind 1", "say The conversation could not be rolled back, so your edited message was not run. The reply in progress was stopped.", "release"]
+    },
+    {
+      "name": "a new turn was saved after the author was asked",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}}, {"id": 2}, {"id": 3, "turn": true, "message_id": "11"}],
+      "after": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}}, {"id": 2}, {"id": 3, "turn": true, "message_id": "11"}, {"id": 4, "turn": true, "message_id": "12"}],
+      "ran": false,
+      "steps": ["stop", "load", "say The conversation changed after your edit, so nothing was rolled back. Edit the message again to retry.", "release"]
+    },
+    {
+      "name": "a background turn added rows after the author was asked",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}}, {"id": 2, "turn": true, "message_id": "11"}],
+      "after": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}}, {"id": 2, "turn": true, "message_id": "11"}, {"id": 3, "text": "[process finished]"}],
+      "ran": false,
+      "steps": ["stop", "load", "say The conversation changed after your edit, so nothing was rolled back. Edit the message again to retry.", "release"]
+    },
+    {
+      "name": "the conversation was undone past the message",
+      "rows": [{"id": 1, "text": "earlier"}, {"id": 2, "turn": true, "message_id": "10", "parts": {"10": "old"}}],
+      "after": [{"id": 1, "text": "earlier"}],
+      "ran": false,
+      "steps": ["stop", "load", "say The conversation changed after your edit, so nothing was rolled back. Edit the message again to retry.", "release"]
+    },
+    {
+      "name": "an earlier row was rewritten",
+      "rows": [{"id": 1, "text": "earlier"}, {"id": 2, "turn": true, "message_id": "10", "parts": {"10": "old"}}],
+      "after": [{"id": 1, "text": "rewritten"}, {"id": 2, "turn": true, "message_id": "10", "parts": {"10": "old"}}],
+      "ran": false,
+      "steps": ["stop", "load", "say The conversation changed after your edit, so nothing was rolled back. Edit the message again to retry.", "release"]
+    },
+    {
+      "name": "the running turn saved rows without its message",
+      "rows": [{"id": 1, "text": "earlier"}],
+      "running": {"message_id": "10", "parts": {"10": "old"}},
+      "after": [{"id": 1, "text": "earlier"}, {"id": 2, "text": "partial reply"}],
+      "ran": false,
+      "steps": ["stop", "load", "say The conversation changed after your edit, so nothing was rolled back. Edit the message again to retry. The reply in progress was stopped.", "release"]
+    }
+  ],
+  "confirm_texts": [
+    {"later": 1, "tools": false, "text": "This removes 1 later message and the replies from the conversation, then runs your edited message."},
+    {"later": 3, "tools": true, "text": "This removes 3 later messages and the replies from the conversation, then runs your edited message. Actions already taken are not undone."}
+  ],
+  "explain_texts": [
+    {"reason": "compacted", "text": "Your edit was not applied: that message is now part of a summary, so the conversation cannot be rolled back to it. Nothing was changed."},
+    {"reason": "merged", "text": "Your edit was not applied: that message was handled together with others, so the conversation cannot be rolled back to it. Nothing was changed."},
+    {"reason": "steered", "text": "Your edit was not applied: that message was added to a reply already in progress, so the conversation cannot be rolled back to it. Nothing was changed."}
+  ]
+}
