@@ -1,0 +1,220 @@
+{
+  "arrays": [
+    {
+      "name": "direct successor alive",
+      "generations": [
+        {"pid": 20, "predecessor": 10, "spawn_seq": 1, "live": true},
+        {"pid": 30, "predecessor": 20, "spawn_seq": 2, "attached": true, "live": true}
+      ],
+      "me": 20, "newer": 30, "taker": true
+    },
+    {
+      "name": "direct successor exited, its successor serves",
+      "generations": [
+        {"pid": 20, "predecessor": 10, "spawn_seq": 1, "live": true},
+        {"pid": 30, "predecessor": 20, "spawn_seq": 2, "live": false},
+        {"pid": 40, "predecessor": 30, "spawn_seq": 3, "attached": true, "live": true}
+      ],
+      "me": 20, "newer": 40, "taker": true
+    },
+    {
+      "name": "several later generations, only the last lives",
+      "generations": [
+        {"pid": 20, "predecessor": 10, "spawn_seq": 1, "live": true},
+        {"pid": 30, "predecessor": 20, "spawn_seq": 2, "live": false},
+        {"pid": 40, "predecessor": 30, "spawn_seq": 3, "live": false},
+        {"pid": 50, "predecessor": 40, "spawn_seq": 4, "attached": true, "live": true}
+      ],
+      "me": 20, "newer": 50, "taker": true
+    },
+    {
+      "name": "newer generation still starting counts",
+      "generations": [
+        {"pid": 20, "predecessor": 10, "spawn_seq": 1, "live": true},
+        {"pid": 40, "predecessor": 30, "spawn_seq": 3, "live": true}
+      ],
+      "me": 20, "newer": 40, "taker": true
+    },
+    {
+      "name": "every newer generation exited",
+      "generations": [
+        {"pid": 20, "predecessor": 10, "spawn_seq": 1, "live": true},
+        {"pid": 30, "predecessor": 20, "spawn_seq": 2, "live": false},
+        {"pid": 40, "predecessor": 30, "spawn_seq": 3, "live": false}
+      ],
+      "me": 20, "newer": 0, "taker": false
+    },
+    {
+      "name": "only an older gateway lives beside me",
+      "generations": [
+        {"pid": 10, "spawn_seq": 0, "attached": true, "live": true},
+        {"pid": 20, "predecessor": 10, "spawn_seq": 1, "live": true}
+      ],
+      "me": 20, "newer": 0, "taker": false
+    },
+    {
+      "name": "an unrelated original with the same sequence is not newer",
+      "generations": [
+        {"pid": 20, "spawn_seq": 0, "live": true},
+        {"pid": 90, "spawn_seq": 0, "attached": true, "live": true}
+      ],
+      "me": 20, "newer": 0, "taker": false
+    },
+    {
+      "name": "a damaged history never makes an ancestor newer",
+      "generations": [
+        {"pid": 10, "spawn_seq": 9, "attached": true, "live": true},
+        {"pid": 20, "predecessor": 10, "spawn_seq": 1, "live": true}
+      ],
+      "me": 20, "newer": 0, "taker": false
+    },
+    {
+      "name": "me without a record, a recorded spawn lives",
+      "generations": [
+        {"pid": 30, "predecessor": 20, "spawn_seq": 1, "attached": true, "live": true}
+      ],
+      "me": 20, "newer": 30, "taker": true
+    },
+    {
+      "name": "unreadable array during a restart",
+      "generations": [],
+      "me": 20, "newer": 0, "taker": false
+    },
+    {
+      "name": "unreadable array, own successor not known to be gone",
+      "generations": [],
+      "state": {"successor_started": true},
+      "me": 20, "newer": 0, "taker": true
+    },
+    {
+      "name": "unreadable array, replacement being spawned",
+      "generations": [],
+      "state": {"successor_spawning": true},
+      "me": 20, "newer": 0, "taker": true
+    },
+    {
+      "name": "plain shutdown leaves the event to the next gateway",
+      "generations": [],
+      "state": {"plain_shutdown": true},
+      "me": 20, "newer": 0, "taker": true
+    }
+  ],
+  "handoffs": [
+    {
+      "name": "older generation is barred even as the only one attached",
+      "attached": [{"id": "old", "start_time": 100, "home": "/h"}],
+      "owners": {}, "start_time": 200, "home": "/h",
+      "barred": ["old"], "receiver": ""
+    },
+    {
+      "name": "older generation keeps the session whose turn it runs",
+      "attached": [
+        {"id": "old", "start_time": 100, "home": "/h"},
+        {"id": "new", "start_time": 300, "home": "/h"}
+      ],
+      "owners": {"s": "old"}, "start_time": 200, "home": "/h",
+      "barred": [], "receiver": "old"
+    },
+    {
+      "name": "owning another session does not lift the bar",
+      "attached": [{"id": "old", "start_time": 100, "home": "/h"}],
+      "owners": {"other": "old"}, "start_time": 200, "home": "/h",
+      "barred": ["old"], "receiver": ""
+    },
+    {
+      "name": "an older generation that reconnected last does not win",
+      "attached": [
+        {"id": "new", "start_time": 300, "home": "/h"},
+        {"id": "old-again", "start_time": 100, "home": "/h"}
+      ],
+      "owners": {}, "start_time": 200, "home": "/h",
+      "barred": ["old-again"], "receiver": "new"
+    },
+    {
+      "name": "another home is barred although it is newer and owns the session",
+      "attached": [
+        {"id": "new", "start_time": 300, "home": "/h"},
+        {"id": "foreign", "start_time": 400, "home": "/other"}
+      ],
+      "owners": {"s": "foreign"}, "start_time": 200, "home": "/h",
+      "barred": ["foreign"], "receiver": "new"
+    },
+    {
+      "name": "unknown identities bar nothing",
+      "attached": [{"id": "legacy"}],
+      "owners": {}, "start_time": 200, "home": "/h",
+      "barred": [], "receiver": "legacy"
+    },
+    {
+      "name": "unknown sender bars nothing",
+      "attached": [{"id": "old", "start_time": 100, "home": "/h"}],
+      "owners": {}, "start_time": 0, "home": "",
+      "barred": [], "receiver": "old"
+    },
+    {
+      "name": "the sender's own start time is not older",
+      "attached": [{"id": "me-again", "start_time": 200, "home": "/h"}],
+      "owners": {}, "start_time": 200, "home": "/h",
+      "barred": [], "receiver": "me-again"
+    },
+    {
+      "name": "the sender does not get its own event back",
+      "attached": [{"id": "me", "start_time": 200, "home": "/h"}],
+      "owners": {"s": "me"}, "trail": ["me"], "start_time": 200, "home": "/h",
+      "barred": ["me"], "receiver": ""
+    },
+    {
+      "name": "a newer generation takes the event it returned to the sender",
+      "attached": [
+        {"id": "me", "start_time": 200, "home": "/h"},
+        {"id": "new", "start_time": 300, "home": "/h"}
+      ],
+      "owners": {"s": "me"}, "trail": ["new", "me"], "start_time": 200, "home": "/h",
+      "barred": ["me"], "receiver": "new"
+    },
+    {
+      "name": "an older generation that had the event stays barred as owner",
+      "attached": [{"id": "old", "start_time": 100, "home": "/h"}],
+      "owners": {"s": "old"}, "trail": ["old", "me"], "start_time": 200, "home": "/h",
+      "barred": ["old"], "receiver": ""
+    },
+    {
+      "name": "without start times the whole trail is barred",
+      "attached": [{"id": "first"}, {"id": "second"}],
+      "owners": {}, "trail": ["second", "first"], "start_time": 0, "home": "",
+      "barred": ["first", "second"], "receiver": ""
+    }
+  ],
+  "holders": [
+    {
+      "name": "a handoff leaves the event with its sender",
+      "attached": [{"id": "old", "pid": 10}, {"id": "me", "pid": 20}, {"id": "new", "pid": 30}],
+      "sender": "me", "target_pid": 0, "holder": "me"
+    },
+    {
+      "name": "a handback moves it to the target",
+      "attached": [{"id": "old", "pid": 10}, {"id": "me", "pid": 20}],
+      "sender": "me", "target_pid": 10, "holder": "old"
+    },
+    {
+      "name": "a target that is not attached holds nothing",
+      "attached": [{"id": "me", "pid": 20}],
+      "sender": "me", "target_pid": 10, "holder": ""
+    },
+    {
+      "name": "a sender that is gone holds nothing",
+      "attached": [{"id": "anonymous"}],
+      "sender": "me", "target_pid": 0, "holder": ""
+    }
+  ],
+  "placements": [
+    {"stored": false, "internal": false, "queued": false, "placement": "refuse"},
+    {"stored": false, "internal": false, "queued": true, "placement": "park"},
+    {"stored": false, "internal": true, "queued": false, "placement": "park"},
+    {"stored": false, "internal": true, "queued": true, "placement": "park"},
+    {"stored": true, "internal": false, "queued": false, "placement": "decline"},
+    {"stored": true, "internal": false, "queued": true, "placement": "decline"},
+    {"stored": true, "internal": true, "queued": false, "placement": "decline"},
+    {"stored": true, "internal": true, "queued": true, "placement": "decline"}
+  ]
+}

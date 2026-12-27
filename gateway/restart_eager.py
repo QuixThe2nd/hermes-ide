@@ -44,6 +44,7 @@ _LATE_LIFE_MODULES: tuple[str, ...] = (
     # Overlap claim and generation arbitration.
     "gateway.control_socket",
     "gateway.generations",
+    "gateway.overlap_drain",
     "gateway.overlap_registry",
     "gateway.overlap_restart",
     "gateway.restart_hub",

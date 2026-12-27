@@ -1810,13 +1810,9 @@ class GatewayInboundMixin:
                     _cmd_def_inner.name, source
                 )
                 if _drain_notice is not None:
-                    from gateway.overlap_restart import handoff_overlap_event
+                    from gateway.overlap_drain import settle_refused_event
 
-                    if await handoff_overlap_event(
-                        self, event, _quick_key, require_successor_ready=True,
-                    ):
-                        return None
-                    return _drain_notice
+                    return await settle_refused_event(self, event, _quick_key, _drain_notice)
 
             # Any recognized slash command: dispatch according to its
             # declared busy_policy (dispatch / interrupt_then_dispatch /
@@ -1830,7 +1826,6 @@ class GatewayInboundMixin:
             from gateway.overlap_restart import (
                 admits_local_drain_turn,
                 admits_owned_work as _admits_overlap_work,
-                handoff_overlap_event,
             )
             _overlap_owned = _admits_overlap_work(self, source)
             # Drain refusals/queueing below apply only where this process is
@@ -1841,19 +1836,15 @@ class GatewayInboundMixin:
                 self._draining and not _overlap_owned
                 and not admits_local_drain_turn(self, source)
             )
-            if _drain_refuses and await handoff_overlap_event(
-                self, event, _quick_key, require_successor_ready=True,
-            ):
-                return None
+            if _drain_refuses:
+                from gateway.overlap_drain import settle_refused_event
+
+                # An in-memory merge into the running turn would die with the
+                # process bounce, for a photo just as for text.
+                return await settle_refused_event(
+                    self, event, _quick_key, self._busy_drain_admission(event, _quick_key))
             if event.message_type == MessageType.PHOTO:
                 logger.debug("PRIORITY photo follow-up for session %s — queueing without interrupt", _quick_key)
-                if _drain_refuses:
-                    # Drain window: an in-memory-only merge would die with the
-                    # process bounce. Route through the durable drain queue
-                    # when the busy policy allows it (the photo merge happens
-                    # inside it); cap/IO failure gets the honest drain refusal,
-                    # same answer text follow-ups get — never a silent loss.
-                    return self._busy_drain_admission(event, _quick_key)
                 self._merge_accepted_event(_quick_key, event)
                 return None
 
@@ -1866,8 +1857,6 @@ class GatewayInboundMixin:
                 self._release_running_agent_state(_quick_key)
                 logger.info("HARD STOP (pending) for session %s — sentinel cleared", _quick_key)
                 return EphemeralReply("⚡ Force-stopped. The agent was still starting — session unlocked.")
-            if _drain_refuses:
-                return None if awaits_turn(event) else self._busy_drain_admission(event, _quick_key)
             # Queue what arrives before the agent is ready. An internal event (resume wake,
             # background result) also waits for a live turn, as in _handle_active_session_busy_message:
             # an interrupt or steer would pass on its text and leave the event behind.
@@ -2055,18 +2044,14 @@ class GatewayInboundMixin:
         # rewritten command is gated under its FINAL name.
         _cold_drain_notice = self._slash_drain_gate_notice(canonical, source)
         if _cold_drain_notice is not None:
-            from gateway.overlap_restart import handoff_overlap_event
+            from gateway.overlap_drain import settle_refused_event
 
-            if await handoff_overlap_event(
-                self, event, _quick_key, require_successor_ready=True,
-            ):
-                return None
             # Plain text / media the gate refused keeps the honest notice: a
             # restart never durably snapshots another chat's drain-window
             # message (user contract, Nov 2026) — the hub hands NEW messages
             # to the successor, and a non-hub platform's user re-sends after
             # the bounce. Slash commands keep the notice too.
-            return None if awaits_turn(event) else _cold_drain_notice
+            return await settle_refused_event(self, event, _quick_key, _cold_drain_notice)
 
         plain_handler = self._gateway_plain_command_handlers().get(canonical)
         if plain_handler is not None:

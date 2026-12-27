@@ -25,10 +25,14 @@ __all__ = [
     "AttachedGeneration",
     "RoutingState",
     "array_from_registry",
+    "drain_placement",
+    "handoff_barred",
     "handoff_eligible",
+    "handoff_holder",
     "register_decision",
     "route_choice",
     "takeover_allowed",
+    "taker_expected",
 ]
 
 
@@ -91,6 +95,14 @@ class GenerationArray:
         if best is not None and best.pid == me:
             return None
         return best
+
+    def newer_than(self, me: int) -> Optional[Generation]:
+        """The newest live generation spawned after me; an ancestor never is."""
+        newest, mine = self.newest_live_other(me), self.by_pid(me)
+        if (newest is None or (mine is not None and newest.spawn_seq <= mine.spawn_seq)
+                or newest.pid in self.ancestors_of(me)):
+            return None
+        return newest
 
     def ancestors_of(self, me: int) -> List[int]:
         """Transitive predecessor PIDs of me, nearest first.
@@ -272,6 +284,8 @@ class AttachedGeneration:
 
     generation_id: str
     pid: int = 0
+    start_time: int = 0  # 0 / "" = unknown
+    home: str = ""
 
 
 @dataclass(frozen=True)
@@ -313,6 +327,51 @@ def route_choice(state: RoutingState, session: str,
         if gen.generation_id and gen.generation_id not in skip:
             return gen.generation_id
     return None
+
+
+def taker_expected(array: GenerationArray, me: int, *, restarting: bool,
+                   successor_started: bool, successor_spawning: bool) -> bool:
+    """Has the hub, or will it soon have, a newer generation for an event
+    that ``me`` hands over? A plain shutdown watches no successor: the hub
+    holds its events for whichever gateway comes next."""
+    return (not restarting or successor_started or successor_spawning
+            or array.newer_than(me) is not None)
+
+
+def handoff_barred(state: RoutingState, session: str, trail: Iterable[str],
+                   start_time: int, home: str) -> List[str]:
+    """Attached generations that must not receive work of ``session`` handed
+    over by a process started at ``start_time`` for ``home``: other homes,
+    older processes unless one still runs that session's turn, and those on
+    ``trail``, which had the event before. A newer one on the trail only gave it
+    back because the sender ran a turn then, so it may have it again. Unknown
+    values bar nothing; an equal start time is the sender itself."""
+    owner, visited = state.owners.get(session), set(trail)
+    return [
+        gen.generation_id for gen in state.attached
+        if gen.generation_id and (
+            0 < gen.start_time < start_time and gen.generation_id != owner
+            or gen.generation_id in visited and not 0 < start_time < gen.start_time
+            or bool(home and gen.home) and gen.home != home)
+    ]
+
+
+def handoff_holder(state: RoutingState, sender: str,
+                   target_pid: Optional[int]) -> Optional[AttachedGeneration]:
+    """Whose event it is after a handoff: the sender's, or the target's it is
+    returned to. ``handoff_barred`` asks for that process."""
+    return next((gen for gen in state.attached if (
+        gen.pid == target_pid if target_pid else gen.generation_id == sender)), None)
+
+
+def drain_placement(*, stored: bool, internal: bool, queued: bool) -> str:
+    """What happens to an event this generation may not run and could not
+    hand over: ``decline`` it to the durable store that offers it again,
+    ``park`` it here for the next offer, or ``refuse`` it to its sender, who
+    was not told yet that it is queued."""
+    if stored:
+        return "decline"
+    return "park" if internal or queued else "refuse"
 
 
 def handoff_eligible(state: RoutingState, visited: Iterable[str] = (),

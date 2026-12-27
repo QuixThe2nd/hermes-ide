@@ -116,6 +116,16 @@ not acceptance. Refused admission refunds every claimed batch sibling without sp
 actual delivery errors keep their bounded retry policy. Recognized raw API routes resolve after
 persisted messaging origins and defer quietly when unavailable; malformed routes still warn.
 
+While a gateway drains for a restart, new work goes through the shared hub to the newest gateway of
+the same home, however many generations later that is (`overlap_restart.handoff_overlap_event`;
+rules in `internal/generations/drain.go`, twin `gateway/generations.py`). The hub never routes a
+handed-over event to an older gateway or another home, except to the one running the session's turn.
+While a newer gateway is only starting, the hub holds the event for it. With none alive or starting,
+the event stays here: a user gets the refusal, a background result returns to its ledger, and any
+other internal event waits in `conversation.queued_events`. `overlap_drain.py` offers that queue
+again on every tick of the successor watcher and before the process stops. Never answer an internal
+event with a refusal. A chat with a turn running here keeps its queue until that turn has ended.
+
 Cron execution has its own session. Eligible continuable deliveries may mirror or seed the
 reply-facing conversation: origin, origin-less home fallback, user-written bare-platform home,
 or opted-in explicit targets. `all` expansions do not gain home mirror eligibility. Mirrored

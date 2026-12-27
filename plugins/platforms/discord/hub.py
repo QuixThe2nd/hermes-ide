@@ -29,12 +29,14 @@ from agent.async_utils import consume_detached_task_result
 from gateway.generations import (
     AttachedGeneration,
     RoutingState,
+    handoff_barred,
     handoff_eligible,
+    handoff_holder,
     register_decision,
     route_choice,
 )
 from gateway.generations_receipts import DeliveryLedger
-from hermes_constants import get_default_hermes_root
+from hermes_constants import get_default_hermes_root, hermes_home_key
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +78,8 @@ class DiscordSessionRouter:
                  version_field: str = "_discord_hub_version") -> None:
         self._clients: "OrderedDict[str, Delivery]" = OrderedDict()
         self._client_pids: Dict[str, int] = {}
+        # generation → (process start time, home); see ``_excluded``.
+        self._client_origins: Dict[str, tuple[int, str]] = {}
         self._owners: Dict[str, str] = {}
         self._versions: Dict[str, int] = {}
         self._current: Optional[str] = None
@@ -144,7 +148,8 @@ class DiscordSessionRouter:
         return self._owners.get(session_key)
 
     def attach(self, generation_id: str, delivery: Delivery, *,
-               gateway_pid: Optional[int] = None) -> None:
+               gateway_pid: Optional[int] = None,
+               gateway_start_time: int = 0, gateway_home: str = "") -> None:
         if not generation_id or not callable(delivery):
             raise ValueError("a generation id and delivery callback are required")
         self._clients.pop(generation_id, None)
@@ -153,11 +158,17 @@ class DiscordSessionRouter:
             self._client_pids.pop(generation_id, None)
         else:
             self._client_pids[generation_id] = int(gateway_pid)
+        if gateway_start_time or gateway_home:
+            self._client_origins[generation_id] = (
+                int(gateway_start_time or 0), hermes_home_key(gateway_home) if gateway_home else "")
+        else:
+            self._client_origins.pop(generation_id, None)
         self._current = generation_id
 
     def detach(self, generation_id: str) -> None:
         self._clients.pop(generation_id, None)
         self._client_pids.pop(generation_id, None)
+        self._client_origins.pop(generation_id, None)
         if self._current == generation_id:
             self._current = next(reversed(self._clients), None) if self._clients else None
 
@@ -193,19 +204,33 @@ class DiscordSessionRouter:
         """Snapshot of the router state the canonical routing core sees."""
         return RoutingState(
             attached=tuple(
-                AttachedGeneration(generation_id, self._client_pids.get(generation_id, 0))
+                AttachedGeneration(generation_id, self._client_pids.get(generation_id, 0),
+                                   *self._client_origins.get(generation_id, (0, "")))
                 for generation_id in self._clients
             ),
             owners=dict(self._owners),
         )
 
+    def _excluded(self, session_key: str, record: Dict[str, Any]) -> list[str]:
+        """Generations that may not receive *record*, which another one handed over.
+
+        That sender's identity is stamped on the record, so the rule still holds
+        when a held copy is replayed after the sender exited or the hub restarted.
+        """
+        trail = [str(item) for item in record.get(self._handoff_field) or []]
+        if trail and trail[-1] in self._client_origins:
+            record.setdefault("_hub_handed_by", list(self._client_origins[trail[-1]]))
+        start_time, home = record.get("_hub_handed_by") or (0, "")
+        return handoff_barred(self._routing_state(), session_key, trail, start_time, home)
+
     async def _route_locked(self, session_key: str, record: Dict[str, Any], *,
-                            excluded: frozenset[str] = frozenset(),
                             target_pid: Optional[int] = None) -> Optional[str]:
         owner = self._owners.get(session_key)
         generation = route_choice(
-            self._routing_state(), session_key,
-            excluded=excluded, target_pid=target_pid,
+            self._routing_state(), session_key, target_pid=target_pid,
+            # A targeted handback goes to an older gateway on purpose.
+            excluded=(self._excluded(session_key, record) if target_pid is None
+                      else record.get(self._handoff_field) or ()),
         )
         if generation is None:
             self._hold(record)
@@ -249,9 +274,7 @@ class DiscordSessionRouter:
                     self._transport, generation, dead_pid, session_key,
                 )
                 self.detach(generation)
-                return await self._route_locked(
-                    session_key, record, excluded=excluded | {generation},
-                )
+                return await self._route_locked(session_key, record)
             # Do not send a possibly-received event to a second generation.
             # Cancellation is the same ambiguity: callers are shielded (see
             # _router_owned), so the callback itself or loop teardown stopped
@@ -266,11 +289,11 @@ class DiscordSessionRouter:
     async def route(self, session_key: str, record: Dict[str, Any]) -> Optional[str]:
         if not session_key:
             raise ValueError("session_key is required")
-        excluded = frozenset(str(item) for item in record.get(self._handoff_field) or [])
+        record = dict(record)
 
         async def locked() -> Optional[str]:
             async with self._lock:
-                return await self._route_locked(session_key, record, excluded=excluded)
+                return await self._route_locked(session_key, record)
         return await self._router_owned(locked())
 
     def _router_owned(self, work: Awaitable[Any]) -> Awaitable[Any]:
@@ -361,14 +384,15 @@ class DiscordSessionRouter:
 
         The client re-flattens the event on every handoff attempt, so the
         volatile envelope field it regenerates (the queue timestamp) and the
-        hub's own stamps (version, handoff trail) are excluded; everything
+        hub's own stamps (version, handoff trail, sender) are excluded; everything
         that identifies the ORIGINAL delivery — source, event payload,
         timestamps — stays in. A retry of the same event fingerprints
         identically; a different record reusing its token does not.
         """
         stable = {
             key: value for key, value in record.items()
-            if key not in ("queued_at", self._handoff_field, self._version_field)
+            if key not in ("queued_at", self._handoff_field, self._version_field,
+                           "_hub_handed_by")
         }
         return hashlib.sha256(
             json.dumps(stable, sort_keys=True, separators=(",", ":"),
@@ -469,10 +493,11 @@ class DiscordSessionRouter:
                     self._purge_retained(session_key, (entry.kind, entry.value))
             # None means the hub retained the record after a delivery failure or
             # with no eligible generation; either way the caller must not queue it.
-            await self._route_locked(
-                session_key, handed_record, excluded=frozenset(visited),
-                target_pid=target_pid,
-            )
+            # Only gateways newer than the one it belongs to now may have it next.
+            holder = handoff_holder(self._routing_state(), generation_id, target_pid)
+            handed_record["_hub_handed_by"] = (
+                [holder.start_time, holder.home] if holder else None)
+            await self._route_locked(session_key, handed_record, target_pid=target_pid)
             if event_version is not None:
                 # Consumed only once the event is delivered or retained (the
                 # lock keeps retries out until then); retries now ack through
@@ -1056,6 +1081,8 @@ class DiscordHubServer:
                         if client.router is not None:
                             client.router.attach(
                                 generation, client.deliver, gateway_pid=gateway_pid,
+                                gateway_start_time=int(params.get("gateway_start_time") or 0),
+                                gateway_home=str(params.get("gateway_home") or ""),
                             )
                         await client.send({"id": request_id, "result": {
                             "generation_id": generation, "pid": os.getpid(),

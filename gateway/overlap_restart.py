@@ -14,6 +14,8 @@ import os
 import time
 from typing import Any, Awaitable, Callable, NamedTuple, Optional
 
+from gateway.generations import GenerationArray, taker_expected
+
 logger = logging.getLogger(__name__)
 
 OVERLAP_SUCCESSOR_ENV = "HERMES_OVERLAP_SUCCESSOR"
@@ -392,11 +394,15 @@ async def generation_array_for_runner(runner: Any):
     """Generation-array snapshot for this process (see gateway/generations.py)."""
     from gateway.status import get_process_start_time
     from gateway.generations import array_from_registry
+    from hermes_constants import get_process_hermes_home, hermes_home_key
     # ``_runner_predecessor_pid`` keeps the env fallback for successors whose
     # launch markers were popped after boot; the runner attr anchors ancestry
     # even when the hub registry is unreachable (rows == []).
     predecessor = _runner_predecessor_pid(runner)
-    rows = await _generation_snapshot_rows(runner)
+    # One hub can serve several homes; another home's gateway is not our successor.
+    home = str(get_process_hermes_home())
+    rows = [row for row in await _generation_snapshot_rows(runner)
+            if hermes_home_key(row.get("gateway_home") or home) == hermes_home_key(home)]
     return array_from_registry(
         rows, me_pid=os.getpid(),
         me_start_time=get_process_start_time(os.getpid()) or 0,
@@ -670,6 +676,30 @@ def admits_local_drain_turn(runner: Any, source: Any) -> bool:
     return adapter is not None and getattr(adapter, "supports_overlap_restart", False) is not True
 
 
+async def _attested_generations(runner: Any) -> GenerationArray:
+    """The generation array, or an empty one when it cannot be read."""
+    try:
+        return await generation_array_for_runner(runner)
+    except Exception:
+        return GenerationArray(())
+
+
+async def newer_gateway_expected(runner: Any) -> bool:
+    """True while a newer gateway lives or is being started, so the hub can deliver to it."""
+    def answer(array: GenerationArray) -> bool:
+        return taker_expected(
+            array, os.getpid(),
+            restarting=bool(getattr(runner, "_draining", False)
+                            and getattr(runner, "_restart_task_started", False)),
+            successor_started=bool(getattr(runner, "_overlap_restart_successor_started", False)),
+            successor_spawning=bool(getattr(runner, "_overlap_successor_spawning", False)),
+        )
+
+    # Ask the hub only when this process has no successor of its own. A
+    # replacement may be started meanwhile, so the flags are read again.
+    return answer(GenerationArray(())) or answer(await _attested_generations(runner))
+
+
 async def handoff_overlap_event(
     runner: Any, event: Any, session_key: str, *,
     target_pid: Optional[int] = None,
@@ -687,6 +717,11 @@ async def handoff_overlap_event(
     to the caller's durable drain queue — the crash-only fallback for a hub
     that will never route it.
 
+    An event goes to the hub only while a newer gateway can take it from there
+    (``newer_gateway_expected``), whichever one that is: the direct successor may
+    have exited long ago. Otherwise the hub would exclude this generation and
+    retain the event with no one left to deliver it to, so it stays local.
+
     An accepted handoff leaves the event unfinished here: the receiver owns its
     tick, its recovery record and its Goal Intent. The marks are set after the
     record was serialized and are process-local, so the receiver starts clean.
@@ -694,16 +729,7 @@ async def handoff_overlap_event(
     adapter = _overlap_adapter(runner, event.source)
     if adapter is None:
         return False
-    if (
-        require_successor_ready
-        and target_pid is None
-        and getattr(runner, "_draining", False)
-        and getattr(runner, "_restart_task_started", False)
-        and not getattr(runner, "_overlap_restart_successor_started", False)
-        and not getattr(runner, "_overlap_successor_spawning", False)
-    ):
-        # Successor-less drain: the hub would exclude this generation and
-        # retain the event with no one left to deliver it to. Keep it local.
+    if target_pid is None and not await newer_gateway_expected(runner):
         return False
     ready = getattr(adapter, "admits_owned_work_while_draining", None)
     handoff = getattr(adapter, "handoff_event", None)
@@ -1181,14 +1207,21 @@ def mark_successor_lost(runner: Any) -> None:
     back to the ordinary service-restart code, so even if no replacement can be
     started the supervisor revives the gateway instead of trusting a corpse.
     """
-    for adapter in _iter_adapters(runner):
-        if getattr(adapter, "supports_overlap_restart", False) is not True:
-            continue
-        lost = getattr(adapter, "mark_overlap_successor_lost", None)
-        if callable(lost):
-            lost()
+    _notify_hub_adapters(runner, "mark_overlap_successor_lost")
+    _forget_successor(runner)
+
+
+def _forget_successor(runner: Any) -> None:
     runner._overlap_restart_successor_started = False
     runner._overlap_restart_successor_pid = None
+
+
+def _notify_hub_adapters(runner: Any, hook: str) -> None:
+    """Call an optional successor-lifecycle hook on every hub adapter."""
+    for adapter in _iter_adapters(runner):
+        notify = getattr(adapter, hook, None)
+        if getattr(adapter, "supports_overlap_restart", False) is True and callable(notify):
+            notify()
 
 
 async def watch_successor(
@@ -1203,11 +1236,20 @@ async def watch_successor(
     A successor can die underneath a long drain (hub restart kills its cgroup,
     the tripwire, OOM). Without this, the predecessor keeps answering every new
     message with the queued-for-next-turn notice until its last turn ends.
+
+    A successor that restarted into its own successor exits too, and then the
+    newer generation carries the restart line: respawning would fork a PARALLEL
+    newest generation, the duplicate the generation array exists to prevent.
+    The watcher follows the line instead and replaces it only once no newer
+    generation lives. Every cycle offers the events queued here to whichever
+    generation is newest.
     """
+    from gateway.overlap_drain import hand_over_queued_events
     from gateway.status import _pid_exists
 
     attempt = 0
     delay = poll_seconds
+    line_continued = False
     while True:
         # Always yield first: the successor needs a moment to exist, and a
         # respawn that "succeeds" with an instantly dead PID must not spin.
@@ -1217,55 +1259,42 @@ async def watch_successor(
             return
         pid = getattr(runner, "_overlap_restart_successor_pid", None)
         if getattr(runner, "_overlap_restart_successor_started", False) and pid and _pid_exists(int(pid)):
+            await hand_over_queued_events(runner)
             continue
-        if pid:
-            logger.error(
-                "Overlap successor PID %s died while predecessor PID %d is still draining; "
-                "starting a replacement successor", pid, os.getpid(),
-            )
-            mark_successor_lost(runner)
-        # Guard EVERY respawn attempt, not just the death announcement:
-        # mark_successor_lost clears the latch above, so later cycles reach
-        # this point with no pid at all. The restart line may already have
-        # advanced past the dead successor (it restarted into its own
-        # successor, or a forwarded request reached a newer generation).
-        # Respawning then would fork a PARALLEL newest generation — exactly
-        # the duplicate the generation array exists to prevent. Keep
-        # watching: if every newer generation later dies, the guard reopens
-        # and the replacement spawns then.
-        if await _newer_generation_continues_line(runner):
+        newest = (await _attested_generations(runner)).newer_than(os.getpid())
+        if newest is not None:
+            if pid:
+                logger.info(
+                    "Overlap successor PID %s exited; the newer gateway PID %d serves in its place",
+                    pid, newest.pid,
+                )
+                _forget_successor(runner)
+            if newest.attached:
+                _notify_hub_adapters(runner, "mark_overlap_successor_ready")
+            line_continued = True
+            await hand_over_queued_events(runner)
             continue
+        # The replacement-spawn window has a successor coming just like the
+        # initial pre-attach window: mark it, before the dead one is forgotten,
+        # so the hub handoff keeps retaining new events instead of reading a
+        # successor-less drain.
+        runner._overlap_successor_spawning = True
         try:
-            # The replacement-spawn window has a successor coming just like
-            # the initial pre-attach window: mark it so the hub handoff keeps
-            # retaining new events instead of reading a successor-less drain.
-            runner._overlap_successor_spawning = True
-            try:
-                new_pid = await spawn_successor(runner, via_service=via_service)
-            finally:
-                runner._overlap_successor_spawning = False
+            if pid or line_continued:
+                logger.error(
+                    "Overlap successor PID %s died while predecessor PID %d is still draining; "
+                    "starting a replacement successor", pid or "?", os.getpid(),
+                )
+                mark_successor_lost(runner)
+                line_continued = False
+            new_pid = await spawn_successor(runner, via_service=via_service)
         except Exception:
             logger.exception("Replacement overlap successor could not start; retrying")
             new_pid = None
+        finally:
+            runner._overlap_successor_spawning = False
         if new_pid is not None:
             attempt = 0
             continue
         delay = backoff[min(attempt, len(backoff) - 1)]
         attempt += 1
-
-
-async def _newer_generation_continues_line(runner: Any) -> bool:
-    """True when a live generation NEWER than this process already carries the
-    restart line (per the hub's successor attestations).
-
-    Used by ``watch_successor`` to decide whether a dead successor needs a
-    replacement: when the line already continues past it, respawning would
-    create a second newest generation. An unreachable hub answers False —
-    the watcher then keeps its old respawn behavior, and the spawn itself
-    needs the hub anyway.
-    """
-    try:
-        array = await generation_array_for_runner(runner)
-    except Exception:
-        return False
-    return array.newest_live_other(os.getpid()) is not None

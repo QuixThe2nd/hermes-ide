@@ -2273,6 +2273,11 @@ class GatewayShutdownMixin:
                     )
                     await asyncio.sleep(_RESTART_WAIT_RETRY_SLEEP_S)
                     continue
+                try:
+                    from gateway.overlap_drain import hand_over_before_stop
+                    await hand_over_before_stop(self)
+                except Exception:
+                    logger.exception("Queued events could not be handed over before the stop")
                 # Last awaited step before the boundary check: let pending
                 # callbacks (status writes, adapter settles) run so the
                 # final count below observes post-await reality.

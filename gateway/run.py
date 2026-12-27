@@ -6717,8 +6717,10 @@ class GatewayRunner(
         messages to a durable file (user contract, Nov 2026): the hub
         transports hand NEW user messages to the successor via
         ``handoff_overlap_event`` while the predecessor drains, and a
-        non-hub platform's user re-sends after the bounce. Parking in the
-        in-memory FIFO would promise a queue the process bounce destroys.
+        non-hub platform's user re-sends after the bounce. Parking a message
+        in the in-memory FIFO would promise a queue the process bounce
+        destroys. ``settle_refused_event`` decides who gets this answer: an
+        internal event is kept and offered again instead.
         """
         return DeferredReply(
             f"⏳ Gateway is {self._status_action_gerund()} and is not "
