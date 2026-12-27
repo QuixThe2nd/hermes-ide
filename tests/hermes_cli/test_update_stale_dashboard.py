@@ -244,6 +244,22 @@ class TestScanClassifiesByRealSubcommand:
         with patch.object(dashboard_procs, "_iter_process_table", return_value=rows):
             assert dashboard_procs._scan_dashboard_processes() == rows
 
+    @pytest.mark.parametrize("carrier", [
+        ["bash", "-c", "sleep 30; :", "--", "{}", "serve"],
+        ["bash", "-c", "echo {} serve ; sleep 9"],
+        ["bash", "-c", "sleep 9 # then {} serve"],
+        ["sudo", "vim", "{}", "serve"],
+        ["env", "python", "notes.py", "{}", "dashboard"],
+        ["/bin/sh", "-c", "{} serve --port 9119 ; true"],
+    ], ids=" ".join)
+    def test_a_wrapper_is_never_selected_but_the_server_it_started_is(self, command, carrier):
+        """Killing a shell because its arguments name a backend ends whatever it runs. A server started
+        through a wrapper has its own process, so nothing is lost by leaving the wrapper alone."""
+        server = (900_002, f"/opt/app/.venv/bin/python /opt/app/.venv/bin/{command} serve --port 9119")
+        rows = [(900_001, " ".join(carrier).format(command)), server]
+        with patch.object(dashboard_procs, "_iter_process_table", return_value=rows):
+            assert dashboard_procs._scan_dashboard_processes() == [server]
+
     def test_excluded_pids_and_ledger_rows_are_still_honoured(self, command, _empty_ledger):
         """The ledger is positive identity: it adds a backend whose process title hides its argv."""
         _empty_ledger.return_value = [

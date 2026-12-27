@@ -415,10 +415,9 @@ def _entry_index(tokens: list[str]) -> int | None:
     """Index of the token that starts this CLI, or None when another program only mentions it.
 
     ``claude -p why does hermes serve fail`` holds an entry-shaped token too. The entry is the program itself,
-    the script or ``-m`` module of a Python interpreter, or the command inside a wrapper (``sh -c``, ``sudo``).
+    or the script or ``-m`` module of a Python interpreter. A wrapper (``sh -c``, ``sudo``) is another program:
+    the command it starts has its own process, and killing a shell for its arguments ends the user's work.
     """
-    from hermes_cli.dashboard_procs import _WRAPPER_HEAD_COMMANDS  # noqa: PLC0415
-
     paths = [token.strip("\"'").replace("\\", "/").lower() for token in tokens]
 
     def _is_cli(path: str) -> bool:
@@ -443,10 +442,7 @@ def _entry_index(tokens: list[str]) -> int | None:
                 return i + 1 if paths[i + 1:i + 2] == ["hermes_cli.main"] else None
             i += 2 if tokens[i] in ("-X", "-W") else 1
         return _path_end(i, _is_cli)
-    if _path_end(0, lambda path: path.rsplit("/", 1)[-1] in _WRAPPER_HEAD_COMMANDS) is None:
-        return None
-    return next((i for i, path in enumerate(paths)
-                 if _is_cli(path) or (path == "hermes_cli.main" and paths[i - 1] == "-m")), None)
+    return None
 
 
 def _hermes_holder_subcommand(cmdline: str) -> str | None:

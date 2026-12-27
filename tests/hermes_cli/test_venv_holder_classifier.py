@@ -37,9 +37,9 @@ class TestHolderSubcommand:
             # ps splits a path containing spaces
             (r"/home/a b/venv/bin/hermes serve", "serve"),
             (r"/home/a b/venv/bin/python /home/a b/venv/bin/hermes serve", "serve"),
-            # programs that only carry the command
-            (r"/bin/sh -c cd /opt/x && exec hermes serve --port 9119", "serve"),
-            (r"sudo -u bob python -m hermes_cli.main dashboard", "dashboard"),
+            # a wrapper is not the backend: the command it starts has its own process
+            (r"/bin/sh -c cd /opt/x && exec hermes serve --port 9119", None),
+            (r"sudo -u bob python -m hermes_cli.main dashboard", None),
             # another program whose text names the command
             (r"vim notes about hermes serve", None),
             (r"/usr/bin/vim notes about hermes serve", None),

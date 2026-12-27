@@ -327,10 +327,9 @@ def _argv_head_command(pid: int) -> str | None:
 def _is_caller_wrapper_shell(pid: int, ancestors: set[int]) -> bool:
     """True when *pid* is a caller ancestor headed by a wrapper executable.
 
-    Root selection sees through wrappers, so the shell a ``--stop`` was typed into (a
-    ``bash -c 'hermes dashboard --stop'`` wrapper) matches on its own argv. Ancestor alone
-    is not a spare: the backend hosting a shell-escaped TUI is also the caller's ancestor
-    and must stay stoppable — only a wrapper-headed ancestor is spared.
+    A second guard: the scan does not select wrappers. Ancestor alone is not a spare: the
+    backend hosting a shell-escaped TUI is also the caller's ancestor and must stay
+    stoppable — only a wrapper-headed ancestor is spared.
     """
     if pid not in ancestors:
         return False
@@ -897,8 +896,7 @@ def _find_stale_dashboard_pids(*, exclude_pids: set[int] | None = None,
         _scan_dashboard_processes,
     )
     pids = [pid for pid, _cmd in _scan_dashboard_processes(exclude_pids=exclude_pids)]
-    # The scan also selects the caller's own wrapper shell (``bash -c
-    # 'hermes dashboard --stop'``); killing it takes down the invoking terminal.
+    # Never the shell this command was typed into: killing it takes down the invoking terminal.
     ancestors = _caller_ancestor_pids()
     pids = [pid for pid in pids if not _is_caller_wrapper_shell(pid, ancestors)]
     return _pids_owned_by_hermes_home(pids, scope_home) if scope_home else pids
@@ -1131,8 +1129,12 @@ def _loaded_launchd_backend_jobs(
             if not label or not isinstance(args, list) or not args:
                 continue
             argv = [str(a) for a in args]
-            # Joined the way ``ps`` prints it: ``/bin/sh -c "exec hermes serve"`` is one quoted argument.
-            if _parse_dashboard_runtime(" ".join(argv)) is None:
+            # The backend may sit inside a wrapper (``/bin/sh -c "exec hermes serve"``), so look at every
+            # word behind one. A mere mention is harmless here: this only picks which jobs launchctl is asked
+            # about, and ``_launchd_job_owning_backend`` needs the job's live PID or exact argv to claim a PID.
+            words = " ".join(argv).split()
+            starts = range(len(words)) if os.path.basename(argv[0]) in _WRAPPER_HEAD_COMMANDS else (0,)
+            if not any(_parse_dashboard_runtime(" ".join(words[i:])) for i in starts):
                 continue
             domains = ("system",) if kind == "daemon" else (f"gui/{uid}", f"user/{uid}")
             for domain in domains:
