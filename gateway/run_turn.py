@@ -7990,7 +7990,10 @@ class GatewayTurnMixin:
             # Get pending message from adapter.
             # Use session_key (not source.chat_id) to match adapter's storage keys.
             pending = None
-            if (result and adapter and session_key
+            if not _run_still_current():
+                # Whatever this run still did would be discarded; what waits gets a turn of its own.
+                logger.debug("Leaving the queue of %s alone: this run was ended", session_key or "?")
+            elif (result and adapter and session_key
                     and not self._interrupt_runs_first(session_key, adapter, result)
                     and self._leave_followup_to_delivery(session_key, adapter, source)):
                 logger.debug("Leaving the queued message for %s to its own chat", session_key)
