@@ -285,6 +285,7 @@ def test_local_delivery_command_and_ack(tmp_path, monkeypatch):
     assert call["background"] is True
     assert call["notify_on_complete"] is True
     assert call["_host_local"] is True
+    assert call["description"] == "message to @researcher"
     assert Path(call["workdir"]) == Path(bot_mode_dm.__file__).resolve().parent.parent
     command = call["command"]
     mode, dm_file, transport_argv = _runner_parts(command)
@@ -1110,7 +1111,7 @@ def test_one_way_handoff_is_silent_and_query_file(monkeypatch):
 def test_one_way_handoff_has_no_routing_parameters(monkeypatch):
     """The helper's signature accepts no callback/origin routing — the spawn
     kwargs it forwards are exactly background/notify_on_complete/task_id plus
-    the fixed workdir/_host_local every background delivery pins."""
+    the fixed workdir/_host_local and display label every background delivery pins."""
     calls = _capture_spawn(monkeypatch)
     bot_mode_dm.start_one_way_handoff(
         "content",
@@ -1120,7 +1121,7 @@ def test_one_way_handoff_has_no_routing_parameters(monkeypatch):
         task_id="task-7",
     )
     assert set(calls[0]) == {
-        "command", "background", "notify_on_complete", "task_id", "workdir", "_host_local",
+        "command", "background", "notify_on_complete", "task_id", "workdir", "_host_local", "description",
     }
     assert calls[0]["task_id"] == "task-7"
     assert calls[0]["_host_local"] is True

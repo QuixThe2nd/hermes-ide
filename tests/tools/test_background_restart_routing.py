@@ -17,14 +17,16 @@ pytestmark = pytest.mark.platforms("linux")
 
 
 def _launched_in_background():
-    result = _handle_terminal({"command": "sleep 60", "background": True, "notify": True})
+    result = _handle_terminal(
+        {"command": "sleep 60", "background": True, "notify": True, "description": "wait a while"})
     return json.loads(result)["session_id"]
 
 
 def _yielded_to_background():
     proc = subprocess.Popen(["sleep", "60"], stdout=subprocess.PIPE, text=True, start_new_session=True)
     yield_to_background = yield_to_background_handler(
-        command="sleep 60", env_type="local", cwd=None, effective_task_id="t", task_id="t", session_key="k")
+        command="sleep 60", env_type="local", cwd=None, effective_task_id="t", task_id="t", session_key="k",
+        description="wait a while")
     return yield_to_background(proc, "")["yielded_session_id"]
 
 
@@ -44,6 +46,7 @@ def test_a_restart_right_after_the_launch_keeps_the_completion_notice(launch, mo
         assert session.notify_on_complete is True
         assert (session.watcher_platform, session.watcher_chat_id) == ("discord", "42")
         assert session.parent_session_id == "s1"
+        assert session.description == "wait a while"
         assert [w["session_id"] for w in restarted.pending_watchers] == [session_id]
     finally:
         process_registry.kill_process(session_id)

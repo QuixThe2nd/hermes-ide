@@ -250,7 +250,7 @@ _YIELDED_NOTE = (
 
 def yield_to_background_handler(
     *, command: str, env_type: str, cwd: Optional[str], effective_task_id: str,
-    task_id: Optional[str], session_key: str,
+    task_id: Optional[str], session_key: str, description: str = "",
 ):
     """Build the ``yield_handler`` a foreground ``env.execute`` calls when the tool thread is
     asked to yield (a user message arrived mid-command). Local backend only: the live Popen
@@ -266,6 +266,7 @@ def yield_to_background_handler(
             proc, command=command, cwd=cwd, task_id=effective_task_id,
             owner_task_id=task_id or effective_task_id, session_key=session_key,
             output_so_far=output_so_far)
+        session.description = description
         _stamp_routing_if_gateway(process_registry, session, session_key)
         process_registry._write_checkpoint()
         logger.info("foreground command yielded to background as %s (pid %s)", session.id, session.pid)

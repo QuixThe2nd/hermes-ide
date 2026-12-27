@@ -15,12 +15,15 @@ import pytest
 import yaml
 
 import gateway.run as gateway_run
-from gateway.config import GatewayConfig, Platform, PlatformConfig
+from gateway.config import DeliveryTarget, GatewayConfig, Platform, PlatformConfig
 from gateway.context_injection_labels import CONTEXT_INJECTION_RECALL_START_LABEL as RECALL
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource, build_session_key
+from gateway.session_context import clear_session_vars, set_session_vars
 from tools import async_delegation as delegation
+from tools.process_registry import process_registry
+from tools.terminal_tool import _handle_terminal
 
 PREFIX = "⏰ Started by: "
 SOURCE = SessionSource(platform=Platform.DISCORD, chat_type="dm", chat_id="42", user_id="42")
@@ -60,6 +63,11 @@ class Chat(BasePlatformAdapter):
 
 class PlainChat(Chat):
     edit_message = BasePlatformAdapter.edit_message
+
+
+class CardChat(Chat):
+    def native_task_cards_enabled(self):
+        return True
 
 
 class Model:
@@ -171,6 +179,27 @@ async def test_a_hostile_description_stays_one_harmless_line(gateway):
     assert rows[0].startswith(PREFIX + "background command finished: use 'x' key ")
     assert "Ab1Ab1Ab1" not in rows[0]
     assert rows[1] == RECALL
+
+
+@pytest.mark.asyncio
+async def test_session_handed_over_from_the_command_line(gateway):
+    gateway.runner.config = GatewayConfig(platforms={Platform.DISCORD: PlatformConfig(
+        enabled=True, token="x", notification_channel=DeliveryTarget(Platform.DISCORD, "42", name="here"))})
+    await gateway.runner._process_handoff({"id": "cli-session", "handoff_platform": "discord", "title": "t"})
+    (rows,) = await gateway.settle()
+    assert rows[:2] == opened_by("this session was moved here from the command line")
+
+
+@pytest.mark.asyncio
+async def test_a_real_command_is_described_from_its_launch_to_the_card(gateway):
+    tokens = set_session_vars(platform="discord", chat_id="42", chat_type="dm", user_id="42", session_key=KEY)
+    try:
+        _handle_terminal({"command": "true", "background": True, "notify": True, "description": "count the files"})
+    finally:
+        clear_session_vars(tokens)
+    await gateway.runner._run_process_watcher({**process_registry.pending_watchers.pop(), "check_interval": 0.1})
+    (rows,) = await gateway.settle()
+    assert rows[:2] == opened_by("background command finished: count the files")
 
 
 @pytest.mark.asyncio
@@ -294,6 +323,7 @@ async def _no_text_card(gateway, monkeypatch):
 
 async def _muted(gateway, monkeypatch):
     gateway.configure(suppress_warning_notifications=True)
+    return {"type": "watch_disabled", "message": "m"}
 
 
 async def _mission(gateway, monkeypatch):
@@ -304,23 +334,27 @@ async def _cannot_edit(gateway, monkeypatch):
     gateway.attach(PlainChat())
 
 
+async def _native_cards(gateway, monkeypatch):
+    gateway.attach(CardChat(Platform.SLACK))
+    return {"platform": "slack", "session_key": KEY.replace("discord", "slack")}
+
+
 async def _broken_row(gateway, monkeypatch):
     monkeypatch.setattr("gateway.context_injection_labels.turn_trigger_row", lambda *a: 1 / 0)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("surface", [_no_text_card, _muted, _mission, _cannot_edit, _broken_row])
+@pytest.mark.parametrize("surface", [_no_text_card, _muted, _mission, _cannot_edit, _native_cards, _broken_row])
 async def test_no_row_but_the_turn_still_runs(gateway, monkeypatch, surface):
-    await surface(gateway, monkeypatch)
-    await gateway.inject({**ended(), "type": "watch_disabled", "message": "m"} if surface is _muted else ended())
+    fields = await surface(gateway, monkeypatch) or {}
+    await gateway.inject(ended(**fields))
     assert Model.prompts == ["the prompt for the model"]
     assert not any(PREFIX in text for text in gateway.chat.shown.values())
 
 
 @pytest.mark.asyncio
 async def test_a_muted_diagnostic_turn_shows_nothing(gateway, monkeypatch):
-    await _muted(gateway, monkeypatch)
-    await gateway.inject({**ended(), "type": "watch_disabled", "message": "m"})
+    await gateway.inject(ended(**await _muted(gateway, monkeypatch)))
     assert Model.prompts == ["the prompt for the model"]
     assert gateway.chat.shown == {}
 
