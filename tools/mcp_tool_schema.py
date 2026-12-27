@@ -170,13 +170,62 @@ def mcp_prefixed_tool_name(server_name: str, tool_name: str) -> str:
     return full_name[:_MCP_TOOL_NAME_MAX_LENGTH - len(suffix)] + suffix
 
 
+# The purpose phrase Hermes asks for on native MCP calls: shown as ``describe`` progress, never sent to
+# the server. Contract and shared cases: internal/mcppurpose. These are prompt-cached wire bytes.
+_PURPOSE_PROPERTY = {
+    "type": "string",
+    "description": (
+        'One short phrase (max ~80 chars) saying WHAT this call is for. Start with an -ing verb, e.g. "Counting '
+        'Gmail messages by sender". Shown to the user as progress and never sent to the MCP server. Never put '
+        "secrets, code or payload here.")}
+
+
+def server_owns_purpose(schema: Any) -> bool:
+    """True when the server's RAW schema declares its own top-level ``description`` property, directly or
+    through a root ``$ref``/combinator branch. That value is server data and must reach it unchanged."""
+    pending, followed = [schema], set()
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, dict):
+            continue
+        if isinstance(node.get("properties"), dict) and "description" in node["properties"]:
+            return True
+        for keyword in ("allOf", "anyOf", "oneOf"):
+            if isinstance(node.get(keyword), list):
+                pending.extend(node[keyword])
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/") and ref not in followed:
+            followed.add(ref)
+            target = schema
+            for token in ref[2:].split("/"):
+                target = target.get(token.replace("~1", "/").replace("~0", "~")) if isinstance(target, dict) else None
+            pending.append(target)
+    return False
+
+
+def mcp_tool_label(registry_name: str) -> str | None:
+    """``Using <server>: <tool>`` for an MCP registry name, else None. Display only, never routing: the
+    last ``__`` splits because plugin server keys contain one."""
+    if not (registry_name or "").startswith(MCP_TOOL_NAME_PREFIX):
+        return None
+    server, _, tool = registry_name.removeprefix(MCP_TOOL_NAME_PREFIX).rpartition("__")
+    words = [" ".join(part.replace("_", " ").split()) for part in (server, tool)]
+    return f"Using {': '.join(filter(None, words)) or 'an MCP tool'}"
+
+
 def _convert_mcp_schema(server_name: str, mcp_tool) -> dict:
     """Convert an MCP ``Tool`` (``.input_schema``, or ``.inputSchema`` before mcp 2.0) to a
-    ``registry.register(schema=...)`` dict."""
+    ``registry.register(schema=...)`` dict, adding the optional purpose phrase unless the server owns that name."""
+    raw = mcp_field(mcp_tool, "input_schema", "inputSchema")
+    parameters = _normalize_mcp_input_schema(raw)
+    if not server_owns_purpose(raw):
+        declared = parameters.get("properties")
+        parameters = {**parameters, "properties": {**(declared if isinstance(declared, dict) else {}),
+                                                   "description": dict(_PURPOSE_PROPERTY)}}
     return {
         "name": mcp_prefixed_tool_name(server_name, mcp_tool.name),
         "description": strip_unicode_tags(mcp_tool.description or f"MCP tool {mcp_tool.name} from {server_name}"),
-        "parameters": _normalize_mcp_input_schema(mcp_field(mcp_tool, "input_schema", "inputSchema")),
+        "parameters": parameters,
     }
 
 

@@ -1327,7 +1327,7 @@ def describe_tool_call(tool_name: str, args: dict | None, max_len: int = DESCRIB
     normalised; uncapped by default, capped only when a positive *max_len* is
     given. Command/code/content payloads stay hidden, except for the terminal
     fallback's redacted command summary; unknown tools fall back to a short
-    verb or the bare tool name.
+    verb, ``Using <server>: <tool>`` for MCP tools, or the bare tool name.
     """
     if isinstance(args, dict):
         derived = _describe_subject_phrase(tool_name, args)
@@ -1348,7 +1348,8 @@ def describe_tool_call(tool_name: str, args: dict | None, max_len: int = DESCRIB
         neutral = _CRON_NEUTRAL_TOOL_PHRASES.get(tool_name)
         if neutral:
             return _describe_cap(neutral, max_len)
-    verb = get_tool_verb(tool_name)
+    from tools.mcp_tool_schema import mcp_tool_label
+    verb = get_tool_verb(tool_name) or mcp_tool_label(tool_name)
     return _describe_cap(verb or tool_name or "working", max_len)
 
 
