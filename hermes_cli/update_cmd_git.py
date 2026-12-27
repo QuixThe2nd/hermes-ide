@@ -177,12 +177,9 @@ def _print_parked_branch_kept_notice(current_branch: str, target_branch: str, un
     )
 
 
-OFFICIAL_REPO_URLS = {
-    "https://github.com/QuixThe2nd/hermes-ide.git",
-    "git@github.com:QuixThe2nd/hermes-ide.git",
-    "https://github.com/QuixThe2nd/hermes-ide",
-    "git@github.com:QuixThe2nd/hermes-ide",
-}
+# The official repository's address before and after its rename to Mesmer. Installs keep whichever
+# origin they were cloned from, so both identify it.
+OFFICIAL_REPO_SLUGS = frozenset({"quixthe2nd/hermes-ide", "quixthe2nd/mesmer"})
 OFFICIAL_REPO_URL = "https://github.com/QuixThe2nd/hermes-ide.git"
 
 
@@ -192,15 +189,11 @@ def _get_origin_url(git_cmd: list[str], cwd: Path) -> Optional[str]:
 
 
 def _is_fork(origin_url: Optional[str]) -> bool:
-    """Check if the origin remote points to a fork (not the Hermes IDE repo)."""
+    """Check if the origin remote points to a fork (not the official repo, at either address)."""
     if not origin_url:
         return False
-
-    def _norm(url: str) -> str:
-        url = url.rstrip("/")
-        return url[:-4] if url.endswith(".git") else url
-
-    return _norm(origin_url) not in {_norm(official) for official in OFFICIAL_REPO_URLS}
+    from hermes_cli.banner import _github_repo_slug
+    return _github_repo_slug(origin_url) not in OFFICIAL_REPO_SLUGS
 
 
 def _has_http_code(stderr: str, *codes: str) -> bool:

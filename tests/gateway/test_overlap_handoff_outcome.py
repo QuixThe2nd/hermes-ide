@@ -235,6 +235,19 @@ async def test_only_the_generation_that_runs_the_turn_finishes_the_message(world
 
 
 @pytest.mark.asyncio
+async def test_confirmed_handoff_settles_a_background_result(world):
+    old, settled = world.generation("old").attach().drain(), []
+    event = MessageEvent(text="background result", source=SOURCE, internal=True)
+    event._gateway_replay_completion = settled.append
+
+    await old.adapter.handle_message(event)
+    await old.settle()
+
+    assert len(world.hub.server.router.undelivered) == 1
+    assert settled == [ProcessingOutcome.SUCCESS]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("busy", [False, True], ids=["idle-session", "running-session"])
 async def test_handed_off_slash_command_is_not_reported_as_answered(world, busy):
     old = world.generation("old").attach().drain()
@@ -282,6 +295,36 @@ async def test_successor_does_not_finish_a_message_it_returns_to_the_predecessor
     assert returned == ["join the live turn"]
     assert world.turns == []
     assert new.finished() == NOT_FINISHED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("still_held", ["session", "lease"])
+async def test_successor_never_gives_a_result_to_its_draining_predecessor(world, monkeypatch, still_held):
+    """The old process still owns the session at the hub, or its lease, for a moment after it handed
+    the result back. Given the result again, it would queue it behind a live turn and discard it."""
+    received, settled, router = [], [], world.hub.server.router
+
+    async def predecessor_delivery(_session_key, record):
+        received.append(record["event"]["text"])
+
+    router.attach("old", predecessor_delivery, gateway_pid=PREDECESSOR_PID)
+    new = world.generation("new").attach(pid=1)
+    if still_held == "lease":
+        _install_live_lease(KEY, PREDECESSOR_PID, monkeypatch)
+        new.runner._overlap_successor_pending = True
+        new.runner._overlap_predecessor_pid = PREDECESSOR_PID
+    else:
+        await router.register(KEY, "old")
+    event = MessageEvent(text="background result", source=SOURCE, internal=True)
+    event._gateway_replay_completion = MagicMock(side_effect=settled.append, needs_turn=True)
+
+    await new.adapter.handle_message(event)
+    await new.settle()
+
+    assert (received, world.turns) == ([], [])
+    # Refused before admission, the watcher keeps its claim; afterwards the event hands it back.
+    assert (event._gateway_accepted, settled) == (
+        (True, [ProcessingOutcome.DEFERRED]) if still_held == "lease" else (False, []))
 
 
 @pytest.mark.asyncio
