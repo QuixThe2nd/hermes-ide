@@ -17,7 +17,7 @@ def build_uninstall_parser(subparsers, *, cmd_uninstall: Callable) -> None:
         help="Full uninstall - remove everything including configs and data")
     uninstall_parser.add_argument(
         "--data", action="store_true",
-        help="Remove only Hermes user data (~/.hermes), leaving installed code "
+        help="Remove only Mesmer user data (~/.hermes), leaving installed code "
         "intact — the one mode that works on Nix / bundled-app / Docker installs")
     add_yes_flag(uninstall_parser, "Skip confirmation prompts")
     uninstall_parser.add_argument(

@@ -43,7 +43,7 @@ def _sqlite_partial_completion_lines(sqlite_version: str) -> list[str]:
     exact fix command."""
     return [
         f"⚠ Update partially complete — your Python's SQLite ({sqlite_version}) has a known "
-        "corruption bug. Hermes works, but sessions could be damaged.",
+        "corruption bug. Mesmer works, but sessions could be damaged.",
         f"  Fix: run the installer again ({_REINSTALL_ONE_LINER}) "
         "which installs a safe Python, then run `hermes doctor` to confirm.",
     ]
@@ -420,7 +420,7 @@ def _restore_state_db_from_snapshot(state_path: Path, snap_state: Path) -> bool:
     except LiveConnectionError as exc:
         print(
             f"  ✗ Auto-restore refused: {exc} Close the in-process database "
-            "handles (or restart Hermes) and retry."
+            "handles (or restart Mesmer) and retry."
         )
         return False
     restored = verify_sqlite_integrity(state_path, check_header=True, run_pragma=True)

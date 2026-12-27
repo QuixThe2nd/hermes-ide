@@ -605,7 +605,7 @@
     "model": "glm-4.7"
    },
    "expect": {
-    "copy": "This conversation has grown too long for glm-4.7 to read, and Hermes couldn't shrink it enough automatically. Start a new session with /new (your history is kept), or try /compress once more. Switching to a model with a bigger context window also works."
+    "copy": "This conversation has grown too long for glm-4.7 to read, and Mesmer couldn't shrink it enough automatically. Start a new session with /new (your history is kept), or try /compress once more. Switching to a model with a bigger context window also works."
    }
   },
   {
@@ -614,7 +614,7 @@
    "code": "context_overflow",
    "fields": {},
    "expect": {
-    "copy": "This conversation has grown too long for  to read, and Hermes couldn't shrink it enough automatically. Start a new session with /new (your history is kept), or try /compress once more. Switching to a model with a bigger context window also works."
+    "copy": "This conversation has grown too long for  to read, and Mesmer couldn't shrink it enough automatically. Start a new session with /new (your history is kept), or try /compress once more. Switching to a model with a bigger context window also works."
    }
   },
   {
@@ -623,7 +623,7 @@
    "code": "truncated",
    "fields": {},
    "expect": {
-    "copy": "The model's reply was cut off before it finished (it hit its output length limit), so Hermes didn't run the incomplete action. Nothing was changed. Send `continue`, ask for the work in smaller steps, or raise max_tokens for this model."
+    "copy": "The model's reply was cut off before it finished (it hit its output length limit), so Mesmer didn't run the incomplete action. Nothing was changed. Send `continue`, ask for the work in smaller steps, or raise max_tokens for this model."
    }
   },
   {
@@ -656,7 +656,7 @@
     "detail": "SyntaxError in tool wrapper"
    },
    "expect": {
-    "copy": "Hermes hit repeated errors and stopped this turn so it wouldn't keep retrying. Your message is saved. Send `continue` to try again, or start a new session with /new. If it happens again, run `hermes doctor` and share the error details.\n\nDetails: SyntaxError in tool wrapper"
+    "copy": "Mesmer hit repeated errors and stopped this turn so it wouldn't keep retrying. Your message is saved. Send `continue` to try again, or start a new session with /new. If it happens again, run `hermes doctor` and share the error details.\n\nDetails: SyntaxError in tool wrapper"
    }
   },
   {
@@ -667,7 +667,7 @@
     "resume": " /resume"
    },
    "expect": {
-    "copy": "Hermes was shutting down and stopped this turn. Your conversation is saved — reopen it /resume and send your message again."
+    "copy": "Mesmer was shutting down and stopped this turn. Your conversation is saved — reopen it /resume and send your message again."
    }
   },
   {
@@ -676,7 +676,7 @@
    "code": "interpreter_shutdown",
    "fields": {},
    "expect": {
-    "copy": "Hermes was shutting down and stopped this turn. Your conversation is saved — reopen it and send your message again."
+    "copy": "Mesmer was shutting down and stopped this turn. Your conversation is saved — reopen it and send your message again."
    }
   },
   {
@@ -687,7 +687,7 @@
     "model": "qwen3-coder"
    },
    "expect": {
-    "copy": "This conversation (including attachments) has grown too large to send to qwen3-coder, and Hermes couldn't shrink it enough automatically. Start a new session with /new (your history is kept), or try /compress once more."
+    "copy": "This conversation (including attachments) has grown too large to send to qwen3-coder, and Mesmer couldn't shrink it enough automatically. Start a new session with /new (your history is kept), or try /compress once more."
    }
   },
   {
@@ -711,7 +711,7 @@
     "model": "glm-4.7"
    },
    "expect": {
-    "copy": "The model server rejected this request as too large, but this conversation is only about 31,000 tokens — well under the 131,072-token window Hermes knows for glm-4.7 — so shrinking it would not help. Another request on the same server (for example a background memory review from an earlier session) was probably holding its capacity, or the server runs glm-4.7 with a smaller window than Hermes assumes. Wait a moment and send /retry; if it keeps happening, check the server's context setting."
+    "copy": "The model server rejected this request as too large, but this conversation is only about 31,000 tokens — well under the 131,072-token window Mesmer knows for glm-4.7 — so shrinking it would not help. Another request on the same server (for example a background memory review from an earlier session) was probably holding its capacity, or the server runs glm-4.7 with a smaller window than Mesmer assumes. Wait a moment and send /retry; if it keeps happening, check the server's context setting."
    }
   },
   {
@@ -724,7 +724,7 @@
     "model": "m"
    },
    "expect": {
-    "copy": "The model server rejected this request as too large, but this conversation is only about 999 tokens — well under the 1,000-token window Hermes knows for m — so shrinking it would not help. Another request on the same server (for example a background memory review from an earlier session) was probably holding its capacity, or the server runs m with a smaller window than Hermes assumes. Wait a moment and send /retry; if it keeps happening, check the server's context setting."
+    "copy": "The model server rejected this request as too large, but this conversation is only about 999 tokens — well under the 1,000-token window Mesmer knows for m — so shrinking it would not help. Another request on the same server (for example a background memory review from an earlier session) was probably holding its capacity, or the server runs m with a smaller window than Mesmer assumes. Wait a moment and send /retry; if it keeps happening, check the server's context setting."
    }
   },
   {
@@ -746,7 +746,7 @@
     "detail": "KeyError: 'tool_call_id'"
    },
    "expect": {
-    "copy": "Hermes hit an internal error while handling the model's reply and stopped this turn. Your message is saved. Send `continue` to try again, or start a new session with /new. If it happens again, run `hermes doctor` and share the error details.\n\nDetails: KeyError: 'tool_call_id'"
+    "copy": "Mesmer hit an internal error while handling the model's reply and stopped this turn. Your message is saved. Send `continue` to try again, or start a new session with /new. If it happens again, run `hermes doctor` and share the error details.\n\nDetails: KeyError: 'tool_call_id'"
    }
   },
   {

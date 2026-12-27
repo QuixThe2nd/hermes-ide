@@ -169,7 +169,7 @@ class TestAvatarServing(AvatarCase):
         for img in imgs:
             self.assertIn('src="/avatar/default"', img)
         # the letter badge is still there underneath
-        self.assertIn('title="profile: Hermes"', page)
+        self.assertIn('title="profile: Mesmer"', page)
 
         status, page = self.get("/s/default/" + self.SID)
         self.assertEqual(status, 200)

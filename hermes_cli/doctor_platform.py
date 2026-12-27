@@ -31,7 +31,7 @@ def _sqlite_upgrade_hint(install_method: str | None = None) -> str:
     method = install_method or detect_install_method(PROJECT_ROOT)
     cmd = recommended_update_command_for_method(method)
     action = cmd if is_nix_install_method(method) else {  # nix: prose guidance, not a shell command
-        "docker": f"run `{cmd}`, then recreate all Hermes containers", "apt": f"run `{cmd}`"}.get(method, "run `hermes update`")
+        "docker": f"run `{cmd}`, then recreate all Mesmer containers", "apt": f"run `{cmd}`"}.get(method, "run `hermes update`")
     return f"({action}; fixed versions: 3.51.3+ / 3.50.7 / 3.44.6 — see https://sqlite.org/wal.html#walresetbug)"
 
 
@@ -125,7 +125,7 @@ def _report_database_journal_modes(hermes_home: Path | None = None, version_info
     try:
         databases = _hermes_database_paths(hermes_home if hermes_home is not None else HERMES_HOME)
     except Exception as exc:
-        check_warn(f"Could not list Hermes databases: {exc}")
+        check_warn(f"Could not list Mesmer databases: {exc}")
         return
     exposed = []
     for name, path in databases:
@@ -144,7 +144,7 @@ def _report_database_journal_modes(hermes_home: Path | None = None, version_info
             check_warn(f"{name} is in WAL mode ({size}) despite database.journal_mode=delete",
                        "(the setting never applied: an existing WAL database is never live-downgraded"
                        + ("; also exposed to the WAL-reset bug" if vulnerable else "")
-                       + ". Stop every Hermes process for this profile, then run a one-time offline "
+                       + ". Stop every Mesmer process for this profile, then run a one-time offline "
                        "'PRAGMA journal_mode=DELETE' on the file)")
             _report_database_holders(name, path)
         elif error is not None:
@@ -159,7 +159,7 @@ def _report_database_journal_modes(hermes_home: Path | None = None, version_info
             if vulnerable:
                 exposed.append(name)
             check_warn(f"{name} is in WAL mode on a cross-VM filesystem (virtiofs/9p, {size})",
-                       "(WAL can silently corrupt across the VM boundary; stop every Hermes process and run a one-time "
+                       "(WAL can silently corrupt across the VM boundary; stop every Mesmer process and run a one-time "
                        "offline 'PRAGMA journal_mode=DELETE' on the file, then set `database.journal_mode: delete` — "
                        "or move the database onto a native/named volume)")
         elif mode == "wal" and vulnerable:
@@ -249,7 +249,7 @@ def check_certificates(should_fix: bool = False, issues: "list | None" = None) -
         ssl.create_default_context()
     except Exception as e:
         _fail_and_issue("TLS default SSL context cannot be constructed", str(e),
-                        "Recreate the venv or reinstall Hermes — the TLS stack is broken.", issues)
+                        "Recreate the venv or reinstall Mesmer — the TLS stack is broken.", issues)
         return
     if platform_store:
         check_ok("TLS platform trust store configured; default SSL context available")
@@ -312,12 +312,12 @@ def check_macos_full_disk_access() -> None:
     try:
         os.listdir(Path.home() / "Library" / "Application Support" / "com.apple.TCC")
     except PermissionError:
-        check_info("One switch silences all macOS folder prompts: grant your terminal app Full Disk Access and Hermes "
+        check_info("One switch silences all macOS folder prompts: grant your terminal app Full Disk Access and Mesmer "
                    "will never trip per-folder dialogs (Desktop/Downloads/Documents/...) again. Open: System Settings → "
                    "Privacy & Security → Full Disk Access — or run:\n"
                    "      open \"x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles\"\n"
                    "    then enable your terminal and restart it once. "
-                   "With Hermes' stable signing identities the grant survives every update.")
+                   "With Mesmer's stable signing identities the grant survives every update.")
     except OSError:
         pass  # missing dir / other error: indeterminate, stay silent
     else:

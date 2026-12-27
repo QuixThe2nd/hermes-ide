@@ -195,7 +195,7 @@ def browser_vault_unlock(backend_name: str) -> str:
         return json.dumps({"success": False, "error_type": "unlock_unavailable",
                            "error": (f"{backend.display_name} is locked and this session cannot prompt for the "
                                      "master password (headless/cron/API or an unsupported transport). Unlock it "
-                                     "from an interactive Hermes session or the Desktop app first.")})
+                                     "from an interactive Mesmer session or the Desktop app first.")})
     prompt = get_unlock_prompt_callback()
     master = prompt(backend.name, backend.display_name) if prompt else ""
     if not master:
@@ -517,7 +517,7 @@ BROWSER_VAULT_LIST_SCHEMA = {
         "ALWAYS call this first when a page asks for a password, card or address. Lists saved website logins, "
         "payment cards and addresses as handles with metadata (kind, label, backend, bound origin; logins also "
         "carry identifier + identifier_type so you can type the username yourself with the browser's input tool). "
-        "Secret values are NEVER returned. Sources: the local Hermes vault plus any installed password manager "
+        "Secret values are NEVER returned. Sources: the local Mesmer vault plus any installed password manager "
         "(1Password, Bitwarden are detected automatically). A locked manager appears under `locked`; call "
         "browser_vault_unlock (the user is prompted for their master password, you never see it) or, when it says "
         "unavailable_in_this_session, tell the user to unlock it from an interactive session. Workflow: type the "
@@ -583,7 +583,7 @@ BROWSER_VAULT_SAVE_LOGIN_SCHEMA = {
     "name": "browser_vault_save_login",
     "description": (
         "The current page is a login form and browser_vault_list has no item for its origin: ask the user, "
-        "through the UI's credential prompt, to save the login for this site. Hermes stores it encrypted, "
+        "through the UI's credential prompt, to save the login for this site. Mesmer stores it encrypted, "
         "bound to the page origin, and fills the password immediately; you receive only the handle and the "
         "identifier to type. Its only tool argument is a label; login values come fresh from that prompt, "
         "so it does NOT ingest chat values. Never put a secret in the label, identifier or other metadata. Passwords may "
@@ -619,7 +619,7 @@ BROWSER_VAULT_ENTER_CODE_SCHEMA = {
     ),
     "parameters": {
         "type": "object",
-        "properties": {"handle": {"type": "string", "description": "The login handle you just filled (lets Hermes generate the code when an authenticator key is saved)."}},
+        "properties": {"handle": {"type": "string", "description": "The login handle you just filled (lets Mesmer generate the code when an authenticator key is saved)."}},
         "required": [],
     },
 }

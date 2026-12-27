@@ -1410,7 +1410,7 @@ def main() -> None:
     import argparse
     from hermes_logging import setup_logging
 
-    parser = argparse.ArgumentParser(description="Own shared platform transports for attached Hermes gateways")
+    parser = argparse.ArgumentParser(description="Own shared platform transports for attached Mesmer gateways")
     parser.add_argument("--socket", type=Path, default=default_socket_path())
     args = parser.parse_args()
     setup_logging()

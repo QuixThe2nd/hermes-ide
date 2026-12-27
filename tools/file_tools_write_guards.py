@@ -188,7 +188,7 @@ def _check_sensitive_path(filepath: str, task_id: str = "default") -> str | None
         if _agent_config_writes_permitted():
             return None
         return (
-            f"Refusing to write to Hermes config file: {filepath}\n"
+            f"Refusing to write to Mesmer config file: {filepath}\n"
             "Agent cannot modify security-sensitive configuration. "
             "Edit ~/.hermes/config.yaml directly or use 'hermes config' instead.")
     return None

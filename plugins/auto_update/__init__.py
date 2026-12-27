@@ -12,13 +12,13 @@ def register(ctx) -> None:
 
     ctx.register_cli_command(
         name="auto_update",
-        help="Unattended Hermes update scheduler (Linux/systemd)",
+        help="Unattended Mesmer update scheduler (Linux/systemd)",
         setup_fn=register_cli,
         handler_fn=auto_update_command,
         description=(
             "Install and manage an independent systemd timer that prepares every "
             "available update on each tick (`hermes update --yes --defer-restart`) "
-            "and restarts the fleet onto it only once Hermes is idle and the "
+            "and restarts the fleet onto it only once Mesmer is idle and the "
             "preparation is proven complete (`hermes auto_update activate`)."
         ),
     )

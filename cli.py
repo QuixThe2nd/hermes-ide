@@ -4145,7 +4145,7 @@ def _run_legacy_gateway():
         from hermes_startup_watchdog import arm_startup_watchdog
         arm_startup_watchdog()
     from gateway.run import start_gateway
-    print("Starting Hermes Gateway (messaging platforms)...")
+    print("Starting Mesmer Gateway (messaging platforms)...")
     asyncio.run(start_gateway())
 
 

@@ -166,7 +166,7 @@ def _report_runtime_repair_failure(repair: RuntimeRepairResult) -> None:
             f"the existing venv is unchanged ({repair.detail})."
         )
         print(
-            "    Sessions stay protected meanwhile: Hermes keeps databases "
+            "    Sessions stay protected meanwhile: Mesmer keeps databases "
             "out of WAL mode on this SQLite build. The next `hermes update` "
             "will retry."
         )
@@ -390,7 +390,7 @@ def _attempt_install_generation(
     try:
         python.resolve().relative_to(generation.resolve())
     except (OSError, ValueError):
-        return reject("uv resolved Python outside the Hermes generation: %s", python)
+        return reject("uv resolved Python outside the Mesmer generation: %s", python)
     # Sign before the candidate is probed or promoted so each immutable generation does not look
     # like a new TCC principal on macOS. Non-fatal: the SQLite repair proceeds regardless.
     _macos_sign_managed_python(python)
@@ -894,7 +894,7 @@ def repair_vulnerable_runtime(
             )
 
         print(
-            "  ⚠ Hermes venv links SQLite "
+            "  ⚠ Mesmer venv links SQLite "
             f"{current.sqlite_version_string}, which has the WAL-reset bug."
         )
         provisioned = _install_safe_python_generation(

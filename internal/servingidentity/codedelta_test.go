@@ -69,7 +69,7 @@ func recordWithSHA(t *testing.T, sha string) string {
 func TestCodeDeltaNoteFraming(t *testing.T) {
 	note := CodeDeltaNote(recordWithSHA(t, codedeltaOldSHA), codedeltaNewSHA,
 		staticRender("abc123 fix gateway\ndef456 fix tests", " 2 files changed, 3 insertions(+)"))
-	if !strings.HasPrefix(note, "[System note: The Hermes gateway build changed") {
+	if !strings.HasPrefix(note, "[System note: The Mesmer gateway build changed") {
 		t.Errorf("framing: %q", note)
 	}
 	for _, want := range []string{
@@ -88,7 +88,7 @@ func TestCodeDeltaNoteFraming(t *testing.T) {
 func TestRenderCodeDeltaNoteIsTheFramingTwin(t *testing.T) {
 	note := RenderCodeDeltaNote(codedeltaOldSHA, codedeltaNewSHA,
 		"abc123 fix gateway", " 2 files changed")
-	if !strings.HasPrefix(note, "[System note: The Hermes gateway build changed") {
+	if !strings.HasPrefix(note, "[System note: The Mesmer gateway build changed") {
 		t.Errorf("framing: %q", note)
 	}
 	if !strings.Contains(note, "git diff "+codedeltaOldSHA+".."+codedeltaNewSHA) {

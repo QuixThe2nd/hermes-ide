@@ -69,7 +69,7 @@ def test_delegate_moe_answerers_uses_default_references_without_calling_aggregat
     assert result["success"] is True
     assert result["partial"] is False
     assert result["preset"] == "homelab"
-    assert result["aggregator"] == "the acting Hermes model"
+    assert result["aggregator"] == "the acting Mesmer model"
     assert [item["model"] for item in result["advisors"]] == [
         "grok-4.5",
         "minimax-m3",

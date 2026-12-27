@@ -140,7 +140,7 @@ def test_monitoring_status_output_distinguishes_relay_health_scope_and_terminal_
     cmd_monitoring(SimpleNamespace(monitoring_action="status"))
 
     out = capsys.readouterr().out
-    assert "Hermes Agent-owned Relay transport health" in out
+    assert "Mesmer-owned Relay transport health" in out
     assert "authoritative shared connector/platform state" in out
     assert "request a best-effort flush" in out
     assert "up to one second" in out

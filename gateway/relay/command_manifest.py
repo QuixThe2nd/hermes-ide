@@ -43,7 +43,7 @@ def build_relay_command_manifest() -> List[Dict[str, Any]]:
         _cmd("new", "Start a new conversation"),
         _cmd("retry", "Retry your last message"),
         _cmd("undo", "Remove the last exchange"),
-        _cmd("status", "Show Hermes session status"),
+        _cmd("status", "Show Mesmer session status"),
         _cmd("model", "Show or change the model",
              _opt("name", "Model name. Leave empty to see current.")),
         # Native-tree mirror of the Discord-only provisioning command (adapter
@@ -51,7 +51,7 @@ def build_relay_command_manifest() -> List[Dict[str, Any]]:
         # "/sethomeserver args" COMMAND event the dispatcher routes.
         _cmd("sethomeserver", "Provision and wire the Discord home server",
              _opt("confirm", "Type 'confirm' to move an existing home server to this server")),
-        _cmd("stop", "Stop the running Hermes agent"),
+        _cmd("stop", "Stop the running Mesmer agent"),
         _cmd("compress", "Compress conversation context"),
         _cmd("title", "Set or show the session title",
              _opt("text", "New title. Leave empty to show.")),

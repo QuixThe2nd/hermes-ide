@@ -165,6 +165,21 @@ class TestInstall:
         assert str(git_repo) in job["prompt"]
         assert "acme/widget" in job["prompt"]
 
+    def test_commits_are_authored_as_mesmer_when_the_repo_has_no_identity(
+        self, hermes_env, git_repo, monkeypatch
+    ):
+        from cron.jobs import list_jobs
+        from plugins.papercuts.cli import cmd_install
+
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+        monkeypatch.setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+        for key in ("user.name", "user.email"):
+            subprocess.run(["git", "config", "--unset", key], cwd=git_repo, check=True)
+
+        _gh_ok(monkeypatch)
+        assert cmd_install(_install_args(git_repo)) == 0
+        assert 'user.name="mesmer agent"' in list_jobs(include_disabled=True)[0]["prompt"]
+
     def test_install_is_idempotent(self, hermes_env, git_repo, monkeypatch):
         from cron.jobs import list_jobs
         from plugins.papercuts.cli import cmd_install

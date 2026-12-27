@@ -221,7 +221,7 @@ func BlockedConfigNotice(jobName, reason string) string {
 		}
 	}
 	return fmt.Sprintf(
-		"⛔ Cron '%s' did not run: %s Nothing was charged. Hermes will try again at "+
+		"⛔ Cron '%s' did not run: %s Nothing was charged. Mesmer will try again at "+
 			"the next scheduled time and will not repeat this alert; check with "+
 			"`hermes cron doctor`.", jobName, reason)
 }
