@@ -93,6 +93,8 @@ the row lets one gateway take it, whatever becomes of an answer or a successor. 
 when the rows cannot bring back all the event carries (`hand_over_route`): a result that absorbed a
 user message, or a completion without a row (`terminal(background)`). A client names each internal
 turn it registers (`register_local_turn`), and the hub admits the handoff by that name.
+The hub retains a completion nobody can take yet and routes it at the next attach. A client that
+repeats the offer meanwhile is answered from `OfferLedger`; the hub's own replay never is.
 A result still unsettled when its event's processing ends (`settle_finished_event`) reached no
 agent: its row returns to pending, so an early return needs no settlement of its own.
 `take_back_completions` reads such rows on every tick of the async-delegation watcher, for the

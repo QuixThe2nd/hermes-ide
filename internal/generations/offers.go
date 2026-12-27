@@ -14,6 +14,13 @@ package generations
 // gone the hub cannot tell whether the turn ran, and the repeat is routed:
 // a result told twice is better than one that is lost.
 //
+// Only a client repeats an offer. The hub's own replay of the event it
+// retained must not ask Holder: that record IS the copy that stands, so the
+// answer would drop the last one. Whoever routes or retains the event calls
+// Take with the outcome, and a replay is such a route: it moves the offer
+// from the hub ("") to the generation that took it, or leaves it with the
+// hub when nobody did.
+//
 // The Python twin is OfferLedger in gateway/generations_receipts.py. Both
 // replay testdata/offer-cases.json.
 
@@ -35,7 +42,8 @@ func NewOfferLedger(capacity int) *OfferLedger {
 }
 
 // Take notes that the hub accepted offer and who holds it now. A repeat
-// that had to be routed again replaces the holder and keeps its age.
+// that had to be routed again, a replay and a handback replace the holder
+// and keep the offer's age.
 func (l *OfferLedger) Take(offer, holder string) {
 	if _, known := l.holders[offer]; !known {
 		l.order = append(l.order, offer)

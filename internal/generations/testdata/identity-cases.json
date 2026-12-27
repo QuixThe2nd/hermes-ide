@@ -1,0 +1,47 @@
+{
+  "comment": "Event identity, replayed by internal/generations/identity_test.go and tests/gateway/test_generations_receipts.py. 'repeats' says whether 'later' offers the same background completion again.",
+  "cases": [
+    {
+      "name": "a user message goes by its platform id and is never a repeated offer",
+      "event": {"message_id": "m1", "text": "hello"},
+      "later": {"message_id": "m1", "text": "hello"},
+      "kind": "message_id", "value": "m1", "repeats": false
+    },
+    {
+      "name": "an event without an id goes by its text",
+      "event": {"text": "hello"},
+      "later": {"text": "hello"},
+      "kind": "text", "value": "hello", "repeats": false
+    },
+    {
+      "name": "a completion goes by its own name, not by the message it answers",
+      "event": {"ledger_message_id": "watch:completion:P1:1", "message_id": "m1", "text": "done"},
+      "later": {"ledger_message_id": "watch:completion:P2:1", "message_id": "m1", "text": "done"},
+      "kind": "ledger_message_id", "value": "watch:completion:P1:1", "repeats": false
+    },
+    {
+      "name": "a client whose answer was lost offers the same completion again",
+      "event": {"ledger_message_id": "watch:completion:P1:1", "message_id": "m1", "text": "done", "media_urls": ["/a.png"]},
+      "later": {"ledger_message_id": "watch:completion:P1:1", "message_id": "m2", "text": "done", "media_urls": ["/a.png"]},
+      "kind": "ledger_message_id", "value": "watch:completion:P1:1", "repeats": true
+    },
+    {
+      "name": "a completion that absorbed a user message is no repeat",
+      "event": {"ledger_message_id": "watch:completion:P1:1", "text": "done"},
+      "later": {"ledger_message_id": "watch:completion:P1:1", "text": "done\nand look at this"},
+      "kind": "ledger_message_id", "value": "watch:completion:P1:1", "repeats": false
+    },
+    {
+      "name": "a completion that absorbed an attachment is no repeat",
+      "event": {"ledger_message_id": "watch:completion:P1:1", "text": "done"},
+      "later": {"ledger_message_id": "watch:completion:P1:1", "text": "done", "media_urls": ["/a.png"]},
+      "kind": "ledger_message_id", "value": "watch:completion:P1:1", "repeats": false
+    },
+    {
+      "name": "the field also names the platform message of an ordinary event",
+      "event": {"ledger_message_id": "m0", "message_id": "m1", "text": "hello"},
+      "later": {"ledger_message_id": "m0", "message_id": "m1", "text": "hello"},
+      "kind": "message_id", "value": "m1", "repeats": false
+    }
+  ]
+}

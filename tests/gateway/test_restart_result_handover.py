@@ -15,6 +15,7 @@ from gateway.completion_settlement import CompletionSettlement
 from gateway.overlap_restart import handoff_overlap_event
 from gateway.platforms.event import MessageEvent, ProcessingOutcome, settle_replay_completion
 from gateway.run_drain_queue import serialize_drain_event
+from plugins.platforms.discord.hub import DiscordSessionRouter
 from tests.gateway.test_completion_admission import pending
 from tests.gateway.test_overlap_handoff_outcome import KEY, SOURCE, world  # noqa: F401
 from tests.gateway.test_restart_background_accounting import _delegation_state, _watch  # noqa: F401
@@ -164,6 +165,124 @@ async def test_process_completion_runs_once_on_the_successor(_delegation_state, 
     assert [(turn.by, turn.text) for turn in world.turns] == [("new", f"done {name}") for name in names]
     assert lost not in losses or lost is None
     assert KEY not in old.adapter._active_sessions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asked", ["", "\n\nand the logs?"], ids=["result-only", "with-user-message"])
+async def test_result_finished_before_the_successor_attaches_runs_there(_delegation_state, world, asked):  # noqa: F811
+    """The hub keeps it and hands it out itself once the successor is there."""
+    router, old = world.hub.server.router, _join(world, "old")
+    old.drain().adapter.mark_overlap_successor_ready()
+    if asked:
+        old.adapter._session_versions[KEY] = (await old.adapter._call("register", {"session_key": KEY}))["version"]
+        event = MessageEvent(text="done P1" + asked, source=SOURCE, internal=True, message_id=ANCHOR,
+                             ledger_message_id="watch:completion:P1:1.0")
+        assert await handoff_overlap_event(old.runner, event, KEY) is True
+    else:
+        assert await old.runner._deliver_completion_notification("done P1", _process_completion("P1")) is True
+        await old.settle()
+    assert len(router.undelivered) == 1
+
+    new = _join(world, "new")
+    await router.replay_undelivered()
+    await new.settle()
+
+    assert [(turn.by, turn.text) for turn in world.turns] == [("new", "done P1" + asked)]
+    assert router.undelivered == []
+
+
+class _BareHub:
+    """A router with a store and scripted sockets; ``got`` lists every frame written, also into a failing one."""
+
+    def __init__(self, store):
+        self.store, self.got = store, []
+        self.start()
+
+    def start(self):
+        self.router = DiscordSessionRouter()
+        self.router.bind_store(self.store)
+
+    def attach(self, name, *, fails=False, gate=None):
+        async def write(_key, record):
+            self.got.append((name, record["event"]["text"]))
+            if gate is not None:
+                await gate.wait()
+            if fails:
+                raise RuntimeError("the write failed")
+        self.router.attach(name, write)
+
+    async def offer(self, name, asked=""):
+        return await self.router.route(KEY, self.record(name, asked))
+
+    @staticmethod
+    def record(name, asked=""):
+        return serialize_drain_event(KEY, MessageEvent(
+            text=name + asked, source=SOURCE, internal=True, message_id=ANCHOR, ledger_message_id=f"watch:completion:{name}:1"))
+
+    def held(self):
+        return [record["event"]["text"] for record in self.router.undelivered]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asked", ["", "\n\nand the logs?"], ids=["result-only", "with-user-message"])
+@pytest.mark.parametrize("why", ["nobody attached", "write failed", "hub restarted", "handed back"])
+async def test_the_hub_delivers_a_retained_result_once(tmp_path, why, asked):
+    hub = _BareHub(tmp_path / "held.json")
+    if why in ("write failed", "handed back"):
+        hub.attach("first", fails=why == "write failed")
+    await hub.offer("P1", asked)
+    if why == "handed back":
+        assert await hub.router.handoff(KEY, "first", 1, hub.record("P1", asked), event_version=1)
+    if why == "hub restarted":
+        hub.start()
+    assert await hub.offer("P1", asked) is not None  # its client asks again: no second copy
+    assert hub.held() == ["P1" + asked]
+    hub.got.clear()
+
+    hub.attach("broken", fails=True)
+    assert await hub.router.replay_undelivered() == 0
+    assert hub.held() == ["P1" + asked]
+    hub.router.detach("broken")
+    hub.attach("new")
+    assert await hub.router.replay_undelivered() == 1
+    assert await hub.offer("P1", asked) == "new"
+    assert (hub.got, hub.held()) == ([("broken", "P1" + asked), ("new", "P1" + asked)], [])
+    hub.router.detach("new")
+    hub.attach("newer")
+    assert await hub.offer("P1", asked) == "newer"  # nobody can tell whether the turn ran
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_replay_keeps_every_result_it_did_not_reach(tmp_path):
+    hub, gate = _BareHub(tmp_path / "held.json"), asyncio.Event()
+    for name in ("P1", "P2", "P3"):
+        await hub.offer(name)
+    hub.attach("new", gate=gate)
+    replay = asyncio.create_task(hub.router.replay_undelivered())
+    for _ in range(20):
+        await asyncio.sleep(0)
+    replay.cancel()
+    gate.set()
+    await asyncio.gather(replay, return_exceptions=True)
+    await hub.router.replay_undelivered()
+    assert (hub.got, hub.held()) == ([("new", name) for name in ("P1", "P2", "P3")], [])
+
+
+@pytest.mark.asyncio
+async def test_a_receipt_drops_only_the_result_it_names(tmp_path):
+    """Results of one chat answer the same user message, so its id does not tell them apart."""
+    hub = _BareHub(tmp_path / "held.json")
+    hub.attach("new", fails=True)
+    for name in ("P1", "P2"):
+        await hub.offer(name)
+    assert await hub.router.confirm_delivery(KEY, "new", 2)  # P2 arrived although its write failed
+    assert (hub.held(), await hub.offer("P2")) == (["P1"], "new")
+    hub.router.detach("new")
+    hub.attach("newer")
+    hub.got.clear()
+    await hub.router.replay_undelivered()
+    await hub.offer("P2")
+    assert hub.got == [("newer", "P1"), ("newer", "P2")]
 
 
 @pytest.mark.asyncio

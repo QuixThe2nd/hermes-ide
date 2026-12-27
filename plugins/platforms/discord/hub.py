@@ -34,7 +34,9 @@ from gateway.generations import (
     register_decision,
     route_choice,
 )
-from gateway.generations_receipts import DeliveryLedger, OfferLedger
+from gateway.generations_receipts import (
+    DeliveryLedger, OfferLedger, completion_offer, event_identity,
+)
 from hermes_constants import get_default_hermes_root
 
 logger = logging.getLogger(__name__)
@@ -117,6 +119,8 @@ class DiscordSessionRouter:
             rows = []
         if isinstance(rows, list):
             self._undelivered[:0] = [row for row in rows if isinstance(row, dict)]
+            for row in self._undelivered:
+                self._take_offer(str(row.get("session_key") or ""), row, "")
         self._save_undelivered()
 
     def _save_undelivered(self) -> None:
@@ -136,9 +140,16 @@ class DiscordSessionRouter:
         except (OSError, TypeError, ValueError):
             logger.warning("%s hub could not persist held events", self._transport, exc_info=True)
 
-    def _hold(self, record: Dict[str, Any]) -> None:
-        self._undelivered.append(record)
-        self._save_undelivered()
+    def _hold(self, session_key: str, record: Dict[str, Any]) -> None:
+        self._take_offer(session_key, record, "")
+        if not any(kept is record for kept in self._undelivered):  # a failed replay keeps its place
+            self._undelivered.append(record)
+            self._save_undelivered()
+
+    def _take_offer(self, session_key: str, record: Dict[str, Any], holder: str) -> None:
+        offer = completion_offer(session_key, record)
+        if offer is not None:
+            self._offers.take(offer, holder)
 
     def owners_snapshot(self) -> Dict[str, str]:
         """Copy of the session-key → generation ownership map (diagnostics)."""
@@ -223,7 +234,7 @@ class DiscordSessionRouter:
             excluded=excluded, target_pid=target_pid,
         )
         if generation is None:
-            self._hold(record)
+            self._hold(session_key, record)
             logger.warning(
                 "%s hub retained an event for %s: no eligible Hermes client is attached",
                 self._transport, session_key,
@@ -250,7 +261,7 @@ class DiscordSessionRouter:
             # delivery receipt (or a handback of the ambiguous copy)
             # resolves against.
             self._ledger.record(
-                session_key, version, generation, self._event_identity(record))
+                session_key, version, generation, event_identity(record))
             await self._clients[generation](session_key, delivered_record)
         except (Exception, asyncio.CancelledError) as exc:
             # A gateway that was SIGKILLed cannot have received anything. Its
@@ -272,31 +283,24 @@ class DiscordSessionRouter:
             # _router_owned), so the callback itself or loop teardown stopped
             # it at an unknown point — possibly after its bytes were written.
             # Swallowing it keeps the outcome "delivered or retained".
-            self._hold(record)
+            self._hold(session_key, record)
             logger.exception("%s hub retained an event for %s after delivery failed", self._transport, session_key)
             return None
         self._owners[session_key] = generation
+        self._take_offer(session_key, record, generation)
         return generation
 
     async def _route_once(self, session_key: str, record: Dict[str, Any], **choice: Any) -> Optional[str]:
         """Route a turn its client started itself, once per background completion.
 
-        A client whose answer was lost offers the completion again, as a new event. The copy
-        the hub took stands while the hub retains it or its receiver is attached (``OfferLedger``).
-        The text is compared as well, because a queued completion can absorb a user message.
+        A client whose answer was lost offers the completion again, as a new event. The copy the
+        hub took stands while the hub retains it or its receiver is attached (``OfferLedger``).
         """
-        event = record.get("event")
-        event = event if isinstance(event, dict) else {}
-        completion = str(event.get("ledger_message_id") or "")
-        if not completion.startswith("watch:"):
-            return await self._route_locked(session_key, record, **choice)
-        offer = json.dumps([session_key, completion, event.get("text"), event.get("media_urls")])
-        holder = self._offers.holder(offer, self._clients)
+        offer = completion_offer(session_key, record)
+        holder = self._offers.holder(offer, self._clients) if offer is not None else None
         if holder is not None:
             return holder
-        generation = await self._route_locked(session_key, record, **choice)
-        self._offers.take(offer, generation or "")
-        return generation
+        return await self._route_locked(session_key, record, **choice)
 
     async def route(self, session_key: str, record: Dict[str, Any]) -> Optional[str]:
         if not session_key:
@@ -320,22 +324,6 @@ class DiscordSessionRouter:
         task.add_done_callback(self._owned_tasks.discard)
         task.add_done_callback(consume_detached_task_result)
         return asyncio.shield(task)
-
-    @staticmethod
-    def _event_identity(record: Dict[str, Any]) -> tuple[str, str]:
-        """The original message's identity, stable across client re-serialization.
-
-        The platform message id when the DELIVERED record carries one; a
-        delivery without it (sparse fixtures, synthetic events) falls back to
-        the text, which the client's full re-serialization preserves even when
-        it adds fields — a message id included — the delivery never had.
-        """
-        event = record.get("event")
-        event = event if isinstance(event, dict) else {}
-        message_id = event.get("message_id")
-        if message_id not in (None, ""):
-            return ("message_id", str(message_id))
-        return ("text", str(event.get("text") or ""))
 
     def _issued_matches(self, session_key: str, event_version: int,
                         generation_id: str, record: Dict[str, Any]) -> bool:
@@ -367,8 +355,8 @@ class DiscordSessionRouter:
         """
         if current is None or not 0 < version <= current:
             return False, None
-        identity = self._event_identity(record)
-        if identity[0] != "message_id":
+        identity = event_identity(record)
+        if identity[0] == "text":
             return True, None
         fingerprint = self._handoff_fingerprint(record)
         matches = [
@@ -532,27 +520,31 @@ class DiscordSessionRouter:
             return True
 
     async def replay_undelivered(self) -> int:
-        """Replay retained records after an attach; leave failures queued."""
-        pending, self._undelivered = self._undelivered, []
+        """Route every retained record again after an attach.
+
+        A record leaves the store only once a generation took it, so a replay that fails, is
+        cancelled or dies with the hub keeps it. The hub's own record is no repeated offer.
+        """
+        async def again(record: Dict[str, Any], key: str) -> bool:
+            async with self._lock:
+                if not any(kept is record for kept in self._undelivered):
+                    return False  # a receipt or another replay settled it meanwhile
+                excluded = frozenset(str(item) for item in record.get(self._handoff_field) or [])
+                if await self._route_locked(key, record, excluded=excluded) is None:
+                    return False
+                self._undelivered = [kept for kept in self._undelivered if kept is not record]
+                self._save_undelivered()
+                return True
+
         delivered = 0
-        try:
-            while pending:
-                record = pending.pop(0)
-                key = str(record.get("session_key") or "")
-                if not key:
-                    self._hold(record)
-                    continue
-                if await self.route(key, record) is not None:
-                    delivered += 1
-        finally:
-            # A cancelled replay keeps the records it never reached; the one
-            # in flight is router-owned and lands delivered or retained.
-            self._undelivered.extend(pending)
-            self._save_undelivered()
+        for record in list(self._undelivered):
+            key = str(record.get("session_key") or "")
+            if key and await self._router_owned(again(record, key)):
+                delivered += 1
         return delivered
 
-    def _purge_retained(self, session_key: str, identity: tuple[str, str]) -> bool:
-        """Drop the oldest retained copy of a delivery proven received.
+    def _purge_retained(self, session_key: str, identity: tuple[str, str]) -> Optional[Dict[str, Any]]:
+        """Drop and return the oldest retained copy of a delivery proven received.
 
         One copy per proof: two retained copies of the same event identity
         are two ambiguous writes, and a single receipt (or handback)
@@ -561,12 +553,12 @@ class DiscordSessionRouter:
         for index, retained in enumerate(self._undelivered):
             if str(retained.get("session_key") or "") != session_key:
                 continue
-            if self._event_identity(retained) != identity:
+            if event_identity(retained) != identity:
                 continue
             del self._undelivered[index]
             self._save_undelivered()
-            return True
-        return False
+            return retained
+        return None
 
     async def confirm_delivery(self, session_key: str, generation_id: str,
                                version: int) -> bool:
@@ -589,7 +581,9 @@ class DiscordSessionRouter:
             async with self._lock:
                 entry, newly = self._ledger.confirm(session_key, version, generation_id)
                 if newly and entry is not None:
-                    self._purge_retained(session_key, entry.identity)
+                    retained = self._purge_retained(session_key, entry.identity)
+                    if retained is not None:
+                        self._take_offer(session_key, retained, generation_id)
                 return newly
         return await self._router_owned(locked())
 

@@ -33,6 +33,18 @@
       ]
     },
     {
+      "name": "the hub's replay moves a retained offer to the generation that took it",
+      "capacity": 4,
+      "ops": [
+        {"op": "take", "offer": "P1", "holder": ""},
+        {"op": "take", "offer": "P1", "holder": ""},
+        {"op": "holder", "offer": "P1", "attached": ["new"], "holder": "", "stands": true},
+        {"op": "take", "offer": "P1", "holder": "new"},
+        {"op": "holder", "offer": "P1", "attached": ["new"], "holder": "new", "stands": true},
+        {"op": "holder", "offer": "P1", "attached": ["newer"], "stands": false}
+      ]
+    },
+    {
       "name": "the oldest offer is forgotten beyond capacity",
       "capacity": 2,
       "ops": [

@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from gateway.config import Platform, PlatformConfig
+from gateway.generations_receipts import event_identity
 from gateway.platforms.event import MessageEvent
 from gateway.run_drain_queue import serialize_drain_event
 from gateway.session import SessionSource
@@ -137,7 +138,7 @@ async def test_handback_retains_only_the_handed_copy_without_a_successor():
     assert len(router.undelivered) == 1
     retained = router.undelivered[0]
     assert retained["_discord_hub_version_handoffs"] == ["A"]
-    assert router._event_identity(retained) == ("message_id", "m1")
+    assert event_identity(retained) == ("message_id", "m1")
 
     # The retained handed copy still replays exactly once to a successor.
     router.attach("B", _delivery(received, "B"))

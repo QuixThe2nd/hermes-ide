@@ -1,12 +1,12 @@
-"""Delivery-receipt ledger (Python twin of internal/generations/receipts.go) and the ledger of
-repeated offers (twin of offers.go).
+"""Delivery-receipt ledger (Python twin of internal/generations/receipts.go), the ledger of
+repeated offers (twin of offers.go) and the identity of an event (twin of identity.go).
 
 The Go module is the canonical statement of the receipt ledger the
 transport hub keeps per session; this twin is what the hub runtime
 executes (deployments carry no Go toolchain, the same arrangement as
 ``gateway/generations.py``). Both twins replay the shared scenario tables
-``internal/generations/testdata/receipt-cases.json`` and ``offer-cases.json`` — Go in
-``receipts_test.go`` and ``offers_test.go``, Python in
+``internal/generations/testdata/{receipt,offer,identity}-cases.json`` — Go in
+``receipts_test.go``, ``offers_test.go`` and ``identity_test.go``, Python in
 ``tests/gateway/test_generations_receipts.py``.
 
 Semantics (identical on both sides):
@@ -32,11 +32,46 @@ drops a copy it cannot prove was received.
 
 from __future__ import annotations
 
+import json
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Container, Dict, List, Optional, Tuple
+from typing import Any, Container, Dict, List, Optional, Tuple
 
 Identity = Tuple[str, str]
+
+
+def _event_of(record: Dict[str, Any]) -> Dict[str, Any]:
+    event = record.get("event")
+    return event if isinstance(event, dict) else {}
+
+
+def event_identity(record: Dict[str, Any]) -> Identity:
+    """The original message's identity, stable across client re-serialization (``Event.Identity``).
+
+    A background completion goes by its own name: its message id is that of the user message it
+    answers, and every completion of the chat carries the same one. A delivery without any id
+    (sparse fixtures, synthetic events) falls back to the text, which the client's full
+    re-serialization preserves even when it adds fields the delivery never had.
+    """
+    event = _event_of(record)
+    completion = str(event.get("ledger_message_id") or "")
+    if completion.startswith("watch:"):
+        return ("ledger_message_id", completion)
+    message_id = event.get("message_id")
+    if message_id not in (None, ""):
+        return ("message_id", str(message_id))
+    return ("text", str(event.get("text") or ""))
+
+
+def completion_offer(session_key: str, record: Dict[str, Any]) -> Optional[str]:
+    """What a client that repeats this event offers again (``Event.RepeatsOffer``); None unless
+    it is a background completion. The content is part of it: a queued completion can absorb a
+    user message, and the copy the hub took does not have it."""
+    kind, name = event_identity(record)
+    if kind != "ledger_message_id":
+        return None
+    event = _event_of(record)
+    return json.dumps([session_key, name, event.get("text"), event.get("media_urls") or []])
 
 
 @dataclass
@@ -138,7 +173,9 @@ class DeliveryLedger:
 
 class OfferLedger:
     """Background completions the hub took over from the client that started their turn, each with
-    the generation holding it (``""`` while the hub retains it). Twin of ``offers.go``."""
+    the generation holding it (``""`` while the hub retains it). Only a client's repeat asks
+    ``holder``; the hub's replay of a retained event routes it and takes the offer again.
+    Twin of ``offers.go``."""
 
     def __init__(self, capacity: int = 1024) -> None:
         self._capacity = capacity

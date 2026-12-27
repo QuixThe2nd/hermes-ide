@@ -13,7 +13,9 @@ from pathlib import Path
 
 import pytest
 
-from gateway.generations_receipts import DeliveryLedger, OfferLedger
+from gateway.generations_receipts import (
+    DeliveryLedger, OfferLedger, completion_offer, event_identity,
+)
 
 _TABLES = Path(__file__).resolve().parents[2] / "internal" / "generations" / "testdata"
 
@@ -74,6 +76,14 @@ def test_offer_twin_replays_shared_table(case):
         else:
             want = op.get("holder", "") if op["stands"] else None
             assert ledger.holder(op["offer"], op["attached"]) == want, f"op {index}"
+
+
+@pytest.mark.parametrize("case", _load_cases("identity-cases.json"), ids=lambda case: case["name"])
+def test_identity_twin_replays_shared_table(case):
+    event, later = ({"event": case[key]} for key in ("event", "later"))
+    assert event_identity(event) == (case["kind"], case["value"])
+    offer = completion_offer("s", event)
+    assert (offer is not None and offer == completion_offer("s", later)) == case["repeats"]
 
 
 def test_ledger_rejects_non_positive_capacity():
