@@ -19,7 +19,7 @@ def _provision(discord, state, category_name):
 
 @pytest.mark.parametrize("has_state", [True, False])
 @pytest.mark.parametrize("first", ["tick", "reconcile"])
-@pytest.mark.parametrize("old_name", ["Models", "Models" + CLOCK, "Quotas", "Quotas" + CLOCK])
+@pytest.mark.parametrize("old_name", ["Models", "Models" + CLOCK, "Quotas", "Quotas" + CLOCK, "models", "MODELS" + CLOCK])
 def test_old_category_is_renamed_in_place(hermes, make_discord, state, old_name, first, has_state):
     discord = make_discord()
     category = _provision(discord, state, old_name)
@@ -34,7 +34,7 @@ def test_old_category_is_renamed_in_place(hermes, make_discord, state, old_name,
         tick()
         assert reconcile(http_fn=discord)["renamed"] == []
     else:
-        assert reconcile(http_fn=discord)["renamed"] == [f"category:{old_name.split(' ')[0]}->Providers"]
+        assert reconcile(http_fn=discord)["renamed"] == [f"category:{old_name.split()[0].capitalize()}->Providers"]
         assert discord.channels[category]["name"] == "Providers"
         assert discord.count("PATCH", f"/channels/{category}") == 1
         tick()
@@ -63,7 +63,7 @@ def test_stored_category_wins_over_a_users_providers(hermes, make_discord, state
     assert discord.channels["99"] == theirs
 
 
-@pytest.mark.parametrize("name", ["Models Archive", "Quotas Archive", "Providers Archive"])
+@pytest.mark.parametrize("name", ["Models Archive", "models archive", "Quotas Archive", "Providers Archive", "chat"])
 def test_similar_category_is_left_alone(hermes, make_discord, state, name):
     discord = make_discord()
     theirs = dict(discord.add_channel(id=99, name=name, type=CHANNEL_TYPE_CATEGORY, position=50))

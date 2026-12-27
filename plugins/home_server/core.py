@@ -113,8 +113,8 @@ class ModuleSpec:
     # unrelated categories is not weakened.
     legacy_categories: Tuple[str, ...] = ()
     # The subset of those former names a poller relabels dynamically
-    # ("Models • 25/8 3:30pm"), so migration also accepts that label. Every
-    # other legacy name must match exactly: it never carried a label.
+    # ("Models • 25/8 3:30pm"), so migration also accepts that label, in any
+    # letter case. The others never carried a label and must match exactly.
     legacy_dynamic_categories: Tuple[str, ...] = ()
     # The quota tick orders these channels by score, so _apply_positions
     # leaves them where they are.
@@ -913,15 +913,15 @@ def _find_category(
 
     The category an earlier reconcile stored wins, whatever it or any other is
     called now. Without one the name decides: the template name first, then
-    each legacy name. A name counts on its own or as a poller's
-    "<name> • ..." label, so "Models Archive" stays the user's.
+    each legacy name. The template name and ``legacy_dynamic_categories`` count
+    in any letter case, alone or as "<name> • ..."; "Models Archive" never does.
     """
     categories = [c for c in channels if int(c.get("type") or 0) == CHANNEL_TYPE_CATEGORY]
     stored = [c for c in categories if str(c["id"]) == stored_id]
 
     def carries(category: Mapping[str, Any], base: str) -> bool:
-        same = _normalize_name if base == spec.category else str
         labelled = base == spec.category or base in spec.legacy_dynamic_categories
+        same = _normalize_name if labelled else str
         name, base = same(category.get("name") or ""), same(base)
         return name == base or (labelled and name.startswith(f"{base} • "))
 
