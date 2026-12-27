@@ -317,16 +317,23 @@ class GatewayBusySessionMixin:
             overflow.insert(0, next_queued)
         return pending_event
 
-    def _next_queued_event(self, session_key: str, adapter: Any, result: dict) -> Optional["MessageEvent"]:
-        """Take the next turn's event off the queue. None while a user's interrupt text, which is
-        not queued, waits behind internal events only: it runs first and its turn drains them."""
-        from gateway.run import _dequeue_pending_event, _is_control_interrupt_message
+    def _interrupt_runs_first(self, session_key: str, adapter: Any, result: dict) -> bool:
+        """Whether a user's interrupt text, which no queue holds, waits behind internal events and
+        routed messages only. It then runs before them, and the end of its turn drains them."""
+        from gateway.run import _is_control_interrupt_message
         text = result.get("interrupted") and result.get("interrupt_message")
-        if text and not _is_control_interrupt_message(text):
-            slot = getattr(adapter, "_pending_messages", None) or {}
-            queued = [e for e in (slot.get(session_key), *(self._overflow_queue(session_key) or ())) if e]
-            if queued and all(e.internal is True and e.text != text for e in queued):
-                return None
+        if not text or _is_control_interrupt_message(text):
+            return False
+        slot = getattr(adapter, "_pending_messages", None) or {}
+        queued = [e for e in (slot.get(session_key), *(self._overflow_queue(session_key) or ())) if e]
+        return bool(queued) and all(
+            (e.internal is True or is_routed(e.source)) and e.text != text for e in queued)
+
+    def _next_queued_event(self, session_key: str, adapter: Any, result: dict) -> Optional["MessageEvent"]:
+        """Take the next turn's event off the queue; None while an interrupt text runs first."""
+        from gateway.run import _dequeue_pending_event
+        if self._interrupt_runs_first(session_key, adapter, result):
+            return None
         # Promotion refills the consumed slot, so a mid-chain /queue cannot jump the queue.
         return self._promote_queued_event(session_key, adapter, _dequeue_pending_event(adapter, session_key))
 

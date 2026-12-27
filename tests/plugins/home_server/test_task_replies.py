@@ -430,6 +430,31 @@ async def test_interrupting_the_creating_chat_keeps_a_waiting_reply(gateway, att
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reply_first", [True, False])
+async def test_an_interrupt_passed_on_as_text_does_not_get_lost_to_a_waiting_reply(gateway, reply_first, tmp_path):
+    """A message that skips the adapter's queue, as the answer to a prompt that just expired does, reaches
+    the running agent as text only: no queue holds it while the reply waits there."""
+    (tmp_path / "list.txt").write_text("flour")
+    task, _ = await gateway.task()
+    bot = gateway.bots["default"]
+    now = MessageEvent(
+        text="msg-now", message_id="now", message_type=MessageType.DOCUMENT,
+        media_urls=[str(tmp_path / "list.txt")], media_types=["text/plain"],  # a file aborts the turn
+        source=SessionSource(platform=Platform.DISCORD, chat_id=DM, user_id=OWNER, user_name=f"u{OWNER}", chat_type="dm"))
+    bot._drop_unresolved(now)
+    await gateway.busy("msg-running")
+    if reply_first:
+        await gateway.say("msg-one", chat=task["thread_id"], wait=False)
+    await bot._dispatch_inline_reply(now)
+    if not reply_first:
+        await gateway.say("msg-one", chat=task["thread_id"], wait=False)
+    await gateway.settle()
+
+    for message, chat in {"msg-one": task["thread_id"], "msg-now": DM}.items():
+        assert len(gateway.model.about(message)) == 1 and gateway.answers(message) == [chat]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("file", [None, "photo.png"])
 async def test_a_message_waiting_for_a_resumed_turn_does_not_join_a_waiting_reply(gateway, tmp_path, file):
     """A reconnect resumes the session while its next message is admitted; the reply got in line before."""
