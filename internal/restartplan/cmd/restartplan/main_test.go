@@ -618,6 +618,36 @@ func TestBinaryTakeBackWireContract(t *testing.T) {
 	}
 }
 
+// TestBinaryHandOverWireContract pins the hand_over op. A request that names
+// no result must not claim that the ledger can bring one back.
+func TestBinaryHandOverWireContract(t *testing.T) {
+	bin := buildBinary(t)
+	for stdin, want := range map[string]string{
+		`{"op": "hand_over", "results": 2, "rows": 2}`: `{"route": "ledger"}`,
+		`{"op": "hand_over", "results": 2, "rows": 1}`: `{"route": "hub"}`,
+		`{"op": "hand_over"}`:                          `{"route": "hub"}`,
+	} {
+		assertJSONOutput(t, bin, stdin, want)
+	}
+}
+
+// TestBinaryFirstConnectWireContract pins the adapter_start and failed_connect
+// ops. A request without inputs is a cold start: nothing waits, and an adapter
+// that did not call its failure retryable stays parked.
+func TestBinaryFirstConnectWireContract(t *testing.T) {
+	bin := buildBinary(t)
+	for stdin, want := range map[string]string{
+		`{"op": "adapter_start", "launched_as_successor": true}`:                  `{"hold": true}`,
+		`{"op": "adapter_start", "launched_as_successor": true, "running": true}`: `{"hold": false}`,
+		`{"op": "adapter_start"}`: `{"hold": false}`,
+		`{"op": "failed_connect", "adapter_retryable": true, "lock_conflict": true, "after_handover": true}`: `{"retry": true}`,
+		`{"op": "failed_connect", "adapter_retryable": true, "lock_conflict": true}`:                         `{"retry": false}`,
+		`{"op": "failed_connect"}`: `{"retry": false}`,
+	} {
+		assertJSONOutput(t, bin, stdin, want)
+	}
+}
+
 // TestBinaryHoldTraceWireContract pins the hold_trace op. A trace nobody can
 // play must fail loudly: an answer for part of it would read as agreement
 // between the twins about steps neither of them took.

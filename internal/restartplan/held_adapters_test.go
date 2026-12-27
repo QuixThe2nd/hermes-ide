@@ -254,3 +254,111 @@ func TestSharedTableCoversEveryHeldAdapterAnswer(t *testing.T) {
 		t.Errorf("no shared row covers %s", answer)
 	}
 }
+
+// firstConnectCase carries the shared-table fields of the adapter_start and
+// failed_connect ops. launched_as_successor is watchdogCase's.
+type firstConnectCase struct {
+	HubCapable       bool  `json:"hub_capable"`
+	ClaimPending     bool  `json:"claim_pending"`
+	Running          bool  `json:"running"`
+	ExpectHold       *bool `json:"expect_hold"`
+	AdapterRetryable bool  `json:"adapter_retryable"`
+	LockConflict     bool  `json:"lock_conflict"`
+	AfterHandover    bool  `json:"after_handover"`
+	ExpectRetry      *bool `json:"expect_retry"`
+}
+
+func checkFirstConnectCase(t *testing.T, tc sharedCase) {
+	t.Helper()
+	want := tc.ExpectHold
+	got := HoldAdapterAtStart(tc.HubCapable, tc.ClaimPending, tc.LaunchedAsSuccessor, tc.Running)
+	if tc.Op == "failed_connect" {
+		want = tc.ExpectRetry
+		got = RetryFailedConnect(tc.AdapterRetryable, tc.LockConflict, tc.AfterHandover)
+	}
+	if want == nil {
+		t.Fatalf("%s case %q has no expectation", tc.Op, tc.Name)
+	}
+	if got != *want {
+		t.Fatalf("%s case %q = %t, want %t", tc.Op, tc.Name, got, *want)
+	}
+}
+
+// eachBool calls visit with every combination of n inputs.
+func eachBool(n int, visit func(in []bool)) {
+	for bits := range 1 << n {
+		in := make([]bool, n)
+		for i := range in {
+			in[i] = bits>>i&1 == 1
+		}
+		visit(in)
+	}
+}
+
+// TestHoldAtStartOnlyDuringAHandover walks every input. Waiting is right only
+// while an older generation may hold the credential: holding a cold start
+// back would leave its platforms down with nobody to wait for.
+func TestHoldAtStartOnlyDuringAHandover(t *testing.T) {
+	eachBool(4, func(in []bool) {
+		hub, pending, successor, running := in[0], in[1], in[2], in[3]
+		held := HoldAdapterAtStart(hub, pending, successor, running)
+		switch {
+		case hub && held:
+			t.Errorf("a hub adapter waits: %v", in)
+		case !pending && !successor && held:
+			t.Errorf("a cold start waits: %v", in)
+		case !pending && running && held:
+			t.Errorf("a running gateway with authority waits again: %v", in)
+		case !hub && !running && (pending || successor) && !held:
+			t.Errorf("a booting successor connects beside its predecessor: %v", in)
+		}
+	})
+}
+
+// TestRetryFailedConnectRespectsTheAdapter walks every input. The adapter's
+// refusal is final, a handover never makes a failure harder to retry, and
+// only a lock conflict is judged by the handover at all.
+func TestRetryFailedConnectRespectsTheAdapter(t *testing.T) {
+	eachBool(2, func(in []bool) {
+		retryable, conflict := in[0], in[1]
+		cold := RetryFailedConnect(retryable, conflict, false)
+		handover := RetryFailedConnect(retryable, conflict, true)
+		if handover != retryable {
+			t.Errorf("after a handover the adapter's verdict is %t, answer %t", retryable, handover)
+		}
+		if want := retryable && !conflict; cold != want {
+			t.Errorf("cold start, retryable=%t conflict=%t: %t", retryable, conflict, cold)
+		}
+	})
+}
+
+// TestSuccessorGetsItsAdapterInEveryHandover plays one successor and one
+// predecessor through every moment at which the predecessor can free the
+// gateway lock and exit. The predecessor holds the platform lock until it
+// exits. Whatever the order, the successor must not touch the platform before
+// that during its boot, and it must own the platform in the end.
+func TestSuccessorGetsItsAdapterInEveryHandover(t *testing.T) {
+	const ticks = 12
+	for runsAt := 1; runsAt < 5; runsAt++ {
+		for freesAt := range ticks {
+			for exitsAt := freesAt; exitsAt < ticks; exitsAt++ {
+				connected, parked := false, false
+				for now := range ticks + 1 {
+					running := now >= runsAt
+					if connected || parked || HoldAdapterAtStart(false, now < freesAt, true, running) {
+						continue
+					}
+					if !running {
+						t.Fatalf("connects while booting (frees %d, exits %d)", freesAt, exitsAt)
+					}
+					connected = now >= exitsAt
+					parked = !connected && !RetryFailedConnect(true, true, true)
+				}
+				if !connected {
+					t.Fatalf("no adapter (runs %d, frees %d, exits %d, parked=%t)",
+						runsAt, freesAt, exitsAt, parked)
+				}
+			}
+		}
+	}
+}

@@ -7,8 +7,12 @@ a PID file is not proof that the hub spawned a child.
 When given a ``state_path`` the hub also mirrors its records into that file
 (inside the hub's 0700 state directory, next to its socket) so a hub restart
 does not orphan a successor it spawned.  A reloaded record only counts while
-the exact process it names (PID plus kernel start time) is still alive, so a
+the exact process it names (PID plus kernel start time) is still running, so a
 stale or hand-written entry cannot vouch for a reused or foreign PID.
+
+A record also carries its lineage: the older generations it descends from, each
+with its start time. An exited successor leaves the registry together with its
+``predecessor_pid`` link, and the gateways before it may still be running.
 """
 
 from __future__ import annotations
@@ -20,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from gateway.status import get_process_start_time
+from gateway.status import _posix_is_zombie, get_process_start_time
 
 _STARTUP_GRACE_SECONDS = 300.0
 
@@ -36,6 +40,8 @@ class _Successor:
     gateway_home: str
     predecessor_pid: int
     spawned_at: float
+    # (pid, start time) of every older generation it descends from, nearest first.
+    ancestors: tuple[tuple[int, int], ...] = ()
     generations: set[str] = field(default_factory=set)
     attached: bool = False
 
@@ -70,15 +76,19 @@ class OverlapSuccessorRegistry:
                 # Without a fingerprint a reloaded PID proves nothing.
                 if not self._live_start(pid, start_time):
                     continue
+                predecessor = int(row["predecessor_pid"])
                 age = max(0.0, now_wall - float(row.get("spawned_wall") or now_wall))
                 self._records[pid] = _Successor(
                     pid=pid,
                     start_time=start_time,
                     gateway_home=str(row["gateway_home"]),
-                    predecessor_pid=int(row["predecessor_pid"]),
+                    predecessor_pid=predecessor,
                     spawned_at=now_mono - age,
                     generations=set(row.get("generations") or []),
                     attached=bool(row.get("attached")),
+                    # A hub from before lineage wrote no such field.
+                    ancestors=(_parse_ancestors(row["ancestors"]) if "ancestors" in row
+                               else self._lineage(predecessor)),
                 )
             except (KeyError, TypeError, ValueError):
                 continue
@@ -96,6 +106,7 @@ class OverlapSuccessorRegistry:
             "spawned_wall": now_wall - max(0.0, now_mono - r.spawned_at),
             "generations": sorted(r.generations),
             "attached": r.attached,
+            "ancestors": r.ancestors,
         } for r in self._records.values()]
         try:
             self._state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -109,7 +120,15 @@ class OverlapSuccessorRegistry:
 
     @staticmethod
     def _live_start(pid: int, expected: Optional[int]) -> bool:
-        return expected is not None and expected > 0 and get_process_start_time(pid) == expected
+        """An exited process keeps its pid and start time until its parent reaps it; it runs nothing."""
+        return (expected is not None and expected > 0 and get_process_start_time(pid) == expected
+                and not _posix_is_zombie(pid))
+
+    def _lineage(self, predecessor_pid: int) -> tuple[tuple[int, int], ...]:
+        """The predecessor and everything it descends from, nearest first."""
+        parent = self._records.get(predecessor_pid)
+        start = get_process_start_time(predecessor_pid)
+        return (((predecessor_pid, start),) if start else ()) + (parent.ancestors if parent else ())
 
     def record_spawn(self, pid: int, gateway_home: str, predecessor_pid: int) -> None:
         if pid <= 0 or predecessor_pid <= 0:
@@ -120,26 +139,43 @@ class OverlapSuccessorRegistry:
             gateway_home=_home_key(gateway_home),
             predecessor_pid=predecessor_pid,
             spawned_at=time.monotonic(),
+            ancestors=self._lineage(predecessor_pid),
         )
         self._save()
 
-    def attach(self, *, pid: int, start_time: Optional[int], gateway_home: str,
-               generation_id: str, peer_pid: Optional[int] = None) -> None:
+    def attach(self, *, pid: int, start_time: Optional[int], gateway_home: str, generation_id: str,
+               peer_pid: Optional[int] = None, predecessor_pid: Optional[int] = None) -> bool:
+        """Attest a gateway that connects as an overlap successor (Go twin: DecideAttach).
+
+        False: this hub has no record to hold against the claim, because it was replaced between
+        the spawn and the record. The gateway is then an ordinary client and is attested nothing.
+        """
+        home = _home_key(gateway_home)
         record = self._records.get(pid)
         if record is None:
-            raise RuntimeError("overlap successor was not spawned by this transport hub")
+            if predecessor_pid is None or self._has_live_successor(predecessor_pid, home):
+                raise RuntimeError("overlap successor was not spawned by this transport hub")
+            return False
         if peer_pid is not None and peer_pid != pid:
             raise RuntimeError("overlap successor socket peer does not match its spawned PID")
         if not self._live_start(pid, start_time):
             raise RuntimeError("overlap successor PID/start identity is stale or unverifiable")
         if record.start_time is not None and record.start_time != start_time:
             raise RuntimeError("overlap successor PID was reused")
-        if record.gateway_home != _home_key(gateway_home):
+        if record.gateway_home != home:
             raise RuntimeError("overlap successor profile home does not match its spawn")
         record.start_time = start_time
         record.generations.add(generation_id)
         record.attached = True
         self._save()
+        return True
+
+    def _has_live_successor(self, predecessor_pid: int, home: str) -> bool:
+        return any(
+            record.predecessor_pid == predecessor_pid and record.gateway_home == home
+            and (record.start_time is None or self._live_start(record.pid, record.start_time))
+            for record in self._records.values()
+        )
 
     def snapshot(self) -> list[Dict[str, Any]]:
         """Return only live, boot-grace or attached records; prune everything else."""
@@ -166,6 +202,7 @@ class OverlapSuccessorRegistry:
                 "start_time": record.start_time,
                 "gateway_home": record.gateway_home,
                 "predecessor_pid": record.predecessor_pid,
+                "ancestors": _live_ancestors(record.ancestors),
                 "state": "attached" if record.ready else "starting",
                 "startup_grace_remaining": max(0.0, self._startup_grace_seconds - age),
                 "hub_pid": os.getpid(),
@@ -175,13 +212,23 @@ class OverlapSuccessorRegistry:
             self._save()
         return result
 
+
+def _parse_ancestors(raw: Any) -> tuple[tuple[int, int], ...]:
+    return tuple((int(pid), int(start)) for pid, start in raw or ())
+
+
+def _live_ancestors(ancestors: tuple[tuple[int, int], ...]) -> list[int]:
+    return [pid for pid, start in ancestors if OverlapSuccessorRegistry._live_start(pid, start)]
+
+
 def read_live_rows(state_path: Optional[Path] = None) -> list[Dict[str, Any]]:
     """Live registry rows from the hub's mirror file, without a hub connection.
 
     Same liveness rule as ``snapshot`` (PID plus start-time fingerprint);
-    record order is spawn order. For sync teardown paths (exit-code
-    resolution, systemd handover) that cannot await a hub RPC. An absent or
-    unreadable file answers [] — callers fall back to their tuple-era rules.
+    record order is spawn order. For callers without a working hub RPC: sync
+    teardown paths (exit-code resolution, systemd handover) and a generation
+    snapshot while the hub is unreachable. An absent or unreadable file
+    answers [] — callers fall back to their tuple-era rules.
     """
     if state_path is None:
         # Late import: the hub imports this module; only the socket-path
@@ -209,6 +256,7 @@ def read_live_rows(state_path: Optional[Path] = None) -> list[Dict[str, Any]]:
                 "start_time": start_time,
                 "gateway_home": str(row.get("gateway_home") or ""),
                 "predecessor_pid": int(row.get("predecessor_pid") or 0),
+                "ancestors": _live_ancestors(_parse_ancestors(row.get("ancestors"))),
                 "state": "attached" if row.get("attached") else "starting",
             })
         except (TypeError, ValueError):

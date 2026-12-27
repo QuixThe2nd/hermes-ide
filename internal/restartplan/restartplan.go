@@ -543,7 +543,8 @@ type TurnOutcome string
 const (
 	// TurnStarted: the agent run received the result's text, so it now
 	// counts as active work of its own, or the hub confirmed that the
-	// successor took the event.
+	// successor took the event. Only an event that ResolveHandOver keeps on
+	// the hub gets that confirmation; the others leave through their rows.
 	TurnStarted TurnOutcome = "success"
 	// TurnFailed: an error ended the event before the agent ran.
 	TurnFailed TurnOutcome = "failure"

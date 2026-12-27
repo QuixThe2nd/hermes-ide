@@ -87,9 +87,16 @@ events keep their owning adapter, including raw progress/final notices. Adapter 
 schedules a turn, so it never acknowledges a durable result. The event carries its settlement
 (`completion_settlement.py`) as `_gateway_replay_completion`. Only three places deliver the row: the
 launch of the agent run that receives the text (`run_turn_runner.py`, or the proxy's accepted
-request), a confirmed handoff, and the stored transcript row of an API session. A result still
-unsettled when its event's processing ends (`settle_finished_event`) reached no agent: its row
-returns to pending, so an early return needs no settlement of its own.
+request), a handoff the hub confirmed, and the stored transcript row of an API session. A draining
+gateway gives a result away through its row, not through the hub (`return_to_ledger`): the claim on
+the row lets one gateway take it, whatever becomes of an answer or a successor. The hub gets it only
+when the rows cannot bring back all the event carries (`hand_over_route`): a result that absorbed a
+user message, or a completion without a row (`terminal(background)`). A client names each internal
+turn it registers (`register_local_turn`), and the hub admits the handoff by that name.
+The hub retains a completion nobody can take yet and routes it at the next attach. A client that
+repeats the offer meanwhile is answered from `OfferLedger`; the hub's own replay never is.
+A result still unsettled when its event's processing ends (`settle_finished_event`) reached no
+agent: its row returns to pending, so an early return needs no settlement of its own.
 `take_back_completions` reads such rows on every tick of the async-delegation watcher, for the
 launch profile and each served one, so a running gateway delivers them without a restart; a draining
 one takes nothing. A row whose source names no profile (rebuilt from an `agent:main` key, or a raw
@@ -185,6 +192,20 @@ verify a fleet.
   `acquire_scoped_lock()` from `gateway.status` in `connect()`/`start()` and `release_scoped_lock()`
   in `disconnect()`/`stop()`, so two profiles cannot share one credential. Canonical:
   `plugins/platforms/irc/adapter.py`.
+  In an overlap successor, an adapter without a shared hub waits until no older live gateway of the
+  same home is left (`overlap_restart.py::hold_adapter_at_start`, `generations.py`); the hub's
+  registry also holds rows of other homes. A gateway that exited is not live even while its parent
+  has not reaped it (`overlap_registry.py::_live_start`), and whoever spawns a successor reaps it
+  (`overlap_spawn.py`). A `*_lock` conflict it still meets is queued for
+  reconnect. At a cold start the same conflict is parked fatal (`retry_failed_connect`).
+  A hub that was replaced between the spawn and `record_spawn` has no record of the successor. It
+  serves it as an ordinary client, attested nothing, unless another live successor of the same
+  predecessor is recorded; a record that exists must match in every field, and a registration that
+  arrives late attests the client (`overlap_registry.py::attach`, Go twin `DecideAttach`). What the hub
+  then cannot say about older gateways the successor knows from its spawner: `HERMES_OVERLAP_ANCESTORS`
+  holds their pids and start times and leaves the environment at boot. It can only hold adapters
+  back; it never grants a takeover. An older gateway whose own successor died starts no replacement
+  while a live gateway it does not know holds the PID file (`GenerationArray.line_continues`).
 - **Multiplex profile-scoped env reads MUST fail closed — never borrow from `os.environ`**
   (`agent/secret_scope.py`; #72348, #86905). Under `gateway.multiplex_profiles`, `os.environ` holds
   the DEFAULT profile's values; a secondary profile's `.env` exists only in its secret scope,

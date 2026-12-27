@@ -49,8 +49,8 @@ type ReceiptEntry struct {
 	Version int64
 	// Recipient is the generation the hub wrote the delivery to.
 	Recipient string
-	// Kind and Value identify the event the delivery carried
-	// ("message_id" / platform id, or "text" / body for id-less events).
+	// Kind and Value identify the event the delivery carried (see
+	// Event.Identity).
 	Kind  string
 	Value string
 	// Confirmed is set by the first valid receipt; later receipts of the

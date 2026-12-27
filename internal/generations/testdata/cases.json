@@ -236,6 +236,114 @@
         "ancestors": [],
         "describe": ["101: serving", "102: gone"]
       }
+    },
+    {
+      "name": "older live generations block shared start although the link to them is gone",
+      "generations": [
+        {"pid": 101, "predecessor": 0, "spawn_seq": 0, "attached": false, "draining": true, "live": true},
+        {"pid": 102, "predecessor": 101, "spawn_seq": 1, "attached": true, "draining": false, "live": true},
+        {"pid": 103, "predecessor": 0, "spawn_seq": 0, "attached": false, "draining": true, "live": false},
+        {"pid": 104, "predecessor": 103, "spawn_seq": 3, "attached": true, "draining": false, "live": true}
+      ],
+      "me": 104,
+      "expect": {
+        "newest_live": 104,
+        "restart_target": 0,
+        "may_claim": true,
+        "may_start_shared": false,
+        "ancestors": [103],
+        "describe": ["104: serving", "102: starting", "101: draining", "103: gone"]
+      }
+    },
+    {
+      "name": "a live generation of unknown order blocks shared start",
+      "generations": [
+        {"pid": 102, "predecessor": 101, "spawn_seq": 1, "attached": true, "draining": false, "live": true},
+        {"pid": 103, "predecessor": 0, "spawn_seq": 0, "attached": false, "draining": true, "live": false},
+        {"pid": 104, "predecessor": 103, "spawn_seq": 1, "attached": true, "draining": false, "live": true}
+      ],
+      "me": 104,
+      "expect": {
+        "newest_live": 104,
+        "restart_target": 0,
+        "may_claim": true,
+        "may_start_shared": false,
+        "ancestors": [103],
+        "describe": ["104: serving", "102: starting", "103: gone"]
+      }
+    },
+    {
+      "name": "my successor died and the hub has no record of the one after it",
+      "generations": [
+        {"pid": 101, "predecessor": 0, "spawn_seq": 0, "attached": false, "draining": true, "live": true}
+      ],
+      "me": 101,
+      "pid_file": {"pid": 103, "live": true},
+      "expect": {
+        "newest_live": 101,
+        "restart_target": 0,
+        "may_claim": true,
+        "may_start_shared": true,
+        "ancestors": [],
+        "describe": ["101: serving"],
+        "takeover": false,
+        "line_continues": true
+      }
+    },
+    {
+      "name": "my successor died and nothing came after it",
+      "generations": [
+        {"pid": 101, "predecessor": 0, "spawn_seq": 0, "attached": false, "draining": true, "live": true}
+      ],
+      "me": 101,
+      "pid_file": {"pid": 102, "live": false},
+      "expect": {
+        "newest_live": 101,
+        "restart_target": 0,
+        "may_claim": true,
+        "may_start_shared": true,
+        "ancestors": [],
+        "describe": ["101: serving"],
+        "takeover": true,
+        "line_continues": false
+      }
+    },
+    {
+      "name": "my successor died while an older gateway still holds the PID file",
+      "generations": [
+        {"pid": 101, "predecessor": 0, "spawn_seq": 0, "attached": false, "draining": true, "live": true},
+        {"pid": 102, "predecessor": 101, "spawn_seq": 1, "attached": true, "draining": true, "live": true}
+      ],
+      "me": 102,
+      "pid_file": {"pid": 101, "live": true},
+      "expect": {
+        "newest_live": 102,
+        "restart_target": 0,
+        "may_claim": true,
+        "may_start_shared": false,
+        "ancestors": [101],
+        "describe": ["102: serving", "101: draining"],
+        "takeover": true,
+        "line_continues": false
+      }
+    },
+    {
+      "name": "my successor died after it handed the line to a recorded one",
+      "generations": [
+        {"pid": 101, "predecessor": 0, "spawn_seq": 0, "attached": false, "draining": true, "live": true},
+        {"pid": 102, "predecessor": 101, "spawn_seq": 0, "attached": false, "draining": true, "live": false},
+        {"pid": 103, "predecessor": 102, "spawn_seq": 1, "attached": true, "draining": false, "live": true}
+      ],
+      "me": 101,
+      "expect": {
+        "newest_live": 103,
+        "restart_target": 103,
+        "may_claim": false,
+        "may_start_shared": true,
+        "ancestors": [],
+        "describe": ["103: serving", "101: draining", "102: gone"],
+        "line_continues": true
+      }
     }
   ]
 }

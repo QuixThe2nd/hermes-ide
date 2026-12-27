@@ -80,6 +80,8 @@ type sharedCase struct {
 	watchdogCase
 	takeBackCase
 	holdTraceCase
+	handOverCase
+	firstConnectCase
 }
 
 // heldExpectation is the held_adapter wire answer.
@@ -200,6 +202,8 @@ func TestSharedTable(t *testing.T) {
 				}
 			case "held_adapter":
 				checkHeldAdapterCase(t, tc)
+			case "adapter_start", "failed_connect":
+				checkFirstConnectCase(t, tc)
 			case "stopping_ping":
 				checkStoppingPingCase(t, tc)
 			case "mainpid_datagram", "feed_start", "watchdog_tick":
@@ -210,6 +214,8 @@ func TestSharedTable(t *testing.T) {
 				checkTakeBackCase(t, tc)
 			case "hold_trace":
 				checkHoldTraceCase(t, tc)
+			case "hand_over":
+				checkHandOverCase(t, tc)
 			default:
 				t.Fatalf("unknown op %q", tc.Op)
 			}
@@ -601,11 +607,12 @@ func TestSharedTableNamesEveryOp(t *testing.T) {
 		"decide": false, "exit_code": false,
 		"hard_exit": false, "hard_exit_runner": false, "hard_exit_code": false,
 		"stopping_notify": false, "stopping_ping": false,
-		"held_adapter":     false,
+		"held_adapter":  false,
+		"adapter_start": false, "failed_connect": false,
 		"mainpid_datagram": false, "feed_start": false, "watchdog_tick": false,
 		"planned_exit_pass": false,
 		"delegation_block":  false, "completion_hold": false, "accepted_result": false,
-		"take_back": false, "retry_pause": false, "hold_trace": false,
+		"take_back": false, "retry_pause": false, "hold_trace": false, "hand_over": false,
 	}
 	for _, tc := range loadSharedCases(t) {
 		if _, known := ops[tc.Op]; !known {

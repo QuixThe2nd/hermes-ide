@@ -24,7 +24,7 @@ from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource, build_session_key
 from gateway.restart import (
-    DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_FATAL_CONFIG_EXIT_CODE, is_global_startup_conflict
+    DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_FATAL_CONFIG_EXIT_CODE
 )
 from gateway.run_shutdown import _log_suppressed, _send_error
 from gateway.shutdown_watchdog import (
@@ -1498,6 +1498,7 @@ class GatewayStartupMixin:
     ) -> int:
         """Apply connect outcomes to shared state single-threaded (exactly as the original serial
         loop did); returns the connected adapter count."""
+        from gateway.overlap_restart import failed_connect_is_retryable
         connected_count = 0
         for _item in _raw:
             platform, adapter, platform_config, outcome, exc = _item
@@ -1531,9 +1532,9 @@ class GatewayStartupMixin:
                     platform, adapter, platform_config, "failed to connect", startup_retryable_errors
                 )
                 continue
-            # A live foreign token holder is an ownership conflict, not a blip: retryable only for
-            # MID-RUN reconnects; at startup route it non-retryable so the gateway exits 78, not deaf.
-            _retryable = adapter.fatal_error_retryable and not is_global_startup_conflict(adapter.fatal_error_code)
+            # A live foreign token holder is an ownership conflict, not a blip: at a cold start it is
+            # non-retryable so the gateway exits 78, not deaf. After a handover the holder is about to exit.
+            _retryable = failed_connect_is_retryable(self, adapter)
             self._update_platform_runtime_status(
                 platform.value, platform_state="retrying" if _retryable else "fatal",
                 error_code=adapter.fatal_error_code, error_message=adapter.fatal_error_message,

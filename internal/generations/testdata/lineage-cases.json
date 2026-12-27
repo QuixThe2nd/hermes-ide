@@ -1,0 +1,33 @@
+{
+  "comment": "What a gateway hands down to the successor it spawns. Replayed by internal/generations/lineage_test.go and tests/gateway/test_overlap_successor_registry.py. A process is the pair [pid, start time]; inherited is what the gateway's own spawner handed down, nearest first; running maps the pid of every live process to its start time.",
+  "cases": [
+    {
+      "name": "the original gateway hands down itself",
+      "me": [101, 5],
+      "inherited": [],
+      "running": {"101": 5},
+      "handed_down": [[101, 5]]
+    },
+    {
+      "name": "every older generation still runs",
+      "me": [103, 9],
+      "inherited": [[102, 7], [101, 5]],
+      "running": {"101": 5, "102": 7, "103": 9},
+      "handed_down": [[103, 9], [102, 7], [101, 5]]
+    },
+    {
+      "name": "the generation between has exited",
+      "me": [103, 9],
+      "inherited": [[102, 7], [101, 5]],
+      "running": {"101": 5, "103": 9},
+      "handed_down": [[103, 9], [101, 5]]
+    },
+    {
+      "name": "a later process has the pid of an older generation",
+      "me": [103, 9],
+      "inherited": [[102, 7], [101, 5]],
+      "running": {"101": 8, "102": 7, "103": 9},
+      "handed_down": [[103, 9], [102, 7]]
+    }
+  ]
+}

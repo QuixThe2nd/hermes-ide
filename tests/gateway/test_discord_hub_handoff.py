@@ -1023,7 +1023,7 @@ def test_systemd_successor_is_spawned_by_predecessor_and_registered_with_hub(mon
     monkeypatch.setenv("INVOCATION_ID", "gateway-unit")
     monkeypatch.setattr("plugins.platforms.discord.hub_client.get_hermes_home", lambda: tmp_path)
     monkeypatch.setattr("gateway.restart.detached_restart_spawn_blocked", lambda: False)
-    local_spawn = MagicMock(return_value=SimpleNamespace(pid=5150))
+    local_spawn = MagicMock(return_value=SimpleNamespace(pid=5150, wait=lambda: 0))
     monkeypatch.setattr("gateway.restart.spawn_replacement_gateway", local_spawn)
     calls = []
 
@@ -1049,7 +1049,7 @@ def test_systemd_successor_is_predecessor_local_even_for_detached_request(monkey
     monkeypatch.setenv("INVOCATION_ID", "gateway-unit")
     monkeypatch.setattr("plugins.platforms.discord.hub_client.get_hermes_home", lambda: tmp_path)
     monkeypatch.setattr("gateway.restart.detached_restart_spawn_blocked", lambda: False)
-    local_spawn = MagicMock(return_value=SimpleNamespace(pid=5150))
+    local_spawn = MagicMock(return_value=SimpleNamespace(pid=5150, wait=lambda: 0))
     monkeypatch.setattr("gateway.restart.spawn_replacement_gateway", local_spawn)
     calls = []
 
@@ -1092,7 +1092,7 @@ def test_overlap_spawn_supervisor_env_is_scoped_to_launcher(monkeypatch, tmp_pat
 
     def fake_popen(argv, **kwargs):
         captured.append(kwargs["env"])
-        return SimpleNamespace(pid=5150)
+        return SimpleNamespace(pid=5150, wait=lambda: 0)
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
 
@@ -1170,7 +1170,7 @@ def test_hub_marks_successor_with_predecessor_pid(monkeypatch, tmp_path):
     def fake_popen(argv, **kwargs):
         captured["argv"] = argv
         captured.update(kwargs)
-        return SimpleNamespace(pid=5150)
+        return SimpleNamespace(pid=5150, wait=lambda: 0)
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
     server = DiscordHubServer(tmp_path / "unused.sock")
@@ -1244,7 +1244,7 @@ def test_hub_spawn_pins_the_checkout_venv_and_sanitizes_the_child_env(monkeypatc
     def fake_popen(argv, **kwargs):
         captured["argv"] = argv
         captured.update(kwargs)
-        return SimpleNamespace(pid=5150)
+        return SimpleNamespace(pid=5150, wait=lambda: 0)
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
     server = DiscordHubServer(tmp_path / "unused.sock")

@@ -19,6 +19,7 @@ type tableCase struct {
 		MayStartShared bool  `json:"may_start_shared"`
 		Ancestors      []int `json:"ancestors"`
 		Takeover       *bool `json:"takeover"`
+		LineContinues  *bool `json:"line_continues"`
 		Describe       []any `json:"describe"`
 	} `json:"expect"`
 }
@@ -26,6 +27,14 @@ type tableCase struct {
 type tablePIDFile struct {
 	PID  int  `json:"pid"`
 	Live bool `json:"live"`
+}
+
+// holder is the live gateway that the PID file names, or 0.
+func (f *tablePIDFile) holder() int {
+	if f == nil || !f.Live {
+		return 0
+	}
+	return f.PID
 }
 
 func loadTable(t *testing.T) []tableCase {
@@ -83,6 +92,11 @@ func TestSharedTable(t *testing.T) {
 				if got := TakeoverAllowed(tc.PIDFile.PID, tc.PIDFile.Live, ancestors); got != *tc.Expect.Takeover {
 					t.Errorf("TakeoverAllowed(%d, live=%v) = %v, want %v",
 						tc.PIDFile.PID, tc.PIDFile.Live, got, *tc.Expect.Takeover)
+				}
+			}
+			if want := tc.Expect.LineContinues; want != nil {
+				if got := tc.Generations.LineContinues(tc.Me, tc.PIDFile.holder()); got != *want {
+					t.Errorf("LineContinues(%d, %d) = %v, want %v", tc.Me, tc.PIDFile.holder(), got, *want)
 				}
 			}
 		})

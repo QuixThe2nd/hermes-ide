@@ -1,0 +1,126 @@
+{
+  "comment": "Shared contract table for ArrayFromRegistry (Go, canonical) and array_from_registry (gateway/generations.py). rows is the hub's successor-registry snapshot in spawn order, me the asking process, probes the OS liveness of predecessors without a row. The answers are what the finished array decides for me.",
+  "cases": [
+    {
+      "name": "the middle generation exited while both older ones still run",
+      "rows": [
+        {"pid": 102, "predecessor_pid": 101, "attached": true, "gateway_home": "/srv/main", "ancestors": [101]},
+        {"pid": 104, "predecessor_pid": 103, "attached": true, "gateway_home": "/srv/main", "ancestors": [102, 101]}
+      ],
+      "me": {"pid": 104, "predecessor": 103, "attached": true, "gateway_home": "/srv/main"},
+      "probes": [{"pid": 101, "live": true}, {"pid": 103, "live": false}],
+      "expect": {"newest_live": 104, "may_claim": true, "may_start_shared": false, "ancestors": [103]}
+    },
+    {
+      "name": "only the original gateway still runs, known from my lineage alone",
+      "rows": [
+        {"pid": 104, "predecessor_pid": 103, "attached": true, "gateway_home": "/srv/main", "ancestors": [101]}
+      ],
+      "me": {"pid": 104, "predecessor": 103, "attached": true, "gateway_home": "/srv/main"},
+      "probes": [{"pid": 103, "live": false}],
+      "expect": {"newest_live": 104, "may_claim": true, "may_start_shared": false, "ancestors": [103]}
+    },
+    {
+      "name": "every older generation exited",
+      "rows": [
+        {"pid": 104, "predecessor_pid": 103, "attached": true, "gateway_home": "/srv/main", "ancestors": []}
+      ],
+      "me": {"pid": 104, "predecessor": 103, "attached": true, "gateway_home": "/srv/main"},
+      "probes": [{"pid": 103, "live": false}],
+      "expect": {"newest_live": 104, "may_claim": true, "may_start_shared": true, "ancestors": [103]}
+    },
+    {
+      "name": "a hub from before lineage still shows the older generation it recorded",
+      "rows": [
+        {"pid": 102, "predecessor_pid": 101, "attached": true, "gateway_home": "/srv/main"},
+        {"pid": 104, "predecessor_pid": 103, "attached": true, "gateway_home": "/srv/main"}
+      ],
+      "me": {"pid": 104, "predecessor": 103, "attached": true, "gateway_home": "/srv/main"},
+      "probes": [{"pid": 101, "live": false}, {"pid": 103, "live": false}],
+      "expect": {"newest_live": 104, "may_claim": true, "may_start_shared": false, "ancestors": [103]}
+    },
+    {
+      "name": "an older gateway of another home does not block",
+      "rows": [
+        {"pid": 202, "predecessor_pid": 201, "attached": true, "gateway_home": "/srv/other", "ancestors": [201]},
+        {"pid": 104, "predecessor_pid": 103, "attached": true, "gateway_home": "/srv/main", "ancestors": []}
+      ],
+      "me": {"pid": 104, "predecessor": 103, "attached": true, "gateway_home": "/srv/main"},
+      "probes": [{"pid": 103, "live": false}, {"pid": 201, "live": true}],
+      "expect": {"newest_live": 104, "may_claim": true, "may_start_shared": true, "ancestors": [103]}
+    },
+    {
+      "name": "a newer gateway of another home does not take my place",
+      "rows": [
+        {"pid": 104, "predecessor_pid": 103, "attached": true, "gateway_home": "/srv/main", "ancestors": []},
+        {"pid": 202, "predecessor_pid": 201, "attached": true, "gateway_home": "/srv/other", "ancestors": [201]}
+      ],
+      "me": {"pid": 104, "predecessor": 103, "attached": true, "gateway_home": "/srv/main"},
+      "probes": [{"pid": 103, "live": false}, {"pid": 201, "live": true}],
+      "expect": {"newest_live": 104, "may_claim": true, "may_start_shared": true, "ancestors": [103]}
+    },
+    {
+      "name": "a row without a home counts as mine",
+      "rows": [
+        {"pid": 102, "predecessor_pid": 101, "attached": true},
+        {"pid": 104, "predecessor_pid": 103, "attached": true, "gateway_home": "/srv/main"}
+      ],
+      "me": {"pid": 104, "predecessor": 103, "attached": true, "gateway_home": "/srv/main"},
+      "probes": [{"pid": 101, "live": false}, {"pid": 103, "live": false}],
+      "expect": {"newest_live": 104, "may_claim": true, "may_start_shared": false, "ancestors": [103]}
+    },
+    {
+      "name": "an asker without a home filters nothing",
+      "rows": [
+        {"pid": 202, "predecessor_pid": 201, "attached": true, "gateway_home": "/srv/other"},
+        {"pid": 104, "predecessor_pid": 103, "attached": true, "gateway_home": "/srv/main"}
+      ],
+      "me": {"pid": 104, "predecessor": 103, "attached": true},
+      "probes": [{"pid": 103, "live": false}, {"pid": 201, "live": false}],
+      "expect": {"newest_live": 104, "may_claim": true, "may_start_shared": false, "ancestors": [103]}
+    },
+    {
+      "name": "a newer generation takes the claim but holds no lock against me",
+      "rows": [
+        {"pid": 104, "predecessor_pid": 103, "attached": true, "gateway_home": "/srv/main", "ancestors": []},
+        {"pid": 105, "predecessor_pid": 104, "attached": false, "gateway_home": "/srv/main", "ancestors": [104]}
+      ],
+      "me": {"pid": 104, "predecessor": 103, "attached": true, "gateway_home": "/srv/main"},
+      "probes": [{"pid": 103, "live": false}],
+      "expect": {"newest_live": 105, "may_claim": false, "may_start_shared": true, "ancestors": [103]}
+    },
+    {
+      "name": "an unregistered successor waits for a row it cannot be ordered against",
+      "rows": [
+        {"pid": 102, "predecessor_pid": 101, "attached": true, "gateway_home": "/srv/main", "ancestors": []}
+      ],
+      "me": {"pid": 104, "predecessor": 103, "attached": true, "gateway_home": "/srv/main"},
+      "probes": [{"pid": 101, "live": false}, {"pid": 103, "live": false}],
+      "expect": {"newest_live": 104, "may_claim": true, "may_start_shared": false, "ancestors": [103]}
+    },
+    {
+      "name": "no record of the line at all, and only the older ancestor still runs",
+      "rows": [],
+      "me": {"pid": 103, "predecessor": 102, "attached": true, "gateway_home": "/srv/main", "ancestors": [101]},
+      "probes": [{"pid": 102, "live": false}],
+      "expect": {"newest_live": 103, "may_claim": true, "may_start_shared": false, "ancestors": [102]}
+    },
+    {
+      "name": "no record of the line at all, and every older generation has exited",
+      "rows": [],
+      "me": {"pid": 103, "predecessor": 102, "attached": true, "gateway_home": "/srv/main", "ancestors": []},
+      "probes": [{"pid": 102, "live": false}],
+      "expect": {"newest_live": 103, "may_claim": true, "may_start_shared": true, "ancestors": [102]}
+    },
+    {
+      "name": "an unregistered successor goes after its recorded ancestor, behind a row of another home",
+      "rows": [
+        {"pid": 202, "predecessor_pid": 201, "attached": true, "gateway_home": "/srv/other", "ancestors": [201]},
+        {"pid": 102, "predecessor_pid": 101, "attached": true, "gateway_home": "/srv/main", "ancestors": []}
+      ],
+      "me": {"pid": 104, "predecessor": 103, "attached": true, "gateway_home": "/srv/main", "ancestors": [102]},
+      "probes": [{"pid": 101, "live": false}, {"pid": 103, "live": false}],
+      "expect": {"newest_live": 104, "may_claim": true, "may_start_shared": false, "ancestors": [103]}
+    }
+  ]
+}

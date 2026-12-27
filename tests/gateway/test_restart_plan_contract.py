@@ -32,6 +32,8 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from gateway.overlap_restart import (
+    defer_adapter_until_authoritative,
+    failed_connect_is_retryable,
     feed_watchdog_during_successor_boot,
     handover_systemd_overlap_successor,
     hard_exit_action,
@@ -44,7 +46,7 @@ from gateway.restart import (
     resolve_planned_restart_exit_code,
     restart_transport_plan,
 )
-from gateway.completion_settlement import settlement_operation
+from gateway.completion_settlement import hand_over_route, settlement_operation
 from gateway.platforms.event import MessageEvent, ProcessingOutcome, settle_finished_event, settle_replay_completion
 from gateway.run_shutdown import GatewayShutdownMixin
 from gateway.systemd_notify import SystemdWatchdog, handover_main_pid
@@ -155,6 +157,20 @@ def _held_adapter(case):
         draining=case["draining"], shutting_down=case["shutting_down"],
     )
     return {"action": action, **settle_held_adapter(action, case["connect_state"])._asdict()}
+
+def _adapter_start(case):
+    """Drive the runtime's deferral itself, on the state a booting gateway has."""
+    runner = SimpleNamespace(
+        _overlap_successor_pending=case["claim_pending"], _running=case["running"],
+        _launched_as_overlap_successor=case["launched_as_successor"])
+    return defer_adapter_until_authoritative(runner, SimpleNamespace(supports_overlap_restart=case["hub_capable"]))
+
+def _failed_connect(case):
+    adapter = SimpleNamespace(
+        fatal_error_retryable=case["adapter_retryable"],
+        fatal_error_code="whatsapp-session_lock" if case["lock_conflict"] else "network")
+    return failed_connect_is_retryable(
+        SimpleNamespace(_launched_as_overlap_successor=case["after_handover"]), adapter)
 
 @contextmanager
 def _unit_notifications(watchdog_seconds, *, delivered=False):
@@ -268,8 +284,12 @@ _OPS = {
     "retry_pause": _Op(lambda case: retry_pause(case["refusals"]), itemgetter("pause_seconds"),
                        itemgetter("expect_pause_seconds")),
     "hold_trace": _Op(_hold_trace, itemgetter("holds"), itemgetter("expect_holds")),
+    "hand_over": _Op(lambda case: hand_over_route(case["results"], case["rows"]), itemgetter("route"),
+                     itemgetter("expect_route")),
     "stopping_ping": _Op(_keep_pinging, itemgetter("keep_pinging"), itemgetter("expect_keep_pinging")),
     "held_adapter": _Op(_held_adapter, dict, itemgetter("expect_held")),
+    "adapter_start": _Op(_adapter_start, itemgetter("hold"), itemgetter("expect_hold")),
+    "failed_connect": _Op(_failed_connect, itemgetter("retry"), itemgetter("expect_retry")),
     "mainpid_datagram": _Op(_mainpid_datagram, itemgetter("datagram"), itemgetter("expect_datagram")),
     "feed_start": _Op(_feed_start, itemgetter("start"), itemgetter("expect_start")),
     "watchdog_tick": _Op(_watchdog_tick, dict, itemgetter("expect_tick")),

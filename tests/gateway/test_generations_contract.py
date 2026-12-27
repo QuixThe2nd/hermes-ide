@@ -26,7 +26,9 @@ from gateway.generations import (
 )
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_CASES = _REPO_ROOT / "internal" / "generations" / "testdata" / "cases.json"
+_TESTDATA = _REPO_ROOT / "internal" / "generations" / "testdata"
+_CASES = _TESTDATA / "cases.json"
+_REGISTRY_CASES = json.loads((_TESTDATA / "registry-cases.json").read_text())["cases"]
 _CMD = _REPO_ROOT / "internal" / "generations" / "cmd" / "generations"
 
 
@@ -58,10 +60,11 @@ def _python_answers(case):
     newest = array.newest_live()
     target = array.newest_live_other(me)
     pid_file = case.get("pid_file")
-    takeover = None
+    takeover, holder = None, 0
     if pid_file is not None:
         takeover = takeover_allowed(
             int(pid_file["pid"]), bool(pid_file["live"]), array.ancestors_of(me))
+        holder = int(pid_file["pid"]) if pid_file["live"] else 0
     return {
         "newest_live": newest.pid if newest else 0,
         "restart_target": target.pid if target else 0,
@@ -70,6 +73,7 @@ def _python_answers(case):
         "ancestors": array.ancestors_of(me),
         "describe": array.describe(),
         "takeover": takeover,
+        "line_continues": array.line_continues(me, holder),
     }
 
 
@@ -85,11 +89,17 @@ def test_twin_matches_shared_table(case):
     assert answers["describe"] == expect["describe"], "describe"
     if "takeover" in expect and expect["takeover"] is not None:
         assert answers["takeover"] == expect["takeover"], "takeover"
+    if "line_continues" in expect:
+        assert answers["line_continues"] == expect["line_continues"], "line_continues"
 
 
 @pytest.mark.skipif(shutil.which("go") is None, reason="no Go toolchain")
 def test_twin_matches_running_go_core():
     """The Python twin must agree with the RUNNING Go binary on every case."""
+    requests = [
+        ({"registry": {key: case[key] for key in ("rows", "me", "probes")}}, case["name"], case["expect"])
+        for case in _REGISTRY_CASES
+    ]
     for case in _load_cases():
         request: dict = {
             "generations": [
@@ -110,6 +120,8 @@ def test_twin_matches_running_go_core():
                 "pid": int(case["pid_file"]["pid"]),
                 "live": bool(case["pid_file"]["live"]),
             }
+        requests.append((request, case["name"], _python_answers(case)))
+    for request, name, answers in requests:
         proc = subprocess.run(
             ["go", "run", "./cmd/generations"],
             cwd=_REPO_ROOT / "internal" / "generations",
@@ -117,11 +129,9 @@ def test_twin_matches_running_go_core():
             capture_output=True, text=True, check=True,
         )
         go_answers = json.loads(proc.stdout)
-        py_answers = _python_answers(case)
-        for key in ("newest_live", "restart_target", "may_claim",
-                    "may_start_shared", "ancestors", "describe", "takeover"):
-            assert py_answers[key] == go_answers[key], (
-                f"{case['name']}: {key}: python={py_answers[key]!r} go={go_answers[key]!r}")
+        for key, answer in answers.items():
+            assert answer == go_answers[key], (
+                f"{name}: {key}: python={answer!r} go={go_answers[key]!r}")
 
 
 def test_registry_glue_builds_the_complete_array():
@@ -186,6 +196,26 @@ def test_registry_glue_places_unrecorded_successor_after_its_predecessor():
     # No known predecessor: the asker is treated as the original (oldest).
     array = array_from_registry(rows, me_pid=404)
     assert not array.may_claim_authority(404)
+
+
+@pytest.mark.parametrize("case", _REGISTRY_CASES, ids=lambda c: c["name"])
+def test_registry_glue_replays_shared_table(case, monkeypatch):
+    """TestRegistryGlueReplaysSharedTable replays the same rows in Go."""
+    alive = {probe["pid"]: probe["live"] for probe in case["probes"]}
+    monkeypatch.setattr("gateway.generations._pid_alive", alive.__getitem__)
+    me = case["me"]
+    array = array_from_registry(
+        [{**row, "state": "attached" if row["attached"] else "starting"} for row in case["rows"]],
+        me_pid=me["pid"], me_predecessor=me["predecessor"], me_attached=me["attached"],
+        me_ancestors=me.get("ancestors", ()), me_home=me.get("gateway_home", ""),
+    )
+    newest = array.newest_live()
+    assert {
+        "newest_live": newest.pid if newest else 0,
+        "may_claim": array.may_claim_authority(me["pid"]),
+        "may_start_shared": array.may_start_shared_adapters(me["pid"]),
+        "ancestors": array.ancestors_of(me["pid"]),
+    } == case["expect"]
 
 
 def test_registry_glue_preserves_row_drain_links():
