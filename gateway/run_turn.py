@@ -2388,11 +2388,12 @@ class GatewayTurnMixin:
         persist_user_display_kind = (
             "internal_notification" if getattr(event, "internal", False) else None
         )
-        # Delivery IDs are only unique in their transport namespace. Keyless turns
-        # need their own identity, even when another process writes to this session.
+        # Delivery IDs are only unique in their transport namespace, and an edit is another input than
+        # the message it changes. Keyless turns need their own identity, even when another process
+        # writes to this session.
         import uuid
         _owner_namespace = [source.platform.value, source.profile, source.scope_id,
-                            source.chat_id, source.thread_id, str(event.message_id)]
+                            source.chat_id, source.thread_id, str(event.edit_id or event.message_id)]
         persistence_owner = (str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(_owner_namespace)))
                              if event.message_id else str(uuid.uuid4()))
         # Build the context prompt to inject.  The render is pinned per

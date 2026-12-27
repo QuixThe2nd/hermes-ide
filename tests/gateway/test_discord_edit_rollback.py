@@ -444,6 +444,16 @@ async def test_a_retried_message_can_still_be_edited(world, monkeypatch, arrange
 
 
 @pytest.mark.asyncio
+async def test_an_edited_message_is_kept_when_its_rerun_fails(world, monkeypatch):
+    await behind_summary(world)
+    monkeypatch.setattr(world.runner, "_run_agent", AsyncMock(side_effect=RuntimeError("broken")))
+    world.discord.edit("11", "changed")
+    await world.says(DONE)
+    await world.idle()
+    assert world.history[-1] == "changed" and len(world.history) == 2
+
+
+@pytest.mark.asyncio
 async def test_a_queued_message_is_replaced_where_it_waits(world):
     await world.say(("10", "first"))
     world.runner._agent_has_active_subagents = lambda _agent: True  # follow-ups wait instead of steering
