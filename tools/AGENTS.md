@@ -151,7 +151,9 @@ first one's failure as the result. Nor does a restart wait for it: it has no tim
 gateway can finish it. `/stop` still ends it. A run the row could not name belongs to this gateway alone:
 the restart waits for it, and a forced stop ends it. omp exits when its stdin closes, so a goal lane
 runs `omp_goal_driver.py` in the unit: it holds omp's pipes, keeps the timeout and prints the goal's
-state, whose last line is the result (`delegate_tool_omp.py::_collect_detached_goal`).
+state, whose last line is the result (`delegate_tool_omp.py::_collect_detached_goal`). The model completes
+the goal with a tool call and writes its report after it, so the driver reads on until omp's terminal
+`agent_end`, for at most `_REPORT_SECONDS`. However that wait ends, the goal stays completed.
 `recover_abandoned_delegations` leaves such rows alone, because CLI starts call it too. Subagent lanes
 record no run and still end as "outcome unknown". A gateway older than a row's kind of run cannot finish
 it: after a downgrade a claude lane starts a second run, a background claude run and a goal lane report a
@@ -191,7 +193,13 @@ delegation is process-local; work that must survive restart uses `cronjob` or
 idle paths, TUI `session.interrupt`, ACP `cancel`, CLI `/stop` via `interrupt_all`) calls
 `async_delegation.interrupt_for_session` too. Depth>0 delegations are always synchronous
 (`_model_background_value`), so the stop recurses through the child's own `_active_children` fan-out; an
-interrupted entry's `summary` is the child's last real assistant text (`_build_result_entry`). API: see the subagent-lifecycle developer guide.
+interrupted entry's `summary` is the child's last real assistant text (`_build_result_entry`). `delegate_agent`
+`action="list"`/`"stop"` also reaches the live background runs of `async_delegation.CODING_RUN_KINDS`
+(`delegate_claude_agent` and the lanes) of the calling conversation by their `deleg_*` id; none of them can be steered.
+A stop sets the interrupt bit of the delegation's worker thread: whatever waits there for a run has to poll it.
+The wait for a child does not poll it, so a lane with the subagent harness ends its child through its
+`interrupt_fn` (`delegate_tool_registry.interrupt_lane_children`).
+API: see the subagent-lifecycle developer guide.
 
 ## Tests
 

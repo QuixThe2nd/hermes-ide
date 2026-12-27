@@ -96,6 +96,12 @@ def _enter_chat(chat: str, profile: str = "main") -> list:
                             session_key=f"agent:{profile}:discord:dm:{chat}")
 
 
+def _agent_of(chat: str):
+    """What delegations read of the agent that holds the conversation of *chat*."""
+    from types import SimpleNamespace
+    return SimpleNamespace(session_id=f"conversation-{chat}")
+
+
 def _start_in_chat(start, chat: str, home: str = "") -> dict:
     """The reply to *start*, a call the model makes to begin work, in a Discord chat of the default
     profile or of the one at *home*."""
@@ -104,6 +110,7 @@ def _start_in_chat(start, chat: str, home: str = "") -> dict:
     from gateway.run import _profile_runtime_scope
     from gateway.session_context import clear_session_vars
     from tools import async_delegation, workstart_bridge
+    from tools.agent_dispatch_context import bound_agent_dispatch_context
 
     _act_as_service()
     # Go helpers decide this and word the reply. Compiling them into every temporary home takes seconds.
@@ -112,7 +119,8 @@ def _start_in_chat(start, chat: str, home: str = "") -> dict:
     with _profile_runtime_scope(Path(home)) if home else nullcontext():
         tokens = _enter_chat(chat, Path(home).name if home else "main")
         try:
-            return json.loads(start())
+            with bound_agent_dispatch_context(_agent_of(chat)):
+                return json.loads(start())
         finally:
             clear_session_vars(tokens)
 
@@ -127,6 +135,12 @@ def _dispatch_claude(task: str, workdir: str, chat: str = "123", home: str = "",
     from tools.delegate_tool import _delegate_agent_handler
     call = {"backend": "claude", "goal": task, "workdir": workdir, "timeout_seconds": timeout_seconds}
     return _start_in_chat(lambda: _delegate_agent_handler(call), chat, home)
+
+
+def _control(action: str, chat: str = "123", subagent_id: str = "") -> dict:
+    """The reply to the delegate_agent call with which the model in *chat* lists or stops its runs."""
+    from tools.delegate_tool import delegate_agent
+    return json.loads(delegate_agent(action=action, subagent_id=subagent_id, parent_agent=_agent_of(chat)))
 
 
 def _run_inline_harness(argv: list[str], workdir: str, home: str = "") -> None:
@@ -158,6 +172,7 @@ def _serve_chats(log: str, profiles: tuple[str, ...] = (), reviewer_reply: str =
     import threading
     from collections import OrderedDict
     from types import SimpleNamespace
+    from unittest.mock import AsyncMock
 
     from agent.secret_scope import set_multiplex_active
     from gateway import run_notifications
@@ -199,6 +214,8 @@ def _serve_chats(log: str, profiles: tuple[str, ...] = (), reviewer_reply: str =
     async def _run() -> None:
         runner, _adapter = make_restart_runner(_Chats("default"))
         runner.session_store = SimpleNamespace(_ensure_loaded=lambda: None, _entries={})
+        # A result is delivered only to a conversation that is still open. All of them are.
+        runner._session_db = SimpleNamespace(get_session=AsyncMock(return_value={"ended_at": None}))
         runner._session_source_cache = {}
         runner._completion_delivery_lock = threading.Lock()
         runner._completion_deliveries_inflight = set()
@@ -320,6 +337,7 @@ _OPS = {
     "run_lane": _run_lane,
     "dispatch_lane": _dispatch_lane,
     "dispatch_claude": _dispatch_claude,
+    "control": _control,
     "run_inline_harness": _run_inline_harness,
     "serve_chats": _serve_chats,
     "interrupt_all": _interrupt_all,

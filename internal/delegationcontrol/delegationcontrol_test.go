@@ -446,6 +446,7 @@ func TestOwnershipMatrix(t *testing.T) {
 func TestKindAndStatusClassification(t *testing.T) {
 	for kind, coding := range map[string]bool{
 		KindCLIAgent:      true,
+		KindLane:          true,
 		KindSubagentBatch: false, KindMission: false, "": false, "cli": false, "cloud_agent": false,
 	} {
 		if IsCodingKind(kind) != coding {
@@ -462,7 +463,7 @@ func TestKindAndStatusClassification(t *testing.T) {
 	}
 }
 
-// cli_agent runs are listed ONLY when owned AND live — the full
+// Coding runs are listed ONLY when owned AND live — the full
 // inclusion matrix over kind x status x ownership.
 func TestListInclusionMatrix(t *testing.T) {
 	ownedCaller := &Caller{SessionID: "sess-matrix"}
@@ -474,6 +475,8 @@ func TestListInclusionMatrix(t *testing.T) {
 	}{
 		{"deleg_m1", KindCLIAgent, StatusRunning},
 		{"deleg_m2", KindCLIAgent, StatusStalling},
+		{"deleg_m3", KindLane, StatusRunning},
+		{"deleg_m4", KindLane, StatusCompleted},
 		{"deleg_m5", KindCLIAgent, StatusFinalize},
 		{"deleg_m6", KindCLIAgent, StatusCompleted},
 		{"deleg_m7", "cloud_agent", StatusCompleted},
@@ -489,12 +492,12 @@ func TestListInclusionMatrix(t *testing.T) {
 	for _, e := range reg.ListCodingRuns(ownedCaller) {
 		owned[e.SubagentID] = true
 	}
-	for _, want := range []string{"deleg_m1", "deleg_m2"} {
+	for _, want := range []string{"deleg_m1", "deleg_m2", "deleg_m3"} {
 		if !owned[want] {
 			t.Errorf("%s (owned, live, coding kind) missing from list: %v", want, owned)
 		}
 	}
-	for _, banned := range []string{"deleg_m5", "deleg_m6", "deleg_m7", "deleg_m8", "deleg_m9"} {
+	for _, banned := range []string{"deleg_m4", "deleg_m5", "deleg_m6", "deleg_m7", "deleg_m8", "deleg_m9"} {
 		if owned[banned] {
 			t.Errorf("%s must not be listed", banned)
 		}

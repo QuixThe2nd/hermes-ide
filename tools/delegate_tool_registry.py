@@ -6,6 +6,7 @@ import logging
 import json
 import threading
 import time
+from contextvars import ContextVar
 from typing import Any, Dict, List, Optional
 from agent.interrupt_compat import request_hard_interrupt
 from tools.registry import tool_error
@@ -18,6 +19,8 @@ _active_subagents_lock = threading.Lock()
 # subagent_id -> mutable record tracking the live child agent.  Stays only
 # for the lifetime of the run; _run_single_child is the owner.
 _active_subagents: Dict[str, Dict[str, Any]] = {}
+# The ``deleg_*`` id of the background lane that runs in this context. Its child is recorded with it.
+background_lane: ContextVar[Optional[str]] = ContextVar("background_lane", default=None)
 # subagent_id -> {goal, delegation_id, owner_agent_session_id} retained AFTER the child finishes (bounded FIFO).
 # Child-started background processes routinely outlive the child (its npm ci with notify_on_complete=true finishes
 # after the summary was delivered); their completion notifications reach the parent via the shared completion_queue
@@ -103,6 +106,13 @@ def interrupt_subagent(subagent_id: str) -> bool:
     except Exception as exc:
         logger.debug("interrupt_subagent(%s) failed: %s", subagent_id, exc)
         return False
+
+def interrupt_lane_children(delegation_id: str) -> None:
+    """Stop what the background lane *delegation_id* runs as a subagent."""
+    with _active_subagents_lock:
+        children = [sid for sid, record in _active_subagents.items() if record.get("lane_id") == delegation_id]
+    for subagent_id in children:
+        interrupt_subagent(subagent_id)
 
 def _subagent_transport_matches(record, transport) -> bool:
     """Authority follows the owning session's LIVE transport slot, read at check time.
@@ -229,10 +239,9 @@ def _owns_subagent_record(record: Dict[str, Any], parent_agent: Any) -> bool:
     # Compression rotation on either side: compare lineage tips.
     return _resolve_session_lineage(owner_sid, parent_agent) in {parent_sid, _resolve_session_lineage(parent_sid, parent_agent)}
 
-# Live CLI coding runs (delegate_claude_agent) register ONLY in
-# tools.async_delegation._records under a deleg_* id — there
-# is no _active_subagents entry, which is why steer/stop used to miss them.
-_CODING_RUN_KINDS = frozenset({"cli_agent"})
+# Live coding runs (async_delegation.CODING_RUN_KINDS: delegate_claude_agent and
+# the lanes) register ONLY in tools.async_delegation._records under a deleg_* id
+# — there is no _active_subagents entry, which is why steer/stop used to miss them.
 # "finalizing" is already delivering its terminal result — not controllable.
 _CODING_RUN_LIVE_STATES = frozenset({"running", "stalling"})
 _STEER_MESSAGE_REQUIRED = (
@@ -281,13 +290,13 @@ def _owned_live_coding_run(sid: str, parent_agent: Any) -> Optional[Dict[str, An
     (it may hit the parent's SessionDB) and interrupting happens outside it
     too, so an ``interrupt_fn`` that re-enters the registry cannot deadlock.
     None when absent, not a coding run, no longer live, or not owned."""
-    from tools.async_delegation import _records, _records_lock
+    from tools.async_delegation import CODING_RUN_KINDS, _records, _records_lock
 
     with _records_lock:
         record = _records.get(sid)
         if record is None:
             return None
-        if record.get("result_kind") not in _CODING_RUN_KINDS:
+        if record.get("result_kind") not in CODING_RUN_KINDS:
             return None
         if record.get("status") not in _CODING_RUN_LIVE_STATES:
             return None
@@ -300,12 +309,12 @@ def _owned_live_coding_run(sid: str, parent_agent: Any) -> Optional[Dict[str, An
 def _coding_run_list_entries(parent_agent: Any) -> List[Dict[str, Any]]:
     """list entries for owned live coding runs. The deleg_* id doubles as the
     subagent_id the model steers/stops with; steer is never accepted."""
-    from tools.async_delegation import _records, _records_lock
+    from tools.async_delegation import CODING_RUN_KINDS, _records, _records_lock
 
     with _records_lock:
         candidates = [
             dict(r) for r in _records.values()
-            if r.get("result_kind") in _CODING_RUN_KINDS
+            if r.get("result_kind") in CODING_RUN_KINDS
             and r.get("status") in _CODING_RUN_LIVE_STATES
         ]
     entries: List[Dict[str, Any]] = []
@@ -328,11 +337,11 @@ def _coding_run_list_entries(parent_agent: Any) -> List[Dict[str, Any]]:
 
 def _coding_run_steer_reply(sid: str) -> str:
     """Honest steer answer for a live owned coding run: no error — the run IS
-    live and owned — but no text can be injected (Claude runs with stdin
-    closed), so the reply says how to act instead."""
+    live and owned — but no text can be injected (a run takes no input once it
+    started), so the reply says how to act instead."""
     note = (
-        f"Live coding run '{sid}' cannot accept mid-run text: a Claude CLI "
-        "run's stdin is closed. To change "
+        f"Live coding run '{sid}' cannot accept mid-run text: it takes no "
+        "input once started. To change "
         f"course, stop it first (action='stop', subagent_id='{sid}' — the "
         "same id), then re-delegate a new run carrying the course correction."
     )
@@ -427,7 +436,7 @@ def _handle_control_action(action: str, subagent_id: Optional[str], message: Opt
     with _active_subagents_lock:
         record = _active_subagents.get(sid)
     if record is None or not _owns_subagent_record(record, parent_agent):
-        # deleg_* CLI coding runs live only in the async-delegation
+        # deleg_* coding runs live only in the async-delegation
         # registry: steer must answer honestly (never "No live subagent"),
         # stop must reach the runner's interrupt channel.
         coding_run = _owned_live_coding_run(sid, parent_agent)

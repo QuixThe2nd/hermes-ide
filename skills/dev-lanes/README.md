@@ -49,7 +49,7 @@ Each lane supports `harness`, `models`, `soul`, `skills`, `mcp`, `tools_allowlis
 
 `reverse_engineer` defaults to `goal: true`, which drives OMP RPC goal continuation — the lane keeps working (multi-turn, OMP decides when to continue) until the goal completes, is budget-limited, or is paused. Print-mode one-shot (`goal: false`) sends a single prompt and does not continue; set it explicitly to keep that behavior.
 
-For OMP, `tools_allowlist` becomes `--tools` and a declared `mcp` source is copied to `<workdir>/.omp/mcp.json`. No MCP file is staged for lanes without `mcp`. MCP staging is OMP-specific. Claude receives its allowlist through its existing backend option; native subagents retain their own tool policy.
+For OMP, `tools_allowlist` becomes `--tools` and a declared `mcp` source is copied to `<workdir>/.omp/mcp.json`. In the copy, a server without its own `timeout` (milliseconds, `0` disables it) gets ten minutes instead of OMP's 30 seconds. No MCP file is staged for lanes without `mcp`. MCP staging is OMP-specific. Claude receives its allowlist through its existing backend option; native subagents retain their own tool policy.
 
 Every result's `final_report` ends with:
 

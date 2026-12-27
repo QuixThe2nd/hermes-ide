@@ -251,12 +251,13 @@ def run_omp_goal(
     startup_evidence: Optional[Dict[str, Any]] = None,
     resume: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Run one goal-mode attempt: continue until OMP reports the goal terminal.
+    """Run one goal-mode attempt: continue until OMP is done with the goal.
 
     Success requires the goal to complete (status ``complete`` or a null goal
-    after activation). A stopped goal (paused / budget-limited / dropped), a
-    refused create, or process exit before completion all fail, keeping the
-    last assistant text as the wrap-up report.
+    after activation); the report is what the model writes after that. A
+    stopped goal (paused / budget-limited / dropped), a refused create, or
+    process exit before completion all fail, keeping the last assistant text
+    as the wrap-up report.
 
     *resume* is a run a previous gateway launched and recorded, as for ``run_omp_lane``.
     """
@@ -304,6 +305,7 @@ def _run_omp_goal_process(
         with _soul_file(soul_text) as soul:
             return drive_goal(
                 build_argv(soul=soul), task, timeout_seconds=timeout_seconds,
+                interrupted=None if startup_evidence is None else is_interrupted,
                 cwd=str(directory), env=env, stderr=subprocess.DEVNULL), mcp_path
     from tools.async_delegation_handover import record_detached_run
 
@@ -326,13 +328,17 @@ def _run_omp_goal_process(
 
 
 def _collect_detached_goal(beside: Path, collect: Callable[[], "_Completed"]) -> Dict[str, Any]:
-    """The state a detached driver ended with. Removes its input files, which are *beside* this one."""
+    """The state a detached driver ended with. Removes its input files, which are *beside* this one.
+
+    A driver that was ended while it waited for the report has already printed that the goal is complete."""
     try:
         completed = collect()
     finally:
         for name in _GOAL_INPUTS:
             beside.with_name(name).unlink(missing_ok=True)
     state = last_state(completed.stdout)
+    if state["completed"] and not state["error"]:
+        return state
     if completed.stopped:
         return {**state, "completed": False, "stopped": True, "error": "interrupted" if completed.interrupted else
                 "OMP goal run ended without recording an exit code; its outcome is unknown"}
@@ -376,7 +382,31 @@ def stage_mcp_config(workdir: Path, mcp: Any) -> Optional[Path]:
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source, target)
     os.chmod(target, 0o600)
+    _allow_slow_mcp_calls(target)
     return target
+
+
+# OMP gives up on a call after 30 s; ten minutes let a disassembler finish analysing or decompiling a large
+# binary. OMP starts, takes its first turn and exits without waiting this long for a dead server, but a call
+# to that server does wait.
+_MCP_TIMEOUT_MS = 600_000
+
+
+def _allow_slow_mcp_calls(staged: Path) -> None:
+    """Give each server in the *staged* copy that sets no ``timeout`` of its own a long one."""
+    try:
+        config = json.loads(staged.read_bytes())
+    except ValueError:  # OMP ignores such a file
+        return
+    servers = config.get("mcpServers") if isinstance(config, dict) else None
+    if not isinstance(servers, dict):
+        return
+    # 0 is a choice: it disables the limit. OMP reads null as unset.
+    unset = [server for server in servers.values() if isinstance(server, dict) and server.get("timeout") is None]
+    for server in unset:
+        server["timeout"] = _MCP_TIMEOUT_MS
+    if unset:
+        staged.write_text(json.dumps(config, indent=2), encoding="utf-8")
 
 
 def _litellm_api_key(omp_config: Mapping[str, Any]) -> str:
@@ -416,14 +446,6 @@ class _Completed:
         self.stderr = stderr
         self.pid = pid
         self.pids = tuple(pids)
-
-
-class _PidPopen(subprocess.Popen):
-    latest: Optional[int] = None
-
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        type(self).latest = self.pid
 
 
 def omp_log_dir() -> Path:
@@ -566,34 +588,35 @@ def _log_error_for_pids(pids) -> Optional[str]:
     return _diagnostic_line(chosen)
 
 
-def _attach_pid(completed, pid: Optional[int], pids=()):
-    try:
-        if getattr(completed, "pid", None) is None and pid:
-            completed.pid = pid
-        if pids and not getattr(completed, "pids", None):
-            completed.pids = tuple(pids)
-        return completed
-    except Exception:
-        wrapped = _Completed(completed.returncode, completed.stdout, completed.stderr, pid=pid, pids=pids)
-        return wrapped
-
-
-def _run_in_process(argv, directory: Path, env: dict, timeout_seconds: int):
-    runner = subprocess.run
-    kwargs = dict(
-        cwd=str(directory), env=env, capture_output=True, text=True,
-        encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
-        timeout=timeout_seconds or None, check=False,
-    )
-    if getattr(runner, "__module__", "") != "subprocess":
-        return runner(argv, **kwargs)
-    original = subprocess.Popen
-    subprocess.Popen = _PidPopen
-    try:
-        completed = runner(argv, **kwargs)
-    finally:
-        subprocess.Popen = original
-    return _attach_pid(completed, _PidPopen.latest)
+def _run_in_process(argv, directory: Path, env: dict, timeout_seconds: int, interrupted: Callable[[], bool]):
+    """Run omp as a child of this process. It is ended once *interrupted* says so."""
+    options = dict(
+        cwd=str(directory), env=env, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
+    if getattr(subprocess.run, "__module__", "") != "subprocess":
+        return subprocess.run(argv, capture_output=True, timeout=timeout_seconds or None, check=False, **options)
+    deadline = time.monotonic() + timeout_seconds if timeout_seconds else None
+    with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options) as process:
+        try:
+            while True:
+                try:
+                    stdout, stderr = process.communicate(timeout=0.5)
+                    return _Completed(process.returncode, stdout, stderr, pid=process.pid)
+                except subprocess.TimeoutExpired:
+                    if interrupted():
+                        break
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(argv, timeout_seconds) from None
+            process.terminate()
+            try:
+                stdout, stderr = process.communicate(timeout=10)
+            except subprocess.TimeoutExpired as running:  # omp, or a child of it that holds its output
+                stdout, stderr = (
+                    (printed or b"").decode("utf-8", "replace") for printed in (running.output, running.stderr))
+        finally:
+            process.kill()
+    completed = _Completed(process.returncode, stdout, stderr, pid=process.pid)
+    completed.stopped = completed.interrupted = True
+    return completed
 
 
 def _run_omp_process(
@@ -604,9 +627,11 @@ def _run_omp_process(
 
     An outside run writes its output to *output_dir* (default: *directory*), which it must not share
     with another one: each launch starts these files anew. *record* notes the run for the gateway
-    that replaces this one and tells whether that gateway will report its result."""
+    that replaces this one and tells whether that gateway will report its result. Only a background
+    delegation has one; it ends an in-process run when it is told to stop."""
     if not caller_killed_service_cgroup():
-        return _run_in_process(argv, directory, env, timeout_seconds)
+        return _run_in_process(
+            argv, directory, env, timeout_seconds, (lambda: False) if record is None else is_interrupted)
     return _run_detached(
         argv, directory, env, output_dir or directory, timeout_seconds=timeout_seconds, record=record)
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -143,6 +144,14 @@ class LaneHost:
     def owner(self, delegation_id: str) -> int:
         return self._row(delegation_id, "owner_pid")[0]
 
+    def unit(self, delegation_id: str) -> str:
+        return self._run(delegation_id)["unit"]
+
+    def stop_unit(self, delegation_id: str) -> None:
+        """End the whole unit from outside, as an operator does."""
+        systemctl = self.host.home.parent / "bin" / "systemctl"  # the stand-in, by its full path
+        subprocess.run([systemctl, "stop", self.unit(delegation_id)], check=True)
+
     def listed_run(self) -> dict:
         """The entry of the only run. It is written after everything else a gateway notes of a launch."""
         _wait_until(self.host.entries)
@@ -166,6 +175,9 @@ class LaneHost:
         task = json.loads(self._row(delegation_id, "task_json")[0])
         del task["detached_run"]["dropped"]
         self._rewrite_task(delegation_id, task)
+
+    def _run(self, delegation_id: str) -> dict:
+        return json.loads(self._row(delegation_id, "task_json")[0]).get("detached_run") or {}
 
     def _rewrite_task(self, delegation_id: str, task: dict) -> None:
         with sqlite3.connect(self.host.home / "state.db") as db:

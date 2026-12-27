@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
 import sys
 from pathlib import Path
 
@@ -89,22 +88,11 @@ class ClaudeHost(LaneHost):
     def soul(self, name: str) -> Path:
         return Path((self.workdir / f"{name}.soul").read_text())
 
-    def unit(self, delegation_id: str) -> str:
-        return self._run(delegation_id)["unit"]
-
     def started_earlier(self, delegation_id: str, seconds: float) -> None:
         """Make the recorded run *seconds* older than it is."""
         task = json.loads(self._row(delegation_id, "task_json")[0])
         task["detached_run"]["started_at"] -= seconds
         self._rewrite_task(delegation_id, task)
-
-    def _run(self, delegation_id: str) -> dict:
-        return json.loads(self._row(delegation_id, "task_json")[0]).get("detached_run") or {}
-
-    def stop_unit(self, delegation_id: str) -> None:
-        """End the whole unit from outside, as an operator does."""
-        systemctl = self.host.home.parent / "bin" / "systemctl"  # the stand-in, by its full path
-        subprocess.run([systemctl, "stop", self.unit(delegation_id)], check=True)
 
 
 @pytest.fixture
@@ -136,6 +124,28 @@ _ENDINGS = {
     "failed-after-a-report": {"stdout": _result("Half of it is built.", is_error=True, subtype="error_max_turns"),
                               "code": 1},
 }
+
+
+@pytest.mark.parametrize("taken_over", [False, True], ids=["first-gateway", "successor"])
+def test_only_the_conversation_that_started_the_run_sees_and_stops_it(claude, taken_over):
+    gateway = claude.gateway()
+    delegation = claude.dispatch(gateway, "Build the widget")
+    if taken_over:
+        gateway = _hand_over(claude, gateway, delegation)
+
+    assert gateway.call("control", action="list", chat="456")["subagents"] == []
+    assert "error" in gateway.call("control", action="stop", chat="456", subagent_id=delegation)
+    run, = gateway.call("control", action="list")["subagents"]
+    assert run["subagent_id"] == delegation
+    assert not _ended(claude.pid("widget"))
+
+    assert gateway.call("control", action="stop", subagent_id=delegation)["status"] == "interrupt_requested"
+
+    delivered = claude.only_delivery()
+    assert (delivered["gateway"], delivered["chat"]) == (gateway.pid, "123")
+    assert "was interrupted before completing" in delivered["text"]
+    assert _ended(claude.pid("widget"))
+    assert claude.host.entries() == []
 
 
 @pytest.mark.parametrize("ending", _ENDINGS)

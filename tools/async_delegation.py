@@ -128,6 +128,8 @@ RESULT_KIND_SUBAGENT = "subagent_batch"
 RESULT_KIND_CLI_AGENT = "cli_agent"
 RESULT_KIND_MISSION = "mission"
 RESULT_KIND_LANE = "lane_receipt"
+# Runs that only this registry knows: ``delegate_agent`` lists and stops them by their ``deleg_*`` id.
+CODING_RUN_KINDS = frozenset({RESULT_KIND_CLI_AGENT, RESULT_KIND_LANE})
 
 # ---------------------------------------------------------------------------
 # Stale-delegation detection (progress-based, on by default)
@@ -1589,7 +1591,7 @@ def build_background_acceptance_envelope(
     observe or steer the work. Tool-specific keys (``subagent_ids``,
     ``live_transcripts``) are added only when meaningful; ``tool`` and
     ``result_kind`` are always present so UIs can label the unit without
-    sniffing the id format. CLI coding runs additionally carry a
+    sniffing the id format. Coding runs (``CODING_RUN_KINDS``) additionally carry a
     ``control`` block naming the delegate_agent actions that reach the run.
     """
     payload: Dict[str, Any] = {
@@ -1608,11 +1610,11 @@ def build_background_acceptance_envelope(
         payload["subagent_ids"] = list(subagent_ids)
     if live_transcripts:
         payload["live_transcripts"] = list(live_transcripts)
-    if result_kind == RESULT_KIND_CLI_AGENT:
-        # CLI coding runs are controllable only through delegate_agent by
-        # their deleg_* id (list/stop; steer is impossible — stdin is closed
-        # for the CLI run). Stream the handle here: the caller usually has
-        # nothing else to quote back to the model.
+    if result_kind in CODING_RUN_KINDS:
+        # Coding runs are controllable only through delegate_agent by
+        # their deleg_* id (list/stop; steer is impossible — a run takes no
+        # input once it started). Stream the handle here: the caller usually
+        # has nothing else to quote back to the model.
         payload["control"] = {
             "tool": "delegate_agent",
             "delegation_id": delegation_id,
@@ -1623,7 +1625,7 @@ def build_background_acceptance_envelope(
         handle = (
             f"Control this run via delegate_agent with its id "
             f"'{delegation_id}': action='stop' ends it (it cannot be steered "
-            "mid-run — the Claude CLI runs with stdin closed); re-delegate a "
+            "mid-run — it takes no input once started); re-delegate a "
             "new run with the course correction."
         )
         payload["control_hint"] = f"{control_hint} {handle}".strip() if control_hint else handle

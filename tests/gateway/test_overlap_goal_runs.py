@@ -7,7 +7,6 @@ of ``test_overlap_lane_result``.
 from __future__ import annotations
 
 import json
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -56,6 +55,15 @@ def _goal(status: str) -> str:
     return json.dumps({"type": "goal_updated", "goal": {"status": status}})
 
 
+_TURN_START = json.dumps({"type": "turn_start"})
+# The real order: the goal is complete in the middle of a turn, and the report is a turn of its own.
+_COMPLETING = "\n".join([_TURN_START, _goal("complete"), _turn("Checked the widget.")])
+
+
+def _reporting(report: str) -> str:
+    return "\n".join([_TURN_START, _turn(report), json.dumps({"type": "agent_end", "isTerminal": True})])
+
+
 class GoalHost(LaneHost):
     def __init__(self, host, tmp_path: Path):
         super().__init__(host, tmp_path)
@@ -65,7 +73,16 @@ class GoalHost(LaneHost):
         super().configure(home, **{"goal": True, **lane})
 
     def end(self, task: str, report: str = "", *, stdout: str = "", **kwargs) -> None:
-        super().end(task, stdout=stdout or f"{_turn(report)}\n{_goal('complete')}", **kwargs)
+        super().end(task, stdout=stdout or f"{_COMPLETING}\n{_reporting(report)}", **kwargs)
+
+    def complete_goal(self, task: str) -> None:
+        """The goal of *task* is complete, and its driver knows; the report is still to come."""
+        ending = self.workdir / f"{task.split()[-1]}.ending"
+        draft = ending.with_suffix(".draft")
+        draft.write_text(json.dumps({"stdout": _COMPLETING, "code": 0}))
+        draft.rename(ending)
+        _wait_until(lambda: any(
+            b"Checked the widget." in path.read_bytes() for path in self.workdir.glob(".hermes-lane/goal-*/*")))
 
     def pid(self, name: str) -> int:
         return self._launched(name)[-1][0]
@@ -110,6 +127,35 @@ def test_run_that_ends_under_the_successor_reports_like_an_uninterrupted_one(lan
     assert lane.state(interrupted) == ("completed" if ending == "succeeded" else "error", "delivered")
     assert len(lane.launches("widget")) == 2
     assert lane.host.entries() == []
+
+
+def test_successor_delivers_the_report_written_after_the_goal_was_complete(lane):
+    old = lane.gateway()
+    delegation = lane.dispatch(old, "Build the widget")
+    lane.complete_goal("Build the widget")
+    new = _hand_over(lane, old, delegation)
+    assert lane.chats() == []
+    lane.end("Build the widget", stdout=_reporting("Built the widget."))
+
+    delivered = lane.only_delivery()
+    assert (delivered["gateway"], delivered["chat"]) == (new.pid, "123")
+    assert "Built the widget." in delivered["text"] and "verdict: completed" in delivered["text"]
+
+
+@pytest.mark.parametrize("by", ["stop-command", "somebody"])
+def test_completed_goal_is_no_failure_when_its_run_is_stopped_before_the_report(lane, by):
+    gateway = lane.gateway()
+    delegation = lane.dispatch(gateway, "Build the widget")
+    lane.complete_goal("Build the widget")
+    if by == "stop-command":
+        assert gateway.call("interrupt_chat", chat="123") == 1
+    else:
+        lane.stop_unit(delegation)
+
+    text = lane.only_delivery()["text"]
+    assert "verdict: completed" in text and "Checked the widget." in text
+    assert lane.state(delegation) == ("completed", "delivered")
+    assert _ended(lane.pid("widget"))
 
 
 def test_run_that_ended_between_two_gateways_is_reported_by_the_next_one(lane):
@@ -176,15 +222,39 @@ def test_stop_command_ends_the_run(lane, taken_over):
     assert len(lane.launches("widget")) == 1
 
 
+@pytest.mark.parametrize("taken_over", [False, True], ids=["first-gateway", "successor"])
+def test_only_the_conversation_that_started_the_run_sees_and_stops_it(lane, taken_over):
+    lane.configure(models=["provider/first", "provider/second"])
+    gateway = lane.gateway()
+    delegation = lane.dispatch(gateway, "Build the widget")
+    if taken_over:
+        gateway = _hand_over(lane, gateway, delegation)
+
+    assert gateway.call("control", action="list", chat="456")["subagents"] == []
+    refused = gateway.call("control", action="stop", chat="456", subagent_id=delegation)
+    assert "No live subagent" in refused["error"]
+    run, = gateway.call("control", action="list")["subagents"]
+    assert (run["subagent_id"], run["tool"], run["status"]) == (delegation, "delegate_backend_dev", "running")
+    assert not _ended(lane.pid("widget"))
+
+    assert gateway.call("control", action="stop", subagent_id=delegation)["status"] == "interrupt_requested"
+
+    delivered = lane.only_delivery()
+    assert (delivered["gateway"], delivered["chat"]) == (gateway.pid, "123")
+    assert "was interrupted before completing" in delivered["text"] and "Half of it is built." in delivered["text"]
+    assert _ended(lane.pid("widget"))
+    assert len(lane.launches("widget")) == 1
+    assert lane.host.entries() == []
+    assert gateway.call("control", action="list")["subagents"] == []
+
+
 def test_run_somebody_stopped_is_neither_a_success_nor_started_again(lane):
     lane.configure(models=["provider/first", "provider/second"])
     old = lane.gateway()
     delegation = lane.dispatch(old, "Build the widget")
     _hand_over(lane, old, delegation)
     pid = lane.pid("widget")
-    entry, = lane.host.entries()
-    systemctl = lane.host.home.parent / "bin" / "systemctl"  # the stand-in, by its full path
-    subprocess.run([systemctl, "stop", entry["systemd_unit"]], check=True)
+    lane.stop_unit(delegation)
 
     text = lane.only_delivery()["text"]
     assert "verdict: failed" in text and "Half of it is built." in text

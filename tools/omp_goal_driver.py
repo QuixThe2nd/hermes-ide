@@ -1,4 +1,4 @@
-"""Drive one ``omp --mode rpc`` goal run over its pipes until OMP reports the goal terminal.
+"""Drive one ``omp --mode rpc`` goal run over its pipes until OMP is done with the goal.
 
 OMP exits when its stdin closes, so a goal run cannot outlive the process that holds that pipe. A
 gateway whose restart would end the run therefore starts this file as a program, in a system service of
@@ -23,6 +23,10 @@ from typing import Any, Callable, Dict, List, Mapping, Optional
 # ``complete`` mean the goal stopped early and the run failed.
 _GOAL_COMPLETED = "complete"
 _GOAL_STOPPED = frozenset({"paused", "budget-limited", "dropped"})
+
+# How long OMP may go on once the goal is complete. The model still writes its report then, which takes a
+# slow one a few minutes; an OMP that went quiet holds back the finished run's result no longer than this.
+_REPORT_SECONDS = 300
 
 
 def integer_status(value: Any) -> Optional[int]:
@@ -56,46 +60,51 @@ def read_event_error(event: Mapping[str, Any]) -> tuple[Optional[str], Optional[
 
 def drive_goal(
     argv: List[str], objective: str, *, timeout_seconds: int = 0,
-    on_state: Callable[[Dict[str, Any]], None] = lambda state: None, **popen: Any,
+    on_state: Callable[[Dict[str, Any]], None] = lambda state: None,
+    interrupted: Optional[Callable[[], bool]] = None, **popen: Any,
 ) -> Dict[str, Any]:
-    """Run OMP until the goal is terminal, then end it. Returns ``{final_report, error, completed, active}``.
+    """Run OMP until it is done with the goal, then end it. Returns the state: ``final_report``, ``error``,
+    ``completed``, ``active`` and ``report``, the texts of the turns after the one that completed the goal.
 
-    ``timeout_seconds`` > 0 bounds the run. ``on_state`` sees the state after each frame."""
+    ``timeout_seconds`` > 0 bounds the run. ``on_state`` sees the state after each frame. The run is ended once
+    *interrupted* says so; unless the goal was complete by then, the state gets ``stopped``."""
     process = subprocess.Popen(
         argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         text=True, encoding="utf-8", errors="replace", bufsize=1, **popen,
     )
-    state = {"final_report": "", "error": None, "completed": False, "active": False}
+    state = {"final_report": "", "error": None, "completed": False, "active": False, "report": None}
     try:
         deadline = time.monotonic() + int(timeout_seconds) if int(timeout_seconds) > 0 else None
-        _goal_session(process, objective, deadline, state, on_state)
+        _goal_session(process, objective, deadline, state, on_state, interrupted)
     finally:
         _terminate(process)
     return state
 
 
-def _goal_session(process: subprocess.Popen, task: str, deadline, state: dict, on_state) -> None:
-    """Speak JSONL with the RPC child until the goal reaches a terminal state.
+def _goal_session(process: subprocess.Popen, task: str, deadline, state: dict, on_state, interrupted) -> None:
+    """Speak JSONL with the RPC child until it is done with the goal.
 
-    Mutates ``state`` (final_report / error / completed / active). One command
-    is sent — ``goal create`` with the objective — after the ready frame, and
-    no user prompt; the last ``turn_end`` assistant text is kept as the
-    wrap-up report whatever the outcome.
+    Mutates ``state``. One command is sent — ``goal create`` with the objective — after the ready frame, and
+    no user prompt. The model completes the goal with a tool call and writes its report after the result of
+    that call, so a completed goal is read on until OMP finished its work. Nothing that happens during that
+    wait makes the run a failure.
     """
     command_id = 1
     selector = selectors.DefaultSelector()
     selector.register(process.stdout, selectors.EVENT_READ)
-    buffer = ""
+    buffer = b""  # a read may end in the middle of a character, a line does not
     while True:
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                state["error"] = state["error"] or "OMP goal run exceeded timeout_seconds"
-                return
-            events = selector.select(remaining)
-        else:
-            events = selector.select()
-        if not events:
+        if interrupted is not None and interrupted():
+            if state["error"] or not state["completed"]:
+                state.update(completed=False, stopped=True, error="interrupted")
+            return
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            _fail(state, "OMP goal run exceeded timeout_seconds")
+            return
+        if interrupted is not None:
+            remaining = 0.5 if remaining is None else min(remaining, 0.5)
+        if not selector.select(remaining):
             continue
         chunk = os.read(process.stdout.fileno(), 65536)
         if not chunk:
@@ -103,12 +112,12 @@ def _goal_session(process: subprocess.Popen, task: str, deadline, state: dict, o
                 ending = f"exited with code {process.wait(timeout=5)}"  # a little after its output closed
             except subprocess.TimeoutExpired:
                 ending = "closed its output"
-            state["error"] = state["error"] or f"OMP {ending} before the goal completed"
+            _fail(state, f"OMP {ending} before the goal completed")
             return
-        buffer += chunk.decode("utf-8", errors="replace")
-        while "\n" in buffer:
-            line, buffer = buffer.split("\n", 1)
-            line = line.strip()
+        buffer += chunk
+        while b"\n" in buffer:
+            raw, buffer = buffer.split(b"\n", 1)
+            line = raw.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
             try:
@@ -117,10 +126,20 @@ def _goal_session(process: subprocess.Popen, task: str, deadline, state: dict, o
                 continue
             if not isinstance(frame, dict):
                 continue
+            completed = state["completed"]
             over = _handle_goal_frame(process, frame, command_id, task, state)
             on_state(state)
-            if over is not None:
+            if over:
                 return
+            if state["completed"] and not completed:
+                limit = time.monotonic() + _REPORT_SECONDS
+                deadline = limit if deadline is None else min(deadline, limit)
+
+
+def _fail(state: dict, error: str) -> None:
+    """The first error stands. A goal that is complete stays complete."""
+    if not state["completed"]:
+        state["error"] = state["error"] or error
 
 
 def _handle_goal_frame(process, frame, command_id, task, state) -> Optional[bool]:
@@ -129,35 +148,59 @@ def _handle_goal_frame(process, frame, command_id, task, state) -> Optional[bool
     if kind == "ready":
         _send_goal_create(process, command_id, task)
         return None
-    if kind == "turn_end":
-        text = _assistant_text(frame.get("message"))
-        if text:
-            state["final_report"] = text
-        return None
     if kind == "response" and frame.get("id") == command_id:
         if frame.get("success") is False:
             message = frame.get("message") or frame.get("error") or "unknown error"
-            state["error"] = state["error"] or f"OMP goal create refused: {message}"
+            _fail(state, f"OMP goal create refused: {message}")
             return True
         data = frame.get("data")
         goal = data.get("goal") if isinstance(data, Mapping) else None
         return _apply_goal_status(goal, state)
-    if kind == "goal_updated":
-        return _apply_goal_status(frame.get("goal"), state)
+    return _GOAL_FRAMES.get(kind, _on_other_frame)(frame, state)
+
+
+def _on_turn_start(_frame: dict, state: dict) -> None:
+    # The turn that completes the goal ends after it, but its text was written before.
+    if state["completed"] and state["report"] is None:
+        state["report"] = []
+
+
+def _on_turn_end(frame: dict, state: dict) -> None:
+    message = frame.get("message")
+    text = _assistant_text(message)
+    if not text.strip():
+        return
+    if state["report"] is None:
+        state["final_report"] = text
+        return
+    state["final_report"] = "\n\n".join([*state["report"], text])
+    if message.get("stopReason") not in ("error", "aborted"):  # OMP repeats such a request, text and all
+        state["report"].append(text)
+
+
+def _on_agent_end(frame: dict, state: dict) -> Optional[bool]:
+    if not state["completed"]:
+        return _on_other_frame(frame, state)
+    # ``isTerminal`` is False when OMP goes on by itself: a retry, a reminder, a background job. A frame that
+    # is too large to send loses the field.
+    return frame.get("isTerminal") is not False
+
+
+def _on_other_frame(frame: dict, state: dict) -> None:
     frame_error, _status = read_event_error(frame)
-    if frame_error and not state["error"]:
+    if frame_error:
         # Sticky: the run may still complete, but a failing exit keeps it.
-        state["error"] = frame_error
-    return None
+        _fail(state, frame_error)
 
 
 def _apply_goal_status(goal: Any, state: dict) -> Optional[bool]:
     """Classify one goal sighting; truthy return ends the drive."""
+    if state["completed"]:
+        return None
     if goal is None:
         if state["active"]:
             # The goal object goes null once goal mode exits after completion.
             state["completed"] = True
-            return True
         return None
     status = goal.get("status") if isinstance(goal, Mapping) else None
     if status == "active":
@@ -165,11 +208,18 @@ def _apply_goal_status(goal: Any, state: dict) -> Optional[bool]:
         return None
     if status == _GOAL_COMPLETED:
         state["completed"] = True
-        return True
     if status in _GOAL_STOPPED:
-        state["error"] = state["error"] or f"OMP goal stopped early: {status}"
+        _fail(state, f"OMP goal stopped early: {status}")
         return True
     return None
+
+
+_GOAL_FRAMES: Dict[str, Callable[[dict, dict], Optional[bool]]] = {
+    "turn_start": _on_turn_start,
+    "turn_end": _on_turn_end,
+    "agent_end": _on_agent_end,
+    "goal_updated": lambda frame, state: _apply_goal_status(frame.get("goal"), state),
+}
 
 
 def _assistant_text(message: Any) -> str:
