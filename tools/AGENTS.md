@@ -144,7 +144,9 @@ previous version lack it. Never put a key or an environment value there. A file 
 to the run, not to the gateway: whoever sees the run end removes it. Only that row reports the run; the
 process entry of an omp run has no watcher, and a claude run has no entry. A closing gateway does not
 interrupt such a delegation (`async_delegation.py::interrupt_all`): between two runs that would report the
-first one's failure as the result. `/stop` still ends it. omp exits when its stdin closes, so a goal lane
+first one's failure as the result. Nor does a restart wait for it: it has no time limit, and the next
+gateway can finish it. `/stop` still ends it. A run the row could not name belongs to this gateway alone:
+the restart waits for it, and a forced stop ends it. omp exits when its stdin closes, so a goal lane
 runs `omp_goal_driver.py` in the unit: it holds omp's pipes, keeps the timeout and prints the goal's
 state, whose last line is the result (`delegate_tool_omp.py::_collect_detached_goal`). The model completes
 the goal with a tool call and writes its report after it, so the driver reads on until omp's terminal

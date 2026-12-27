@@ -177,6 +177,7 @@ def _serve_chats(log: str, profiles: tuple[str, ...] = (), reviewer_reply: str =
     from agent.secret_scope import set_multiplex_active
     from gateway import run_notifications
     from gateway.config import Platform
+    from gateway.platforms.event import ProcessingOutcome, settle_replay_completion
     from tests.gateway.restart_test_helpers import RestartTestAdapter, make_restart_runner
     from tools import delegate_tool_omp
 
@@ -204,6 +205,7 @@ def _serve_chats(log: str, profiles: tuple[str, ...] = (), reviewer_reply: str =
         async def handle_message(self, event) -> None:
             self._log("turn", event.source.chat_id, event.text)
             event._gateway_accepted = True
+            settle_replay_completion(event, ProcessingOutcome.SUCCESS)  # as the launch of the agent run does
 
         async def send(self, chat_id, content, reply_to=None, metadata=None):
             self._log("message", chat_id, content)
