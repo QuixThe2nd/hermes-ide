@@ -40,13 +40,18 @@ def _command_line(event: str, args: tuple) -> tuple[str, dict | None]:
 
 @functools.cache
 def install() -> None:
-    """Refuse writes to the real unit directories and unit-file ``systemctl`` calls in this process."""
-    import pwd
+    """Refuse writes to the real unit directories and unit-file ``systemctl`` calls in this process.
 
+    Does nothing on a host without any unit directory.
+    """
     roots = ["/etc/systemd"]
-    with contextlib.suppress(KeyError):  # a uid without an account has no user units
+    with contextlib.suppress(ImportError, KeyError):  # Windows has no pwd; a uid may have no account
+        import pwd
+
         # The account's home, not $HOME: tests point $HOME at a sandbox and may write user units there.
         roots.append(f"{pwd.getpwuid(os.getuid()).pw_dir}/.config/systemd")
+    if not any(map(os.path.isdir, roots)):
+        return
     unit_roots = [os.path.realpath(root) for root in roots]
     systemctl = os.path.realpath(shutil.which("systemctl", path=_SYSTEM_PATH) or "/usr/bin/systemctl")
 

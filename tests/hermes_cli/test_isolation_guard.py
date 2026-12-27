@@ -6,14 +6,17 @@ does not exist, and systemctl rejects the unknown option before acting.
 """
 
 import os
-import pwd
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.platforms("linux")
+pwd = pytest.importorskip("pwd")
+pytestmark = [
+    pytest.mark.platforms("linux"),
+    pytest.mark.skipif(not os.path.isdir("/etc/systemd"), reason="the guard is off without unit directories"),
+]
 
 UNIT = "/etc/systemd/system/hermes-guard-test-missing/x.service"
 USER_UNIT = f"{pwd.getpwuid(os.getuid()).pw_dir}/.config/systemd/user/hermes-guard-test-missing/x.service"
