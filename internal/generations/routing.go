@@ -28,6 +28,11 @@ type AttachedGeneration struct {
 	// PID is the gateway process behind the generation (0 = unknown);
 	// target-PID routing matches on it.
 	PID int `json:"pid"`
+	// StartTime and Home identify that process (0 and "" = unknown). They
+	// bar work handed over by a newer gateway or by one of another home,
+	// see HandoffBarred.
+	StartTime int64  `json:"start_time,omitempty"`
+	Home      string `json:"home,omitempty"`
 }
 
 // RoutingState is the hub router's state snapshot the decision runs on.

@@ -20,7 +20,7 @@ from gateway.platforms.event import MessageEvent, ProcessingOutcome, awaits_turn
 from hermes_constants import get_hermes_home
 from plugins.platforms.discord.hub import default_socket_path
 from plugins.platforms.discord.hub_client import (
-    DiscordHubClientAdapter, HubControlClientMixin, ack_hub_delivery,
+    DiscordHubClientAdapter, HubControlClientMixin, ack_hub_delivery, hand_event_to_hub,
 )
 from plugins.platforms.matrix.adapter import MatrixAdapter
 
@@ -267,13 +267,13 @@ class MatrixHubClientAdapter(HubControlClientMixin, MatrixAdapter):
                 # A background result goes only from a stopping gateway to its successor, never back.
                 if owner and (not awaits_turn(event) or getattr(self.gateway_runner, "_draining", False)):
                     record = serialize_drain_event(session_key, event)
-                    generation = await self._call("route", {
+                    await self._call("route", {
                         "session_key": session_key,
                         "record": record,
                     })
-                    event._gateway_accepted = generation is not None
-                    if event._gateway_accepted:
-                        settle_replay_completion(event, ProcessingOutcome.SUCCESS)
+                    # The hub now owns the record, even while it only holds it for a later gateway.
+                    event._gateway_accepted = True
+                    settle_replay_completion(event, ProcessingOutcome.SUCCESS)
                 return
             version = registration.get("version")
             if version is None:
@@ -399,29 +399,9 @@ class MatrixHubClientAdapter(HubControlClientMixin, MatrixAdapter):
     async def handoff_event(self, event: MessageEvent, session_key: str, *,
                             target_pid: Optional[int] = None) -> bool:
         """Return an event to the hub; only an accepted RPC transfers its outcome."""
-        from gateway.run_drain_queue import serialize_drain_event
-
-        try:
-            record = serialize_drain_event(session_key, event)
-            handoffs = list(getattr(event, "_hub_handoffs", None) or [])
-            if handoffs:
-                record["_matrix_hub_version_handoffs"] = handoffs
-            accepted = await self._call("handoff", {
-                "session_key": session_key,
-                "version": self._session_versions.get(session_key, 0),
-                "event_version": getattr(event, "_hub_version", None),
-                "record": record,
-                "target_pid": target_pid,
-            })
-            if accepted is not True:
-                event._gateway_accepted = False
-                return False
-            event._gateway_accepted = True
-            return True
-        except (ConnectionError, OSError, RuntimeError, ValueError) as exc:
-            event._gateway_accepted = False
-            logger.error("[%s] Matrix hub handoff failed for %s: %s", self.name, session_key, exc)
-            return False
+        return await hand_event_to_hub(
+            self, self._hub_label, "_matrix_hub_version_handoffs", event, session_key,
+            target_pid=target_pid)
 
     async def _handle_message_while_active(self, event: MessageEvent, session_key: str) -> None:
         runner = self.gateway_runner

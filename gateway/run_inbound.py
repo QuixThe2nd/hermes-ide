@@ -17,6 +17,7 @@ import re
 import time
 from contextlib import suppress
 from gateway.config import Platform
+from gateway.overlap_drain import settle_refused_event
 from gateway.platforms.base import DeferredReply, EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, awaits_turn, settle_replay_completion
 from gateway.run_common import _UNSET
@@ -598,50 +599,6 @@ class GatewayInboundMixin:
             tool_reason=_INTERRUPT_TOOL_REASON_EVICTED)
         self._drop_turn_slot(_quick_key, run_generation=_generation_at_interrupt)
 
-    def _hm_merge_pending_for_source(
-        self, source: SessionSource, _quick_key: str, event: "MessageEvent", *, merge_text: bool = False
-    ) -> None:
-        """Merge *event* into the source adapter's pending slot (no-op without an adapter)."""
-        from gateway.platforms.base import merge_pending_message_event
-        adapter = self._delivery_adapter_for(source)
-        if adapter:
-            merge_pending_message_event(adapter._pending_messages, _quick_key, event, merge_text=merge_text)
-
-    async def _hm_busy_slash_or_photo(
-        self, event: "MessageEvent", source: SessionSource, _quick_key: str
-    ) -> Tuple[bool, Optional[str]]:
-        """Slash-command / photo-burst handling on the busy fast-path → ``(handled, result)``. Each
-        command's mid-run behavior is declared on its CommandDef (busy_policy / busy_handler)."""
-        from gateway.run import logger
-
-        from hermes_cli.commands import resolve_command as _resolve_cmd_inner
-        _evt_cmd = event.get_command()
-        _cmd_def_inner = _resolve_cmd_inner(_evt_cmd) if _evt_cmd else None
-
-        if _cmd_def_inner:
-            # /status and /context are intentionally pre-gate so users always see session state.
-            if _cmd_def_inner.name == "status":
-                return True, await self._handle_status_command(event)
-            if _cmd_def_inner.name == "context":
-                return True, await self._handle_context_command(event)
-            # Slash access control mirrors the cold-path gate so non-admins can't bypass gating
-            # just because an agent is busy. /help and /whoami are the always-allowed floor.
-            _denied = self._check_slash_access(source, _cmd_def_inner.name)
-            if _denied is not None:
-                return True, _denied
-            # Any recognized slash command dispatches per its declared busy_policy (dispatch /
-            # interrupt_then_dispatch / reject). Unrecognized commands and plain text fall through.
-            return True, await self._dispatch_busy_slash_command(event, _cmd_def_inner, _quick_key, source)
-
-        # Photo bursts arrive as near-simultaneous updates — never interrupt for a
-        # photo-only follow-up; adapter-level batching absorbs them.
-        if event.message_type == MessageType.PHOTO:
-            logger.debug("PRIORITY photo follow-up for session %s — queueing without interrupt", _quick_key)
-            self._hm_merge_pending_for_source(source, _quick_key, event)
-            return True, None
-        return False, None
-
-
     @staticmethod
     def _hm_text_only(event: "MessageEvent") -> bool:
         return event.message_type == MessageType.TEXT and not event.media_urls and not event.media_types
@@ -701,64 +658,6 @@ class GatewayInboundMixin:
             return False
         state = self._peek_session_state(session_key)
         return state is not None and state.turn.agent is _AGENT_PENDING_SENTINEL
-
-    async def _hm_handle_running_session_message(
-        self, event: "MessageEvent", source: SessionSource, _quick_key: str
-    ) -> Optional[str]:
-        """Fast-path while this session's agent is running: interrupt by default (minimal latency);
-        subagent and compression protection demote to queue."""
-        from gateway.run import logger
-
-        from gateway.run import _AGENT_PENDING_SENTINEL
-        _handled, _result = await self._hm_busy_slash_or_photo(event, source, _quick_key)
-        if _handled:
-            return _result
-
-        _ra_state = self._peek_session_state(_quick_key)
-        running_agent = _ra_state.turn.agent if _ra_state else None
-        if self._resume_claim_event_consumes_sentinel(event, _quick_key):
-            # The startup auto-resume turn inherits its own pre-claim; the cold
-            # path (get-or-create session → claim → _handle_message_with_agent)
-            # owns it instead of queueing it behind the sentinel it claimed.
-            return await self._handle_message(event)
-        if running_agent is _AGENT_PENDING_SENTINEL:  # agent still being set up
-            if event.get_command() == "stop":  # force-clean the sentinel so the session is unlocked
-                self._release_running_agent_state(_quick_key)
-                logger.info("HARD STOP (pending) for session %s — sentinel cleared", _quick_key)
-                return EphemeralReply("⚡ Force-stopped. The agent was still starting — session unlocked.")
-            if getattr(event, "internal", False):
-                # Internal wakes ride the FIFO as their own turn — never merged
-                # into the human head slot (a wake is not user text).
-                self._queue_or_replace_pending_event(_quick_key, event)
-            else:
-                self._hm_merge_pending_for_source(source, _quick_key, event, merge_text=True)  # picked up after start
-            return None
-        from gateway.overlap_restart import (
-            admits_local_drain_turn, admits_owned_work, handoff_overlap_event,
-        )
-        if self._draining and not admits_owned_work(self, event.source) \
-                and not admits_local_drain_turn(self, event.source):
-            if await handoff_overlap_event(
-                self, event, _quick_key, require_successor_ready=True,
-            ):
-                return None
-            return DeferredReply(
-                f"⏳ Gateway is {self._status_action_gerund()} and is not accepting another turn right now."
-            )
-        # Subagent protection: an interrupt cascades through ``_active_children`` and aborts
-        # in-flight delegate_task work (/stop reached its handler above — still an escape hatch).
-        # Compression protection: an interrupt would start a new turn on the pre-rotation parent
-        # while compression rotates the id away, forking orphaned siblings.
-        if self._agent_has_active_subagents(running_agent):
-            _demote = "because the running agent has active subagents (#30170)"
-        elif await self._session_has_compression_in_flight(_quick_key):
-            _demote = "because context compression is in flight (#56391)"
-        else:
-            await self._hm_busy_interrupt(event, source, running_agent, _quick_key)
-            return None
-        logger.info("PRIORITY interrupt demoted to queue for session %s %s", _quick_key, _demote)
-        self._queue_or_replace_pending_event(_quick_key, event)
-        return None
 
     def _hm_quick_commands(self) -> dict:
         """User-defined ``quick_commands`` mapping from config (empty dict when unset/malformed)."""
@@ -1006,17 +905,13 @@ class GatewayInboundMixin:
         ``(handled, result, command)``; an alias quick command rewrites ``command``."""
         from gateway.run import logger
 
-        from gateway.overlap_restart import (
-            admits_local_drain_turn, admits_owned_work, handoff_overlap_event,
-        )
+        from gateway.overlap_restart import admits_local_drain_turn, admits_owned_work
         if self._draining and not admits_owned_work(self, event.source) \
                 and not admits_local_drain_turn(self, event.source):
-            if await handoff_overlap_event(
+            return True, await settle_refused_event(
                 self, event, self._session_key_for_source(event.source),
-                require_successor_ready=True,
-            ):
-                return True, None, command
-            return True, f"⏳ Gateway is {self._status_action_gerund()} and is not accepting new work right now.", command
+                f"⏳ Gateway is {self._status_action_gerund()} and is not accepting new work right now.",
+            ), command
 
         # User-defined quick commands (bypass agent loop, no LLM call)
         qcmd = self._hm_quick_commands().get(command) if command else None
@@ -1810,13 +1705,7 @@ class GatewayInboundMixin:
                     _cmd_def_inner.name, source
                 )
                 if _drain_notice is not None:
-                    from gateway.overlap_restart import handoff_overlap_event
-
-                    if await handoff_overlap_event(
-                        self, event, _quick_key, require_successor_ready=True,
-                    ):
-                        return None
-                    return _drain_notice
+                    return await settle_refused_event(self, event, _quick_key, _drain_notice)
 
             # Any recognized slash command: dispatch according to its
             # declared busy_policy (dispatch / interrupt_then_dispatch /
@@ -1830,7 +1719,6 @@ class GatewayInboundMixin:
             from gateway.overlap_restart import (
                 admits_local_drain_turn,
                 admits_owned_work as _admits_overlap_work,
-                handoff_overlap_event,
             )
             _overlap_owned = _admits_overlap_work(self, source)
             # Drain refusals/queueing below apply only where this process is
@@ -1841,19 +1729,13 @@ class GatewayInboundMixin:
                 self._draining and not _overlap_owned
                 and not admits_local_drain_turn(self, source)
             )
-            if _drain_refuses and await handoff_overlap_event(
-                self, event, _quick_key, require_successor_ready=True,
-            ):
-                return None
+            if _drain_refuses:
+                # An in-memory merge into the running turn would die with the
+                # process bounce, for a photo just as for text.
+                return await settle_refused_event(
+                    self, event, _quick_key, self._busy_drain_admission(event, _quick_key))
             if event.message_type == MessageType.PHOTO:
                 logger.debug("PRIORITY photo follow-up for session %s — queueing without interrupt", _quick_key)
-                if _drain_refuses:
-                    # Drain window: an in-memory-only merge would die with the
-                    # process bounce. Route through the durable drain queue
-                    # when the busy policy allows it (the photo merge happens
-                    # inside it); cap/IO failure gets the honest drain refusal,
-                    # same answer text follow-ups get — never a silent loss.
-                    return self._busy_drain_admission(event, _quick_key)
                 self._merge_accepted_event(_quick_key, event)
                 return None
 
@@ -1866,8 +1748,6 @@ class GatewayInboundMixin:
                 self._release_running_agent_state(_quick_key)
                 logger.info("HARD STOP (pending) for session %s — sentinel cleared", _quick_key)
                 return EphemeralReply("⚡ Force-stopped. The agent was still starting — session unlocked.")
-            if _drain_refuses:
-                return None if awaits_turn(event) else self._busy_drain_admission(event, _quick_key)
             # Queue what arrives before the agent is ready. An internal event (resume wake,
             # background result) also waits for a live turn, as in _handle_active_session_busy_message:
             # an interrupt or steer would pass on its text and leave the event behind.
@@ -2055,18 +1935,12 @@ class GatewayInboundMixin:
         # rewritten command is gated under its FINAL name.
         _cold_drain_notice = self._slash_drain_gate_notice(canonical, source)
         if _cold_drain_notice is not None:
-            from gateway.overlap_restart import handoff_overlap_event
-
-            if await handoff_overlap_event(
-                self, event, _quick_key, require_successor_ready=True,
-            ):
-                return None
             # Plain text / media the gate refused keeps the honest notice: a
             # restart never durably snapshots another chat's drain-window
             # message (user contract, Nov 2026) — the hub hands NEW messages
             # to the successor, and a non-hub platform's user re-sends after
             # the bounce. Slash commands keep the notice too.
-            return None if awaits_turn(event) else _cold_drain_notice
+            return await settle_refused_event(self, event, _quick_key, _cold_drain_notice)
 
         plain_handler = self._gateway_plain_command_handlers().get(canonical)
         if plain_handler is not None:

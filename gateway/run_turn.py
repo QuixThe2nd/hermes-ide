@@ -6320,15 +6320,17 @@ class GatewayTurnMixin:
 
         from gateway.overlap_restart import admits_local_drain_turn
         if self._draining and (pending_event or pending) and not admits_local_drain_turn(self, source):
-            # Hub transports redeliver through the successor, so their queued
-            # follow-ups are dropped here. A non-handoff adapter has no such
-            # redelivery: its follow-up was admitted locally and must run as
-            # the next turn of this process, or it is silently lost.
-            logger.info(
-                "Discarding pending follow-up for session %s during gateway %s",
-                session_key or "?", self._status_action_label(),
-            )
-            settle_replay_completion(pending_event, ProcessingOutcome.DEFERRED)
+            # A hub transport must not start another turn here: the follow-up goes
+            # to the newest gateway once the chat is idle. A non-handoff adapter
+            # admitted its follow-up locally and runs it as this process's next turn.
+            if pending_event is not None:
+                from gateway.overlap_drain import keep_follow_up
+                keep_follow_up(self, adapter, session_key, pending_event)
+            else:
+                logger.info(
+                    "Discarding pending follow-up for session %s during gateway %s",
+                    session_key or "?", self._status_action_label(),
+                )
             pending_event = None
             pending = None
         return pending_event, pending
@@ -6788,7 +6790,6 @@ class GatewayTurnMixin:
             _finish_queued_followup_result,
             _float_env,
             _interim_metadata,
-            _is_control_interrupt_message,
             _load_gateway_config,
             _non_conversational_metadata,
             _platform_config_key,
@@ -7980,71 +7981,8 @@ class GatewayTurnMixin:
             result = result_holder[0]
             adapter = self._adapter_for_source(source)
 
-            # Get pending message from adapter.
-            # Use session_key (not source.chat_id) to match adapter's storage keys.
-            pending = None
-            if result and adapter and session_key:
-                pending_event = self._next_queued_event(session_key, adapter, result)
-                if result.get("interrupted") and not pending_event and result.get("interrupt_message"):
-                    interrupt_message = result.get("interrupt_message")
-                    if _is_control_interrupt_message(interrupt_message):
-                        logger.info(
-                            "Ignoring control interrupt message for session %s: %s",
-                            session_key or "?",
-                            interrupt_message,
-                        )
-                    else:
-                        pending = interrupt_message
-                elif pending_event:
-                    # Transcribe audio media on the dequeued event BEFORE it is
-                    # handed back as the next user turn, so queued/interrupting
-                    _pending_text = pending_event.text or ""
-                    pending = _pending_text or _build_media_placeholder(pending_event)
-                    if pending:
-                        logger.debug("Processing queued message after agent completion: '%s...'", pending[:40])
-
-            # Leftover /steer: if a steer arrived after the last tool batch
-            # (e.g. during the final API call), the agent couldn't inject it
-            # and returned it in result["pending_steer"]. Deliver it as the
-            # next user turn so it isn't silently dropped.
-            if result and not pending and not pending_event:
-                _leftover_steer = result.get("pending_steer")
-                if _leftover_steer:
-                    pending = _leftover_steer
-                    logger.debug("Delivering leftover /steer as next turn: '%s...'", pending[:40])
-
-            # Safety net: if the pending text is a slash command (e.g. "/stop",
-            # "/new"), discard it — commands should never be passed to the agent
-            # as user input.  The primary fix is in base.py (commands bypass the
-            # active-session guard), but this catches edge cases where command
-            # text leaks through the interrupt_message fallback.
-            if pending and pending.strip().startswith("/"):
-                _pending_parts = pending.strip().split(None, 1)
-                _pending_cmd_word = _pending_parts[0][1:].lower() if _pending_parts else ""
-                if _pending_cmd_word:
-                    try:
-                        from hermes_cli.commands import resolve_command as _rc_pending
-                        if _rc_pending(_pending_cmd_word):
-                            logger.info(
-                                "Discarding command '/%s' from pending queue — "
-                                "commands must not be passed as agent input",
-                                _pending_cmd_word,
-                            )
-                            pending_event = None
-                            pending = None
-                    except Exception:
-                        pass
-
-            from gateway.overlap_restart import admits_local_drain_turn
-            if self._draining and (pending_event or pending) and not admits_local_drain_turn(self, source):
-                logger.info(
-                    "Discarding pending follow-up for session %s during gateway %s",
-                    session_key or "?",
-                    self._status_action_label(),
-                )
-                settle_replay_completion(pending_event, ProcessingOutcome.DEFERRED)
-                pending_event = None
-                pending = None
+            pending_event, pending = await self._run_agent_drain_pending(
+                result, adapter, source, session_key)
 
             if pending_event or pending:
                 logger.debug("Processing pending message: '%s...'", pending[:40])

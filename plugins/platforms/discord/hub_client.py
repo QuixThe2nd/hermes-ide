@@ -55,6 +55,44 @@ async def ack_hub_delivery(adapter: Any, hub_label: str, session_key: str,
                      adapter.name, hub_label, exc_info=True)
 
 
+async def hand_event_to_hub(adapter: Any, hub_label: str, handoff_field: str,
+                            event: MessageEvent, session_key: str, *,
+                            target_pid: Optional[int] = None) -> bool:
+    """Return an event to the hub, for every hub-attached client adapter.
+
+    The hub never delivered an internal event this gateway started itself, so
+    the handoff fence cannot match it, and would refuse all but the first of
+    several that share one anchor message id. They are routed as new work, with
+    this generation on the trail so that they do not come back. The hub keeps a
+    routed record it cannot deliver yet, so any answer means it has the event.
+    """
+    from gateway.run_drain_queue import serialize_drain_event
+
+    event._gateway_accepted = False
+    try:
+        record = serialize_drain_event(session_key, event)
+        handoffs = list(getattr(event, "_hub_handoffs", None) or [])
+        event_version = getattr(event, "_hub_version", None)
+        if event.internal is True and event_version is None and target_pid is None:
+            record[handoff_field] = [*handoffs, adapter._generation_id]
+            await adapter._call("route", {"session_key": session_key, "record": record})
+            event._gateway_accepted = True
+            return True
+        if handoffs:
+            record[handoff_field] = handoffs
+        event._gateway_accepted = await adapter._call("handoff", {
+            "session_key": session_key,
+            "version": adapter._session_versions.get(session_key, 0),
+            "event_version": event_version,
+            "record": record,
+            "target_pid": target_pid,
+        }) is True
+    except (ConnectionError, OSError, RuntimeError, ValueError) as exc:
+        logger.error("[%s] %s handoff failed for %s: %s",
+                     adapter.name, hub_label, session_key, exc)
+    return event._gateway_accepted
+
+
 class HubControlClientMixin:
     """Answers controls the hub sends to a generation, for every hub-attached
     adapter: each one gets a ``control_result``, because the hub blocks on it.
@@ -227,30 +265,9 @@ class HubOverlapClientMixin(HubControlClientMixin):
     async def handoff_event(self, event: MessageEvent, session_key: str, *,
                             target_pid: Optional[int] = None) -> bool:
         """Return an event to the hub; only an accepted RPC transfers its outcome."""
-        from gateway.run_drain_queue import serialize_drain_event
-
-        try:
-            record = serialize_drain_event(session_key, event)
-            handoffs = list(getattr(event, "_hub_handoffs", None) or [])
-            if handoffs:
-                record[self._hub_version_handoff_field] = handoffs
-            accepted = await self._call("handoff", {
-                "session_key": session_key,
-                "version": self._session_versions.get(session_key, 0),
-                "event_version": getattr(event, "_hub_version", None),
-                "record": record,
-                "target_pid": target_pid,
-            })
-            if accepted is not True:
-                event._gateway_accepted = False
-                return False
-            event._gateway_accepted = True
-            return True
-        except (ConnectionError, OSError, RuntimeError, ValueError) as exc:
-            event._gateway_accepted = False
-            logger.error("[%s] %s handoff failed for %s: %s",
-                         self.name, self._hub_label, session_key, exc)
-            return False
+        return await hand_event_to_hub(
+            self, self._hub_label, self._hub_version_handoff_field, event, session_key,
+            target_pid=target_pid)
 
     async def _handle_message_while_active(self, event: MessageEvent, session_key: str) -> None:
         runner = self.gateway_runner
@@ -624,13 +641,13 @@ class DiscordHubClientAdapter(HubOverlapClientMixin, BasePlatformAdapter):
                 # A background result goes only from a stopping gateway to its successor, never back.
                 if owner and (not awaits_turn(event) or getattr(self.gateway_runner, "_draining", False)):
                     record = serialize_drain_event(session_key, event)
-                    generation = await self._call("route", {
+                    await self._call("route", {
                         "session_key": session_key,
                         "record": record,
                     })
-                    event._gateway_accepted = generation is not None
-                    if event._gateway_accepted:
-                        settle_replay_completion(event, ProcessingOutcome.SUCCESS)
+                    # The hub now owns the record, even while it only holds it for a later gateway.
+                    event._gateway_accepted = True
+                    settle_replay_completion(event, ProcessingOutcome.SUCCESS)
                 return
             version = registration.get("version")
             if version is None:

@@ -6719,6 +6719,7 @@ class GatewayRunner(
         ``handoff_overlap_event`` while the predecessor drains, and a
         non-hub platform's user re-sends after the bounce. Parking in the
         in-memory FIFO would promise a queue the process bounce destroys.
+        Internal events do not get this answer, see ``settle_refused_event``.
         """
         return DeferredReply(
             f"⏳ Gateway is {self._status_action_gerund()} and is not "
