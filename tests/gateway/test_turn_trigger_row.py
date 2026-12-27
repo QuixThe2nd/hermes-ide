@@ -6,7 +6,6 @@ The wording itself is pinned by the shared table (test_context_injection_labels.
 """
 import asyncio
 import json
-import queue
 import sys
 import time
 from types import SimpleNamespace
@@ -22,6 +21,7 @@ from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource, build_session_key
 from gateway.session_context import clear_session_vars, set_session_vars
 from tools import async_delegation as delegation
+from tools.async_delegation_handover import record_detached_run
 from tools.process_registry import process_registry
 from tools.terminal_tool import _handle_terminal
 
@@ -224,20 +224,38 @@ async def test_delegations_that_finish_together_are_counted(gateway):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("words,row", [
-    ({"description": "fix the login page"}, "background task ended, result unknown: fix the login page"),
-    ({}, "background task ended, result unknown: long brief"),  # written before descriptions were kept
+@pytest.mark.parametrize("words,detail", [
+    ({"description": "fix the login page"}, "fix the login page"),
+    ({}, "long brief"),  # written before descriptions were kept
 ])
-async def test_a_delegation_whose_gateway_died_keeps_its_description(gateway, words, row):
-    delegation._persist_dispatch({"delegation_id": "d1", "goal": "long brief", "session_key": KEY,
-                                  "dispatched_at": time.time(), **words})
+@pytest.mark.parametrize("kind,output,ending", [
+    ("", None, "ended, result unknown"),  # its work died with the gateway; the others ran on in a service
+    (delegation.RESULT_KIND_LANE, {"type": "turn_end", "message": {"content": [{"text": "Built."}]}}, "finished"),
+    (delegation.RESULT_KIND_CLI_AGENT, {"type": "result", "subtype": "success", "is_error": False, "result": "Built."},
+     "finished"),
+])
+async def test_a_delegation_whose_gateway_died_keeps_its_description(
+        gateway, monkeypatch, tmp_path, kind, output, ending, words, detail):
+    monkeypatch.setattr(process_registry, "_is_gateway", True)
+    delegation._persist_dispatch({"delegation_id": "d1", "goal": "long brief\nits details", "session_key": KEY,
+                                  "dispatched_at": time.time(), "result_kind": kind, **words})
+    if output:
+        (tmp_path / "run.log").write_text(json.dumps(output))
+        (tmp_path / "run.log.code").write_text("0")
+        assert record_detached_run(
+            "d1", unit="run.service", stdout=str(tmp_path / "run.log"), started_at=time.time(), timeout_seconds=0,
+            prompt="long brief", model="m", goal_brief_path=None, workdir=str(tmp_path), session_dir=str(tmp_path),
+            spec={"name": "dev", "harness": "omp", "models": ["m"]}, attempts=[], restores=0, mcp_path=None)
     with delegation._transaction() as conn:
         conn.execute("UPDATE async_delegations SET owner_pid=?, owner_started_at=?", (2**22 + 1, 1))
-    assert delegation.recover_abandoned_delegations() == 1
-    restored = queue.Queue()
-    delegation.restore_undelivered_completions(restored)
-    (rows,) = await gateway.inject({**ROUTE, **restored.get_nowait()})
-    assert rows[:2] == opened_by(row)
+    delegation.recover_abandoned_delegations()
+    delegation.restore_undelivered_completions(process_registry.completion_queue)
+    await gateway.runner._settle_abandoned_delegations()
+    evt = await asyncio.to_thread(process_registry.completion_queue.get, timeout=30)
+    gateway.runner._enrich_async_delegation_routing(evt)
+    assert await gateway.runner._deliver_async_delegation_group([evt]) is True
+    (rows,) = await gateway.settle()
+    assert rows[:2] == opened_by(f"background task {ending}: {detail}")
 
 
 @pytest.mark.asyncio
