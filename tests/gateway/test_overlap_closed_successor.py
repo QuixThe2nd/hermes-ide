@@ -22,7 +22,7 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.overlap_restart import watch_successor
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent
-from gateway.run import GatewayRunner, _format_gateway_process_notification
+from gateway.run import GatewayRunner
 from gateway.run_drain_queue import serialize_drain_event
 from gateway.session import SessionSource, build_session_key
 from gateway.status import get_process_start_time
@@ -32,6 +32,7 @@ from plugins.platforms.discord.hub_client import DiscordHubClientAdapter
 from plugins.platforms.matrix.hub_client import MatrixHubClientAdapter
 from tools.process_registry_notifications import format_process_notification
 
+pytestmark = pytest.mark.asyncio
 CLIENTS = {Platform.DISCORD: DiscordHubClientAdapter, Platform.MATRIX: MatrixHubClientAdapter}
 
 
@@ -77,16 +78,16 @@ class World:
         await self.until(lambda: self.turns)
         return b
 
-    async def draining_b(self):
+    async def draining_b(self, busy=False):
         """B drains for a restart and its successor C is attached; no watcher runs yet."""
-        b = await self.spawn("B", pid=os.getpid()).attach()
+        b = await (self.busy_b() if busy else self.spawn("B", pid=os.getpid()).attach())
         c = await self.spawn("C", b).attach()
         b.drain(c)
         return b, c
 
-    async def user_message(self, text, message_id="1001"):
+    async def user_message(self, text, message_id="1001", **fields):
         await self.router.route(self.key, serialize_drain_event(self.key, MessageEvent(
-            text=text, source=self.source, message_id=message_id)))
+            text=text, source=self.source, message_id=message_id, **fields)))
 
     def watch_event(self, output):
         return {"type": "watch_match", "session_id": "proc-1", "pattern": "READY", "output": output,
@@ -173,9 +174,8 @@ class Gateway:
         await self.world.until(lambda: self.runner._overlap_restart_successor_pid is None)
 
     async def notify(self, output):
-        pending, event = queue.Queue(), self.world.watch_event(output)
-        assert _format_gateway_process_notification(event)
-        pending.put(event)
+        pending = queue.Queue()
+        pending.put(self.world.watch_event(output))
         await self.runner._drain_watch_notifications(pending)
         assert pending.empty()
 
@@ -217,7 +217,6 @@ async def world(request, short_af_unix_path, tmp_path, monkeypatch):
         helper.wait()
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("noticed", [True, False], ids=["watcher-noticed", "before-the-watcher"])
 async def test_new_work_reaches_the_newest_gateway_after_the_direct_successor_exited(world, noticed):
     b, c = await world.draining_b()
@@ -239,7 +238,6 @@ async def test_new_work_reaches_the_newest_gateway_after_the_direct_successor_ex
     b.adapter.spawn_overlap_successor.assert_not_awaited()  # D already is the replacement
 
 
-@pytest.mark.asyncio
 async def test_without_a_newer_gateway_a_notification_waits_for_the_next_one(world):
     b, c = await world.draining_b()
     x = await world.spawn("X", c, home=world.home.parent / "other-home").attach()
@@ -260,7 +258,6 @@ async def test_without_a_newer_gateway_a_notification_waits_for_the_next_one(wor
     assert (world.received(), b.parked(), world.router.undelivered) == ([("D", "result")], 0, [])
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("bystander", ["older", "other-home"])
 async def test_work_waits_for_a_starting_gateway_instead_of_taking_a_wrong_one(world, bystander):
     wrong = (world.spawn("A", start_time=1) if bystander == "older"
@@ -285,11 +282,8 @@ async def test_work_waits_for_a_starting_gateway_instead_of_taking_a_wrong_one(w
     assert world.router.undelivered == []
 
 
-@pytest.mark.asyncio
 async def test_a_busy_chat_stays_with_the_gateway_running_its_turn(world):
-    b = await world.busy_b()
-    c = await world.spawn("C", b).attach()
-    b.drain(c)
+    b, c = await world.draining_b(busy=True)
     await world.spawn("D", c).attach()
     await c.exit()
     await b.watch()
@@ -307,11 +301,21 @@ async def test_a_busy_chat_stays_with_the_gateway_running_its_turn(world):
     assert (world.refusals, world.router.undelivered) == ([], [])
 
 
-@pytest.mark.asyncio
+async def test_a_plugin_event_for_a_busy_chat_waits_for_the_next_gateway(world):
+    b, c = await world.draining_b(busy=True)
+    await c.exit()
+    await b.watch()
+    await world.user_message("built", "1002", internal=True, allow_gateway_control=False)
+    await world.until(lambda: b.parked() == 1)
+
+    await world.spawn("D", b).attach()
+    b.turn_may_end.set()
+    await world.until(lambda: len(world.turns) == 2)
+    assert (world.received()[1:], world.refusals) == ([("D", "built")], [])
+
+
 async def test_work_returned_to_a_busy_gateway_moves_forward_again(world):
-    b = await world.busy_b()
-    c = await world.spawn("C", b).attach()
-    b.drain(c)
+    b, c = await world.draining_b(busy=True)
     c.runner._overlap_successor_pending, c.runner._overlap_predecessor_pid = True, b.pid
     # All gateways here share one process, so B's lease alone would not stop C.
     claim = c.runner._claim_active_session_slot
@@ -328,7 +332,6 @@ async def test_work_returned_to_a_busy_gateway_moves_forward_again(world):
     assert (world.refusals, world.router.undelivered) == ([], [])
 
 
-@pytest.mark.asyncio
 async def test_a_restart_hands_over_what_its_last_turn_left_before_it_stops(world):
     b = await world.busy_b()
     c = await world.spawn("C", b).attach()

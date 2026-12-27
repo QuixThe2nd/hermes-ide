@@ -1112,9 +1112,9 @@ class GatewayBusySessionMixin:
             return True
         event._bot_loop_admitted = True
 
-        # --- Draining case (gateway restarting/stopping) ---
+        # --- Draining case (gateway restarting/stopping); internal events are queued below ---
         from gateway.overlap_restart import admits_local_drain_turn, admits_owned_work
-        if self._draining and not admits_owned_work(self, event.source) \
+        if self._draining and not event.internal and not admits_owned_work(self, event.source) \
                 and not admits_local_drain_turn(self, event.source):
             adapter = self._adapter_for_source(event.source)
             if not adapter:
@@ -1151,8 +1151,6 @@ class GatewayBusySessionMixin:
         if getattr(event, "internal", False) and not event.allow_gateway_control:
             self._queue_or_replace_pending_event(session_key, event)
             return True
-        if getattr(event, "internal", False):
-            return False
 
         _busy_state = self._peek_session_state(session_key)
         running_agent = _busy_state.turn.agent if _busy_state else None
