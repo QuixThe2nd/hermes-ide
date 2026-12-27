@@ -630,14 +630,18 @@ def admits_owned_work(runner: Any, source: Any) -> bool:
     adapter = _overlap_adapter(runner, source)
     if adapter is None:
         return False
-    predicate = getattr(adapter, "admits_owned_work_while_draining", None)
-    if not callable(predicate) or not predicate(source):
-        return False
     session_key_for_source = getattr(runner, "_session_key_for_source", None)
     if not callable(session_key_for_source):
         return False
     session_key = session_key_for_source(source)
-    return (getattr(runner, "_running_agents", None) or {}).get(session_key) is not None
+    running = (getattr(runner, "_running_agents", None) or {}).get(session_key) is not None
+    guard = (getattr(adapter, "_active_sessions", None) or {}).get(session_key)
+    if not running and getattr(guard, "rolling_back", None) is True:
+        # Messages wait here for an edit to be applied. The session's own task then hands over the
+        # edited message and those behind it, in order.
+        return asyncio.current_task() is not adapter._session_tasks.get(session_key)
+    predicate = getattr(adapter, "admits_owned_work_while_draining", None)
+    return running and callable(predicate) and bool(predicate(source))
 
 
 def admits_local_drain_turn(runner: Any, source: Any) -> bool:

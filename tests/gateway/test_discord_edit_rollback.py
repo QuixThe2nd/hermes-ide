@@ -720,6 +720,44 @@ async def test_an_edit_during_a_restart_is_applied_once(world, busy):
     assert world.discord.texts.count(DONE) == world.discord.texts.count("answer to changed") == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("successor", ["not-attached", "not-ready", "ready"])
+@pytest.mark.parametrize("command", ["", "/stop", "/new"])
+async def test_an_edit_during_a_restart_stops_the_old_reply(world, monkeypatch, successor, command):
+    # Follow-ups wait instead of steering.
+    monkeypatch.setattr(GatewayRunner, "_agent_has_active_subagents", staticmethod(lambda _agent: True))
+    await world.say(("10", "first"))
+    finish = await world.hold({"content": "too late"})
+    old, adapter = world.gateways[0].runner, world.gateways[0].adapter
+    old._draining = old._restart_requested = old._restart_task_started = True
+    old._overlap_restart_successor_started = True
+    if successor != "not-attached":
+        await world.add_gateway()
+    if successor == "ready":
+        adapter.mark_overlap_successor_ready()
+    drained = asyncio.create_task(old._await_active_work_before_restart())
+    world.discord.edit("11", "changed")
+    await until(lambda: not old._is_session_running(KEY))
+    for message_id, text in (("12", "third"), ("13", "fourth")):  # the old reply can still write, so these wait
+        world.discord.send(message_id, text)
+        await until(lambda: old._find_queued_copy_by_message_id(KEY, message_id, adapter))
+    assert len(world.model.asked) == 2 and not drained.done()
+    if command:
+        world.discord.send("14", command)
+        await until(lambda: any(text.startswith(TAKEN) for text in world.discord.texts))
+    finish.set()
+    await drained
+    await adapter.disconnect()  # whatever the old gateway still has is lost
+    if successor == "not-attached":
+        await world.add_gateway()
+    await world.says("answer to fourth")
+    kept = {"": ["first", "changed"], "/stop": ["first", "second"], "/new": []}[command]
+    assert world.model.asked[2:] == [
+        *([] if command else [kept]), [*kept, "third"], [*kept, "third", "fourth"]]
+    texts = world.discord.texts
+    assert "too late" not in texts and texts.count(DONE) == (not command) and texts.count(TAKEN) == bool(command)
+
+
 @pytest.fixture
 def ids(monkeypatch):
     """Turns on the recovery of messages a restart left unanswered. It looks at recent ones only."""

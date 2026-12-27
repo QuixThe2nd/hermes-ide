@@ -182,6 +182,11 @@ def test_sequence(case):
     assert session.steps == case["steps"]
 
 
+@cases("handovers")
+def test_handover(case):
+    assert er.hands_over(case["draining"], case["replying"], case["confirmed"]) is case["hands_over"]
+
+
 def test_texts():
     assert [er.confirm_text(c["later"], c["tools"]) for c in CASES["confirm_texts"]] == [
         c["text"] for c in CASES["confirm_texts"]]

@@ -701,6 +701,13 @@
       "steps": ["stop", "load", "settle", "rewind 1", "say Rolled back to your edited message.", "drop", "say A newer command took over, so your edited message was not run. The conversation was already rolled back, so send the message again if you still want it.", "release"]
     }
   ],
+  "handovers": [
+    {"name": "an ordinary gateway", "draining": false, "replying": false, "confirmed": false, "hands_over": false},
+    {"name": "an ordinary reply", "draining": false, "replying": true, "confirmed": false, "hands_over": false},
+    {"name": "a restart, nothing running here", "draining": true, "replying": false, "confirmed": false, "hands_over": true},
+    {"name": "a restart during a reply", "draining": true, "replying": true, "confirmed": false, "hands_over": false},
+    {"name": "a restart after the author agreed", "draining": true, "replying": false, "confirmed": true, "hands_over": false}
+  ],
   "confirm_texts": [
     {"later": 1, "tools": false, "text": "This removes 1 later message and the replies from the conversation, then runs your edited message."},
     {"later": 3, "tools": true, "text": "This removes 3 later messages and the replies from the conversation, then runs your edited message. Actions already taken are not undone."}

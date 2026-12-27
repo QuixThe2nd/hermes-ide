@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from gateway.edit_rollback import (
     CONFIRM_TITLE, Edit, Row, Running, author_of, changed_text, confirm_text, decide, explain_text, failed_text,
-    newer, removed, replace_waiting, retried, rollback, stored_row, take, undone,
+    hands_over, newer, removed, replace_waiting, retried, rollback, stored_row, take, undone,
 )
 from gateway.platforms.event import MessageEvent
 from gateway.run_shutdown import _log_suppressed
@@ -113,6 +113,11 @@ class _EditedSession:
         return Running(str(event.message_id or ""), message_digests(event), dict(turn.steered_messages),
                        author_of(event), tools), str(event.edit_id or event.message_id or event.timestamp)
 
+    def replying(self) -> bool:
+        """Whether only this process can stop the session's reply."""
+        return self.state.turn.agent is not None or any(
+            not worker.finished() for worker in self.state.persistent.turn_workers)
+
     def replace_queued(self) -> Optional[bool]:
         for waiting in (self.adapter._pending_messages.get(self.key), *self.state.conversation.queued_events):
             replaced = replace_waiting(waiting, self.event) if waiting else None
@@ -136,8 +141,10 @@ class _EditedSession:
             raise RuntimeError("another reply has started")
         clear_session(key)
         self.stopped = [*message_digests(self.state.turn.event), *self.state.turn.steered_messages]
-        # The guard keeps new messages waiting until the edited one has started.
+        # The guard keeps new messages waiting until the edited one has started. A gateway that is
+        # restarting would send them on to its successor, ahead of the edit, without the mark.
         self.task, self.guard = adapter._session_tasks.get(key), asyncio.Event()
+        self.guard.rolling_back = True
         adapter._active_sessions[key], self.interrupted = self.guard, running is not None
         while self.state.turn.next_up:  # taken off the queue by the stopped reply, which will not run it now
             runner._requeue_next(key, adapter, self.state.turn.next_up.pop())
@@ -165,13 +172,11 @@ class _EditedSession:
         """Wait until the stopped reply can no longer write to the conversation, then line up the message
         behind it. False when time runs out or a command such as /stop took the session over."""
         from gateway.run import _INTERRUPT_REASON_STOP, request_hard_interrupt
-        deadline, asked, waiting = time.monotonic() + seconds, [], self.adapter._pending_messages
+        deadline, asked = time.monotonic() + seconds, []
         while self.adapter._active_sessions.get(self.key) is self.guard:
             writing = [worker for worker in self.state.persistent.turn_workers if not worker.finished()]
             if not writing and (self.task is None or self.task.done()):
-                if not waiting.get(self.key) and self.state.conversation.queued_events:
-                    # An empty slot reads as an abandoned queue, whose oldest message would run first.
-                    waiting[self.key] = self.runner._promote_queued_event(self.key, self.adapter, None)
+                self.runner._fill_queue_slot(self.key, self.adapter)
                 return True
             if time.monotonic() > deadline:
                 return False
@@ -249,13 +254,11 @@ class GatewayMessageEditMixin:
         while self._startup_restore_in_progress:
             await asyncio.sleep(0.2)
         key = self._session_key_for_source(source)
-        from gateway.overlap_restart import admits_local_drain_turn, admits_owned_work, handoff_overlap_event
-        if (self._draining and not admits_owned_work(self, source) and not admits_local_drain_turn(self, source)
-                and await handoff_overlap_event(self, event, key, require_successor_ready=True)):
-            return
         session = _EditedSession(self, event, key)
         edits = session.state.persistent.edits
         async with session.state.persistent.edit_lock:
+            if await self._hand_over_edit(event, session):
+                return
             confirmed = event._edit_confirmed
             seen = edits.get(event.message_id, "")
             # Recovery repeats the edit it could not get answered; one made since then replaces it.
@@ -268,6 +271,23 @@ class GatewayMessageEditMixin:
             except Exception:
                 logger.exception("Could not apply the edit of message %s", event.message_id)
                 await session.say(failed_text(False))
+        # A restart waits for this method, and for the rerun once it has begun or another gateway has it.
+        while (session.guard is not None and self._draining and key in session.adapter._active_sessions
+               and session.state.turn.agent is None):
+            await asyncio.sleep(0.05)
+
+    async def _hand_over_edit(self, event: MessageEvent, session: _EditedSession) -> bool:
+        """While this gateway is being replaced: pass the edit on, unless it has to be applied here."""
+        from gateway.overlap_restart import admits_local_drain_turn, handoff_overlap_event
+        adapter, key = session.adapter, session.key
+        while self._draining and not admits_local_drain_turn(self, event.source):
+            stopping = self._stop_task is not None  # which drops the guards an edit needs
+            if not stopping and not hands_over(True, session.replying(), event._edit_confirmed is not None):
+                return False
+            if stopping or key not in adapter._active_sessions or adapter._heal_stale_session_lock(key):
+                return await handoff_overlap_event(self, event, key, require_successor_ready=True)
+            await asyncio.sleep(0.05)  # it is between two turns, or an earlier edit still has it
+        return False
 
     async def _apply_message_edit(self, event: MessageEvent, session: _EditedSession, confirmed: Any) -> None:
         from agent.estop import paused_reply

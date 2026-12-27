@@ -1277,18 +1277,20 @@ class GatewayInboundMixin:
         teardown, the same loss the admission exists to prevent. The count
         overlaps the running-agent registration deliberately; only the zero
         crossing matters to the drain.
+
+        An edit is counted for the same reason: until its rerun has started or
+        been handed over, nothing else shows that this process still owes it.
         """
         from gateway.overlap_restart import admits_local_drain_turn
 
-        if is_pending_edit(event):
-            return await self._handle_message_edit(event)
-        if not admits_local_drain_turn(self, event.source):
+        edit = is_pending_edit(event)
+        if not edit and not admits_local_drain_turn(self, event.source):
             response = await self._handle_message_pipeline(event)
             self._release_held_goal_intent(event)
             return response
         self._drain_local_turns_inflight = getattr(self, "_drain_local_turns_inflight", 0) + 1
         try:
-            return await self._handle_message_pipeline(event)
+            return await (self._handle_message_edit(event) if edit else self._handle_message_pipeline(event))
         finally:
             self._drain_local_turns_inflight -= 1
 
@@ -2033,6 +2035,8 @@ class GatewayInboundMixin:
             if await handoff_overlap_event(
                 self, event, _quick_key, require_successor_ready=True,
             ):
+                # No turn of this session will take the next message off the queue.
+                self._fill_queue_slot(_quick_key, self._adapter_for_source(source))
                 return None
             # Plain text / media the gate refused keeps the honest notice: a
             # restart never durably snapshots another chat's drain-window

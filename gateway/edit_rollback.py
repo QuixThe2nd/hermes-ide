@@ -58,6 +58,10 @@ def frame_type(edit_id: Optional[str], applied: bool) -> str:
     return "edit" if edit_id and not applied else "event"
 
 
+def hands_over(draining: bool, replying: bool, confirmed: bool) -> bool:
+    return draining and not replying and not confirmed
+
+
 def event_identity(edit_id: Optional[str], message_id: Optional[str], text: str) -> Tuple[str, str]:
     if edit_id:
         return "edit_id", str(edit_id)

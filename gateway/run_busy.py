@@ -329,6 +329,12 @@ class GatewayBusySessionMixin:
         # Promotion refills the consumed slot, so a mid-chain /queue cannot jump the queue.
         return self._promote_queued_event(session_key, adapter, _dequeue_pending_event(adapter, session_key))
 
+    def _fill_queue_slot(self, session_key: str, adapter: Any) -> None:
+        """Stage the overflow head in an empty slot. An empty slot reads as an abandoned queue, whose
+        oldest message would run ahead of the turn that is about to start."""
+        if self._overflow_queue(session_key) and not adapter._pending_messages.get(session_key):
+            adapter._pending_messages[session_key] = self._promote_queued_event(session_key, adapter, None)
+
     def _requeue_next(self, session_key: str, adapter: Any, event: "MessageEvent") -> None:
         """Put a dequeued event back first in line, ahead of the one its promotion staged."""
         staged = adapter._pending_messages.get(session_key)
