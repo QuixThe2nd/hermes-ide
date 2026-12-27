@@ -588,8 +588,8 @@ class ProcessSession:
 
 # Watcher routing fields, in event-dict key order (``watcher_<key>`` on the session).
 _WATCHER_ROUTE_KEYS = ("platform", "chat_id", "user_id", "user_name", "thread_id", "message_id")
-# Session fields persisted verbatim in the crash-recovery checkpoint (plus ``session_id``;
-# ``command`` and ``description`` are redacted and ``owner_task_id`` defaulted on write).
+# Session fields persisted verbatim in the crash-recovery checkpoint (plus
+# ``session_id``; ``command`` and ``description`` are redacted, ``owner_task_id`` defaulted on write).
 _CHECKPOINT_FIELDS = (
     "command", "description", "pid", "pid_scope", "host_start_time", "systemd_unit", "output_path",
     "launcher_pid", "launcher_start_time", "receipt_path", "cwd",

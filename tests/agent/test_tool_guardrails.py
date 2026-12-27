@@ -427,7 +427,7 @@ def test_a_real_tool_error_is_still_a_failure():
     ("tools.skills_tool.skill_view", "skill_view", {"name": "x"}, {"name": "y"}),
 ])
 def test_a_reworded_progress_phrase_is_the_same_built_in_call(implementation, tool, args, other, monkeypatch):
-    """These handlers never pass the phrase on, so rewording it must not hide a repeat."""
+    """The phrase changes nothing these calls do (terminal keeps it as a label), so rewording it must not hide a repeat."""
     received = []
     monkeypatch.setattr(implementation, lambda *a, **kw: received.append((a, kw)) or "{}")
     from tools.registry import registry
@@ -435,6 +435,7 @@ def test_a_reworded_progress_phrase_is_the_same_built_in_call(implementation, to
     calls = [args, {**args, "description": "checking"}, {**args, "description": "checking again"}]
     for call in calls:
         registry.dispatch(tool, call)
+    assert tool != "terminal" or [kw.pop("description") for _, kw in received] == ["", "checking", "checking again"]
     assert received == [received[0]] * len(calls)
     signatures = {ToolCallSignature.from_call(tool, call) for call in calls}
     assert len(signatures) == 1

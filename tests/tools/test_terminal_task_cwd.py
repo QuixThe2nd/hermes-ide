@@ -114,6 +114,7 @@ def test_background_command_prefers_recorded_session_cwd_over_init_time_cwd(monk
         def __init__(self):
             self.calls = []
             self.pending_watchers = []
+            self._write_checkpoint = lambda: None
 
         def spawn_local(self, **kwargs):
             self.calls.append(kwargs)
@@ -166,6 +167,7 @@ def test_host_local_background_command_bypasses_configured_backend(tmp_path, mon
 
     class FakeRegistry:
         pending_watchers = []
+        _write_checkpoint = staticmethod(lambda: None)
 
         def spawn_local(self, **kwargs):
             calls.append(("local", kwargs))

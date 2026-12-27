@@ -3007,8 +3007,8 @@ TERMINAL_SCHEMA = {
             # them in the dispatch wrapper; explicit notify wins on conflict.
         },
         # "description" is execution metadata: advertised as required so models
-        # supply it; legacy/internal callers that omit it (old transcripts,
-        # direct terminal_tool() calls) run unchanged.
+        # supply it, but it never changes the call — legacy/internal callers that
+        # omit it (old transcripts, direct terminal_tool() calls) run unchanged.
         "required": ["command", "description"]
     }
 }
