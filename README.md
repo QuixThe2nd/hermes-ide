@@ -60,6 +60,8 @@ curl -fsSL https://raw.githubusercontent.com/QuixThe2nd/mesmer/main/scripts/inst
 
 Then `mesmer setup`, make a Discord server for you and your bot, and run `/sethomeserver`. `hermes` runs the same program.
 
+Updating from Hermes IDE? Each existing profile's agent corrects the old name and repository address in its own memories once, after a backup. Set `memory.rename_update: false` in `config.yaml` before updating to skip it.
+
 Slash commands are shared across the CLI and every messaging platform: `/model` with no
 arguments lists the active model and what you can switch to; `/model <name>` switches to it
 for the session (`--global` persists the choice).
