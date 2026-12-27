@@ -2,7 +2,7 @@
 // through native Hermes linking (auth.json credential_pool, legacy
 // providers.<slug>.tokens, .env keys) and through a LiteLLM deployment's
 // Admin /model/info payload — and reconciles them into one stable,
-// de-duplicated account list for the Discord Models quota wall.
+// de-duplicated account list for the Discord Providers quota wall.
 //
 // The package never touches the process environment, the filesystem, or the
 // network: every fact arrives injected through Inputs, which makes the whole

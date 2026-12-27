@@ -1,4 +1,4 @@
-"""Per-credential Z.AI wallet rows on the Discord Models wall."""
+"""Per-credential Z.AI wallet rows on the Discord Providers wall."""
 
 from __future__ import annotations
 

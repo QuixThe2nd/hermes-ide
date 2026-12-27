@@ -90,8 +90,8 @@ CODEX_RESET_STATUS_AVAILABLE = "available"
 
 STATE_FILENAME = "quota_channels_state.json"
 
-# Dynamic category label prefix: "Models • <ts> • Next: <time>".
-CATEGORY_PREFIX = "Models"
+# Dynamic category label prefix: "Providers • <ts> • Next: <time>".
+CATEGORY_PREFIX = "Providers"
 
 # Quota key -> routing provider slug, used to load per-provider reliability
 # from the ledger shared with existing installations.

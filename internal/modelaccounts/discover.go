@@ -21,7 +21,7 @@ const (
 )
 
 // Discover unions native and LiteLLM accounts into the stable, de-duplicated
-// row set for the Models wall.
+// row set for the Providers wall.
 //
 // Merge order:
 //  1. cross-source: same (provider, secret fingerprint) in both surfaces →

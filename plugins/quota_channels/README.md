@@ -1,6 +1,6 @@
 # quota_channels
 
-Discord voice-channel model quota display for **Codex**, **Kimi**, **z.ai**, and **Grok** under a **Models** category. Renames configured voice channels with remaining quota percentages, a granular time-until-reset countdown (days at 2+ days out, then hours, then minutes) shown with the length of its window where the provider states one (`2h/5h`), rolling 7-day consumed tokens for Codex and z.ai, and pending usage-limit resets for Codex, Grok, and z.ai — all in the channel name. Codex, Kimi, and Grok each have one voice row; **z.ai has one row per credential-pool wallet** (`z.ai 1`, `z.ai 2`, …) keyed by the immutable pool entry id. Channels are ordered by this plugin's spendability score (see below), and the category label stays fresh between cron ticks.
+Discord voice-channel model quota display for **Codex**, **Kimi**, **z.ai**, and **Grok** under a **Providers** category. Renames configured voice channels with remaining quota percentages, a granular time-until-reset countdown (days at 2+ days out, then hours, then minutes) shown with the length of its window where the provider states one (`2h/5h`), rolling 7-day consumed tokens for Codex and z.ai, and pending usage-limit resets for Codex, Grok, and z.ai — all in the channel name. Codex, Kimi, and Grok each have one voice row; **z.ai has one row per credential-pool wallet** (`z.ai 1`, `z.ai 2`, …) keyed by the immutable pool entry id. Channels are ordered by this plugin's spendability score (see below), and the category label stays fresh between cron ticks.
 
 ## Discovery-driven rows (default)
 
@@ -79,7 +79,7 @@ Each tick (typically every minute via cron):
 
 1. **Quota gate** — provider API fetches run at most every `quota_interval_seconds` (default 30 minutes) unless forced. State lives in `HERMES_HOME/quota_channels_state.json`.
 2. **On a quota run** — fetch all enabled providers, rename their voice channels (quota + token segment where supported), sort by score (descending, see below), and save state.
-3. **Every tick** — update the Models category name once with the absolute local timestamp of the last successful quota run and either the next scheduled run time or `Due` when the interval has elapsed. Format: `Models • <day/month hour:minam/pm> • Next: <hour:minam/pm|Due>`.
+3. **Every tick** — update the Providers category name once with the absolute local timestamp of the last successful quota run and either the next scheduled run time or `Due` when the interval has elapsed. Format: `Providers • <day/month hour:minam/pm> • Next: <hour:minam/pm|Due>`.
 
 Silent success for the headless CLI; failures print `quota-channels: <message>` and exit 1.
 

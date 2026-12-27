@@ -1,4 +1,4 @@
-"""Discovery-driven Models wall — Python adapter over the Go modelaccounts
+"""Discovery-driven Providers wall — Python adapter over the Go modelaccounts
 bridge (``internal/modelaccounts``).
 
 The Go module owns discovery: it unions native Hermes linking (auth.json

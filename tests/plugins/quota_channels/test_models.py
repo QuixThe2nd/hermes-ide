@@ -1,4 +1,4 @@
-"""Models-category behavior: score-based channel ordering, the retired
+"""Providers-category behavior: score-based channel ordering, the retired
 OpenRouter row staying absent, and backward-compatible config."""
 
 from __future__ import annotations
@@ -105,23 +105,23 @@ class TestConfigCompatibility:
 # ---------------------------------------------------------------------------
 
 
-class TestModelsCategoryNaming:
-    def test_prefix_is_models_with_timestamp_and_next(self):
+class TestCategoryNaming:
+    def test_prefix_is_providers_with_timestamp_and_next(self):
         last = datetime(2026, 8, 25, 14, 0, 0).timestamp()
         now = last + 60
-        expected = f"Models • {fmt_ts(last)} • Next: {fmt_time(last + 1800)}"
+        expected = f"Providers • {fmt_ts(last)} • Next: {fmt_time(last + 1800)}"
         assert category_name(last, 1800, now_fn=lambda: now) == expected
 
-    def test_never_updated_is_models_never(self):
+    def test_never_updated_is_providers_never(self):
         assert (
             category_name(0, 1800, now_fn=lambda: 1_000_000.0)
-            == "Models • never • Next: Due"
+            == "Providers • never • Next: Due"
         )
 
-    def test_due_boundary_is_models_due(self):
+    def test_due_boundary_is_providers_due(self):
         last = datetime(2026, 8, 25, 14, 0, 0).timestamp()
         name = category_name(last, 1800, now_fn=lambda: last + 1800)
-        assert name == f"Models • {fmt_ts(last)} • Next: Due"
+        assert name == f"Providers • {fmt_ts(last)} • Next: Due"
 
 
 # ---------------------------------------------------------------------------
@@ -263,8 +263,8 @@ class TestRunTickModelsIntegration:
         assert state["readings"]["grok"]["pct"] == 81
         assert state["readings"]["grok"]["reset_seconds"] == 5 * DAY
         assert state["readings"]["grok"]["label"] == "Grok"
-        # Category label carries the Models prefix.
-        assert renames["cat"]["name"].startswith("Models • ")
+        # Category label carries the Providers prefix.
+        assert renames["cat"]["name"].startswith("Providers • ")
         # Channels land in the score order, healthiest slot first.
         assert result["sorted"] is True
         assert discord.position_patch == [

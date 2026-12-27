@@ -1,4 +1,4 @@
-"""Discovery-driven Models wall: linked accounts from native Hermes linking
+"""Discovery-driven Providers wall: linked accounts from native Hermes linking
 plus LiteLLM linking, reconciled to one Discord voice row per account.
 
 Contract under test (binding amendment 2026-12-20): with only
