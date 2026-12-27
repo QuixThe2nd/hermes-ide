@@ -27,13 +27,21 @@ def automatic_refresh():
         refreshing_automatically.reset(token)
 
 
+def _words(value: str) -> list[str]:
+    """Undo the quoting of ``_systemd_quote`` in ``plugins/auto_update/systemd.py``."""
+    return [word.replace("\\$", "$").replace("%%", "%") for word in shlex.split(value)]
+
+
 def _command(definition: str) -> tuple[list[str], str]:
     """``(argv, working directory)`` of a systemd unit or launchd plist."""
     if definition.lstrip().startswith("<?xml"):
         job = plistlib.loads(definition.encode("utf-8"))
         return [str(arg) for arg in job.get("ProgramArguments", [])], job.get("WorkingDirectory", "")
     fields = dict(line.split("=", 1) for line in definition.splitlines() if "=" in line)
-    return shlex.split(fields.get("ExecStart", "")), fields.get("WorkingDirectory", "").strip()
+    working_dir = fields.get("WorkingDirectory", "").strip()
+    if working_dir.startswith('"'):  # not valid systemd, but plugin units may quote the escaped path
+        working_dir = _words(working_dir)[0]
+    return _words(fields.get("ExecStart", "")), working_dir.replace("%%", "%")
 
 
 def _is_checkout(path: Path) -> bool:
@@ -42,9 +50,9 @@ def _is_checkout(path: Path) -> bool:
 
 def _checkout(definition: str, argv: list[str]) -> Path | None:
     """The checkout *definition* runs, or None when it does not say."""
-    pinned = re.search(r'PYTHONPATH=([^"\n:]+)', definition)
-    if pinned:
-        return Path(pinned[1]).resolve()
+    for word in _words(" ".join(re.findall(r"^Environment=(.*PYTHONPATH=.*)", definition, re.MULTILINE))):
+        if pinned := re.match(r"PYTHONPATH=([^:]+)", word):
+            return Path(pinned[1]).resolve()
     # A script names its own checkout; the interpreter may be borrowed from another one. Later
     # arguments are data: a viewer's --scan-root can name any checkout.
     program = next((arg for arg in reversed(argv[:2]) if os.path.isabs(arg)), "/")

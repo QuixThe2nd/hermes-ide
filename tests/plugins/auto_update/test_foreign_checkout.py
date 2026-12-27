@@ -5,7 +5,9 @@ from pathlib import Path
 
 import pytest
 
+from hermes_cli.service_checkout import foreign_checkout
 from plugins.auto_update.platform import InstallScope, resolve_python_executable
+from plugins.auto_update.systemd import _systemd_quote, format_environment, format_exec_start
 
 pytestmark = pytest.mark.platforms("linux")
 
@@ -83,3 +85,22 @@ def test_a_gateway_start_repairs_a_unit_whose_install_is_gone(installed):
 
     start_gateway()
     assert str(other) not in unit.read_text()
+
+
+@pytest.mark.parametrize("pinned", [True, False], ids=["by-PYTHONPATH", "by-program"])
+@pytest.mark.parametrize("quoted", [True, False], ids=["quoted-dir", "raw-dir"])
+@pytest.mark.parametrize("name", ["a b", "50%", r"a\b", 'a"b', "a$b", r'\$ "50%%"'])
+def test_a_working_install_is_recognised_whatever_its_path(tmp_path, name, quoted, pinned):
+    other = tmp_path / name
+    for file in ("hermes_cli/main.py", ".venv/bin/python"):
+        (other / file).parent.mkdir(parents=True)
+        (other / file).touch()
+    # systemd reads this field raw apart from %%, but the plugins used to quote it as well.
+    working_dir = str(other).replace("%", "%%")
+    unit = "\n".join([
+        f"ExecStart={format_exec_start([f'{other}/.venv/bin/python', '-m', 'hermes_cli.main'])}",
+        f"WorkingDirectory={_systemd_quote(working_dir) if quoted else working_dir}",
+        format_environment("PYTHONPATH", str(other)) if pinned else "",
+    ])
+
+    assert foreign_checkout(unit, "") == other
