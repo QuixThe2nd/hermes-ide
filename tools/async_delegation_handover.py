@@ -1,9 +1,10 @@
 """Let the next gateway finish a delegation whose run outlived the gateway that dispatched it.
 
-A coding lane can run in a system service of its own. The run then survives a gateway restart, but the
-thread that waits for it does not. So the delegation's ledger row names the run, and once the row's owner
-is gone the gateway that now serves the profile takes the row over. It waits for the run inside the normal
-lane code: parsing, resuming, review, receipt and delivery are those of a run nothing interrupted.
+A coding lane or a background Claude run can run in a system service of its own. The run then survives a
+gateway restart, but the thread that waits for it does not. So the delegation's ledger row names the run,
+and once the row's owner is gone the gateway that now serves the profile takes the row over. It waits for
+the run inside the code that would have waited in the first gateway: parsing, resuming, review, receipt and
+delivery are those of a run nothing interrupted.
 A result that was stored but not delivered needs none of this: ``completion_settlement.take_back_completions``.
 """
 
@@ -14,7 +15,7 @@ import logging
 import os
 import time
 from functools import partial
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Set, Tuple
 
 from gateway.status import get_process_start_time
 from hermes_state_common import _sql_json_extract
@@ -52,6 +53,13 @@ def record_detached_run(delegation_id: str, **run: Any) -> bool:
     return recorded
 
 
+def units_left_running() -> Set[str]:
+    """The units of the runs that the gateway after this one takes over."""
+    with _ad._records_lock:
+        return {record["_outlives_gateway"] for record in _ad._records.values()
+                if record.get("_outlives_gateway") and record.get("status") in _ad._ACTIVE_STATES}
+
+
 def abandoned_runs() -> List[Dict[str, Any]]:
     """Unfinished rows of the active profile that name a detached run and lost their owner."""
     if not _ad._db_path().exists():
@@ -76,6 +84,7 @@ def settle_abandoned_runs(rows: List[Dict[str, Any]]) -> None:
 
 def _take_over(row: Dict[str, Any]) -> None:
     """Become the owner of an unfinished delegation and wait for its run on a normal delegation worker."""
+    from tools.claude_agent_tool import resume_claude_background
     from tools.delegate_lane_tool import resume_lane
     from tools.delegate_tool import _get_max_async_children
 
@@ -85,13 +94,14 @@ def _take_over(row: Dict[str, Any]) -> None:
     if not _change_owner(delegation_id, dead, own):
         return
     evidence: Dict[str, Any] = {"delegation_id": delegation_id}
+    resume = resume_claude_background if task.get("result_kind") == _ad.RESULT_KIND_CLI_AGENT else resume_lane
     dispatch = _ad._dispatch(
         delegation_id=delegation_id, goal=task["goal"], goals=None, context=task.get("context"), toolsets=None,
         role=task.get("role") or "", model=task.get("model"), session_key=row["origin_session"],
         parent_session_id=row["parent_session_id"], origin_ui_session_id=row["origin_ui_session_id"] or "",
         origin_session_id=row["origin_session_id"] or "", tool=task.get("tool") or "",
         result_kind=task.get("result_kind") or "", interrupt_fn=None, progress_fn=None, startup_evidence=evidence,
-        runner=partial(resume_lane, task["detached_run"], task["goal"], evidence),
+        runner=partial(resume, task["detached_run"], task["goal"], evidence),
         max_async_children=_get_max_async_children(), capacity_error=str,
         adopted={"dispatched_at": row["dispatched_at"], "_outlives_gateway": task["detached_run"]["unit"],
                  **{key: task[key] for key in ("goal_id", *_ad._ROUTING_KEYS) if key in task}})

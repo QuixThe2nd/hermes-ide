@@ -62,6 +62,7 @@ class Host:
                 'out=/dev/null err=/dev/null\n'
                 'while [ "$1" != -- ]; do case "$1" in\n'
                 '  --unit=*) unit=${1#--unit=} ;;\n'
+                '  --working-directory=*) cd "${1#*=}" || exit 1 ;;\n'
                 '  --property=StandardOutput=file:*) out=${1#*=file:} ;;\n'
                 '  --property=StandardError=file:*) err=${1#*=file:} ;;\n'
                 'esac; shift; done; shift\n'

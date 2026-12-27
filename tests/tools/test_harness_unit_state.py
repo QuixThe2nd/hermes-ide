@@ -321,12 +321,12 @@ def registry(tmp_path, monkeypatch):
     return fresh
 
 
-def _lane(tmp_path):
+def _lane(tmp_path, **spec):
     """One lane run, the way a background delegation starts it."""
     secrets = tmp_path / "omp.env"
     secrets.write_text("LITELLM_API_KEY=test-key\n")
     return omp.run_omp_lane(
-        {"mcp": None}, "task", str(tmp_path), "provider/model",
+        {"mcp": None, **spec}, "task", str(tmp_path), "provider/model",
         omp_config={"secrets_file": str(secrets)}, startup_evidence={})
 
 
@@ -389,6 +389,25 @@ def test_lane_whose_unit_was_stopped_did_not_succeed(systemd, clock, tmp_path, r
     assert len(systemd.outputs) == 1  # not started again: somebody ended it
 
 
+def test_goal_lane_whose_driver_was_killed_did_not_succeed(systemd, clock, tmp_path, registry):
+    """Its last whole state counts, and no word in it starts the run again or the next model."""
+    def kill():
+        unit, = systemd.outputs
+        output = systemd.outputs[unit]
+        state = {"final_report": "half of it", "error": "429 quota", "completed": False, "active": True}
+        output.write_text(json.dumps(state) + '\n{"final_report": "half of it and')
+        output.with_name(output.name + ".code").write_text("-9")
+        del systemd.units["system"][unit]
+
+    clock.at(60, kill)
+    result = _lane(tmp_path, goal=True)
+
+    assert (result["success"], result["final_report"]) == (False, "half of it")
+    assert "code -9" in result["error"]
+    assert result["stopped"] is True and result["quota"] is False
+    assert len(systemd.outputs) == 1
+
+
 # --- run_agent_cli ---------------------------------------------------------
 
 
@@ -400,24 +419,38 @@ def _run_cli(tmp_path, on_proc, **kwargs):
     return error, text, code
 
 
-def _emit(tmp_path, text):
-    with open(tmp_path / ".hermes-agent-cli.out", "a") as out:
+def _emit(systemd, unit, text):
+    with open(systemd.outputs[unit], "a") as out:
         out.write(text)
 
 
-def _finish_cli(systemd, tmp_path, code):
-    _emit(tmp_path, "last\n")
-    (tmp_path / ".hermes-agent-cli.out.code").write_text(str(code))
-    systemd.units["system"].clear()
+def _finish_cli(systemd, unit, code):
+    _emit(systemd, unit, "last\n")
+    output = systemd.outputs[unit]
+    output.with_name(output.name + ".code").write_text(str(code))
+    del systemd.units["system"][unit]
+
+
+def test_two_agent_runs_in_one_directory_each_get_their_own_output(systemd, tmp_path):
+    results = {}
+
+    def while_the_first_runs(first):
+        _emit(systemd, first.unit, "first\n")
+        results["second"] = _run_cli(tmp_path, lambda second: _finish_cli(systemd, second.unit, 3))
+        _finish_cli(systemd, first.unit, 0)
+
+    results["first"] = _run_cli(tmp_path, while_the_first_runs)
+
+    assert results == {"first": (None, "first\nlast\n", 0), "second": (None, "last\n", 3)}
 
 
 @pytest.mark.parametrize("failure", FAILURES)
 @pytest.mark.parametrize("code", [0, 3])
 def test_agent_run_survives_failed_queries(systemd, tmp_path, failure, code):
     def on_proc(proc):
-        _emit(tmp_path, "first\n")
-        systemd.failures["system"] = [failure] * 8  # monitor loop and output reader both hit some
-        systemd.then = lambda: _finish_cli(systemd, tmp_path, code)
+        _emit(systemd, proc.unit, "first\n")
+        systemd.failures["system"] = [failure] * 8
+        systemd.then = lambda: _finish_cli(systemd, proc.unit, code)
 
     assert _run_cli(tmp_path, on_proc) == (None, "first\nlast\n", code)
 
@@ -425,7 +458,7 @@ def test_agent_run_survives_failed_queries(systemd, tmp_path, failure, code):
 def test_finished_agent_run_is_complete_while_the_managers_stay_silent(systemd, tmp_path):
     def on_proc(proc):
         systemd.down = {"system": "timeout", "user": "timeout"}
-        threading.Timer(0.5, _finish_cli, (systemd, tmp_path, 0)).start()
+        threading.Timer(0.5, _finish_cli, (systemd, proc.unit, 0)).start()
 
     assert _run_cli(tmp_path, on_proc) == (None, "last\n", 0)
 
@@ -437,8 +470,31 @@ def test_agent_unit_that_died_without_a_code_ends_the_run(systemd, tmp_path, use
 
     error, _text, code = _run_cli(tmp_path, lambda proc: systemd.units["system"].clear())
 
-    assert (error, code) == (None, 1)
+    assert (error, code) == (None, None)
     assert time.monotonic() - started < 10
+
+
+@pytest.mark.parametrize("ending,silent_for,limits", [
+    ("timeout", 0, {"timeout_seconds": 60}),
+    ("stalled", 100, {"stall_watchdog_seconds": 60}),
+    (None, 30, {"timeout_seconds": 3600, "stall_watchdog_seconds": 60}),
+])
+def test_adopted_agent_run_keeps_its_limits(systemd, tmp_path, ending, silent_for, limits):
+    log = tmp_path / "run.jsonl"
+    log.write_text("first\n")
+    os.utime(log, (time.time() - silent_for,) * 2)
+    systemd.units["system"][UNIT] = _running()
+    systemd.outputs[UNIT] = log
+    if ending is None:
+        threading.Timer(0.5, _finish_cli, (systemd, UNIT, 0)).start()
+
+    error, _path, text, duration, code = runner.adopt_agent_cli(UNIT, log, started_at=time.time() - 100, **limits)
+
+    assert error == ending
+    assert 100 <= duration < 110
+    assert systemd.stopped == ([UNIT] if ending else [])
+    if ending is None:
+        assert (text, code) == ("first\nlast\n", 0)
 
 
 def test_exit_code_file_that_is_still_being_written_is_not_an_exit(systemd, tmp_path):
@@ -458,7 +514,7 @@ def test_agent_run_can_be_ended_while_its_state_is_unknown(systemd, tmp_path, mo
     monkeypatch.setattr(runner, "_check_interrupted", lambda: reason == "interrupted")
 
     def on_proc(proc):
-        _emit(tmp_path, "first\n")
+        _emit(systemd, proc.unit, "first\n")
         systemd.down = {"system": "timeout", "user": "timeout"}
 
     started = time.monotonic()

@@ -1181,7 +1181,7 @@ def _patch_spawn(monkeypatch, captured: dict) -> None:
 
     def _fake_run_and_stream(
         cmd, *, workdir, timeout_seconds, log_dir, run_timestamp,
-        on_spawn=None, on_proc=None,
+        on_spawn=None, on_proc=None, record=None,
     ):
         captured["cmd"] = list(cmd)
         captured["workdir"] = workdir

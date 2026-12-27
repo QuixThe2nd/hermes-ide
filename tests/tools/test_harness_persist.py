@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import uuid
 from pathlib import Path
 
@@ -16,7 +17,7 @@ pytestmark = pytest.mark.platforms("linux")
 
 def test_detached_wrapper_is_not_a_py_file(tmp_path, monkeypatch):
     # The wrapper lands next to the stdout log — which can be a checkout root
-    # (``.hermes-agent-cli.out`` from tools/agent_cli_runner.py). A ``*.py`` name
+    # (an omp run without a directory of its own). A ``*.py`` name
     # there is picked up by setup.py's root-module scan; the stem is not a valid
     # identifier and the wheel build fails. The wrapper runs as
     # ``sys.executable <path>``, so it needs no suffix at all.
@@ -134,3 +135,28 @@ def test_detached_harness_survives_caller_unit_stop():
         if receipt.exists():
             _stop(receipt.read_text().splitlines()[0])
         _stop(caller)
+
+
+@pytest.mark.parametrize("failure", ["rejected", "hangs"])
+def test_failed_launch_does_not_name_the_environment(tmp_path, monkeypatch, failure):
+    """Callers log this error and store it as the delegation's result."""
+    import tools.harness_persist as hp
+
+    def systemd_run(cmd, *, timeout, check=False, **_kwargs):
+        if failure == "hangs":
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        result = subprocess.CompletedProcess(cmd, 1, "", "Cannot assign API_KEY=sk-secret: Access denied")
+        if check:
+            result.check_returncode()
+        return result
+
+    monkeypatch.setattr(subprocess, "run", systemd_run)
+    with pytest.raises(Exception) as failed:
+        hp.launch_detached_service(
+            ["agent"], cwd=str(tmp_path), env={"API_KEY": "sk-secret"}, unit="hermes-harness-x.service",
+            stdout_path=tmp_path / "out", stderr_path=tmp_path / "err")
+
+    assert "sk-secret" not in "".join(traceback.format_exception(failed.value))
+    assert "hermes-harness-x.service" in str(failed.value)
+    if failure == "rejected":
+        assert "Access denied" in str(failed.value)

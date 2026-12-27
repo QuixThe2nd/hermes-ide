@@ -11,6 +11,7 @@ import time
 
 import pytest
 
+from gateway.status import get_process_start_time
 from tests.gateway.overlap_gateway_process import GatewayProcess
 from tests.gateway.test_overlap_lane_result import lane  # noqa: F401 (fixture)
 from tests.gateway.test_overlap_process_handover import _wait_until, host  # noqa: F401 (host is a fixture)
@@ -33,7 +34,8 @@ def _hand_over(lane, old: GatewayProcess, delegation: str, **serve) -> GatewayPr
     """The successor of *old*, once it waits for the run of *delegation*."""
     new = lane.gateway(**serve)
     old.die()
-    _wait_until(lambda: lane.owner(delegation) == new.pid)
+    _wait_until(lambda: delegation in new.call("delegations"))  # the row names its new owner a moment earlier
+    assert lane.owner(delegation) == new.pid
     return new
 
 
@@ -149,6 +151,24 @@ def test_gateway_that_dies_while_it_waits_for_the_router_leaves_the_rest_to_its_
     assert delivered["gateway"] == new.pid
     assert "Built the widget." in delivered["text"]
     assert lane.launches("widget") == [("provider/model", False), ("provider/model", True)]
+
+
+@pytest.mark.parametrize("taken_over", [False, True], ids=["first-gateway", "successor"])
+def test_stop_command_ends_the_run(lane, taken_over):
+    lane.configure(models=["provider/first", "provider/second"])
+    gateway = lane.gateway()
+    delegation = lane.dispatch(gateway, "Build the widget")
+    if taken_over:
+        gateway = _hand_over(lane, gateway, delegation)
+    stdout, = lane.workdir.glob(".hermes-lane/*/.hermes-harness.stdout")
+    stdout.write_text(_printed(_failed(_COOLDOWN, errorStatus=429))["stdout"])  # alone, this starts the next model
+    pid = lane._launched("widget")[0][0]
+    assert gateway.call("interrupt_chat", chat="123") == 1
+
+    text = lane.only_delivery()["text"]
+    assert "verdict: failed" in text and "interrupted" in text
+    assert get_process_start_time(pid) is None
+    assert lane.launches("widget") == [("provider/first", False)]
 
 
 def test_stop_command_ends_the_wait_of_a_run_that_was_taken_over(lane):

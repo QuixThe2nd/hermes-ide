@@ -15,7 +15,7 @@ import subprocess
 import time
 import uuid
 from pathlib import Path
-from typing import Mapping, Optional, Tuple
+from typing import Callable, Mapping, Optional, Tuple
 
 
 def caller_killed_service_cgroup() -> Optional[str]:
@@ -149,7 +149,7 @@ def launch_detached_service(
     if code_path.exists():
         code_path.unlink()
     # No ".py" suffix: the wrapper lands next to the stdout log, which can be a
-    # checkout root (agent_cli_runner's ".hermes-agent-cli.out"); a "*.py" file
+    # checkout root (an omp run without a directory of its own); a "*.py" file
     # there is scanned as a root module by setup.py. It runs as
     # ``sys.executable <path>``, so the suffix is not needed.
     runner = stdout_path.with_name(stdout_path.name + ".run")
@@ -175,8 +175,19 @@ def launch_detached_service(
         cmd.append(f"--setenv={key}={value}")
     cmd.append("--")
     cmd.extend(str(part) for part in argv)
-    subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                   timeout=30)
+    # Callers log and store the error of a failed launch, and subprocess's own one quotes the whole
+    # command: every environment value is in there.
+    try:
+        launch = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", timeout=30)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"systemd-run did not start {unit_name} within 30 seconds") from None
+    if launch.returncode:
+        reason = launch.stderr.strip()
+        for key, value in env.items():
+            reason = reason.replace(f"{key}={value}", key)  # it quotes an assignment it rejects
+        raise RuntimeError(
+            f"systemd-run could not start {unit_name} (exit status {launch.returncode}): {reason[-2000:]}")
     _system_units.add(unit_name)
     deadline = time.time() + 15
     pid = None
@@ -214,22 +225,27 @@ def launch_detached_service(
 
 def wait_service(
     unit: str, timeout_seconds: float = 0, code_path: Optional[Path] = None, elapsed_seconds: float = 0,
+    interrupted: Callable[[], bool] = lambda: False,
 ) -> int:
     """Block until unit leaves the running state. Stop it once it has run for timeout_seconds.
 
     ``elapsed_seconds`` is how long it had been running before this call. An exit code recorded at
-    ``code_path`` proves the end even while no manager answers.
+    ``code_path`` proves the end even while no manager answers. Once ``interrupted`` says so the unit
+    is stopped; the wait then ends with it.
     """
+    from tools.process_registry import _stop_systemd_unit
+
     deadline = time.monotonic() + timeout_seconds - elapsed_seconds if timeout_seconds else None
     while True:
         code = recorded_exit_code(code_path)
         if code is not None:
             return code
+        if interrupted():
+            _stop_systemd_unit(unit)
         budget = 2 * _QUERY_TIMEOUT_SECONDS
         if deadline is not None:
             budget = min(budget, deadline - time.monotonic())
             if budget <= 0:
-                from tools.process_registry import _stop_systemd_unit
                 _stop_systemd_unit(unit)
                 raise subprocess.TimeoutExpired(unit, timeout_seconds)
         try:

@@ -6,7 +6,7 @@ the Claude live viewer — while the run is still going and after it
 finishes. The tool already holds the full correlation at spawn time: the
 parent session id + tool call id pair the gateway passes to every tool
 handler, and the run log path
-(``<HERMES_HOME>/claude-runs/<YYYYMMDD>-<HHMMSS>-<pid>.jsonl``) that
+(``<HERMES_HOME>/claude-runs/<YYYYMMDD>-<HHMMSS>-<number>.jsonl``) that
 ``run_agent_cli`` resolves right after the subprocess exists. This
 module persists that pair, plus the viewer URL the tool itself computes
 through ``tools.claude_viewer_url`` (the single host resolver), as one

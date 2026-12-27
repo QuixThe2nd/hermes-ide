@@ -11,7 +11,6 @@ import json
 import logging
 import os
 import re
-import selectors
 import shutil
 import subprocess
 import tempfile
@@ -35,6 +34,7 @@ from tools.harness_persist import (
     wait_service,
 )
 from tools.interrupt import is_interrupted
+from tools.omp_goal_driver import drive_goal, driver_argv, integer_status, last_state, read_event_error
 
 logger = logging.getLogger(__name__)
 
@@ -45,19 +45,10 @@ _QUOTA_MARKERS = (
 )
 
 
-def _integer_status(value: Any) -> Optional[int]:
-    if isinstance(value, Mapping):
-        value = value.get("status", value.get("code"))
-    try:
-        return int(value) if value is not None else None
-    except (TypeError, ValueError):
-        return None
-
-
 def is_quota_error(payload: Any) -> bool:
     """Classify only transport/quota failures as eligible for model fallback."""
     if isinstance(payload, Mapping):
-        status = _integer_status(
+        status = integer_status(
             payload.get("errorStatus", payload.get("error_status"))
         )
         if status in _QUOTA_STATUSES:
@@ -69,32 +60,12 @@ def is_quota_error(payload: Any) -> bool:
     return any(marker in lowered for marker in _QUOTA_MARKERS)
 
 
-def _event_error(event: Mapping[str, Any]) -> tuple[Optional[str], Optional[int]]:
-    error = event.get("error")
-    nested = error if isinstance(error, Mapping) else {}
-    status = _integer_status(
-        event.get("errorStatus", nested.get("errorStatus", nested.get("status")))
-    )
-    is_error = bool(error) or status is not None or event.get("type") == "error"
-    if not is_error:
-        return None, None
-    if isinstance(error, str):
-        message = error
-    elif isinstance(nested.get("message"), str):
-        message = nested["message"]
-    elif isinstance(event.get("message"), str):
-        message = event["message"]
-    else:
-        message = f"OMP error event (status {status})" if status else "OMP error event"
-    return message, status
-
-
 def _message_error(message: Mapping[str, Any]) -> tuple[Optional[str], Optional[int]]:
     """A failed model request; print mode reports it on the assistant message alone."""
     if message.get("stopReason") != "error":
         return None, None
     text = str(message.get("errorMessage") or "OMP model request failed")
-    return text, _integer_status(message.get("errorStatus"))
+    return text, integer_status(message.get("errorStatus"))
 
 
 def parse_omp_events(stdout: str) -> Dict[str, Any]:
@@ -112,7 +83,7 @@ def parse_omp_events(stdout: str) -> Dict[str, Any]:
             continue
         if not isinstance(event, dict):
             continue
-        event_error, event_status = _event_error(event)
+        event_error, event_status = read_event_error(event)
         if event_error:
             error, status = event_error, event_status
         if event.get("type") != "turn_end":
@@ -240,12 +211,10 @@ def build_omp_argv(
 # so the goal path drives ``omp --mode rpc`` over JSONL instead: a temp config
 # overlay enables goal continuation for RPC hosts, then one ``goal create``
 # command owns the whole run and OMP itself decides when to continue and stop.
+# ``omp_goal_driver`` holds that conversation, inside this process or as a service.
 
 _GOAL_OVERLAY_YAML = "goal:\n  enabled: true\n  continuationModes:\n    - rpc\n"
-# GoalStatus values from OMP's RPC wire: terminal statuses other than
-# ``complete`` mean the goal stopped early and the run failed.
-_GOAL_COMPLETED = "complete"
-_GOAL_STOPPED = frozenset({"paused", "budget-limited", "dropped"})
+_GOAL_INPUTS = ("objective.md", "soul.md")  # what a detached run reads, next to its output
 
 
 def build_omp_goal_argv(
@@ -271,23 +240,6 @@ def build_omp_goal_argv(
     return argv
 
 
-def _assistant_text(message: Any) -> str:
-    if not isinstance(message, Mapping):
-        return ""
-    content = message.get("content")
-    if not isinstance(content, list):
-        return ""
-    return "".join(
-        str(part.get("text"))
-        for part in content
-        if isinstance(part, Mapping) and part.get("text") is not None
-    )
-
-
-def _goal_status(goal: Any) -> Optional[str]:
-    return goal.get("status") if isinstance(goal, Mapping) else None
-
-
 def run_omp_goal(
     spec: Mapping[str, Any],
     task: str,
@@ -296,6 +248,8 @@ def run_omp_goal(
     *,
     timeout_seconds: int = 0,
     omp_config: Optional[Mapping[str, Any]] = None,
+    startup_evidence: Optional[Dict[str, Any]] = None,
+    resume: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run one goal-mode attempt: continue until OMP reports the goal terminal.
 
@@ -303,6 +257,8 @@ def run_omp_goal(
     after activation). A stopped goal (paused / budget-limited / dropped), a
     refused create, or process exit before completion all fail, keeping the
     last assistant text as the wrap-up report.
+
+    *resume* is a run a previous gateway launched and recorded, as for ``run_omp_lane``.
     """
     started = time.monotonic()
     base = {"model": model, "success": False, "final_report": ""}
@@ -311,21 +267,23 @@ def run_omp_goal(
         return {**base, "error": f"workdir must be an existing absolute directory: {workdir}"}
     config = dict(omp_config if omp_config is not None else (_cfg().get("omp") or {}))
     try:
-        api_key = _litellm_api_key(config)
-        with _soul_file(str(spec.get("soul") or "")) as soul:
-            return _run_omp_goal_process(
+        if resume is not None:
+            started -= time.time() - resume["started_at"]
+            state, mcp_path = _collect_detached_goal(Path(resume["stdout"]), partial(
+                _collect_detached_run, resume["unit"], Path(resume["stdout"]), timeout_seconds=0)), resume["mcp_path"]
+        else:
+            state, mcp_path = _run_omp_goal_process(
                 spec, task, directory, model, str(config.get("binary") or "omp"),
-                soul, api_key, timeout_seconds,
+                _litellm_api_key(config), timeout_seconds, startup_evidence,
             )
+        return _goal_result(base, state, started, mcp_path)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         return {**base, "error": str(exc), "duration_seconds": round(time.monotonic() - started, 3)}
 
 
 def _run_omp_goal_process(
-    spec, task, directory, model, binary, soul, api_key, timeout_seconds,
-) -> Dict[str, Any]:
-    started = time.monotonic()
-    base = {"model": model, "success": False, "final_report": ""}
+    spec, task, directory, model, binary, api_key, timeout_seconds, startup_evidence,
+) -> tuple[Dict[str, Any], Optional[Path]]:
     omp_dir = directory / ".omp"
     omp_dir.mkdir(parents=True, exist_ok=True)
     # Temp config overlay: continuation is enabled per-run, never by writing
@@ -335,25 +293,58 @@ def _run_omp_goal_process(
     session_dir = omp_dir / "sessions"
     session_dir.mkdir(parents=True, exist_ok=True)
     mcp_path = stage_mcp_config(directory, spec.get("mcp"))
-    argv = build_omp_goal_argv(
-        model, binary=binary, soul=soul,
+    build_argv = partial(
+        build_omp_goal_argv, model, binary=binary,
         tools_allowlist=spec.get("tools_allowlist"),
         config_overlay=overlay, session_dir=session_dir,
     )
     env = build_subprocess_env(extra={"LITELLM_API_KEY": api_key})
-    process = subprocess.Popen(
-        argv, cwd=str(directory), env=env,
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, encoding="utf-8", errors="replace", bufsize=1,
-    )
-    state = {"final_report": "", "error": None, "completed": False, "active": False}
+    soul_text = str(spec.get("soul") or "")
+    if startup_evidence is None or not caller_killed_service_cgroup():
+        with _soul_file(soul_text) as soul:
+            return drive_goal(
+                build_argv(soul=soul), task, timeout_seconds=timeout_seconds,
+                cwd=str(directory), env=env, stderr=subprocess.DEVNULL), mcp_path
+    from tools.async_delegation_handover import record_detached_run
+
+    root = directory / ".hermes-lane"
+    root.mkdir(exist_ok=True)
+    run_dir = Path(tempfile.mkdtemp(dir=root, prefix="goal-"))
+    objective = run_dir / _GOAL_INPUTS[0]
+    objective.write_text(task, encoding="utf-8")
+    soul = soul_path(soul_text)
+    if soul is None and soul_text:
+        soul = run_dir / _GOAL_INPUTS[1]
+        soul.write_text(soul_text, encoding="utf-8")
+    record = partial(
+        record_detached_run, startup_evidence.get("delegation_id", ""), **startup_evidence.get("detached_run", {}),
+        started_at=time.time(), mcp_path=str(mcp_path) if mcp_path else None)
+    # The driver keeps the timeout, so that it also holds while no gateway lives.
+    return _collect_detached_goal(run_dir / objective.name, partial(
+        _run_detached, driver_argv(objective, timeout_seconds, build_argv(soul=soul)), directory, env, run_dir,
+        timeout_seconds=0, record=record)), mcp_path
+
+
+def _collect_detached_goal(beside: Path, collect: Callable[[], "_Completed"]) -> Dict[str, Any]:
+    """The state a detached driver ended with. Removes its input files, which are *beside* this one."""
     try:
-        # timeout_seconds > 0 bounds the process; 0 means no subprocess timeout.
-        deadline = time.monotonic() + int(timeout_seconds) if int(timeout_seconds) > 0 else None
-        _goal_session(process, task, deadline, state)
+        completed = collect()
     finally:
-        _terminate(process)
-    error = state["error"]
+        for name in _GOAL_INPUTS:
+            beside.with_name(name).unlink(missing_ok=True)
+    state = last_state(completed.stdout)
+    if completed.stopped:
+        return {**state, "completed": False, "stopped": True, "error": "interrupted" if completed.interrupted else
+                "OMP goal run ended without recording an exit code; its outcome is unknown"}
+    if completed.returncode:
+        detail = completed.stderr.strip()[-2000:]
+        return {**state, "completed": False, "stopped": True, "error":
+                f"OMP goal driver exited with code {completed.returncode}" + (f": {detail}" if detail else "")}
+    return state
+
+
+def _goal_result(base, state, started, mcp_path) -> Dict[str, Any]:
+    error, stopped = state["error"], state.get("stopped", False)
     if state["completed"] and not error and not state["final_report"]:
         error = "OMP goal completed without a final assistant text"
     result = {
@@ -362,124 +353,13 @@ def _run_omp_goal_process(
         "final_report": state["final_report"] or "",
         "error": error,
         "duration_seconds": round(time.monotonic() - started, 3),
-        "quota": bool(error) and is_quota_error({"error": error}),
+        "quota": bool(error) and not stopped and is_quota_error({"error": error}),
     }
+    if stopped:
+        result["stopped"] = True
     if mcp_path is not None:
         result["mcp_path"] = str(mcp_path)
     return result
-
-
-def _goal_session(process: subprocess.Popen, task: str, deadline, state: dict) -> None:
-    """Speak JSONL with the RPC child until the goal reaches a terminal state.
-
-    Mutates ``state`` (final_report / error / completed / active). One command
-    is sent — ``goal create`` with the objective — after the ready frame, and
-    no user prompt; the last ``turn_end`` assistant text is kept as the
-    wrap-up report whatever the outcome.
-    """
-    command_id = 1
-    selector = selectors.DefaultSelector()
-    selector.register(process.stdout, selectors.EVENT_READ)
-    buffer = ""
-    while True:
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                state["error"] = state["error"] or "OMP goal run exceeded timeout_seconds"
-                return
-            events = selector.select(remaining)
-        else:
-            events = selector.select()
-        if not events:
-            continue
-        chunk = os.read(process.stdout.fileno(), 65536)
-        if not chunk:
-            state["error"] = state["error"] or (
-                "OMP exited before the goal completed"
-                if process.poll() is None else
-                f"OMP exited with code {process.returncode} before the goal completed"
-            )
-            return
-        buffer += chunk.decode("utf-8", errors="replace")
-        while "\n" in buffer:
-            line, buffer = buffer.split("\n", 1)
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                frame = json.loads(line)
-            except (json.JSONDecodeError, TypeError):
-                continue
-            if not isinstance(frame, dict):
-                continue
-            if _handle_goal_frame(process, frame, command_id, task, state) is not None:
-                return
-
-
-def _handle_goal_frame(process, frame, command_id, task, state) -> Optional[bool]:
-    """Apply one RPC frame; return a truthy sentinel when the drive is over."""
-    kind = frame.get("type")
-    if kind == "ready":
-        _send_goal_create(process, command_id, task)
-        return None
-    if kind == "turn_end":
-        text = _assistant_text(frame.get("message"))
-        if text:
-            state["final_report"] = text
-        return None
-    if kind == "response" and frame.get("id") == command_id:
-        if frame.get("success") is False:
-            message = frame.get("message") or frame.get("error") or "unknown error"
-            state["error"] = state["error"] or f"OMP goal create refused: {message}"
-            return True
-        data = frame.get("data")
-        goal = data.get("goal") if isinstance(data, Mapping) else None
-        return _apply_goal_status(goal, state)
-    if kind == "goal_updated":
-        return _apply_goal_status(frame.get("goal"), state)
-    frame_error, _status = _event_error(frame)
-    if frame_error and not state["error"]:
-        # Sticky: the run may still complete, but a failing exit keeps it.
-        state["error"] = frame_error
-    return None
-
-
-def _apply_goal_status(goal: Any, state: dict) -> Optional[bool]:
-    """Classify one goal sighting; truthy return ends the drive."""
-    if goal is None:
-        if state["active"]:
-            # The goal object goes null once goal mode exits after completion.
-            state["completed"] = True
-            return True
-        return None
-    status = _goal_status(goal)
-    if status == "active":
-        state["active"] = True
-        return None
-    if status == _GOAL_COMPLETED:
-        state["completed"] = True
-        return True
-    if status in _GOAL_STOPPED:
-        state["error"] = state["error"] or f"OMP goal stopped early: {status}"
-        return True
-    return None
-
-
-def _send_goal_create(process: subprocess.Popen, command_id: int, objective: str) -> None:
-    command = {"id": command_id, "type": "goal", "op": "create", "objective": objective}
-    process.stdin.write(json.dumps(command, ensure_ascii=False) + "\n")
-    process.stdin.flush()
-
-
-def _terminate(process: subprocess.Popen) -> None:
-    if process.poll() is not None:
-        return
-    process.terminate()
-    try:
-        process.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait(timeout=10)
 
 
 def stage_mcp_config(workdir: Path, mcp: Any) -> Optional[Path]:
@@ -527,6 +407,7 @@ def _soul_file(soul: str):
 
 class _Completed:
     stopped = False  # the whole unit was ended from outside, before the run's exit code was recorded
+    interrupted = False  # it was ended because this delegation was told to stop
     ended_at: Optional[float] = None  # wall clock time of that exit code
 
     def __init__(self, returncode, stdout: str, stderr: str, pid: Optional[int] = None, pids=()) -> None:
@@ -726,7 +607,14 @@ def _run_omp_process(
     that replaces this one and tells whether that gateway will report its result."""
     if not caller_killed_service_cgroup():
         return _run_in_process(argv, directory, env, timeout_seconds)
-    output_dir = output_dir or directory
+    return _run_detached(
+        argv, directory, env, output_dir or directory, timeout_seconds=timeout_seconds, record=record)
+
+
+def _run_detached(
+    argv, directory: Path, env: dict, output_dir: Path, *, timeout_seconds: int,
+    record: Optional[Callable[..., bool]],
+) -> "_Completed":
     stdout_path = output_dir / ".hermes-harness.stdout"
     stderr_path = output_dir / ".hermes-harness.stderr"
     run = {"unit": new_harness_unit(), "stdout": str(stdout_path)}
@@ -744,17 +632,23 @@ def _run_omp_process(
         output_path=str(stdout_path),
     )
     return _collect_detached_run(
-        launched["unit"], stdout_path, timeout_seconds=timeout_seconds, pid=wrapper_pid, pids=descendants)
+        launched["unit"], stdout_path, timeout_seconds=timeout_seconds, pid=wrapper_pid, pids=descendants,
+        # Only a recorded run: a closing gateway interrupts the turns that wait for the others, whose run goes on.
+        interrupted=is_interrupted if recorded else lambda: False)
 
 
 def _collect_detached_run(
     unit: str, stdout_path: Path, *, timeout_seconds: int, elapsed_seconds: float = 0, pid=None, pids=(),
+    interrupted: Callable[[], bool] = is_interrupted,
 ) -> _Completed:
-    """Wait for the omp run in *unit* and read what it left. ``returncode`` is None if it left no exit code."""
+    """Wait for the omp run in *unit* and read what it left. ``returncode`` is None if it left no exit code.
+
+    The run is ended once *interrupted* says so."""
     code_path = Path(str(stdout_path) + ".code")
     try:
         code = wait_service(
-            unit, timeout_seconds=timeout_seconds, code_path=code_path, elapsed_seconds=elapsed_seconds)
+            unit, timeout_seconds=timeout_seconds, code_path=code_path, elapsed_seconds=elapsed_seconds,
+            interrupted=interrupted)
     finally:
         recorded = recorded_exit_code(code_path)
         finish_surviving_harness(unit, recorded)
@@ -764,6 +658,7 @@ def _collect_detached_run(
     completed = _Completed(code, stdout, stderr, pid=pid, pids=pids)
     if recorded is None:
         completed.stopped = True
+        completed.interrupted = interrupted()
         # systemd forgets a stopped unit, and answers 0 for the status of one it does not know.
         completed.returncode = code or None
     else:
@@ -786,7 +681,8 @@ def _result_from_completed(base, completed, parsed, started, mcp_path) -> Dict[s
     stdout = completed.stdout or ""
     stderr = completed.stderr or ""
     code = completed.returncode
-    error = parsed.get("error")
+    stopped = getattr(completed, "stopped", False)
+    error = "interrupted" if getattr(completed, "interrupted", False) else parsed.get("error")
     if not stdout.strip() and not stderr.strip() and code in (0, None) and not error:
         log_error = _log_error_for_pids(_child_pids(completed))
         if log_error:
@@ -804,8 +700,10 @@ def _result_from_completed(base, completed, parsed, started, mcp_path) -> Dict[s
         "final_report": parsed.get("final_report") or "",
         "error": error,
         "duration_seconds": round(time.monotonic() - started, 3),
-        "quota": bool(error) and is_quota_error({**parsed, "error": error}),
+        "quota": bool(error) and not stopped and is_quota_error({**parsed, "error": error}),
     }
+    if stopped:
+        result["stopped"] = True
     if parsed.get("errorStatus") is not None:
         result["errorStatus"] = parsed["errorStatus"]
     if mcp_path is not None:
@@ -849,6 +747,8 @@ def run_omp_lane(
     directory = Path(workdir)
     if not directory.is_absolute() or not directory.is_dir():
         return {**base, "error": f"workdir must be an existing absolute directory: {workdir}"}
+    if resume is not None and spec.get("goal") is True:
+        return run_omp_goal(spec, task, workdir, model, resume=resume)
     if resume is not None:
         session_dir = Path(resume["session_dir"])
     elif startup_evidence is not None and spec.get("goal") is not True:
@@ -876,7 +776,7 @@ def run_omp_lane(
     if spec.get("goal") is True:
         return run_omp_goal(
             spec, task, workdir, model,
-            timeout_seconds=timeout_seconds, omp_config=config,
+            timeout_seconds=timeout_seconds, omp_config=config, startup_evidence=startup_evidence,
         )
     budget = max(int(timeout_seconds), 0)
     timeout = budget
@@ -931,7 +831,7 @@ def run_omp_lane(
                 result["success"]
                 or restores >= _MAX_RESTORES
                 # Whoever stopped a whole unit wants it to stay stopped.
-                or getattr(completed, "stopped", False)
+                or result.get("stopped")
                 or transcript is None
                 or not recoverable_lane_failure(error, completed.returncode, True, dropped=dropped)
             ):
