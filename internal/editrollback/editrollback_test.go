@@ -68,6 +68,7 @@ type caseFile struct {
 		Running     *runningSpec `json:"running"`
 		After       []rowSpec    `json:"after"`
 		StopFails   bool         `json:"stop_fails"`
+		Untouched   bool         `json:"untouched"`
 		LoadFails   bool         `json:"load_fails"`
 		RewindFails bool         `json:"rewind_fails"`
 		Ran         bool         `json:"ran"`
@@ -252,6 +253,7 @@ func TestTextCases(t *testing.T) {
 type recorder struct {
 	rows                             []Row
 	stopFails, loadFails, rewindFail bool
+	interrupted                      bool
 	steps                            []string
 }
 
@@ -259,10 +261,15 @@ func (r *recorder) step(format string, args ...any) {
 	r.steps = append(r.steps, fmt.Sprintf(format, args...))
 }
 
-func (r *recorder) Stop() bool {
+func (r *recorder) Stop() error {
 	r.step("stop")
-	return !r.stopFails
+	if r.stopFails {
+		return errors.New("still writing")
+	}
+	return nil
 }
+
+func (r *recorder) Interrupted() bool { return r.interrupted }
 
 func (r *recorder) Load() ([]Row, error) {
 	r.step("load")
@@ -293,6 +300,7 @@ func TestSequenceCases(t *testing.T) {
 		seen := Take(rows, Decide(tableEdit, rows, running), turn)
 		session := &recorder{
 			rows: rows, stopFails: c.StopFails, loadFails: c.LoadFails, rewindFail: c.RewindFails,
+			interrupted: running != nil && !c.Untouched,
 		}
 		if c.After != nil {
 			session.rows = rowsOf(c.After)

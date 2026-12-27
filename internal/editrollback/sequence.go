@@ -5,9 +5,11 @@ import "fmt"
 // Session is what a rollback does to one conversation. The Python twin is an
 // object with the same steps, each of them awaited.
 type Session interface {
-	// Stop ends the reply in progress and reports whether it can no longer
-	// write to the conversation. It is called when nothing is running too.
-	Stop() bool
+	// Stop ends the reply in progress, if there is one. An error means that no
+	// reply was touched, or that one was and may still write to the conversation.
+	Stop() error
+	// Interrupted reports whether Stop cut a reply off, also when it failed.
+	Interrupted() bool
 	// Load reads the conversation again.
 	Load() ([]Row, error)
 	// Rewind removes the row and everything after it, or changes nothing.
@@ -16,37 +18,38 @@ type Session interface {
 	Say(text string)
 	// Run starts the edited message as a new turn.
 	Run()
-	// Release lets waiting messages go on without the edit.
+	// Release lets waiting messages go on without the edit, as soon as a reply
+	// that was cut off can no longer write to the conversation.
 	Release()
 }
 
 // Rollback carries out a decision to roll back and reports whether the edited
 // message ran. Every step that can fail comes before the edited text runs, so
-// a failure never leaves it running on top of the old history.
+// a failure never leaves it running on top of the old history. Whichever step
+// fails, the author hears of it once and the session is released.
 //
 // running is the reply that is being stopped, nil for none: its messages may
 // have been saved, or not, by the time it has stopped.
 func Rollback(edit Edit, seen Snapshot, running *Running, turn string, session Session) bool {
-	stopped := running != nil
-	refuse := func(text string) bool {
-		session.Say(text)
+	refuse := func(text func(stopped bool) string) bool {
+		session.Say(text(session.Interrupted()))
 		session.Release()
 		return false
 	}
-	if !session.Stop() {
-		return refuse(FailedText(false))
+	if err := session.Stop(); err != nil {
+		return refuse(FailedText)
 	}
 	rows, err := session.Load()
 	if err != nil {
-		return refuse(FailedText(stopped))
+		return refuse(FailedText)
 	}
 	decision := Decide(edit, rows, running)
 	if seen.Changed(rows, decision, turn) {
-		return refuse(ChangedText(stopped))
+		return refuse(ChangedText)
 	}
 	if decision.RowID != 0 {
 		if err := session.Rewind(decision.RowID); err != nil {
-			return refuse(FailedText(stopped))
+			return refuse(FailedText)
 		}
 	}
 	session.Say(DoneText(decision.Tools))

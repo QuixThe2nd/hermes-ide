@@ -19,14 +19,17 @@ type chat struct {
 	reply   *Running
 	replyID string
 	replies int
-	saved   bool // whether the running reply has saved its message
+	text    string // what the running reply was asked
+	saved   bool   // whether the running reply has saved its message
 
-	said     []string
-	released int
-	ran      []Edit
+	said        []string
+	interrupted bool // whether the last edit cut a reply off
+	released    int
+	ran         []Edit
 
 	// faults
-	stuck       bool // the reply cannot be stopped
+	taken       bool // another turn owns the session by the time the reply is stopped
+	stuck       bool // the reply is cut off but goes on writing
 	unreadable  bool
 	unwritable  bool
 	whileEnding func(*chat) // what the reply still does before it stops
@@ -50,16 +53,16 @@ func (c *chat) start(id, text string) {
 	c.reply = &Running{
 		MessageID: id, Parts: map[string]string{id: Digest(text)}, Steered: map[string]string{}, Author: author,
 	}
-	c.saved = false
+	c.text, c.saved = text, false
 }
 
-func (c *chat) save(text string) {
+func (c *chat) save() {
 	if c.reply == nil || c.saved {
 		return
 	}
 	c.saved = true
 	c.add(Row{
-		Turn: true, MessageID: c.reply.MessageID, Parts: c.reply.Parts, Author: author, Text: text,
+		Turn: true, MessageID: c.reply.MessageID, Parts: c.reply.Parts, Author: author, Text: c.text,
 	})
 }
 
@@ -70,23 +73,23 @@ func (c *chat) useTool() {
 
 func (c *chat) steer(id, text string) {
 	c.reply.Steered[id] = Digest(text)
-	c.add(Row{Turn: true, Steered: map[string]string{id: Digest(text)}, Text: text})
+	c.add(Row{Steered: map[string]string{id: Digest(text)}, Text: text})
 }
 
-func (c *chat) finish(text string) {
-	c.save(text)
-	c.add(Row{Text: "answer to " + text})
+func (c *chat) finish() {
+	c.save()
+	c.add(Row{Text: "answer to " + c.text})
 	c.reply, c.replyID = nil, ""
 }
 
 // turn runs one message from start to end.
 func (c *chat) turn(id, text string, tools bool) {
 	c.start(id, text)
-	c.save(text)
+	c.save()
 	if tools {
 		c.useTool()
 	}
-	c.finish(text)
+	c.finish()
 }
 
 // notice is a background turn: bookkeeping, not a message a person sent.
@@ -113,16 +116,22 @@ func (c *chat) active() []string {
 	return texts
 }
 
-func (c *chat) Stop() bool {
+func (c *chat) Stop() error {
+	if c.taken {
+		return errors.New("another turn is running")
+	}
+	c.interrupted = c.reply != nil
 	if c.stuck {
-		return false
+		return errors.New("still writing")
 	}
 	if c.whileEnding != nil {
 		c.whileEnding(c)
 	}
 	c.reply, c.replyID = nil, ""
-	return true
+	return nil
 }
+
+func (c *chat) Interrupted() bool { return c.interrupted }
 
 func (c *chat) Load() ([]Row, error) {
 	if c.unreadable {
@@ -178,7 +187,7 @@ func (c *chat) apply(p pending) bool {
 		c.Say(ChangedText(false))
 		return false
 	}
-	c.current = p.edit
+	c.current, c.interrupted = p.edit, false
 	return Rollback(p.edit, p.seen, c.reply, c.replyID, c)
 }
 
@@ -206,9 +215,9 @@ func TestEditingTheSameMessageTwice(t *testing.T) {
 	c.turn("10", "old", true)
 
 	c.editNow(t, "10", "better")
-	c.finish("better")
+	c.finish()
 	c.editNow(t, "10", "best")
-	c.finish("best")
+	c.finish()
 
 	wantTexts(t, c, "first", "answer to first", "best", "answer to best")
 	if want := []string{DoneText(true), DoneText(false)}; !reflect.DeepEqual(c.said, want) {
@@ -227,17 +236,17 @@ func TestEditingWhileTheReplyRuns(t *testing.T) {
 		tools     bool
 	}{
 		{"before anything was saved", func(*chat) {}, nil, false},
-		{"after the message was saved", func(c *chat) { c.save("old") }, nil, false},
-		{"while a tool runs", func(c *chat) { c.save("old"); c.useTool() }, nil, true},
+		{"after the message was saved", (*chat).save, nil, false},
+		{"while a tool runs", func(c *chat) { c.save(); c.useTool() }, nil, true},
 		{
 			"the message is saved while the reply stops",
 			func(*chat) {},
-			func(c *chat) { c.save("old"); c.useTool() },
+			func(c *chat) { c.save(); c.useTool() },
 			true,
 		},
 		{
 			"the answer is saved while the reply stops",
-			func(c *chat) { c.save("old") },
+			(*chat).save,
 			func(c *chat) { c.add(Row{Text: "partial answer"}) },
 			false,
 		},
@@ -249,7 +258,7 @@ func TestEditingWhileTheReplyRuns(t *testing.T) {
 			c.before(s)
 			s.editNow(t, "10", "new")
 			s.whileEnding = nil
-			s.finish("new")
+			s.finish()
 			wantTexts(t, s, "first", "answer to first", "new", "answer to new")
 			if want := []string{DoneText(c.tools)}; !reflect.DeepEqual(s.said, want) {
 				t.Errorf("said %q, want %q", s.said, want)
@@ -285,7 +294,7 @@ func TestOlderTurnWaitsForTheAuthor(t *testing.T) {
 		if !c.apply(p) {
 			t.Fatalf("refused: %q", c.said)
 		}
-		c.finish("new")
+		c.finish()
 		wantTexts(t, c, "new", "answer to new")
 	})
 
@@ -328,12 +337,12 @@ func TestConfirmingWhileTheSameReplyRuns(t *testing.T) {
 		t.Fatalf("decision %+v", p.decision)
 	}
 	// The reply goes on while the author reads the question.
-	c.save("second")
+	c.save()
 	c.useTool()
 	if !c.apply(p) {
 		t.Fatalf("refused: %q", c.said)
 	}
-	c.finish("new")
+	c.finish()
 	wantTexts(t, c, "new", "answer to new")
 	if want := []string{DoneText(true)}; !reflect.DeepEqual(c.said, want) {
 		t.Errorf("said %q, want %q", c.said, want)
@@ -350,9 +359,9 @@ func TestMessagesThatCannotBeCutOut(t *testing.T) {
 		{"steered into the running reply", func(c *chat) { c.start("9", "x"); c.steer("10", "old") }, Steered},
 		{"steered into a finished reply", func(c *chat) {
 			c.start("9", "x")
-			c.save("x")
+			c.save()
 			c.steer("10", "old")
-			c.finish("x")
+			c.finish()
 		}, Steered},
 		{"merged with another message", func(c *chat) {
 			c.add(Row{Turn: true, MessageID: "9", Parts: map[string]string{"9": "a", "10": "b"}, Text: "x\nold"})
@@ -377,7 +386,9 @@ func TestFailuresNeverRunTheEditOnOldHistory(t *testing.T) {
 		running bool
 		said    string
 	}{
-		{"the reply will not stop", func(c *chat) { c.stuck = true }, true, FailedText(false)},
+		{"another turn took the session", func(c *chat) { c.taken = true }, true, FailedText(false)},
+		{"the reply will not stop", func(c *chat) { c.stuck = true }, true, FailedText(true)},
+		{"stopping fails when idle", func(c *chat) { c.stuck = true }, false, FailedText(false)},
 		{"reading fails when idle", func(c *chat) { c.unreadable = true }, false, FailedText(false)},
 		{"reading fails after stopping", func(c *chat) { c.unreadable = true }, true, FailedText(true)},
 		{"rewinding fails when idle", func(c *chat) { c.unwritable = true }, false, FailedText(false)},
@@ -387,9 +398,9 @@ func TestFailuresNeverRunTheEditOnOldHistory(t *testing.T) {
 			s := &chat{}
 			s.turn("9", "first", false)
 			s.start("10", "old")
-			s.save("old")
+			s.save()
 			if !c.running {
-				s.finish("old")
+				s.finish()
 			}
 			before := s.active()
 			p := s.decide(newEdit("10", "new"))
@@ -427,7 +438,7 @@ func TestRandomConversations(t *testing.T) {
 				}
 			case 2:
 				if c.reply != nil {
-					c.save(texts[c.reply.MessageID])
+					c.save()
 				}
 			case 3:
 				if c.reply != nil && c.saved {
@@ -440,7 +451,7 @@ func TestRandomConversations(t *testing.T) {
 				}
 			case 5:
 				if c.reply != nil {
-					c.finish(texts[c.reply.MessageID])
+					c.finish()
 				}
 			case 6:
 				if c.reply == nil && random.IntN(4) == 0 {
@@ -498,8 +509,8 @@ func anyMessage(random *rand.Rand, texts map[string]string) string {
 func checkApply(t *testing.T, seed uint64, step int, c *chat, p pending, texts map[string]string, random *rand.Rand) string {
 	t.Helper()
 	fault := random.IntN(12)
-	c.stuck, c.unreadable, c.unwritable = fault == 0, fault == 1, fault == 2
-	defer func() { c.stuck, c.unreadable, c.unwritable = false, false, false }()
+	c.stuck, c.unreadable, c.unwritable, c.taken = fault == 0, fault == 1, fault == 2, fault == 3
+	defer func() { c.stuck, c.unreadable, c.unwritable, c.taken = false, false, false, false }()
 
 	before, ran, said := c.active(), len(c.ran), len(c.said)
 	later := Decide(p.edit, c.rows, c.reply).Later

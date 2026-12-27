@@ -10,7 +10,7 @@ import re
 import sys
 import threading
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
@@ -36,6 +36,8 @@ KEY = "agent:main:discord:dm:42"
 CHANNEL = {"id": "42", "type": 1, "recipients": [{"id": ALICE, "username": "alice", "discriminator": "0", "avatar": None}]}
 DONE = "Rolled back to your edited message."
 NOT_UNDONE = f"{DONE} Actions taken by the removed replies were not undone."
+NOT_RUN = "The conversation could not be rolled back, so your edited message was not run."
+STOPPED_NOT_RUN = f"{NOT_RUN} The reply in progress was stopped."
 TOOL_CALL = {"tool_calls": [{"id": "t", "type": "function", "function": {"name": "todo", "arguments": "{}"}}]}
 
 
@@ -437,6 +439,50 @@ async def test_waiting_messages_keep_their_order_when_a_reply_fails(world, monke
     await until(lambda: len(world.model.asked) == 3)
     await world.idle()
     assert re.findall("first|second|third|fourth", " ".join(world.history)) == ["first", "second", "third", "fourth"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["interrupting", "cancelling", "waiting"])
+async def test_a_reply_that_fails_to_stop_does_not_block_the_conversation(world, monkeypatch, fault):
+    await world.say(("10", "first"))
+    world.runner._agent_has_active_subagents = lambda _agent: True  # follow-ups wait instead of steering
+    finish = await world.hold({"content": "too late"})
+    adapter = world.gateways[0].adapter
+    world.discord.send("12", "third")
+    await until(lambda: adapter._pending_messages.get(KEY))
+    with monkeypatch.context() as patched:
+        broken = Mock(side_effect=RuntimeError("broken"))
+        if fault == "interrupting":
+            patched.setattr(world.runner, "_interrupt_running_turn", broken)
+        if fault == "cancelling":
+            patched.setattr(adapter, "cancel_session_processing", broken)
+        if fault == "waiting":
+            patched.setattr("gateway.run_message_edit._STOP_SECONDS", 0.5)
+        world.discord.edit("11", "changed")
+        await until(lambda: any(text.startswith(NOT_RUN) for text in world.discord.texts))
+    world.discord.send("13", "fourth")
+    await asyncio.sleep(1)
+    assert world.model.asked == [["first"], ["first", "second"]]  # the stopped reply can still write
+    finish.set()
+    await world.says("answer to fourth")
+    await world.idle()
+    assert world.history == ["first", "second", "third", "fourth"] and "too late" not in world.discord.texts
+    assert [text for text in world.discord.texts if "rolled back" in text] == [STOPPED_NOT_RUN]
+
+
+@pytest.mark.asyncio
+async def test_a_waiting_message_runs_after_the_edited_one(world):
+    await world.say(("10", "first"))
+    world.runner._agent_has_active_subagents = lambda _agent: True
+    finish = await world.hold({"content": "too late"})
+    world.discord.send("12", "third")
+    await until(lambda: world.gateways[0].adapter._pending_messages.get(KEY))
+    world.discord.edit("11", "changed")
+    await asyncio.sleep(1)
+    assert len(world.model.asked) == 2
+    finish.set()
+    await world.says("answer to third")
+    assert world.model.asked[2:] == [["first", "changed"], ["first", "changed", "third"]]
 
 
 @pytest.mark.asyncio

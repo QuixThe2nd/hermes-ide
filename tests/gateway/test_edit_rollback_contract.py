@@ -86,11 +86,13 @@ def test_decision(case):
 
 class Session:
     def __init__(self, case):
-        self.case, self.steps = case, []
+        self.case, self.steps, self.interrupted = case, [], False
 
     async def stop(self):
         self.steps.append("stop")
-        return not self.case.get("stop_fails")
+        self.interrupted = bool(self.case.get("running")) and not self.case.get("untouched")
+        if self.case.get("stop_fails"):
+            raise TimeoutError("still writing")
 
     async def load(self):
         self.steps.append("load")

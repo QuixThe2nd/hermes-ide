@@ -15,6 +15,7 @@ from gateway.edit_rollback import (
     newer, replace_waiting, rollback, stored_row, take,
 )
 from gateway.platforms.event import MessageEvent
+from gateway.run_shutdown import _log_suppressed
 
 logger = logging.getLogger(__name__)
 
@@ -84,8 +85,10 @@ class _EditedSession:
         self.adapter, self.store = runner._adapter_for_source(event.source), runner.session_store
         self.state = runner._session_state(key)
         self.guard: Optional[asyncio.Event] = None
+        self.task: Optional[asyncio.Task] = None
         self.turn = self.tip = ""
         self.stopped: List[str] = []
+        self.interrupted = False
 
     def running(self) -> Tuple[Optional[Running], str]:
         """The reply in progress and a name for its turn; None and "" when the session is idle."""
@@ -110,41 +113,65 @@ class _EditedSession:
         self.tip, rows = await asyncio.to_thread(_read_rows, self.store, self.store.peek_session_id(self.key))
         return rows
 
-    async def stop(self) -> bool:
-        from gateway.run import _INTERRUPT_REASON_STOP, request_hard_interrupt
+    async def stop(self) -> None:
+        from gateway.run import _INTERRUPT_REASON_STOP
         from tools.clarify_gateway import clear_session
         runner, adapter, key = self.runner, self.adapter, self.key
         claim = getattr(adapter, "claim_session", None)
-        if claim and not await claim(key) or self.running()[1] not in ("", self.turn):
-            return False
-        # The guard keeps new messages waiting until the edited one has started.
-        task, self.guard = adapter._session_tasks.get(key), asyncio.Event()
-        adapter._active_sessions[key] = self.guard
-        self.stopped = [*message_digests(self.state.turn.event), *self.state.turn.steered_messages]
+        if claim and not await claim(key):
+            raise RuntimeError("another gateway answers this session")
+        running, turn = self.running()
+        if turn not in ("", self.turn):
+            raise RuntimeError("another reply has started")
         clear_session(key)
-        runner._interrupt_running_turn(
-            key, interrupt_reason=_INTERRUPT_REASON_STOP, invalidation_reason="message_edited")
-        await adapter.cancel_session_processing(key, release_guard=False, discard_pending=False)
-        runner._drop_turn_slot(key)
-        deadline, interrupted = time.monotonic() + _STOP_SECONDS, []
-        while True:
+        self.stopped = [*message_digests(self.state.turn.event), *self.state.turn.steered_messages]
+        # The guard keeps new messages waiting until the edited one has started.
+        self.task, self.guard = adapter._session_tasks.get(key), asyncio.Event()
+        adapter._active_sessions[key], self.interrupted = self.guard, running is not None
+        try:
+            runner._interrupt_running_turn(
+                key, interrupt_reason=_INTERRUPT_REASON_STOP, invalidation_reason="message_edited")
+        finally:
+            runner._drop_turn_slot(key)
+            try:
+                await adapter.cancel_session_processing(key, release_guard=False, discard_pending=False)
+            except Exception:
+                # Left alone, it would answer the queued messages in a run whose answers are thrown away.
+                if adapter._session_tasks.pop(key, None) is not None:
+                    self.task.cancel()
+                raise
+        if not await self._reply_ended(_STOP_SECONDS):
+            raise TimeoutError("the stopped reply can still write to the conversation")
+
+    async def _reply_ended(self, seconds: float) -> bool:
+        """Wait until the stopped reply can no longer write to the conversation, then line up the message
+        behind it. False when time runs out or a command such as /stop took the session over."""
+        from gateway.run import _INTERRUPT_REASON_STOP, request_hard_interrupt
+        deadline, asked, waiting = time.monotonic() + seconds, [], self.adapter._pending_messages
+        while self.adapter._active_sessions.get(self.key) is self.guard:
             writing = [worker for worker in self.state.persistent.turn_workers if not worker.finished()]
-            if not writing and (task is None or task.done()):
+            if not writing and (self.task is None or self.task.done()):
+                if not waiting.get(self.key) and self.state.conversation.queued_events:
+                    # An empty slot reads as an abandoned queue, whose oldest message would run first.
+                    waiting[self.key] = self.runner._promote_queued_event(self.key, self.adapter, None)
                 return True
             if time.monotonic() > deadline:
                 return False
             for agent in [worker.agent_holder[0] for worker in writing]:
-                if agent is not None and agent not in interrupted:  # it was still being set up until now
-                    request_hard_interrupt(agent, _INTERRUPT_REASON_STOP)
-                    interrupted.append(agent)
+                if agent is not None and agent not in asked:  # it was still being set up until now
+                    asked.append(agent)
+                    with _log_suppressed(logging.WARNING, "Failed to interrupt a reply in %s: %s", self.key):
+                        request_hard_interrupt(agent, _INTERRUPT_REASON_STOP)
             await asyncio.sleep(0.05)
+        return False
 
     async def rewind(self, row_id: int) -> None:
+        entry = self.store.lookup_by_session_key(self.key)
+        self.runner._evict_cached_agent(self.key)
         removed = await asyncio.to_thread(self.store.rewind_session, self.tip, target_row=row_id)
         if removed is None:
             raise RuntimeError(f"session {self.tip} was not rewound to row {row_id}")
-        self.store.lookup_by_session_key(self.key).last_prompt_tokens = 0
-        self.runner._evict_cached_agent(self.key)
+        entry.last_prompt_tokens = 0
         await self.runner._forget_removed_messages(self.event.source, self.key, [
             message_id for message_id in [*removed["message_ids"], *self.stopped] if message_id != self.event.message_id])
 
@@ -158,15 +185,22 @@ class _EditedSession:
 
     async def run(self) -> None:
         self.event.edit_applied = True
-        waiting = self.adapter._pending_messages
-        if not waiting.get(self.key) and self.state.conversation.queued_events:
-            # An empty slot reads as an abandoned queue, whose oldest message would run first.
-            waiting[self.key] = self.runner._promote_queued_event(self.key, self.adapter, None)
         self.adapter._start_session_processing(self.event, self.key, interrupt_event=self.guard)
 
     async def release(self) -> None:
         if self.guard is not None:
+            self.spawn(self._hand_back())
+
+    async def _hand_back(self) -> None:
+        if await self._reply_ended(float("inf")):
+            if head := self.adapter._pending_messages.get(self.key):
+                head._gateway_queue_head = True
             await self.adapter._drain_pending_after_session_command(self.key, self.guard)
+
+    def spawn(self, work: Any) -> None:
+        task = asyncio.create_task(work)
+        self.adapter._background_tasks.add(task)
+        task.add_done_callback(self.adapter._background_tasks.discard)
 
 
 class GatewayMessageEditMixin:
@@ -232,9 +266,7 @@ class GatewayMessageEditMixin:
         async def answered(choice: str) -> None:
             if choice == "once":
                 event._edit_confirmed = seen
-                task = asyncio.create_task(self._run_confirmed_edit(event, session, asyncio.current_task()))
-                session.adapter._background_tasks.add(task)
-                task.add_done_callback(session.adapter._background_tasks.discard)
+                session.spawn(self._run_confirmed_edit(event, session, asyncio.current_task()))
 
         unsent = await self._request_slash_confirm(
             event=event, command="edit", title=CONFIRM_TITLE, handler=answered, include_always=False,

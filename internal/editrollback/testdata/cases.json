@@ -328,12 +328,30 @@
       "steps": ["stop", "load", "say Rolled back to your edited message.", "run"]
     },
     {
-      "name": "the reply cannot be stopped",
+      "name": "another turn took the conversation",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}}],
+      "running": {"message_id": "10", "parts": {"10": "old"}},
+      "stop_fails": true,
+      "untouched": true,
+      "ran": false,
+      "steps": ["stop", "say The conversation could not be rolled back, so your edited message was not run.", "release"]
+    },
+    {
+      "name": "the stopped reply can still write",
       "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}}],
       "running": {"message_id": "10", "parts": {"10": "old"}},
       "stop_fails": true,
       "ran": false,
-      "steps": ["stop", "say The conversation could not be rolled back, so your edited message was not run.", "release"]
+      "steps": ["stop", "say The conversation could not be rolled back, so your edited message was not run. The reply in progress was stopped.", "release"]
+    },
+    {
+      "name": "the reply ended before it was stopped",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}}],
+      "running": {"message_id": "10", "parts": {"10": "old"}},
+      "untouched": true,
+      "rewind_fails": true,
+      "ran": false,
+      "steps": ["stop", "load", "rewind 1", "say The conversation could not be rolled back, so your edited message was not run.", "release"]
     },
     {
       "name": "the conversation cannot be read",

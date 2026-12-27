@@ -258,25 +258,23 @@ def take(rows: List[Row], decision: Decision, turn: str) -> Snapshot:
 
 
 async def rollback(edit: Edit, seen: Snapshot, running: Optional[Running], turn: str, session) -> bool:
-    """Carry out a rollback; every step that can fail comes before the edited text runs."""
-    stopped = running is not None
-
-    async def refuse(text: str) -> bool:
-        await session.say(text)
+    """Carry out a rollback. Every step that can fail comes before the edited text runs, and whichever
+    fails, the author hears of it once and the session is released."""
+    async def refuse(text) -> bool:
+        await session.say(text(session.interrupted))
         await session.release()
         return False
 
-    if not await session.stop():
-        return await refuse(failed_text(False))
     try:
+        await session.stop()
         decision = decide(edit, rows := await session.load(), running)
         if seen.changed(rows, decision, turn):
-            return await refuse(changed_text(stopped))
+            return await refuse(changed_text)
         if decision.row_id:
             await session.rewind(decision.row_id)
     except Exception:
         logger.warning("Could not roll back to edited message %s", edit.message_id, exc_info=True)
-        return await refuse(failed_text(stopped))
+        return await refuse(failed_text)
     await session.say(done_text(decision.tools))
     await session.run()
     return True
