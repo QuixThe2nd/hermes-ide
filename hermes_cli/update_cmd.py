@@ -72,7 +72,7 @@ from hermes_cli.update_cmd_deps import (  # noqa: F401
     _update_node_dependencies, _validate_critical_modules_import,
     _venv_core_imports_healthy, _venv_dependency_set_stale, _venv_foreign_owned_paths)
 from hermes_cli.update_cmd_git import (  # noqa: F401
-    OFFICIAL_REPO_URL, OFFICIAL_REPO_URLS, _ORPHAN_RESCUE_REFS_TO_KEEP,
+    OFFICIAL_REPO_URL, _ORPHAN_RESCUE_REFS_TO_KEEP,
     _ORPHAN_RESCUE_REF_MAX_AGE_DAYS, _assess_parked_branch_switch,
     _branch_head_label, _branch_head_suffix, _classify_fetch_failure,
     _discard_lockfile_churn, _get_origin_url,
