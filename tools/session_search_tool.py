@@ -800,4 +800,4 @@ registry.register(
         **{k: args.get(k) for k in ("role_filter", "session_id", "around_message_id", "sort", "profile",
                                     "after", "before", "exclude_session_ids")}),
     check_fn=check_session_search_requirements,
-    emoji="🔍")
+    emoji="🔍", display_args=frozenset({"description"}))

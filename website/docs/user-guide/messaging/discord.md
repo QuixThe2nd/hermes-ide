@@ -785,7 +785,7 @@ display:
 - `new` — only show the first tool call per turn
 - `all` — show all tool calls (truncated to 40 characters in gateway messages)
 - `verbose` — show full tool call details (can produce long messages)
-- `describe` — one short line saying what each tool call is for (the call's own description), instead of the raw command/code
+- `describe` — one short line saying what each tool call is for (the call's own description), instead of the raw command/code. MCP tools take an optional description too; it is shown here and not sent to the MCP server. A call without one shows the server and tool, e.g. `Using browse: execute`
 
 When a `delegate_agent(backend="claude")` call reports live progress, Discord posts a Claude-branded embed with a **Watch live session** hyperlink into the local viewer instead of dumping the raw URL.
 

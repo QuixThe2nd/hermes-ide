@@ -190,5 +190,6 @@ class TestWriteThroughPreservesSchema:
         assert names, "lazy registration produced no tools"
         schema = lazy_reg.get_schema("mcp__probe_srv__zhida")
         assert schema is not None, "lazy path did not register the tool"
-        assert set(schema["parameters"].get("properties", {})) == {"query", "model"}
+        # The server's own parameters plus the purpose phrase Hermes adds at registration.
+        assert set(schema["parameters"].get("properties", {})) == {"query", "model", "description"}
         assert schema["parameters"].get("required") == ["query", "model"]
