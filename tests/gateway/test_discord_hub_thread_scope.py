@@ -206,7 +206,7 @@ def outbox_hub(tmp_path, monkeypatch):
         assert adapter._discord_thread_free_response_channels() == free
         return free
 
-    return SimpleNamespace(home=home, attach=attach)
+    return SimpleNamespace(home=home, attach=attach, server=server)
 
 
 def test_hub_adapter_only_exempts_the_outbox_of_its_own_profile(outbox_hub):
@@ -238,3 +238,30 @@ def test_new_owner_without_a_home_does_not_inherit_the_previous_outbox(outbox_hu
         assert await outbox_hub.attach("gen-2", "named") == set()
 
     run(scenario())
+
+
+def test_a_home_named_after_connecting_still_gets_its_outbox_notice(outbox_hub):
+    """Discord reports ready once; a gateway may name the home of a live connection later."""
+    sent = []
+
+    def get_channel(channel_id):
+        async def send(content, **_):
+            sent.append(channel_id)
+            return SimpleNamespace(id=1)
+
+        return SimpleNamespace(id=channel_id, name="outbox", send=send)
+
+    async def scenario():
+        await outbox_hub.attach("gen-1", "default")
+        adapter = outbox_hub.server._adapters[_token_key("fake-token")]
+        adapter._client = SimpleNamespace(get_channel=get_channel)
+        adapter._ready_event.set()
+        default, named = outbox_hub.home("default", "300"), outbox_hub.home("named", "400")
+        for generation, profile, home in (
+            ("gen-2", "default", default), ("gen-3", "default", default), ("gen-4", "named", named)):
+            await outbox_hub.attach(generation, profile, home)
+            for _ in range(20):
+                await asyncio.sleep(0)
+
+    run(scenario())
+    assert sent == [300, 400]

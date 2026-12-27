@@ -802,7 +802,7 @@ class DiscordHubServer:
         from gateway.config import PlatformConfig
         from gateway.platforms.helpers import ThreadParticipationTracker
         from gateway.profile_routing import parse_profile_routes
-        from plugins.platforms.discord import outbox_free
+        from plugins.platforms.discord import outbox_free, outbox_notice
         from plugins.platforms.discord.adapter import DiscordAdapter
 
         if hermes_home is not None:
@@ -883,6 +883,10 @@ class DiscordHubServer:
                 ).strip() or current_profile
                 adapter._profile_home = outbox_free.pinned_home(
                     getattr(adapter, "_profile_home", None) or "", thread_owner, incoming_profile, hermes_home or "")
+                # An already connected client reports ready only once, possibly before this home was known.
+                ready = getattr(adapter, "_ready_event", None)
+                if ready is not None and ready.is_set():
+                    outbox_notice.start(adapter)
                 if hermes_home is not None:
                     may_adopt_home = thread_owner == incoming_profile or (
                         thread_owner == "default" and incoming_profile != "default"

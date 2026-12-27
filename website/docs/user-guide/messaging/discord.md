@@ -471,6 +471,7 @@ The `outbox` channel created by `/sethomeserver` needs no `@mention`, and each m
 - It applies to people. Messages from other bots follow the [bot handoff rules](#bot-to-bot-handoffs-tag-once-collect-the-burst) and still need a mention.
 - Hermes keeps replying in the threads it opened, unless `thread_require_mention` is on. In a thread someone else starts under the outbox, mention it once first.
 - Your own settings win. List the channel in `free_response_channels` to get inline replies, or in `no_thread_channels` to turn off its threads. `ignored_channels`, `allowed_channels`, `auto_thread: false` and the user and role allowlists work there as in any other channel.
+- If you had a home server before this became the default, your bot says so in the `outbox` once after the update, unless your settings mean it does not apply. The record is `home_server/outbox_notice.json` in the profile's Hermes home.
 
 #### `discord.free_response_auto_thread`
 

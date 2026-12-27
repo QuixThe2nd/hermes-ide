@@ -1098,7 +1098,7 @@ from plugins.platforms.discord.reaction_gate_reload import (
 )
 from gateway import auto_thread_errors
 from gateway import bot_allowlist
-from plugins.platforms.discord import mention_render, outbox_free
+from plugins.platforms.discord import mention_render, outbox_free, outbox_notice
 from gateway.jev_notice import (
     format_notice_async,
     reaction_gate_record,
@@ -1240,6 +1240,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         # off the connect path so a slow Bot API call (e.g. a set_my_commands stall for certain tokens)
         # cannot blow the gateway's connect timeout (#46298).
         self._post_connect_task: Optional[asyncio.Task] = None
+        self._outbox_notice_tasks: set = set()
         # WS liveness probe: REST 200 can't prove Gateway events still arrive, so sample WS
         # ready/open/ACK + heartbeat latency; consecutive failures -> retryable-fatal. 0 disables.
         self._liveness_interval_seconds = self._finite_positive_config_float(
@@ -1497,6 +1498,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                 )
                 if adapter_self._missed_message_backfill_enabled():
                     adapter_self._ensure_missed_message_backfill_task()
+                outbox_notice.start(adapter_self)
 
             @self._client.event
             async def on_socket_event_type(event_type: str):
@@ -2949,6 +2951,9 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         # Cancel the bot task before closing: after a connect() timeout client.start() may still run
         # and discord.py's reconnect loop can ignore the closed flag mid-handshake.
         await self._cancel_bot_task()
+        # Before the client closes: a notice claimed on a closed session would be lost.
+        for task in list(self._outbox_notice_tasks):
+            await cancel_task(task)
         if self._client:
             try:
                 await self._client.close()
@@ -6280,9 +6285,8 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         """Free-response channels that still auto-thread (``discord.thread_free_response_channels``)."""
         return self._discord_free_channel_sets(message)[1]
 
-    def _discord_free_channel_sets(self, message: Any) -> tuple[set, set]:
-        """Configured (free, thread-free) channels plus the home server outbox by default: for
-        *message* only when a person wrote it there, without one as part of the channel list.
+    def _discord_configured_free_channel_sets(self) -> tuple[set, set]:
+        """The owner's own (free, thread-free) channel lists.
 
         Free reads config before env, thread-free env before config (``_gate_raw``).
         ``_gate_csv_set`` str()s every scalar so YAML's bare-numeric int channel IDs compare
@@ -6291,10 +6295,15 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         raw = self.config.extra.get("free_response_channels")
         if raw is None:
             raw = self._gate_env("DISCORD_FREE_RESPONSE_CHANNELS")
-        free = self._gate_csv_set(raw)
-        thread_free = self._gate_csv_set(
+        return self._gate_csv_set(raw), self._gate_csv_set(
             self._gate_raw("thread_free_response_channels", "DISCORD_THREAD_FREE_RESPONSE_CHANNELS")
         )
+
+    def _discord_free_channel_sets(self, message: Any) -> tuple[set, set]:
+        """Configured (free, thread-free) channels plus the home server outbox by default: for
+        *message* only when a person wrote it there, without one as part of the channel list.
+        """
+        free, thread_free = self._discord_configured_free_channel_sets()
         # getattr: test fixtures build the adapter via object.__new__ and skip __init__.
         home = getattr(self, "_profile_home", None)
         if home is None:
@@ -6303,6 +6312,17 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         origin = None if message is None else (
             str(message.channel.id), bool(getattr(message.author, "bot", False)))
         return outbox_free.resolve(outbox_free.read_outbox(home), free, thread_free, origin)
+
+    def _discord_channel_auto_threads(self, channel_keys: set, free: set, thread_free: set) -> bool:
+        """Whether an ordinary message in a server channel opens its own thread.
+
+        *thread_free* channels need no mention but keep threading (dedicated relay channels
+        where every message is its own task), so only the rest of *free* replies inline.
+        """
+        if not self._discord_auto_thread_enabled() or channel_keys & self._get_no_thread_channels():
+            return False
+        inline = free - thread_free
+        return not ("*" in inline or channel_keys & inline) or self._discord_free_response_auto_thread()
 
     def _raw_mentioned_user_ids(self, message: Any) -> set:
         """Extract user-mention IDs (``<@ID>`` and legacy ``<@!ID>``) from raw content,
@@ -7807,28 +7827,13 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         # Auto-thread: isolate each @mention in a text channel into its own thread (Slack-style).
         auto_threaded_channel = None
         if not is_thread and not isinstance(message.channel, discord.DMChannel):
-            no_thread_channels = self._get_no_thread_channels()
-            # thread_free_response_channels: free-response channels that still auto-thread
-            # (dedicated relay channels where every message is a mention-free task ping that
-            # must land in its own thread). Subtract them from the free-response set HERE only —
-            # the require_mention bypass above keeps the full free_channels set, so ingest
-            # stays mention-free.
-            thread_free = self._discord_thread_free_response_channels(message)
-            effective_free = free_channels - thread_free
-            auto_thread = self._discord_auto_thread_enabled()
-            # Reply exclusions live in the auto-thread gate below, not in skip_thread.
-            skip_thread = bool(channel_keys & no_thread_channels) or (
-                (
-                    "*" in effective_free
-                    or bool(channel_keys & effective_free)
-                )
-                and not self._discord_free_response_auto_thread()
-            )
+            auto_thread = self._discord_channel_auto_threads(
+                channel_keys, free_channels, self._discord_thread_free_response_channels(message))
             is_reply_message = getattr(message, "type", None) == discord.MessageType.reply
             # Quote-replies auto-thread by default; discord.auto_thread_replies: false
             # restores the historical inline reply.
             reply_skips_thread = is_reply_message and not self._discord_auto_thread_replies()
-            if auto_thread and not skip_thread and not reply_skips_thread:
+            if auto_thread and not reply_skips_thread:
                 thread = await self._auto_create_thread(message, mention_source=raw_content)
                 if thread:
                     parent_channel_id = str(message.channel.id)
