@@ -104,15 +104,16 @@ class TestDiscordHubInboundAcceptance:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("generation", ["other", None], ids=["routed", "refused"])
+@pytest.mark.parametrize("answer", ["other", None, RuntimeError("refused")], ids=["routed", "held", "refused"])
 @pytest.mark.parametrize("client, platform", [
     (DiscordHubClientAdapter, Platform.DISCORD), (MatrixHubClientAdapter, Platform.MATRIX)])
-async def test_remote_owned_result_settles_on_the_hub_receipt(client, platform, generation):
-    """The remote copy cannot carry the local completion callback, so the hub's receipt
-    settles it here. Without a receipt the event is declined and its callback stays bound."""
+async def test_remote_owned_result_settles_on_the_hub_receipt(client, platform, answer):
+    """The remote copy cannot carry the local completion callback, so the hub's receipt settles it
+    here. The hub owns a record it only holds for now, so a retry beside that copy would run twice.
+    Without a receipt the event is declined and its callback stays bound."""
     adapter = client(PlatformConfig(token="fake-token"))
     adapter._writer = SimpleNamespace()
-    adapter._call = AsyncMock(side_effect=[{"owner": "other", "version": None}, generation])
+    adapter._call = AsyncMock(side_effect=[{"owner": "other", "version": None}, answer])
     handler, settled = AsyncMock(return_value=None), []
     adapter.set_message_handler(handler)
     event = _event(platform)
@@ -121,7 +122,8 @@ async def test_remote_owned_result_settles_on_the_hub_receipt(client, platform, 
     await adapter.handle_message(event)
 
     assert [call.args[0] for call in adapter._call.await_args_list] == ["register", "route"]
-    assert event._gateway_accepted is (generation is not None)
-    assert settled == ([ProcessingOutcome.SUCCESS] if generation else [])
-    assert callable(event._gateway_replay_completion) is (generation is None)
+    refused = isinstance(answer, Exception)
+    assert event._gateway_accepted is not refused
+    assert settled == ([] if refused else [ProcessingOutcome.SUCCESS])
+    assert callable(event._gateway_replay_completion) is refused
     handler.assert_not_awaited()

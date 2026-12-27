@@ -642,13 +642,13 @@ class DiscordHubClientAdapter(HubOverlapClientMixin, BasePlatformAdapter):
                 # A background result goes only from a stopping gateway to its successor, never back.
                 if owner and (not awaits_turn(event) or getattr(self.gateway_runner, "_draining", False)):
                     record = serialize_drain_event(session_key, event)
-                    generation = await self._call("route", {
+                    await self._call("route", {
                         "session_key": session_key,
                         "record": record,
                     })
-                    event._gateway_accepted = generation is not None
-                    if event._gateway_accepted:
-                        settle_replay_completion(event, ProcessingOutcome.SUCCESS)
+                    # The hub now owns the record, even while it only holds it for a later gateway.
+                    event._gateway_accepted = True
+                    settle_replay_completion(event, ProcessingOutcome.SUCCESS)
                 return
             version = registration.get("version")
             if version is None:
