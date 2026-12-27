@@ -133,14 +133,18 @@ def new_harness_unit() -> str:
     return f"hermes-harness-{uuid.uuid4().hex[:12]}.service"
 
 
-def _start_claimed(claim: Path, deadline: float) -> bool:
-    """Wait for the wrapper to claim its start. False once *deadline* passed: it cannot claim it any more."""
+def _start_claimed(claim: Path, deadline: float) -> Optional[bool]:
+    """Wait for the wrapper to claim its start. False once *deadline* passed: it cannot claim it any more.
+
+    None if it still can then, because the claim file could not be created here (a full disk)."""
     while not claim.exists():
         if time.monotonic() >= deadline:
             try:
                 claim.touch(exist_ok=False)
             except FileExistsError:
                 break
+            except OSError:
+                return None
             return False
         time.sleep(0.1)
     return True
@@ -207,12 +211,17 @@ def launch_detached_service(
         launch = None
     if launch is None:
         # A busy systemd has queued the start all the same, and gets to it any time later.
-        if not _start_claimed(claim, launched_at + _START_LIMIT_SECONDS):
+        started = _start_claimed(claim, launched_at + _START_LIMIT_SECONDS)
+        if not started:
             from tools.process_registry import _stop_systemd_unit
 
-            with contextlib.suppress(Exception):  # only tidies up: the claim already keeps the command from running
-                _stop_systemd_unit(unit_name)
-            raise RuntimeError(f"systemd did not start {unit_name} within {_START_LIMIT_SECONDS:g} seconds")
+            cannot_run = started is False  # the claim sees to that, and the stop only tidies up
+            with contextlib.suppress(Exception):
+                cannot_run |= _stop_systemd_unit(unit_name)
+            error = f"systemd did not start {unit_name} within {_START_LIMIT_SECONDS:g} seconds"
+            if not cannot_run:
+                error += "; the run may still start, as it could be neither claimed nor stopped"
+            raise RuntimeError(error)
     elif launch.returncode:
         reason = launch.stderr.strip()
         for key, value in env.items():
