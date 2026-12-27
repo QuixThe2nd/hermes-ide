@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/QuixThe2nd/hermes-ide/internal/servingidentity"
+	"github.com/QuixThe2nd/hermes-ide/internal/servingidentity/servingtest"
 )
 
 // The cmd layer maps wire requests onto the library twin. These tests pin
@@ -63,6 +64,11 @@ func TestRequestMappingMatchesSharedTable(t *testing.T) {
 			}
 		case "record":
 			if got := recordVerdictFromRequest(request); got != str(c.Expect) {
+				t.Errorf("%s: got %q want %q", c.Name, got, str(c.Expect))
+			}
+		case "note_eligibility":
+			homes := servingtest.LayOutHomes(t, input)
+			if got := eligibilityVerdictFromRequest(homes); got != str(c.Expect) {
 				t.Errorf("%s: got %q want %q", c.Name, got, str(c.Expect))
 			}
 		case "owner_guard":

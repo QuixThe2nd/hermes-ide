@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/QuixThe2nd/hermes-ide/internal/servingidentity/servingtest"
 )
 
 // The shared contract table (testdata/serving_cases.json) is generated from
@@ -120,6 +122,34 @@ func TestRecordAndOwnerOpsMatchSharedTable(t *testing.T) {
 				t.Errorf("%s: got %q want %q", c.Name, got, c.expectString())
 			}
 		}
+	}
+}
+
+// TestNoteEligibilityMatchesSharedTable drives the profile gate through the
+// table both twins read: the main install (or a failed lookup) stages the
+// serving notes, every named profile skips them.
+func TestNoteEligibilityMatchesSharedTable(t *testing.T) {
+	verdicts := map[string]int{}
+	for _, c := range loadSharedCases(t) {
+		if c.Op != "note_eligibility" {
+			continue
+		}
+		input, _ := c.Input.(map[string]any)
+		homes := servingtest.LayOutHomes(t, input)
+		got := "skip"
+		if ProfileGetsServingNotes(TurnHome{
+			Path:         tableString(homes["home"]),
+			ProfilesRoot: tableString(homes["profiles_root"]),
+		}) {
+			got = "stage"
+		}
+		if got != c.expectString() {
+			t.Errorf("%s: got %q want %q", c.Name, got, c.expectString())
+		}
+		verdicts[got]++
+	}
+	if verdicts["stage"] == 0 || verdicts["skip"] == 0 {
+		t.Errorf("the table must exercise both verdicts, got %v", verdicts)
 	}
 }
 

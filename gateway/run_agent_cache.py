@@ -979,10 +979,16 @@ class GatewayAgentCacheMixin:
         The note rides the api_content sidecar of THIS user message only —
         ephemeral for the model context, never stored history, never the
         system prompt — and disappears on the next turn because the flag
-        rides the owner-change delivery only.
+        rides the owner-change delivery only. Only the main profile's turns get it;
+        the turn's scope is not entered yet here, so its owner comes from the source.
         """
+        from gateway.serving_transition import active_profile_gets_serving_notes
         info = getattr(event, "_hub_generation_restart", None)
         if not isinstance(info, dict):
+            return None
+        multiplexed = getattr(getattr(self, "config", None), "multiplex_profiles", False)
+        owner_home = self._resolve_profile_home_for_source(event.source) if multiplexed else None
+        if not active_profile_gets_serving_notes(owner_home):
             return None
         build = ""
         try:
