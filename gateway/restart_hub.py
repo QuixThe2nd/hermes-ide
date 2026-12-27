@@ -20,24 +20,20 @@ from __future__ import annotations
 
 import json
 import logging
-import subprocess
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from gateway.hub_refresh import HUB_UNIT, Outcome, refresh_hub
 from utils import atomic_json_write
 
 logger = logging.getLogger("gateway.run")
 
-HUB_UNIT = "hermes-discord-hub.service"
 PENDING_FILENAME = ".restart_hub_pending.json"
 RESULT_FILENAME = ".restart_hub_result.json"
 # discord/matrix hub_client.py both log "Attached generation %s to <Discord|Matrix> hub pid %s"
 ATTACHED_MARKER = "Attached generation"
 
-# Bounded wait for the restarted unit's new MainPID (~10s at 0.5s polls).
-_PID_POLL_INTERVAL_S = 0.5
-_PID_POLL_ATTEMPTS = 20
 # Cap the post-attach marker scan: one restart cycle's log growth, not a whole log.
 _LOG_SCAN_MAX_BYTES = 4 * 1024 * 1024
 # A result older than this belongs to an earlier restart cycle and is ignored.
@@ -80,25 +76,17 @@ def _write_report(home: Path, report: dict) -> None:
         logger.warning("restart-hub: could not persist %s: %s", hub_result_path(home), exc)
 
 
-def _record(
-    home: Path, *, success: bool, warning: Optional[str],
-    old_pid: Optional[int], new_pid: Optional[int],
-    attached_generation: bool, log_offset: int, now: Callable[[], float] = time.time,
-) -> dict:
-    report = {
-        "success": bool(success),
-        "warning": warning,
-        "old_pid": old_pid,
-        "new_pid": new_pid,
-        "attached_generation": bool(attached_generation),
+def _record(home: Path, outcome: Outcome, log_offset: int, now: Callable[[], float]) -> None:
+    _write_report(home, {
+        "success": not outcome.warning,
+        "warning": outcome.warning or None,
+        "old_pid": outcome.old_pid or None,
+        "new_pid": outcome.new_pid or None,
+        "attached_generation": False,
         "at": now(),
-    }
-    _write_report(home, report)
+    })
     _bounce.clear()
-    _bounce.update(
-        home=Path(home), log_offset=int(log_offset), verify_pending=True,
-    )
-    return report
+    _bounce.update(home=home, log_offset=log_offset, verify_pending=True)
 
 
 def _log_size(log_path: Path) -> int:
@@ -108,25 +96,6 @@ def _log_size(log_path: Path) -> int:
         return 0
 
 
-def _read_main_pid(run: Callable[..., Any]) -> tuple[Optional[int], str]:
-    """``(MainPID or None, non-empty detail when the probe failed)``."""
-    proc = run(
-        ["systemctl", "show", HUB_UNIT, "-p", "MainPID", "--value"],
-        capture_output=True, text=True,
-    )
-    if proc.returncode != 0:
-        detail = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or f"exit {proc.returncode}")
-        return None, str(detail).strip()
-    value = (getattr(proc, "stdout", "") or "").strip()
-    try:
-        pid = int(value)
-    except (TypeError, ValueError):
-        return None, f"unexpected MainPID value {value!r}"
-    if pid <= 0:
-        return None, "unit is not running"
-    return pid, ""
-
-
 def consume_restart_hub_bounce(
     home: Path,
     *,
@@ -134,107 +103,43 @@ def consume_restart_hub_bounce(
     sleep: Optional[Callable[[float], None]] = None,
     now: Callable[[], float] = time.time,
 ) -> bool:
-    """One-shot successor-side bounce; a second call is a no-op.
+    """Replace a hub that runs old code or that the predecessor asked to bounce.
 
-    Consumes ``.restart_hub_pending.json`` (that consumption is the idempotence
-    — a second call finds no marker), then bounces ``hermes-discord-hub.service``
-    via systemctl through the injectable *run*/*sleep*. Never raises and never
-    fails the restart: every failure path records a warning report instead.
-    Returns True when a bounce was attempted.
+    ``gateway/hub_refresh.py`` has the rules; a second call is a no-op. Never
+    raises and never fails the restart: a failure is a warning in the report.
+    Returns False, without a report, when nothing was owed.
     """
-    run = subprocess.run if run is None else run
-    sleep = time.sleep if sleep is None else sleep
     home = Path(home)
+    requested_at = _take_request(home, now)
+    log_offset = _log_size(home / "logs" / "gateway.log")
+    outcome = refresh_hub(requested_at, run=run, sleep=sleep)
+    if outcome is None:
+        return False
+    logger.log(logging.WARNING if outcome.warning else logging.INFO, "restart-hub: %s", outcome.warning or (
+        f"replaced the Discord hub (pid {outcome.old_pid or 'unknown'} -> {outcome.new_pid or 'not started yet'})"))
+    _record(home, outcome, log_offset, now)
+    return True
+
+
+def _take_request(home: Path, now: Callable[[], float]) -> float:
+    """Consume the pending marker; when the bounce was asked for, or 0."""
     pending = hub_pending_path(home)
     try:
-        raw = pending.read_text(encoding="utf-8-sig")
-    except FileNotFoundError:
-        return False
-    except OSError as exc:
-        logger.warning("restart-hub: could not read %s: %s", pending, exc)
-        return False
-    try:
+        raw = pending.read_bytes()
         pending.unlink()
     except FileNotFoundError:
-        return False  # another claimant consumed it first
+        return 0.0  # nobody asked, or another claimant consumed it first
     except OSError as exc:
         logger.warning("restart-hub: could not consume %s: %s", pending, exc)
-        return False
+        return 0.0
     try:
         payload = json.loads(raw)
-    except (TypeError, ValueError):
+    except ValueError:
         payload = None
     if not isinstance(payload, dict) or payload.get("restart_hub") is not True:
-        return False  # consumed, but not an opt-in hub bounce marker
-
-    log_offset = _log_size(home / "logs" / "gateway.log")
-    logger.info(
-        "restart-hub: bouncing %s for the restart requested by the predecessor",
-        HUB_UNIT,
-    )
-
-    try:
-        old_pid, detail = _read_main_pid(run)
-    except FileNotFoundError:
-        _record(home, success=False, warning="systemctl not found; hub unit was not bounced",
-                old_pid=None, new_pid=None, attached_generation=False,
-                log_offset=log_offset, now=now)
-        return True
-    except Exception as exc:
-        _record(home, success=False, warning=f"could not inspect {HUB_UNIT}: {exc}",
-                old_pid=None, new_pid=None, attached_generation=False,
-                log_offset=log_offset, now=now)
-        return True
-    if old_pid is None:
-        _record(home, success=False,
-                warning=f"could not read MainPID for {HUB_UNIT} ({detail})",
-                old_pid=None, new_pid=None, attached_generation=False,
-                log_offset=log_offset, now=now)
-        return True
-
-    try:
-        proc = run(["systemctl", "restart", HUB_UNIT], capture_output=True, text=True)
-    except FileNotFoundError:
-        _record(home, success=False, warning="systemctl not found; hub unit was not bounced",
-                old_pid=old_pid, new_pid=None, attached_generation=False,
-                log_offset=log_offset, now=now)
-        return True
-    except Exception as exc:
-        _record(home, success=False, warning=f"could not run systemctl restart {HUB_UNIT}: {exc}",
-                old_pid=old_pid, new_pid=None, attached_generation=False,
-                log_offset=log_offset, now=now)
-        return True
-    if proc.returncode != 0:
-        detail = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "")
-                  or f"exit {proc.returncode}").strip()
-        _record(home, success=False, warning=f"systemctl restart {HUB_UNIT} failed: {detail}",
-                old_pid=old_pid, new_pid=None, attached_generation=False,
-                log_offset=log_offset, now=now)
-        return True
-
-    new_pid: Optional[int] = None
-    for _ in range(_PID_POLL_ATTEMPTS):
-        try:
-            pid, _detail = _read_main_pid(run)
-        except Exception:
-            pid = None
-        if pid is not None and pid != old_pid:
-            new_pid = pid
-            break
-        sleep(_PID_POLL_INTERVAL_S)
-    if new_pid is None:
-        # Restart exited 0 but the MainPID never changed — a warning, never a
-        # failed gateway restart.
-        _record(home, success=False,
-                warning=f"MainPID unchanged after restarting {HUB_UNIT} (pid {old_pid})",
-                old_pid=old_pid, new_pid=None, attached_generation=False,
-                log_offset=log_offset, now=now)
-        return True
-
-    logger.info("restart-hub: %s bounced (pid %s -> %s)", HUB_UNIT, old_pid, new_pid)
-    _record(home, success=True, warning=None, old_pid=old_pid, new_pid=new_pid,
-            attached_generation=False, log_offset=log_offset, now=now)
-    return True
+        return 0.0  # consumed, but not an opt-in hub bounce marker
+    requested_at = payload.get("requested_at")
+    return float(requested_at) if isinstance(requested_at, (int, float)) and requested_at > 0 else now()
 
 
 def _log_has_attach_marker(home: Path, offset: int) -> bool:
@@ -286,6 +191,10 @@ def hub_report_line(report: Any) -> Optional[str]:
     else:
         pid_part = "pid unknown"
     if report.get("success"):
+        if old_pid and not new_pid:  # a detached hub: adapters start the next one when they connect
+            return f"stopped the old Discord hub (pid {old_pid}); " + (
+                "Attached generation seen" if report.get("attached_generation")
+                else "its new pid is unknown until the first adapter starts it")
         if report.get("attached_generation"):
             return f"restarted {HUB_UNIT} ({pid_part}); Attached generation seen"
         return (f"warning — restarted {HUB_UNIT} ({pid_part}) but Attached generation "

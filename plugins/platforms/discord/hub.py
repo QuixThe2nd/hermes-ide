@@ -667,10 +667,15 @@ def _socket_peer_pid(writer: asyncio.StreamWriter) -> Optional[int]:
     if peercred:
         return int(peercred[0])
     raw_socket = writer.get_extra_info("socket")
-    if raw_socket is None or not hasattr(socket, "SO_PEERCRED"):
+    return None if raw_socket is None else peer_pid(raw_socket)
+
+
+def peer_pid(connection: Any) -> Optional[int]:
+    """The process at the other end of a unix socket, or None where that is not reported."""
+    if not hasattr(socket, "SO_PEERCRED"):
         return None
     try:
-        credentials = raw_socket.getsockopt(
+        credentials = connection.getsockopt(
             socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"),
         )
         return struct.unpack("3i", credentials)[0]
@@ -681,11 +686,12 @@ def _socket_peer_pid(writer: asyncio.StreamWriter) -> Optional[int]:
 class DiscordHubServer:
     """Host shared Discord, Matrix, and browser sidebar transports."""
 
-    def __init__(self, socket_path: Optional[Path] = None) -> None:
+    def __init__(self, socket_path: Optional[Path] = None, *, build_sha: Optional[str] = None) -> None:
         from gateway.overlap_registry import OverlapSuccessorRegistry
         from plugins.platforms.matrix.hub import MatrixHub
 
         self.socket_path = Path(socket_path or default_socket_path())
+        self.build_sha = build_sha
         self.router = DiscordSessionRouter()
         self._rpc_tasks: set[asyncio.Task] = set()
         self._routers: Dict[str, DiscordSessionRouter] = {}
@@ -1073,7 +1079,7 @@ class DiscordHubServer:
                         if client.router is not None:
                             await client.router.replay_undelivered()
                         continue
-                    if client is None and method not in {"sync_rpc", "overlap_successors", "browser_sidebar_status"}:
+                    if client is None and method not in {"sync_rpc", "overlap_successors", "browser_sidebar_status", "hub_build"}:
                         raise RuntimeError("attach is required before hub RPC")
                     if client is not None and method in _CONCURRENT_RPC_METHODS:
                         # Platform API calls (Discord REST, Matrix) can sit in a
@@ -1137,6 +1143,8 @@ class DiscordHubServer:
         await writer.drain()
 
     async def _dispatch(self, client: _Client, method: str, params: Dict[str, Any]) -> Any:
+        if method == "hub_build":
+            return {"sha": self.build_sha, "pid": os.getpid()}
         if method == "overlap_successors":
             return {"successors": self._successors.snapshot()}
         if method == "browser_sidebar_status":
@@ -1417,13 +1425,16 @@ class _HubProfileResolver:
 
 def main() -> None:
     import argparse
+    from hermes_cli.build_info import get_code_identity
     from hermes_logging import setup_logging
 
+    # Read before anything slow: an update may move the checkout under this process.
+    build_sha = get_code_identity()["sha"]
     parser = argparse.ArgumentParser(description="Own shared platform transports for attached Hermes gateways")
     parser.add_argument("--socket", type=Path, default=default_socket_path())
     args = parser.parse_args()
     setup_logging()
-    hub = DiscordHubServer(args.socket)
+    hub = DiscordHubServer(args.socket, build_sha=build_sha)
 
     async def _run() -> None:
         await hub.start()

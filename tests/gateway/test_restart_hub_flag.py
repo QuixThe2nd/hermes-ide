@@ -348,6 +348,8 @@ def _fake_systemctl(shows, *, restart_rc=0, restart_stderr=""):
     show_results = iter(shows)
 
     def run(argv, **_kwargs):
+        if "KillMode" in argv:
+            return SimpleNamespace(returncode=0, stdout="process", stderr="")
         calls.append(list(argv))
         if argv[1] == "show":
             result = next(show_results)
@@ -387,10 +389,10 @@ def test_consume_bounces_hub_unit_success(tmp_path):
 
     assert consume_restart_hub_bounce(home, run=run, sleep=_no_sleep) is True
 
-    assert calls[0] == ["systemctl", "show", HUB_UNIT, "-p", "MainPID", "--value"]
-    assert calls[1] == ["systemctl", "restart", HUB_UNIT]
+    assert calls[0] == ["systemctl", "show", HUB_UNIT, "-p", "MainPID", "--value", "--no-ask-password"]
+    assert calls[1] == ["systemctl", "restart", HUB_UNIT, "--no-ask-password"]
     # calls[2] is the post-restart MainPID poll that confirmed pid 222.
-    assert calls[2] == ["systemctl", "show", HUB_UNIT, "-p", "MainPID", "--value"]
+    assert calls[2] == ["systemctl", "show", HUB_UNIT, "-p", "MainPID", "--value", "--no-ask-password"]
     assert not (home / PENDING_NAME).exists()
     report = _result(home)
     assert report["success"] is True
@@ -511,7 +513,7 @@ def test_bounce_unit_missing_is_warning(tmp_path):
 
     assert consume_restart_hub_bounce(home, run=run, sleep=_no_sleep) is True
 
-    assert calls == [["systemctl", "show", HUB_UNIT, "-p", "MainPID", "--value"]]
+    assert calls == [["systemctl", "show", HUB_UNIT, "-p", "MainPID", "--value", "--no-ask-password"]]
     report = _result(home)
     assert report["success"] is False
     assert "not found" in report["warning"]
