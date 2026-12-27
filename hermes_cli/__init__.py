@@ -43,3 +43,8 @@ def _ensure_utf8():
 
 
 _ensure_utf8()
+
+if os.environ.get("HERMES_TEST_ISOLATION"):  # a child of a test run: guard it like the test process
+    from hermes_cli import isolation_guard
+
+    isolation_guard.install()
