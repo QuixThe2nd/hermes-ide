@@ -32,11 +32,13 @@ def adopt_for_goal(session_ids: List[str], goal_id: str, now: float, limit: floa
     with ad._DB_LOCK, ad._transaction() as conn:
         for unit, deadline in deadlines.items():
             # Both payloads: recovery rebuilds a lost event from the task and replays a finished
-            # one as stored. The result may have been delivered since the read above.
+            # one as stored. Since the read above the result may have been delivered, or another
+            # goal may have taken the row.
             if conn.execute(
                 """UPDATE async_delegations SET task_json=json_set(COALESCE(task_json, '{}'), '$.goal_id', ?),
                           event_json=json_set(event_json, '$.goal_id', ?)
-                   WHERE delegation_id=? AND delivery_state='pending'""", (goal_id, goal_id, unit)).rowcount:
+                   WHERE delegation_id=? AND delivery_state='pending'
+                     AND COALESCE(json_extract(task_json, '$.goal_id'), '')=''""", (goal_id, goal_id, unit)).rowcount:
                 adopted[unit] = deadline
     with ad._records_lock:
         for unit in adopted:

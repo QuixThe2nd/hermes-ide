@@ -548,3 +548,25 @@ async def test_new_goal_does_not_wait_for_work_that_is_not_its_own(workers, monk
     judge.assert_called_once()
     assert ad._records[unit]["goal_id"] == tag
 
+
+def test_goals_adopting_at_once_do_not_share_work(workers):
+    from hermes_cli import goals
+    from tools import async_delegation as ad, async_delegation_goals as adg
+
+    unit = _dispatch_lane("s")
+    decide, winner = adg.goal_adopt, goals.GoalManager("s")
+
+    def outrun(*args):
+        with patch.object(adg, "goal_adopt", decide):
+            winner.set("winner")
+        return decide(*args)
+
+    loser = goals.GoalManager("s")
+    with patch.object(adg, "goal_adopt", outrun):
+        loser.set("loser")
+    assert (winner.state.adopted_delegations, loser.state.adopted_delegations) == ([unit], [])
+    assert ad._records[unit]["goal_id"] == winner.state.goal_id
+    with ad._transaction() as conn:
+        assert conn.execute("SELECT json_extract(task_json, '$.goal_id') FROM async_delegations").fetchall() == [
+            (winner.state.goal_id,)]
+
