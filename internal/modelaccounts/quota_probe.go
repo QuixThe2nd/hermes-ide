@@ -71,12 +71,14 @@ type QuotaProbe struct {
 	Detail       string
 }
 
-// quotaBody is the endpoint's 200 contract: a quota reading plus the echoed
-// route id. Pointers distinguish "absent" from zero.
+// quotaBody is the endpoint's 200 contract: Kimi's `usage` and `usages` plus
+// the echoed route id. A module deployed before that contract answers with its
+// own reading instead. Pointers distinguish "absent" from zero.
 type quotaBody struct {
-	Remaining    *int     `json:"remaining"`
-	ResetSeconds *float64 `json:"reset_seconds"`
-	RouteID      string   `json:"route_id"`
+	Usage        json.RawMessage `json:"usage"`
+	Remaining    *int            `json:"remaining"`
+	ResetSeconds *float64        `json:"reset_seconds"`
+	RouteID      string          `json:"route_id"`
 }
 
 // CheckQuotaEndpoint GETs baseURL + /quota/routes/<routeID> with the admin
@@ -102,12 +104,20 @@ func CheckQuotaEndpoint(ctx context.Context, client *http.Client, baseURL, route
 
 	switch resp.StatusCode {
 	case http.StatusOK:
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		var body quotaBody
-		if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
+		if err != nil || json.Unmarshal(raw, &body) != nil {
 			return QuotaProbe{Verdict: ProbeBadPayload, Detail: "200 body is not the quota contract (invalid JSON)"}
 		}
+		if body.Usage != nil {
+			quota, err := KimiRequest{Body: string(raw), Now: float64(time.Now().UnixMicro()) / 1e6}.Quota()
+			if err != nil { // may quote the body, so it stays out of Detail
+				return QuotaProbe{Verdict: ProbeBadPayload, Detail: "200 body is not the quota contract (unreadable usage)"}
+			}
+			body.Remaining, body.ResetSeconds = &quota.Remaining, &quota.ResetSeconds
+		}
 		if body.Remaining == nil || body.ResetSeconds == nil {
-			return QuotaProbe{Verdict: ProbeBadPayload, Detail: "200 body is not the quota contract (missing remaining/reset_seconds)"}
+			return QuotaProbe{Verdict: ProbeBadPayload, Detail: "200 body is not the quota contract (missing usage)"}
 		}
 		if body.RouteID != "" && body.RouteID != routeID {
 			return QuotaProbe{Verdict: ProbeBadPayload, Detail: "200 body echoes a different route id"}

@@ -61,10 +61,7 @@ def test_get_router_serves_quota_under_real_fastapi():
 
     ok = client.get("/quota/routes/dep-kimi-1", headers=AUTH)
     assert ok.status_code == 200, ok.text
-    body = ok.json()
-    assert body["remaining"] == 92
-    assert body["route_id"] == "dep-kimi-1"
-    assert body["reset_seconds"] > 0
+    assert ok.json() == {**json.loads(USAGE), "route_id": "dep-kimi-1"}
 
     missing = client.get("/quota/routes/dep-kimi-1")
     assert missing.status_code == 401, missing.text
@@ -97,7 +94,7 @@ def test_hook_mounts_and_serves_on_real_fastapi():
         server.llm_router = types.SimpleNamespace(model_list=[DEPLOYMENT])
         resp = TestClient(server.app).get("/quota/routes/dep-kimi-1", headers=AUTH)
         assert resp.status_code == 200, resp.text
-        assert resp.json()["remaining"] == 92
+        assert resp.json()["usage"]["remaining"] == 92
     finally:
         for name, module in saved.items():
             if module is None:
