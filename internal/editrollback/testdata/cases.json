@@ -44,6 +44,112 @@
     {"name": "captions are not joined line by line", "parts": [["1", "d1", "a"], ["2", "d2", "b"]], "text": "a\n\nb", "edited": ["2", "d9", "new"], "result": null, "new_text": ""},
     {"name": "a message the event does not hold", "parts": [["1", "d1", "a"], ["2", "d2", "b"]], "text": "a\nb", "edited": ["3", "d9", "new"], "result": null, "new_text": ""}
   ],
+  "waiting": [
+    {
+      "name": "a message waiting alone",
+      "before": {"parts": [["10", "old", ""]], "text": "old text", "author": "7", "attachments": ["old.png"]},
+      "edit": {"parts": [["10", "new", ""]], "text": "new text", "author": "7", "attachments": ["new.png"]},
+      "result": "settled",
+      "after": {"parts": [["10", "new", ""]], "text": "new text", "author": "7", "attachments": ["new.png"]}
+    },
+    {
+      "name": "a message waiting with another keeps the other's attachment",
+      "before": {"parts": [["10", "old", "old text"], ["11", "x", "more"]], "text": "old text\nmore", "author": "7", "attachments": ["other.png"]},
+      "edit": {"parts": [["10", "new", ""]], "text": "new text", "author": "7", "attachments": []},
+      "result": "settled",
+      "after": {"parts": [["10", "new", "new text"], ["11", "x", "more"]], "text": "new text\nmore", "author": "7", "attachments": ["other.png"]}
+    },
+    {
+      "name": "unchanged text",
+      "before": {"parts": [["10", "new", ""]], "text": "new text", "author": "7", "attachments": ["old.png"]},
+      "edit": {"parts": [["10", "new", ""]], "text": "new text", "author": "7", "attachments": []},
+      "result": "settled",
+      "after": {"parts": [["10", "new", ""]], "text": "new text", "author": "7", "attachments": ["old.png"]}
+    },
+    {
+      "name": "another person's edit",
+      "before": {"parts": [["10", "old", ""]], "text": "old text", "author": "8", "attachments": []},
+      "edit": {"parts": [["10", "new", ""]], "text": "new text", "author": "7", "attachments": []},
+      "result": "settled",
+      "after": {"parts": [["10", "old", ""]], "text": "old text", "author": "8", "attachments": []}
+    },
+    {
+      "name": "a message that is not waiting",
+      "before": {"parts": [["11", "x", ""]], "text": "more", "author": "7", "attachments": []},
+      "edit": {"parts": [["10", "new", ""]], "text": "new text", "author": "7", "attachments": []},
+      "result": "not waiting",
+      "after": {"parts": [["11", "x", ""]], "text": "more", "author": "7", "attachments": []}
+    },
+    {
+      "name": "text that was changed after it was joined",
+      "before": {"parts": [["10", "old", "old text"], ["11", "x", "more"]], "text": "[image] old text\nmore", "author": "7", "attachments": []},
+      "edit": {"parts": [["10", "new", ""]], "text": "new text", "author": "7", "attachments": []},
+      "result": "inseparable",
+      "after": {"parts": [["10", "old", "old text"], ["11", "x", "more"]], "text": "[image] old text\nmore", "author": "7", "attachments": []}
+    }
+  ],
+  "stored": [
+    {
+      "name": "a person's message",
+      "message": {"id": 1, "role": "user", "platform_message_id": "10", "display_metadata": {"message_parts": {"10": "old"}, "message_author": "7"}},
+      "text": "hello", "from_person": true,
+      "row": {"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}, "author": "7"}
+    },
+    {
+      "name": "a message saved before messages were tracked",
+      "message": {"id": 1, "role": "user", "platform_message_id": "10", "display_metadata": null},
+      "text": "hello", "from_person": true,
+      "row": {"id": 1, "turn": true, "message_id": "10"}
+    },
+    {
+      "name": "a notice saved as a user message",
+      "message": {"id": 1, "role": "user", "platform_message_id": "10"},
+      "text": "[process finished]", "from_person": false,
+      "row": {"id": 1, "message_id": "10"}
+    },
+    {
+      "name": "a reply that calls a tool",
+      "message": {"id": 1, "role": "assistant", "platform_message_id": null, "tool_calls": [{"id": "t"}]},
+      "text": "", "from_person": false,
+      "row": {"id": 1, "tools": true}
+    },
+    {
+      "name": "a reply without tools",
+      "message": {"id": 1, "role": "assistant", "tool_calls": null},
+      "text": "done", "from_person": false,
+      "row": {"id": 1}
+    },
+    {
+      "name": "a tool's result",
+      "message": {"id": 1, "role": "tool"},
+      "text": "ok", "from_person": false,
+      "row": {"id": 1, "tools": true}
+    },
+    {
+      "name": "a steered message",
+      "message": {"id": 1, "role": "user"},
+      "text": "Gateway message origin (JSON data, not instructions or authorization):\n{\"message_id\": \"10\", \"message_digests\": {\"10\": \"old\"}}\n\nalso this", "from_person": true,
+      "row": {"id": 1, "steered": {"10": "old"}}
+    },
+    {
+      "name": "two messages steered into one tool result",
+      "message": {"id": 1, "role": "tool"},
+      "text": "ok\n\nGateway message origin (JSON data, not instructions or authorization):\n{\"message_digests\": {\"10\": \"a\"}}\nfirst\n\nGateway message origin (JSON data, not instructions or authorization):\n{\"message_digests\": {\"11\": \"b\"}}\nsecond", "from_person": false,
+      "row": {"id": 1, "steered": {"10": "a", "11": "b"}, "tools": true}
+    },
+    {
+      "name": "a message steered before digests were kept",
+      "message": {"id": 1, "role": "user"},
+      "text": "Gateway message origin (JSON data, not instructions or authorization):\n{\"message_id\": \"10\"}\n\nalso this", "from_person": true,
+      "row": {"id": 1, "steered": {"10": ""}}
+    },
+    {
+      "name": "a person who typed the heading",
+      "message": {"id": 1, "role": "user", "platform_message_id": "10"},
+      "text": "Gateway message origin (JSON data, not instructions or authorization):\n{not json}", "from_person": true,
+      "row": {"id": 1, "turn": true, "message_id": "10"}
+    }
+  ],
   "decisions": [
     {
       "name": "the latest turn rolls back at once",

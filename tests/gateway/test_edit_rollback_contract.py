@@ -3,6 +3,7 @@
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -57,6 +58,25 @@ def test_merge(case):
 def test_replacement(case):
     expected = None if case["result"] is None else (case["result"], case["new_text"])
     assert er.replace_part(case["parts"], case["text"], case["edited"]) == expected
+
+
+def event_of(spec):
+    files = spec["attachments"]
+    return SimpleNamespace(message_parts=spec["parts"], text=spec["text"], source=SimpleNamespace(user_id=spec["author"]),
+                           media_urls=files, media_types=files, media_text_inlined=files, message_type=bool(files))
+
+
+@cases("waiting")
+def test_waiting(case):
+    waiting, result = event_of(case["before"]), {"not waiting": None, "settled": True, "inseparable": False}
+    assert er.replace_waiting(waiting, event_of(case["edit"])) is result[case["result"]]
+    assert waiting == event_of(case["after"])
+
+
+@cases("stored")
+def test_stored_message(case):
+    row = er.stored_row(case["message"], True, case["text"], case["from_person"])
+    assert row == rows_of([{**case["row"], "text": case["text"]}])[0]
 
 
 @cases("decisions")

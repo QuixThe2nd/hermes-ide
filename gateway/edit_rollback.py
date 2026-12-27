@@ -5,9 +5,11 @@ assert internal/editrollback/testdata/cases.json (tests/gateway/test_edit_rollba
 """
 
 import hashlib
+import json
 import logging
+import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +20,7 @@ _EXPLANATIONS = {
     "merged": "that message was handled together with others",
     "steered": "that message was added to a reply already in progress",
 }
+_STEER_ORIGIN = re.compile(r"^Gateway message origin \(JSON data, not instructions or authorization\):\n(\{.*\})$", re.M)
 
 
 def digest(text: str) -> str:
@@ -89,6 +92,26 @@ def replace_part(parts: List[Part], text: str, edited: Part) -> Optional[Tuple[L
     return replaced, _joined(replaced)
 
 
+def replace_waiting(waiting, event) -> Optional[bool]:
+    """Swap an edited message's text where it waits for its turn. None when it is not there, False when
+    its text can no longer be told apart from the others'."""
+    message_id, new_digest = event.message_parts[0][:2]
+    parts = waiting.message_parts
+    held = next((part for part in parts if part[0] == message_id), None)
+    if held is None:
+        return None
+    if held[1] == new_digest or (len(parts) == 1 and waiting.source.user_id != event.source.user_id):
+        return True
+    replaced = replace_part(parts, waiting.text, [message_id, new_digest, event.text])
+    if replaced is None:
+        return False
+    waiting.message_parts, waiting.text = replaced
+    if len(parts) == 1:
+        for name in ("media_urls", "media_types", "media_text_inlined", "message_type"):
+            setattr(waiting, name, getattr(event, name))
+    return True
+
+
 @dataclass(frozen=True)
 class Edit:
     message_id: str
@@ -117,6 +140,26 @@ class Row:
     def unchanged(self, edit: Edit) -> bool:
         stored = self.parts.get(edit.message_id)
         return stored == edit.digest if stored else self.text == edit.text
+
+
+def steered_in(text: str) -> Dict[str, str]:
+    found: Dict[str, str] = {}
+    for line in _STEER_ORIGIN.findall(text):
+        try:
+            origin = json.loads(line)
+        except ValueError:
+            continue  # somebody typed the heading
+        found |= origin.get("message_digests") or {str(origin.get("message_id") or ""): ""}
+    return found
+
+
+def stored_row(message: Dict[str, Any], active: bool, text: str, from_person: bool) -> Row:
+    metadata, steered = message.get("display_metadata") or {}, steered_in(text)
+    return Row(
+        id=message["id"], active=active, message_id=str(message.get("platform_message_id") or ""), text=text,
+        turn=message["role"] == "user" and not steered and from_person, steered=steered,
+        parts=metadata.get("message_parts") or {}, author=metadata.get("message_author") or "",
+        tools=message["role"] == "tool" or bool(message.get("tool_calls")))
 
 
 @dataclass
