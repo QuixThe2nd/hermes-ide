@@ -59,12 +59,14 @@
 //	  change the answer — both of their outcomes stay silent.
 //
 //	{"op": "delegation_block", "status": string, "external": bool,
-//	 "age_seconds": float}
+//	 "outlives_gateway": bool, "age_seconds": float}
 //	  → prints {"blocks": bool}: may ONE async-delegation record in this
 //	  status pin a gateway restart (DelegationBlocksRestart)? Live statuses
 //	  (running/stalling/finalizing) block unless the record is external —
 //	  externally-driven records (a mission waiting on a human, an inline
-//	  wait) have no runner in this process and never pin it. age_seconds is
+//	  wait) have no runner in this process and never pin it. A run that
+//	  outlives the gateway pins it only while finalizing: until it ends, the
+//	  next gateway can wait for it instead. age_seconds is
 //	  how long a finalizing record has been finalizing (absent: just now);
 //	  it stops blocking at the completion-hold bound.
 //
@@ -181,12 +183,13 @@ func main() {
 
 		Steps []restartplan.HoldStep `json:"steps"`
 
-		Status     string  `json:"status"`
-		External   bool    `json:"external"`
-		AgeSeconds float64 `json:"age_seconds"`
-		MaxSeconds float64 `json:"max_seconds"`
-		Turn       string  `json:"turn"`
-		EventEnded bool    `json:"event_ended"`
+		Status          string  `json:"status"`
+		External        bool    `json:"external"`
+		OutlivesGateway bool    `json:"outlives_gateway"`
+		AgeSeconds      float64 `json:"age_seconds"`
+		MaxSeconds      float64 `json:"max_seconds"`
+		Turn            string  `json:"turn"`
+		EventEnded      bool    `json:"event_ended"`
 	}
 	if err := json.NewDecoder(os.Stdin).Decode(&request); err != nil {
 		fmt.Fprintf(os.Stderr, "restartplan: unreadable request: %v\n", err)
@@ -256,7 +259,8 @@ func main() {
 	case "delegation_block":
 		emit(struct {
 			Blocks bool `json:"blocks"`
-		}{restartplan.DelegationBlocksRestart(request.Status, request.External, request.AgeSeconds)})
+		}{restartplan.DelegationBlocksRestart(
+			request.Status, request.External, request.OutlivesGateway, request.AgeSeconds)})
 	case "completion_hold":
 		emit(struct {
 			Live bool `json:"live"`

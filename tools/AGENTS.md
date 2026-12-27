@@ -121,6 +121,40 @@ teardown, kills the worker cgroup) runs only after that PID kill in `kill()`, or
 proven dead/recycled (`session.exited`, `_signal_kill` recycled-PID path, checkpoint recovery) —
 it is never the first signal a live parent receives.
 
+**Several processes share one `processes.json`.** During an overlap restart the old gateway drains
+while its successor already runs, and CLI sessions write the same file. `process_registry_checkpoint.
+py` stamps each entry with the process tracking it and merges every write under
+`processes.json.lock`: never overwrite the file, and never drop another live owner's entry. A starting
+gateway claims the entries before it recovers them. A closing one calls `release_to_successor`
+before anything that kills processes, so whatever the successor owns or can still adopt survives;
+without a live successor everything is killed as before. An entry whose systemd unit could not be
+asked about or stopped keeps its claimer's stamp and stays listed until a later startup settles it. A
+write only ever keeps such an entry, never adds it back: if it is missing, it belongs to another
+profile's file or a successor settled it. The file is per profile: a multiplexer does
+both for every served profile too (`gateway/run_profile_reconcile.py::run_in_secondary_profiles`).
+
+**A detached lane run is finished by the next gateway.** A coding lane's omp runs in its own systemd
+unit, so it outlives the gateway that waits for it. Before each launch the lane names the run on its
+ledger row (`task_json.detached_run`, `async_delegation_handover.py::record_detached_run`). Once the
+row's owner process is gone, the gateway serving that profile takes the row over and runs the normal
+lane code again, which waits for the recorded unit instead of launching one
+(`delegate_lane_tool.py::resume_lane`): parsing, resuming, review, receipt and delivery have one
+implementation. The row also carries what a resume depends on (start time, `restores`, `dropped`): add
+any new such state there and read it with a default, since rows of the previous version lack it. Only
+that row reports the run; its process entry has no watcher. A closing gateway does not interrupt such a
+delegation (`async_delegation.py::interrupt_all`): between two runs that would report the first one's
+failure as the result. Nor does a restart wait for it: neither has a time limit, and the next gateway can
+finish it. `/stop` still ends it. A run the row could not name belongs to this gateway alone: the restart
+waits for it, and a forced stop ends it.
+`recover_abandoned_delegations` leaves such rows alone, because CLI starts call it too. Goal lanes,
+claude lanes and subagent lanes record no run and still end as "outcome unknown".
+
+**A recovered process reports only what it recorded.** Nobody can wait for a process another gateway
+started. A harness service writes its exit code next to its output (`ProcessSession.output_path`), and
+the exit notice reads both. Without such a record the exit code stays None: never fill in 0. The
+gateway that launched the run waits for it in a turn. If it got the result (`receipt_path` exists), no
+other gateway reports it. While it lives without a receipt, the others keep the run listed and wait.
+
 ## Delegation (`tools/delegate_tool.py`)
 
 Spawns a subagent with isolated context + terminal session; the parent waits for the summary unless

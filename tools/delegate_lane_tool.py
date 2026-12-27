@@ -61,6 +61,7 @@ def _run_omp(spec, task, workdir, model, timeout_seconds, _context):
     return run_omp_lane(
         spec, task, workdir, model, timeout_seconds=timeout_seconds,
         omp_config=_cfg().get("omp") or {}, startup_evidence=_context.get("_lane_evidence"),
+        resume=_context.get("_lane_resume"),
     )
 
 
@@ -264,13 +265,24 @@ def _execute_lane_chain(
 
     Owns the claude soul temp-file lifecycle so the same code path is safe
     whether it runs on the caller's thread or on the async-delegation worker.
+
+    ``_lane_resume`` in the context is the detached run a previous gateway recorded: the chain
+    goes on with it, at the model it belongs to.
     """
-    attempts = []
+    resume, evidence = dispatch_context.get("_lane_resume"), dispatch_context.get("_lane_evidence")
+    attempts = list(resume["attempts"]) if resume else []
     payload: Dict[str, Any] = {"success": False, "error": "no model attempted"}
     selected = "none"
     try:
-        for model in spec["models"]:
+        for index, model in enumerate(spec["models"]):
             selected = model
+            if evidence is not None:
+                # What a gateway that replaces this one needs to go on from here.
+                evidence["detached_run"] = {
+                    "spec": {**spec, "models": list(spec["models"][index:])}, "prompt": prompt, "workdir": workdir,
+                    "timeout_seconds": timeout_seconds, "attempts": list(attempts)}
+            if index:
+                dispatch_context = {key: value for key, value in dispatch_context.items() if key != "_lane_resume"}
             try:
                 payload = _payload(_RUNNERS[spec["harness"]](
                     spec, prompt, workdir, model, timeout_seconds, dispatch_context
@@ -339,6 +351,26 @@ def _lane_dispatch_routing() -> Dict[str, Any]:
     }
 
 
+def _background_result(receipt_json: str) -> Dict[str, Any]:
+    """Shape a lane receipt for the completion rail."""
+    receipt = json.loads(receipt_json)
+    return {
+        "status": "completed" if receipt.get("success") else "error",
+        "summary": receipt.get("final_report") or receipt.get("error") or "",
+        "error": receipt.get("error"),
+        "model": receipt.get("model"),
+        "lane_receipt": receipt,
+    }
+
+
+def resume_lane(run: Mapping[str, Any], task: str, evidence: Dict[str, Any]) -> Dict[str, Any]:
+    """Finish a lane whose detached *run* outlived the gateway that started it (async_delegation_handover)."""
+    return _background_result(_execute_lane_chain(
+        run["spec"], task, run["prompt"], run["workdir"], run["timeout_seconds"],
+        {"_lane_evidence": evidence, "_lane_resume": run}, None,
+    ))
+
+
 def _dispatch_lane_background(
     spec: Mapping[str, Any], task: str, prompt: str, workdir: str,
     context: str, timeout_seconds: int, dispatch_context: Dict[str, Any],
@@ -373,20 +405,15 @@ def _dispatch_lane_background(
             claude_soul_file,
         )
 
-    evidence = {}
+    # Known to the lane before it starts, so that it can name its run on the delegation's row.
+    delegation_id = _ad._new_delegation_id()
+    evidence: Dict[str, Any] = {"delegation_id": delegation_id}
 
     def _runner() -> Dict[str, Any]:
-        receipt = json.loads(_execute_lane_chain(
+        return _background_result(_execute_lane_chain(
             spec, task, prompt, workdir, timeout_seconds, dict(dispatch_context, _lane_evidence=evidence),
             claude_soul_file,
         ))
-        return {
-            "status": "completed" if receipt.get("success") else "error",
-            "summary": receipt.get("final_report") or receipt.get("error") or "",
-            "error": receipt.get("error"),
-            "model": receipt.get("model"),
-            "lane_receipt": receipt,
-        }
 
     from tools import workstart_bridge
     from tools.delegate_tool import _get_max_async_children
@@ -396,6 +423,7 @@ def _dispatch_lane_background(
         result_kind=_ad.RESULT_KIND_LANE,
         goal=task,
         runner=_runner,
+        delegation_id=delegation_id,
         startup_evidence=evidence,
         context=context or None,
         session_key=routing["session_key"],

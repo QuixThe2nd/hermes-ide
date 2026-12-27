@@ -14,6 +14,7 @@ import asyncio
 import concurrent.futures
 import os
 import queue
+import sqlite3
 import threading
 import time
 from collections import OrderedDict
@@ -33,6 +34,7 @@ from tests.gateway.test_queued_followup_processing_hooks import SESSION_KEY, _Tw
 from tools import async_delegation as ad
 from tools import async_delegation_restart as adr
 from tools import clarify_gateway
+from tools.async_delegation_handover import record_detached_run
 from tools.process_registry import process_registry
 
 
@@ -267,6 +269,39 @@ def test_external_record_never_blocks(_delegation_state, register):
 
 
 @pytest.mark.asyncio
+async def test_restart_leaves_a_recorded_detached_run_to_the_next_gateway(_delegation_state, monkeypatch):
+    """Such a run has no time limit and survives this process, so nothing is gained by waiting for it. Once
+    it ended, only this process has its result: storing that holds the restart like any other."""
+    runner, _adapter = make_restart_runner()
+    monkeypatch.setattr(process_registry, "_is_gateway", True)
+    release = _dispatch_controlled("deleg_a")
+    assert runner._authoritative_active_work_count() == 1
+    assert record_detached_run("deleg_a", unit="hermes-harness-a.service")
+    assert await asyncio.wait_for(runner._await_active_work_before_restart(), timeout=5)
+    assert ad.active_count() == 1
+
+    monkeypatch.setattr(ad, "_push_completion_event", MagicMock(side_effect=RuntimeError("ledger locked")))
+    release.set()
+    _wait_for_status("deleg_a", "finalizing")
+    assert runner._authoritative_active_work_count() == 1
+
+
+@pytest.mark.parametrize("unnamed, held", [("hermes-harness-b.service", 1), ("hermes-harness-a.service", 0)])
+def test_restart_waits_for_a_detached_run_nobody_else_knows(_delegation_state, monkeypatch, unnamed, held):
+    """A lane may start a second run. If the ledger cannot name it, the next gateway only knows the first
+    one and would start the second again, beside the one still running. A run is noted twice, though: if
+    only its details could not be added, the next gateway knows it."""
+    runner, _adapter = make_restart_runner()
+    monkeypatch.setattr(process_registry, "_is_gateway", True)
+    release = _dispatch_controlled("deleg_a")
+    assert record_detached_run("deleg_a", unit="hermes-harness-a.service")
+    with patch.object(ad, "_update_delivery", side_effect=sqlite3.OperationalError("database is locked")):
+        assert not record_detached_run("deleg_a", unit=unnamed)
+    assert runner._authoritative_active_work_count() == held
+    release.set()
+
+
+@pytest.mark.asyncio
 async def test_delegation_probe_failure_keeps_the_drain_blocked_then_heals(_delegation_state, monkeypatch, tmp_path):
     """An unreadable registry is work that cannot be proven absent: it holds the whole restart,
     which proceeds once the probe answers zero again. Only the tolerant count reads it as zero."""
@@ -469,6 +504,29 @@ async def test_result_refused_by_the_session_cap_is_retried_at_a_growing_distanc
     assert (adapter.sent, _GatedAgent.calls) == ([], [])
     runner._claim_active_session_slot = claim_slot
     now[0] += 8
+    await _watch(runner, until=lambda: _delivery_state() == "delivered")
+    assert await _turns_when_idle(runner, adapter) == ["result"]
+    assert ad.get_durable_delegation("deleg_a")["delivery_attempts"] == 1
+
+
+@pytest.mark.asyncio
+async def test_refused_result_of_a_detached_run_keeps_its_pause_when_its_gateway_dies(
+        _delegation_state, monkeypatch, tmp_path):
+    """The gateway after it offers the result like any other one: when the pause is over, and once."""
+    runner, adapter = _turn_runner(monkeypatch, tmp_path)
+    _GatedAgent.gate.set()
+    monkeypatch.setattr(process_registry, "_is_gateway", True)
+    now = [time.time()]
+    monkeypatch.setattr("time.time", lambda: now[0])
+    release = _dispatch_controlled("deleg_a")
+    assert record_detached_run("deleg_a", unit="hermes-harness-a.service")
+    release.set()
+    await asyncio.to_thread(_drain_event_for, "deleg_a")
+    with ad._transaction() as conn:  # refused three times by a process that is gone
+        conn.execute("UPDATE async_delegations SET delivery_returns=3, owner_started_at=1")
+    await _watch(runner)
+    assert ad.get_durable_delegation("deleg_a")["delivery_attempts"] == 0
+    now[0] += 4
     await _watch(runner, until=lambda: _delivery_state() == "delivered")
     assert await _turns_when_idle(runner, adapter) == ["result"]
     assert ad.get_durable_delegation("deleg_a")["delivery_attempts"] == 1

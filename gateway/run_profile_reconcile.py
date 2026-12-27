@@ -19,7 +19,7 @@ import asyncio
 import logging
 import os
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from gateway.run_shutdown import _log_suppressed
 from utils import file_signature
@@ -40,6 +40,26 @@ def profile_serve_signature(home: "Path") -> tuple:
         except OSError:
             sig.append(None)
     return tuple(sig)
+
+
+def run_in_secondary_profiles(config: Any, what: str, step: Callable[[], int]) -> int:
+    """Total of ``step()`` run in every SERVED secondary profile's scope. The launch profile is the
+    caller's own; a profile that fails is logged and does not stop the others."""
+    if not getattr(config, "multiplex_profiles", False):
+        return 0
+    from gateway.run import _multiplex_profile_homes, _profile_runtime_scope
+    from hermes_constants import get_hermes_home
+    launch_home = get_hermes_home().resolve()
+    total = 0
+    for profile_name, profile_home in _multiplex_profile_homes(config):
+        if Path(profile_home).resolve() == launch_home:
+            continue
+        try:
+            with _profile_runtime_scope(Path(profile_home), {}):
+                total += step()
+        except Exception:
+            logger.warning("%s for profile %r failed", what, profile_name, exc_info=True)
+    return total
 
 
 class GatewayProfileReconcileMixin:

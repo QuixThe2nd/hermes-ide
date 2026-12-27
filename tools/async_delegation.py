@@ -106,6 +106,8 @@ _MAX_DELIVERY_ATTEMPTS = 8
 # Pending completions older than this are dropped on restart replay instead of
 # re-run as a full-context turn; 48h keeps weekend results deliverable.
 _MAX_COMPLETION_REPLAY_AGE_S = 48 * 3600.0
+# A consumer that claimed a completion and never acknowledged it holds it this long.
+_DELIVERY_CLAIM_SECONDS = 300.0
 _DB_LOCK = threading.Lock()
 
 # ---------------------------------------------------------------------------
@@ -396,6 +398,10 @@ def recover_abandoned_delegations() -> int:
                 # spurious "outcome unknown" turn at every gateway restart
                 # while the mission is still active.
                 continue
+            if task.get("detached_run"):
+                # The run outlived its owner and its result is still to come, or on disk. The gateway
+                # that serves this profile takes the row over (async_delegation_handover).
+                continue
             if _owner_alive(pid, started):
                 continue
             error = "Delegation owner exited before recording a terminal result; outcome unknown."
@@ -542,7 +548,7 @@ def claim_completion_delivery(delegation_id: str, claim_id: str) -> bool:
                       delivery_attempts=delivery_attempts+1, updated_at=?
                WHERE delegation_id=? AND delivery_state='pending'
                  AND (delivery_claim IS NULL OR delivery_claimed_at < ?)""",
-            (claim_id, now, now, delegation_id, now - 300))
+            (claim_id, now, now, delegation_id, now - _DELIVERY_CLAIM_SECONDS))
         return cur.rowcount == 1
 
 
@@ -639,7 +645,7 @@ def claim_inline_takeover(delegation_id: str, status: str = "completed") -> bool
                    OR (delivery_state='pending'
                        AND (delivery_claim IS NULL OR delivery_claimed_at < ?))
                )""",
-            (status, now, now, now, claim_id, now, delegation_id, now - 300),
+            (status, now, now, now, claim_id, now, delegation_id, now - _DELIVERY_CLAIM_SECONDS),
         )
         return cur.rowcount == 1
 
@@ -900,14 +906,16 @@ def _dispatch_admitted(
     origin_session_id: str, interrupt_fn: Optional[Callable[[], None]], max_async_children: int,
     progress_fn: Optional[Callable[[], tuple]], capacity_error: Callable[[], str], slot_key: Optional[str] = None,
     task_indexes: Optional[List[int]] = None, tool: str = "", result_kind: str = "",
-    startup_evidence: Optional[Dict[str, Any]] = None,
+    startup_evidence: Optional[Dict[str, Any]] = None, adopted: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Shared dispatch core for single (``goals is None``) and batch units. Capacity check +
     record insert happen under ONE lock hold so concurrent dispatches can't both pass the check
     and exceed the cap. At capacity the dispatch is REJECTED (never queued) so a runaway model
     can't pile up unbounded background work. ``slot_key`` names the pool slot the unit occupies
     (default: its own id); the units of one delegate_task call share the first unit's id so
-    splitting a call into per-group completions never consumes more capacity than the call did."""
+    splitting a call into per-group completions never consumes more capacity than the call did.
+    ``adopted`` holds the record fields of a row that a gateway which is gone already admitted and
+    wrote: the unit is neither refused for capacity nor is its row written again."""
     is_batch = goals is not None
     label = " batch" if is_batch else ""
     classify = _batch_status if is_batch else (lambda r: r.get("status") or "completed")
@@ -954,7 +962,8 @@ def _dispatch_admitted(
         # a forced finalization runs under the dispatcher's so it settles the same state.db.
         "_context": contextvars.copy_context(),
         # Stale-monitor bookkeeping (see _stale_monitor_loop).
-        "_progress_token": None, "_progress_ts": dispatched_at, "_interrupted_at": None}
+        "_progress_token": None, "_progress_ts": dispatched_at, "_interrupted_at": None,
+        **(adopted or {})}
     with _records_lock:
         existing = _records.get(delegation_id)
         if existing is not None and existing.get("status") in (
@@ -965,7 +974,7 @@ def _dispatch_admitted(
             # runner for the same handle.
             return {"status": "duplicate", "delegation_id": delegation_id}
         active_slots = {r.get("slot_key") or r["delegation_id"] for r in _records.values() if r.get("status") in _ACTIVE_STATES}
-        if record["slot_key"] not in active_slots and len(active_slots) >= max_async_children:
+        if adopted is None and record["slot_key"] not in active_slots and len(active_slots) >= max_async_children:
             # Lazily rendered: the owned string is only computed when the
             # refusal is actually returned (the common path pays nothing).
             return {"status": "rejected", "error": capacity_error()}
@@ -1027,7 +1036,8 @@ def _dispatch_admitted(
         future = executor.submit(propagate_context_to_thread(_worker))
         future.add_done_callback(lambda _: retirement.release())
         # Last, so every failure before the runner starts leaves no row to delete from a locked ledger.
-        _persist_dispatch(record)
+        if adopted is None:
+            _persist_dispatch(record)
     except BaseException as exc:
         with _records_lock:
             record["status"] = "withdrawn"
@@ -1536,9 +1546,13 @@ def _interrupt_records(targets: List[Dict[str, Any]], caller: str, reason: str, 
 def interrupt_all(reason: str = "shutdown") -> int:
     """Signal every running async delegation to stop (``/stop``, shutdown). Returns how
     many. The child still emits a completion event (status='interrupted') via the
-    normal finalize path."""
+    normal finalize path.
+
+    Leaves out a run the next gateway takes over (async_delegation_handover): the signal would end
+    its wait before a resume, and with it the delegation."""
     with _records_lock:
-        targets = [r for r in _records.values() if r.get("status") in _ACTIVE_STATES]
+        targets = [r for r in _records.values()
+                   if r.get("status") in _ACTIVE_STATES and not r.get("_outlives_gateway")]
     return _interrupt_records(targets, "interrupt_all", reason, "Interrupted %d async delegation(s) (%s)")
 
 

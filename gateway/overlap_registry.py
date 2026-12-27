@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from gateway.status import get_process_start_time
+from gateway.status import get_process_start_time, recorded_gateway_home_conflicts
 
 _STARTUP_GRACE_SECONDS = 300.0
 
@@ -214,3 +214,16 @@ def read_live_rows(state_path: Optional[Path] = None) -> list[Dict[str, Any]]:
         except (TypeError, ValueError):
             continue
     return live
+
+
+def starting_successors() -> list[tuple[int, int]]:
+    """``(pid, start time)`` of this home's live successors that have not attached yet.
+
+    A gateway recovers the process checkpoint before it connects its platforms, so an attached
+    successor is done adopting while a starting one may still have to read the file.
+    """
+    return [
+        (row["pid"], row["start_time"]) for row in read_live_rows()
+        if row["state"] == "starting" and row["pid"] != os.getpid()
+        and not recorded_gateway_home_conflicts({"hermes_home": row["gateway_home"]})
+    ]

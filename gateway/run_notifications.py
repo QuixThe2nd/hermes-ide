@@ -26,6 +26,9 @@ from gateway.run_shutdown import _log_suppressed, _notice_target_key, _send_erro
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
 
+# How often a gateway looks for delegations whose own gateway is gone.
+_ABANDONED_RUN_LOOK_SECONDS = 10.0
+
 # A failed /update leaves the previous version running; the full pip/git log stays on the host
 # (`hermes update` re-runs it in the terminal) and only a short tail is quoted in chat.
 _UPDATE_FAILED_NOTICE = (
@@ -1828,6 +1831,36 @@ class GatewayNotificationsMixin:
                 _pr.completion_queue.put(evt)
         return delivered
 
+    async def _settle_abandoned_delegations(self) -> None:
+        """Take over the delegations whose detached run outlived its gateway, in every served profile.
+
+        Repeated, not a startup step: a gateway this one overlaps with still waits for its own runs
+        and may be gone before they end."""
+        if getattr(self, "_draining", False):
+            return  # the next gateway's work
+        from gateway.run import _async_profile_runtime_scope, _cron_tick_profile_homes
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+        from tools.async_delegation_handover import abandoned_runs, settle_abandoned_runs
+        config, homes = getattr(self, "config", None), [None]
+        try:
+            if getattr(config, "multiplex_profiles", False):
+                homes = [home for _name, home in await asyncio.to_thread(_cron_tick_profile_homes, config)]
+        except Exception:
+            logger.warning("Could not list the profiles to look for abandoned delegations in", exc_info=True)
+        for home in homes:
+            try:
+                # Reading the ledger needs no secrets; they are loaded only when there is a run to finish.
+                token = set_hermes_home_override(home)
+                try:
+                    rows = await asyncio.to_thread(abandoned_runs)
+                finally:
+                    reset_hermes_home_override(token)
+                if rows:
+                    async with _async_profile_runtime_scope(home) if home else contextlib.nullcontext():
+                        await asyncio.to_thread(settle_abandoned_runs, rows)
+            except Exception:
+                logger.warning("Could not look for abandoned delegations in %s", home or "the active profile", exc_info=True)
+
     async def _async_delegation_watcher(self, interval: float = 2.0) -> None:
         """Drain async completions and pattern notifications even while sessions are idle.
 
@@ -1838,11 +1871,15 @@ class GatewayNotificationsMixin:
         await asyncio.sleep(3)  # let platforms finish connecting
         from gateway.completion_settlement import take_back_completions, unsettled_completions
         from tools.process_registry import process_registry as _pr
+        next_look = 0.0
         recovered: set = set()
         while self._running:
             for settlement in unsettled_completions(self):
                 settlement.renew()
             with _log_suppressed(logging.DEBUG, "Async delegation watcher error: %s"):
+                if time.monotonic() >= next_look:
+                    next_look = time.monotonic() + _ABANDONED_RUN_LOOK_SECONDS
+                    await self._settle_abandoned_delegations()
                 if not self._draining:
                     await take_back_completions(self, recovered)
                 # Pattern events also need an idle consumer; foreground turns are optional.

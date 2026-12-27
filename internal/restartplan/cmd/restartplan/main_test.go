@@ -475,6 +475,11 @@ func TestBinaryDelegationBlockWireContract(t *testing.T) {
 			`{"blocks": false}`,
 		},
 		{
+			"run that outlives the gateway leaves the restart free",
+			`{"op": "delegation_block", "status": "running", "external": false, "outlives_gateway": true}`,
+			`{"blocks": false}`,
+		},
+		{
 			"external record never blocks even while live",
 			`{"op": "delegation_block", "status": "running", "external": true}`,
 			`{"blocks": false}`,

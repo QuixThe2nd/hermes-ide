@@ -116,6 +116,14 @@ not acceptance. Refused admission refunds every claimed batch sibling without sp
 actual delivery errors keep their bounded retry policy. Recognized raw API routes resolve after
 persisted messaging origins and defer quietly when unavailable; malformed routes still warn.
 
+That watcher also looks every ten seconds for delegations whose gateway is gone while their detached
+run is not (`_settle_abandoned_delegations`, `tools/async_delegation_handover.py`), in every served
+profile. It takes over unfinished runs only; a stored result goes through `take_back_completions` like any
+other. It is not a startup step: the gateway this one overlaps with keeps its runs until it exits. A
+draining gateway takes nothing over. Such a run does not hold a restart (`unit_blocks_restart`): it has
+no time limit, and the wait has none either. A delegation whose run ended does, for at most 300 s until
+its result is stored.
+
 Cron execution has its own session. Eligible continuable deliveries may mirror or seed the
 reply-facing conversation: origin, origin-less home fallback, user-written bare-platform home,
 or opted-in explicit targets. `all` expansions do not gain home mirror eligibility. Mirrored

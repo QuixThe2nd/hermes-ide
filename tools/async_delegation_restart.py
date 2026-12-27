@@ -1,7 +1,8 @@
 """Restart accounting for async delegations: owned units + completion-delivery holds.
 
-A restart must not interrupt work this process still runs (``owned_active_count()``), nor strand a
-finished result before it reaches its chat (``completion_delivery_hold_count()``). A result holds a
+A restart must not interrupt work only this process can finish (``owned_active_count()``), nor strand a
+finished result before it reaches its chat (``completion_delivery_hold_count()``). A run the next gateway
+takes over (``async_delegation_handover``) is not such work. A result holds a
 restart for at most ``_COMPLETION_HOLD_MAX_SECONDS`` counted from its publication, or from its first
 acceptance if it was restored; returning and re-accepting it resumes that clock and never restarts
 it. One that outlives it stays ``pending`` on its row for a running gateway (``may_take_back``).
@@ -23,12 +24,17 @@ _RETRY_PAUSE_MAX_SECONDS = 30.0
 _completion_holds: Dict[str, Tuple[float, bool]] = {}
 
 
-def unit_blocks_restart(status: str, external: bool, finalizing_seconds: float = 0.0) -> bool:
+def unit_blocks_restart(status: str, external: bool, finalizing_seconds: float = 0.0,
+                        outlives_gateway: bool = False) -> bool:
     """Whether ONE delegation record may pin a gateway restart: a live state whose runner this process
-    owns. A record whose result could not be stored stays ``finalizing``, so that state is bounded."""
+    owns. A run that outlives the gateway has no time limit and is finished by the next one, so only
+    its end needs this process. A record whose result could not be stored stays ``finalizing``, so that
+    state is bounded."""
     if external or status not in _LIVE_STATES:
         return False
-    return status != "finalizing" or completion_hold_live(finalizing_seconds)
+    if status == "finalizing":
+        return completion_hold_live(finalizing_seconds)
+    return not outlives_gateway
 
 
 def completion_hold_live(age_seconds: float, max_seconds: float = _COMPLETION_HOLD_MAX_SECONDS) -> bool:
@@ -50,11 +56,11 @@ def may_take_back(returns: int, owner_alive: bool, claim_age: Optional[float], i
 
 
 def owned_active_count() -> int:
-    """Live delegation units whose runner this process owns (restart-blocking)."""
+    """Live delegation units that only this process can finish (restart-blocking)."""
     with _records_lock:
         now = _hold_clock()
-        return sum(unit_blocks_restart(r.get("status"), bool(r.get("external")), now - r.get("_finalizing_since", now))
-                   for r in _records.values())
+        return sum(unit_blocks_restart(r.get("status"), bool(r.get("external")), now - r.get("_finalizing_since", now),
+                                       bool(r.get("_outlives_gateway"))) for r in _records.values())
 
 
 def _hold_clock() -> float:

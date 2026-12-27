@@ -26,6 +26,7 @@ from gateway.session import SessionSource, build_session_key
 from gateway.restart import (
     DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_FATAL_CONFIG_EXIT_CODE, is_global_startup_conflict
 )
+from gateway.run_profile_reconcile import run_in_secondary_profiles
 from gateway.run_shutdown import _log_suppressed, _send_error
 from gateway.shutdown_watchdog import (
     DEFAULT_HEARTBEAT_INTERVAL_S, DEFAULT_LOOP_WATCHDOG_INTERVAL_S,
@@ -1337,21 +1338,8 @@ class GatewayStartupMixin:
     def _recover_secondary_process_checkpoints(self, process_registry) -> int:
         """Replay every SERVED secondary profile's ``processes.json`` under its own scope.
         The launch profile's file was already read by ``recover_from_checkpoint`` above."""
-        if not getattr(self.config, "multiplex_profiles", False):
-            return 0
-        from gateway.run import _multiplex_profile_homes, _profile_runtime_scope
-        from hermes_constants import get_hermes_home
-        launch_home = get_hermes_home().resolve()
-        recovered = 0
-        for profile_name, profile_home in _multiplex_profile_homes(self.config):
-            if Path(profile_home).resolve() == launch_home:
-                continue
-            try:
-                with _profile_runtime_scope(Path(profile_home), {}):
-                    recovered += process_registry.recover_from_checkpoint()
-            except Exception:
-                logger.warning("Process checkpoint recovery for profile %r failed", profile_name, exc_info=True)
-        return recovered
+        return run_in_secondary_profiles(
+            self.config, "Process checkpoint recovery", process_registry.recover_from_checkpoint)
 
     async def _start_recover_previous_run(self) -> None:
         """Plugins, relay, hooks, then crash/clean-exit recovery of processes and sessions."""
