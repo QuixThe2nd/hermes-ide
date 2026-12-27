@@ -56,8 +56,8 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           # push-url-local: the credential travels only to the push, never to fetch.
-          git remote set-url --push origin "https://x-access-token:${BADGE_TOKEN}@github.com/QuixThe2nd/mesmer.git"
-          cleanup_url() { git remote set-url --push origin https://github.com/QuixThe2nd/mesmer.git; }
+          git remote set-url --push origin "https://x-access-token:${BADGE_TOKEN}@github.com/QuixThe2nd/hermes-ide.git"
+          cleanup_url() { git remote set-url --push origin https://github.com/QuixThe2nd/hermes-ide.git; }
           trap cleanup_url EXIT
           for attempt in 1 2 3; do
             git fetch origin main
