@@ -23,9 +23,21 @@ type scenario struct {
 	MaxCalls int        `json:"max_calls"`
 }
 
+type headerCase struct {
+	Name     string  `json:"name"`
+	Text     string  `json:"text"`
+	Streamed bool    `json:"streamed"`
+	RowCalls int     `json:"row_calls"`
+	Mode     string  `json:"mode"`
+	Grouping string  `json:"grouping"`
+	Editable bool    `json:"editable"`
+	Header   *string `json:"header"`
+}
+
 type table struct {
 	Live      map[string]string `json:"live"`
 	Scenarios []scenario        `json:"scenarios"`
+	Headers   []headerCase      `json:"headers"`
 }
 
 func loadTable(t *testing.T) table {
@@ -38,8 +50,8 @@ func loadTable(t *testing.T) table {
 	if err := json.Unmarshal(raw, &tbl); err != nil {
 		t.Fatal(err)
 	}
-	if len(tbl.Scenarios) == 0 {
-		t.Fatal("shared table has no scenarios")
+	if len(tbl.Scenarios) == 0 || len(tbl.Headers) == 0 {
+		t.Fatal("shared table is missing scenarios or header cases")
 	}
 	return tbl
 }
@@ -73,6 +85,7 @@ type turn struct {
 	card     *Card
 	producer Producer
 	calls    []call // every announced call, oldest first
+	headers  []string
 }
 
 type call struct {
@@ -82,6 +95,10 @@ type call struct {
 
 func (tbl table) newTurn(limit int) *turn {
 	return &turn{tbl: tbl, card: NewCard(limit)}
+}
+
+func (tn *turn) isHeader(line string) bool {
+	return slices.Contains(tn.headers, line)
 }
 
 // play feeds one step to the card.
@@ -98,6 +115,10 @@ func (tn *turn) play(t *testing.T, step string) {
 		}
 	case "fold":
 		card.CountRepeat(arg, 1)
+	case "header":
+		tn.headers = append(tn.headers, arg)
+		tn.producer.Header()
+		card.PlaceHeader(arg)
 	case "llm":
 		id := tn.producer.Call()
 		tn.calls = append(tn.calls, call{id, arg})
@@ -119,7 +140,7 @@ func (tn *turn) play(t *testing.T, step string) {
 		t.Fatalf("unknown step %q", step)
 	}
 	for _, bubble := range card.Bubbles {
-		if err := CheckBubble(bubble, tn.tbl.isLive); err != nil {
+		if err := CheckBubble(bubble, tn.tbl.isLive, tn.isHeader); err != nil {
 			t.Fatalf("after %q: %v: %q", step, err, bubble)
 		}
 	}
@@ -160,10 +181,10 @@ func TestSharedScenarios(t *testing.T) {
 
 // randomStep picks the next step of a random turn; rows get a unique text.
 func (tn *turn) randomStep(rng *rand.Rand, i int) string {
-	verbs := []string{"row", "row", "row", "llm 1", "llm 1", "llm 2", "served", "served", "flush", "reset", "hold"}
+	verbs := []string{"row", "row", "row", "header", "llm 1", "llm 1", "llm 2", "served", "served", "flush", "reset", "hold"}
 	switch verb := verbs[rng.IntN(len(verbs))]; {
-	case verb == "row":
-		return fmt.Sprintf("row r%02d%s", i, strings.Repeat("x", rng.IntN(30)))
+	case verb == "row", verb == "header":
+		return fmt.Sprintf("%s %c%02d%s", verb, verb[0], i, strings.Repeat("x", rng.IntN(30)))
 	case verb == "served" && len(tn.calls) == 0:
 		return "flush"
 	case verb == "served":
@@ -173,42 +194,153 @@ func (tn *turn) randomStep(rng *rand.Rand, i int) string {
 	}
 }
 
-// Any mix of rows, calls, corrections, flushes and closes, at limits tight
-// enough to split everywhere, keeps every bubble well formed (checked in
-// play), shows every row exactly once and keeps rows in order. The same holds
-// when the platform starts to refuse edits at any point, as in half the turns.
-func TestRandomTurnsKeepEveryRowInOrder(t *testing.T) {
+// Any mix of rows, headers, calls, corrections, flushes and closes, at limits
+// tight enough to split everywhere, keeps every bubble well formed (checked in
+// play), shows every line exactly once, keeps lines in order and never parts a
+// header from the first row of its batch when one bubble can hold both. When
+// the platform starts to refuse edits at some point, as in half the turns, all
+// but the last still holds.
+func TestRandomTurnsKeepEveryLineInOrder(t *testing.T) {
 	tbl := loadTable(t)
+	pairs := 0
 	for seed := range uint64(800) {
 		rng := rand.New(rand.NewPCG(seed, 0))
 		tn := tbl.newTurn(50 + rng.IntN(90))
 		refuseAt := rng.IntN(120)
 		var want, steps []string
+		firstRow := map[string]string{}
+		header := ""
 		for i := range 60 {
 			if i == refuseAt {
 				steps = append(steps, "refuse")
 				tn.play(t, "refuse")
 			}
 			step := tn.randomStep(rng, i)
-			if row, ok := strings.CutPrefix(step, "row "); ok {
-				want = append(want, row)
-			}
 			steps = append(steps, step)
 			tn.play(t, step)
+			switch verb, arg, _ := strings.Cut(step, " "); verb {
+			case "row":
+				want = append(want, arg)
+				if header != "" {
+					firstRow[header], header = arg, ""
+				}
+			case "header":
+				want = append(want, arg)
+				header = arg
+			case "llm":
+				header = ""
+			}
 		}
 		tn.play(t, "flush")
 		tn.card.Cancel()
 		var got []string
 		for _, bubble := range tn.card.Bubbles {
-			for _, line := range bubble {
-				if line != Gap && !tbl.isLive(line) {
-					got = append(got, line)
+			for i, line := range bubble {
+				if line == Gap || tbl.isLive(line) {
+					continue
+				}
+				got = append(got, line)
+				row, ok := firstRow[line]
+				if !ok || tn.card.frozen || boxedLen([]string{line, row}) > tn.card.limit {
+					continue
+				}
+				pairs++
+				if i == len(bubble)-1 || bubble[i+1] != row {
+					t.Fatalf("seed %d: header %q is not on top of %q\nsteps %q\nbubble %q", seed, line, row, steps, bubble)
 				}
 			}
 		}
 		if !slices.Equal(got, want) {
-			t.Fatalf("seed %d: rows changed\nsteps %q\n got %q\nwant %q", seed, steps, got, want)
+			t.Fatalf("seed %d: lines changed\nsteps %q\n got %q\nwant %q", seed, steps, got, want)
 		}
+	}
+	if pairs == 0 {
+		t.Fatal("no header ever got a row")
+	}
+}
+
+// Taking the headers out of a turn leaves the same rows in the same bubbles
+// after the same number of writes.
+func TestHeadersCostNoWrite(t *testing.T) {
+	tbl := loadTable(t)
+	for seed := range uint64(200) {
+		rng := rand.New(rand.NewPCG(seed, 2))
+		with, without := tbl.newTurn(1<<20), tbl.newTurn(1<<20)
+		var steps []string
+		play := func(step string) {
+			steps = append(steps, step)
+			with.play(t, step)
+			if !strings.HasPrefix(step, "header ") {
+				without.play(t, step)
+			}
+		}
+		for i := range 40 {
+			step := with.randomStep(rng, i)
+			if !strings.HasPrefix(step, "header ") {
+				play(step)
+				continue
+			}
+			// The way a response reaches the card: its call, its header, its rows.
+			play("llm 1")
+			play(step)
+			play(fmt.Sprintf("row of %02d", i))
+		}
+		play("flush")
+		with.card.Cancel()
+		without.card.Cancel()
+		rows := cloneBubbles(with.card.Bubbles)
+		for i := range rows {
+			rows[i] = slices.DeleteFunc(rows[i], with.isHeader)
+		}
+		if !reflect.DeepEqual(rows, without.card.Bubbles) {
+			t.Fatalf("seed %d: rows differ\nsteps %q\n with %q\nwithout %q", seed, steps, rows, without.card.Bubbles)
+		}
+		if with.card.Writes != without.card.Writes {
+			t.Fatalf("seed %d: %d writes with headers, %d without\nsteps %q", seed, with.card.Writes, without.card.Writes, steps)
+		}
+	}
+}
+
+func TestHeaderEligibility(t *testing.T) {
+	for _, tc := range loadTable(t).Headers {
+		t.Run(tc.Name, func(t *testing.T) {
+			surface := Surface{Mode: tc.Mode, Grouping: tc.Grouping, Editable: tc.Editable}
+			got, ok := surface.Header(Response{Text: tc.Text, Streamed: tc.Streamed, RowCalls: tc.RowCalls})
+			if ok != (tc.Header != nil) || ok && got != *tc.Header {
+				t.Errorf("got %q, %v", got, ok)
+			}
+		})
+	}
+}
+
+// The limit counts characters, not bytes, and its last character still fits.
+func TestHeaderLimitCountsCharacters(t *testing.T) {
+	card := Surface{Mode: "describe", Grouping: "accumulate", Editable: true}
+	for _, char := range []string{"a", "é", "漢", "🔎"} {
+		fits := strings.Repeat(char, HeaderLimit)
+		if got, ok := card.Header(Response{Text: fits, RowCalls: 2}); !ok || got != fits {
+			t.Errorf("%d × %s rejected", HeaderLimit, char)
+		}
+		if _, ok := card.Header(Response{Text: fits + char, RowCalls: 2}); ok {
+			t.Errorf("%d × %s accepted", HeaderLimit+1, char)
+		}
+	}
+}
+
+// A header is its own line for good: neither a repeat of the row before it nor
+// one of the row after it may write a counter on it.
+func TestRepeatNeverRewritesAHeader(t *testing.T) {
+	var b Buffer
+	b.PlaceRow("a")
+	b.PlaceHeader("head")
+	b.CountRepeat("a", 1)
+	if want := []string{"a (×2)"}; !slices.Equal(b.Rows, want) {
+		t.Errorf("header waiting for its row: got %q, want %q", b.Rows, want)
+	}
+	b.PlaceLive("live", 1) // the batch drew no row
+	b.CountRepeat("a", 2)
+	if want := []string{"a (×2)", Gap, "head", Gap, "a (×3)"}; !slices.Equal(b.Rows, want) {
+		t.Errorf("header without rows: got %q, want %q", b.Rows, want)
 	}
 }
 
@@ -297,22 +429,52 @@ func TestSplitDropsTheGapAtEveryBoundary(t *testing.T) {
 	}
 }
 
+// A header that would end its bubble moves with its first row at every limit
+// where the two fit together, and the gap above it disappears.
+func TestSplitMovesAHeaderWithItsFirstRow(t *testing.T) {
+	lines := []string{"aaaaaaaa", Gap, "head", "bbbb", "live"}
+	pair := boxCost + len("head\nbbbb")
+	for limit := pair; limit < boxCost+len("aaaaaaaa\n\nhead\nbbbb"); limit++ {
+		want := [][]string{{"aaaaaaaa"}, {"head", "bbbb"}, {"live"}}
+		if limit >= pair+len("\nlive") {
+			want = [][]string{{"aaaaaaaa"}, {"head", "bbbb", "live"}}
+		}
+		if got := Split(lines, limit, 2); !reflect.DeepEqual(got, want) {
+			t.Errorf("limit %d: got %q, want %q", limit, got, want)
+		}
+	}
+	want := [][]string{{"aaaaaaaa"}, {"head"}, {"bbbb"}, {"live"}}
+	if got := Split(lines, pair-1, 2); !reflect.DeepEqual(got, want) {
+		t.Errorf("a pair that fits no bubble: got %q, want %q", got, want)
+	}
+}
+
 func TestCheckBubbleRejectsEveryBrokenShape(t *testing.T) {
 	isLive := func(line string) bool { return line == "live" }
+	isHeader := func(line string) bool { return line == "head" }
 	for name, lines := range map[string][]string{
-		"empty":            {},
-		"leading blank":    {Gap, "a"},
-		"trailing blank":   {"a", Gap},
-		"doubled blank":    {"a", Gap, Gap, "b"},
-		"live not last":    {"a", "live", "b"},
-		"two live lines":   {"live", "live"},
-		"blank above live": {"a", Gap, "live"},
+		"empty":             {},
+		"leading blank":     {Gap, "a"},
+		"trailing blank":    {"a", Gap},
+		"doubled blank":     {"a", Gap, Gap, "b"},
+		"live not last":     {"a", "live", "b"},
+		"two live lines":    {"live", "live"},
+		"blank above live":  {"a", Gap, "live"},
+		"header mid batch":  {"a", "head", "b"},
+		"header last":       {"a", "head"},
+		"two header lines":  {"head", "head", "a"},
+		"header under live": {"live", "head"},
 	} {
-		if CheckBubble(lines, isLive) == nil {
+		if CheckBubble(lines, isLive, isHeader) == nil {
 			t.Errorf("%s accepted: %q", name, lines)
 		}
 	}
-	if err := CheckBubble([]string{"a", Gap, "b", "live"}, isLive); err != nil {
-		t.Errorf("valid bubble rejected: %v", err)
+	for _, lines := range [][]string{
+		{"a", Gap, "b", "live"},
+		{"head", "a", "b", Gap, "head", "c", "live"},
+	} {
+		if err := CheckBubble(lines, isLive, isHeader); err != nil {
+			t.Errorf("valid bubble rejected: %v: %q", err, lines)
+		}
 	}
 }

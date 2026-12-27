@@ -14,14 +14,24 @@ const boxCost = 8
 // A gap that lands on a bubble boundary disappears: the boundary already
 // separates the batches. A single line longer than limit gets its own bubble;
 // slicing such rows is the caller's job.
-func Split(lines []string, limit int) [][]string {
+//
+// headers are the indexes of the batch headers in lines. A header is never left
+// behind as the last line of a bubble: it moves with the row that no longer
+// fits, unless the two together fit no bubble at all.
+func Split(lines []string, limit int, headers ...int) [][]string {
 	var groups [][]string
 	var current []string
-	for _, line := range lines {
+	for i, line := range lines {
 		candidate := append(slices.Clone(current), line)
 		if len(current) > 0 && boxedLen(candidate) > limit {
-			groups = append(groups, trimGap(current))
 			candidate = []string{line}
+			last := len(current) - 1
+			if last > 0 && line != Gap && slices.Contains(headers, i-1) {
+				if pair := []string{current[last], line}; boxedLen(pair) <= limit {
+					current, candidate = current[:last], pair
+				}
+			}
+			groups = append(groups, trimGap(current))
 		}
 		if len(candidate) == 1 && line == Gap {
 			candidate = nil
@@ -72,7 +82,7 @@ func (c *Card) Deliver() {
 		c.deliverOwed()
 		return
 	}
-	groups := Split(c.Lines(), c.limit)
+	groups := Split(c.Lines(), c.limit, c.headers...)
 	if len(groups) == 0 {
 		return
 	}
@@ -87,10 +97,11 @@ func (c *Card) Deliver() {
 	}
 	c.open = true
 	if len(groups) > 1 {
-		c.Rows = slices.Clone(groups[len(groups)-1])
+		kept := len(groups[len(groups)-1])
 		if c.Live != "" {
-			c.Rows = c.Rows[:len(c.Rows)-1]
+			kept--
 		}
+		c.keepLast(kept)
 	}
 	c.shown = len(c.Rows)
 }
@@ -104,10 +115,12 @@ func (c *Card) Refuse() {
 }
 
 func (c *Card) deliverOwed() {
+	c.settleHeader() // the header takes the live line's place
 	var owed [][]string
 	if c.open {
 		c.Writes++ // the edit that was turned down
-		owed = Split(c.Lines()[c.shown:], c.limit)
+		c.keepLast(len(c.Rows) - c.shown)
+		owed = Split(c.Lines(), c.limit, c.headers...)
 	} else {
 		for _, line := range c.Lines() {
 			if line != Gap {
@@ -130,7 +143,7 @@ func (c *Card) RenameLive(line string, call int) bool {
 		return false
 	}
 	renamed := append(slices.Clone(c.Rows), line)
-	if len(Split(renamed, c.limit)) > len(Split(c.Lines(), c.limit)) {
+	if len(Split(renamed, c.limit, c.headers...)) > len(Split(c.Lines(), c.limit, c.headers...)) {
 		return false
 	}
 	c.Live = line
@@ -140,34 +153,43 @@ func (c *Card) RenameLive(line string, call int) bool {
 // Close ends the bubble because other output lands below it. The write that
 // happens on close anyway drops the live line. With no rows there is nothing to
 // write: a delivered bubble holding only the live line is left as it is (never
-// an empty box, never a delete) and an undelivered live line is never sent.
+// an empty box, never a delete) and an undelivered live line is never sent. A
+// header still waiting for its first row goes to the next bubble with it.
 func (c *Card) Close() {
 	c.DropLive()
 	if len(c.Rows) > 0 {
 		c.Deliver()
 	}
-	c.Buffer, c.open = Buffer{}, false
+	c.Buffer, c.open = Buffer{header: c.header}, false
 }
 
 // Cancel is the end-of-turn drain: a last edit of the open bubble without the
-// live line. It never opens a bubble for undelivered rows.
+// live line. It never opens a bubble for undelivered rows, except to deliver a
+// header: its text was said to the user and exists nowhere else.
 func (c *Card) Cancel() {
 	c.DropLive()
-	if c.open && len(c.Rows) > 0 {
+	c.settleHeader()
+	if len(c.Rows) > 0 && (c.open || len(c.headers) > 0) {
 		c.Deliver()
 	}
 }
 
 // CheckBubble reports the first way lines break the card contract. isLive
-// recognises the live line's text.
-func CheckBubble(lines []string, isLive func(string) bool) error {
+// recognises the live line's text, isHeader a batch header's.
+func CheckBubble(lines []string, isLive, isHeader func(string) bool) error {
 	if len(lines) == 0 {
 		return errors.New("empty bubble")
 	}
 	if lines[0] == Gap || lines[len(lines)-1] == Gap {
 		return errors.New("blank line at the edge of a bubble")
 	}
-	for i, line := range lines[:len(lines)-1] {
+	for i, line := range lines {
+		if i > 0 && isHeader(line) && lines[i-1] != Gap {
+			return errors.New("header is not the first line of its batch")
+		}
+		if i == len(lines)-1 {
+			break
+		}
 		if isLive(line) {
 			return errors.New("live line is not the last line")
 		}

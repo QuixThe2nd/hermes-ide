@@ -361,7 +361,10 @@ TOOL_CALL_NARRATION_GUIDANCE = (
     "back. Keep narration terse — a clause, not a paragraph. Do not narrate "
     "trivial or self-evident calls; do narrate anything long-running, "
     "destructive, unusual, or part of a multi-step chain so the user can "
-    "follow the work as it happens."
+    "follow the work as it happens. When you send two or more calls together, "
+    "write one plain line for all of them: about 3-12 words, starting with an "
+    "-ing verb, no trailing colon, saying what the batch is for as a whole "
+    "without repeating the calls' own descriptions. A single call needs no such line."
 )
 
 # OpenAI GPT/Codex-specific execution guidance.  Addresses known failure modes

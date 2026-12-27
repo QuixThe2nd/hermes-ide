@@ -5,12 +5,17 @@ Twin of ``internal/progresscard`` (Go), which states the contract;
 ``st`` is the pump's ``TurnRunner._ProgressEditState``. The live line stays out
 of ``st.progress_lines``, and a gap is only written with the row that follows
 it, so the last buffered line is always a real row a (×N) update may rewrite.
+A batch header waits for its first row too, unless its batch drew none.
 """
 
 from __future__ import annotations
 
 # Blank line between the rows of two LLM responses.
 GAP = ""
+
+# Longest text that may head a batch, and the rows a batch needs; internal/progresscard says why.
+HEADER_LIMIT = 120
+HEADER_MIN_ROWS = 2
 
 
 class _CallLine(str):
@@ -34,8 +39,42 @@ class ServedLine(_CallLine):
     """Queued new text for the live line of the same call. Never a row."""
 
 
+class HeaderLine(str):
+    """Queued first line of a batch: the text the model sent next to its tool calls."""
+
+
+def batch_header(text: str, streamed: bool, row_calls: int, mode: str, grouping: str, editable: bool):
+    """Twin of ``Surface.Header``: the line that heads a response's rows, or None when it stays a message."""
+    text = text.strip()
+    if (
+        mode != "describe" or grouping == "separate" or not editable or streamed or row_calls < HEADER_MIN_ROWS
+        or len(text) > HEADER_LIMIT or len(text.splitlines()) != 1 or "```" in text or "~~~" in text
+    ):
+        return None
+    return HeaderLine(text)
+
+
 def place_live(st, line: LiveLine) -> None:
+    settle_header(st)
     st.live_line, st.new_batch = line, True
+
+
+def place_header(st, line: HeaderLine) -> None:
+    """Accept the header of the batch that follows; its first row puts it on the card."""
+    settle_header(st)
+    st.header, st.new_batch = line, True
+
+
+def settle_header(st) -> None:
+    """Keep a header whose batch drew no row as a line of its own."""
+    if st.header:
+        open_row(st)
+        st._row_tail, st._row_slices = False, 0
+
+
+def owed_headers(st) -> list:
+    """Buffered headers no message shows yet. Unlike a row, their text exists nowhere else."""
+    return [line for line in st.progress_lines[st._delivered_rows:] if isinstance(line, HeaderLine)]
 
 
 def rename_live(st, line: ServedLine, split) -> bool:
@@ -55,7 +94,9 @@ def open_row(st) -> None:
     """Call before buffering a new tool row: it takes over the live line's place."""
     if st.new_batch and st.progress_lines:
         st.progress_lines.append(GAP)
-    st.live_line, st.new_batch = None, False
+    if st.header:
+        st.progress_lines.append(st.header)
+    st.live_line, st.new_batch, st.header = None, False, None
 
 
 def card_lines(st) -> list:
@@ -64,11 +105,14 @@ def card_lines(st) -> list:
 
 
 def split_card_lines(lines: list, fits) -> list[list]:
-    """Partition ``lines`` into bubbles; a gap at a bubble boundary disappears."""
+    """Partition ``lines`` into bubbles; a gap at a bubble boundary disappears, and a header
+    moves with the row under it unless no bubble holds both."""
     groups: list[list] = [[]]
     for line in lines:
         if groups[-1] and not fits(groups[-1] + [line]):
-            groups.append([])
+            *rest, last = groups[-1]
+            moves = rest and line != GAP and isinstance(last, HeaderLine) and fits([last, line])
+            groups[-1:] = [rest, [last]] if moves else [groups[-1], []]
         if groups[-1] or line != GAP:
             groups[-1].append(line)
     return [group[:-1] if group[-1] == GAP else group for group in groups if group]
@@ -76,6 +120,7 @@ def split_card_lines(lines: list, fits) -> list[list]:
 
 def freeze_card(st) -> None:
     """Editing failed for good: from here each buffered line is its own message."""
+    settle_header(st)
     lines = card_lines(st)
     if st.live_line and st.live_line.correction:
         lines.pop()

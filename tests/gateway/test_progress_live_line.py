@@ -3,17 +3,21 @@
 Drives the real ``TurnRunner.send_progress_messages`` pump. The card scenarios
 come from ``internal/progresscard/testdata/card_scenarios.json``, which the Go
 twin asserts too; the rest here is what only the pump has: wire calls,
-permanent edit failure, "separate" grouping and fenced rows.
+permanent edit failure, "separate" grouping, fenced rows and response text.
 """
 
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from agent.display import get_tool_emoji
+from gateway import progress_live_line
 from gateway.platforms.base import SendResult
 from gateway.run_turn_runner import TurnRunner
+from run_agent import AIAgent
 from tests.gateway.test_progress_codebox_lanes import FENCED_ROW, FakeAdapter, StubRunner, _progress_context
 
 _TABLE = json.loads(
@@ -22,6 +26,7 @@ _TABLE = json.loads(
 LIVE = _TABLE["live"]
 LLM = LIVE["<llm>"]
 BIG = "".join(f"{i:03d}." for i in range(80))
+TEXT, PAIR = "Checking why the upload stalled", ("terminal", "terminal")
 
 
 def box(*rows):
@@ -54,24 +59,47 @@ class WireAdapter(FakeAdapter):
         return SendResult(success=True, message_id=message_id)
 
 
+class Runner(StubRunner):
+    def _build_stream_consumer_config(self, *_args, **_kwargs):
+        return None, None
+
+
+def start(adapter, ctx, interim=True):
+    """A turn's pump and stream consumer, and an agent on its real interim callback."""
+    runner, agent = TurnRunner(Runner(adapter), ctx), object.__new__(AIAgent)
+    ctx.user_config, ctx.resolve_display_setting = {}, lambda *_: False
+    ctx.interim_assistant_messages_enabled = interim
+    consumer, _, interim_cb, wanted = runner._setup_stream_consumer("discord")
+    agent.interim_assistant_callback = interim_cb if wanted else None
+    return runner, agent, consumer, asyncio.gather(runner.send_progress_messages(), *([consumer.run()] if consumer else []))
+
+
+def say(agent, text, *tools):
+    """One model response: *text* next to a call of each of *tools*."""
+    agent._emit_interim_assistant_message({"content": text, "tool_calls": [{"function": {"name": t}} for t in tools]})
+
+
+async def flush(ctx):
+    done = asyncio.Event()
+    ctx.progress_queue.put(("__flush__", done))
+    await asyncio.wait_for(done.wait(), timeout=15)
+
+
 async def play(steps, limit=1936, grouping="accumulate", edit_error=None, failed_send=None):
     """Run ``steps`` through the live pump; returns (adapter, bubbles before cancel)."""
     adapter, ctx = WireAdapter(limit), _progress_context(grouping)
     adapter.edit_error, adapter.failed_send = edit_error, failed_send
-    runner = TurnRunner(StubRunner(adapter), ctx)
+    runner, agent, _, task = start(adapter, ctx)
     put = ctx.progress_queue.put
-    task = asyncio.create_task(runner.send_progress_messages())
-
-    async def flush():
-        done = asyncio.Event()
-        put(("__flush__", done))
-        await asyncio.wait_for(done.wait(), timeout=15)
+    await asyncio.sleep(0)  # the card opens before the first model response
 
     attempts = []
     for step in steps:
         verb, _, arg = step.partition(" ")
         if verb == "row":
             runner._progress_emit(arg)
+        elif verb == "header":
+            say(agent, arg, *PAIR)
         elif verb == "llm":
             attempts.append(int(arg))
             runner.progress_callback("llm.calling", "llm", None, {
@@ -82,7 +110,7 @@ async def play(steps, limit=1936, grouping="accumulate", edit_error=None, failed
         elif verb == "fold":
             put(("__dedup__", arg, 1))
         elif verb == "flush":
-            await flush()
+            await flush(ctx)
         elif verb == "idle":
             await asyncio.sleep(2.2)
         elif verb == "reset":
@@ -92,12 +120,35 @@ async def play(steps, limit=1936, grouping="accumulate", edit_error=None, failed
         elif verb == "hold":
             release = asyncio.Event()
             put(("__hold__", release))
-            await flush()  # serviced while the pump is parked on the hold
+            await flush(ctx)  # serviced while the pump is parked on the hold
             release.set()
     before = list(adapter.bubbles.values())
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
     return adapter, before
+
+
+async def turn(text, *tools, can_edit=True, interim=True, streamed="", stop=False, **fields):
+    """Play one response, *text* next to *tools*; returns (adapter, stream consumer)."""
+    adapter = (WireAdapter if can_edit else type("SendOnly", (WireAdapter,), {"edit_message": None}))()
+    ctx = _progress_context("accumulate")
+    for name, value in {"_status_adapter": adapter, **fields}.items():
+        setattr(ctx, name, value)
+    runner, agent, consumer, task = start(adapter, ctx, interim)
+    agent._current_streamed_assistant_text = streamed
+    agent.valid_tool_names = {*PAIR, "search_files", "read_file", "clarify", "delegate_claude_agent", "delegate_moe_answerers"}
+    await asyncio.sleep(0)
+    say(agent, text, *tools)
+    ctx.agent_holder[0] = SimpleNamespace(is_interrupted=stop)
+    for n, tool in enumerate(tools):
+        runner.progress_callback("tool.started", tool, "", {"description": f"step {n}"})
+    if consumer:
+        assert await asyncio.to_thread(consumer.flush_pending_sync)
+    if can_edit and ctx.progress_queue:
+        await flush(ctx)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    return adapter, consumer
 
 
 def assert_well_formed(frame):
@@ -128,6 +179,14 @@ async def test_oversized_row_after_a_batch_keeps_every_character_and_its_counter
     assert first == "T1"
     assert "".join(middle) + tail == f"{BIG} (×2)"
     assert (gap, after) == ("", "T2")
+
+
+@pytest.mark.asyncio
+async def test_header_stays_on_top_of_an_oversized_row():
+    adapter, _ = await play(["row T1", "llm 1", "header Reading the log", f"row {BIG}", "flush"], limit=136)
+    first, second, *rest = [text[4:-4] for text in adapter.bubbles.values()]
+    header, head = second.split("\n")
+    assert (first, header, "".join([head, *rest])) == ("T1", "Reading the log", BIG)
 
 
 @pytest.mark.asyncio
@@ -174,3 +233,47 @@ async def test_a_correction_that_cannot_edit_the_line_sends_nothing(edit_error, 
     adapter, before = await play(["llm 1", "flush", "served 1", "idle"], grouping=grouping, edit_error=edit_error)
     assert before == adapter.sent == [box(LLM)]
     assert len(adapter.frames) == (2 if edit_error else 1)  # one refused edit, never retried
+
+
+@pytest.mark.parametrize("case", _TABLE["headers"], ids=lambda c: c["name"])
+def test_header_decision_matches_the_shared_table(case):
+    args = {key: value for key, value in case.items() if key not in ("name", "header")}
+    assert progress_live_line.batch_header(**args) == case["header"]
+
+
+@pytest.mark.asyncio
+async def test_short_text_heads_its_rows_on_one_card_and_is_never_a_message():
+    tools = ("terminal", "search_files", "read_file")
+    adapter, consumer = await turn(TEXT, *tools)
+    (card,) = adapter.bubbles.values()
+    header, *rows = card.split("\n")[1:-1]
+    assert (header, [row.split()[0] for row in rows]) == (TEXT, [get_tool_emoji(tool, default="⚙️") for tool in tools])
+    assert [text for text in adapter.frames if TEXT in text and not text.startswith("```")] == []
+    assert consumer.has_durably_delivered_text(TEXT)  # an identical final is not sent again
+
+
+@pytest.mark.parametrize("case", _TABLE["messages"], ids=lambda c: c["name"])
+@pytest.mark.asyncio
+async def test_other_text_stays_one_message_of_its_own(case):
+    adapter, _ = await turn(case["text"], *case["tools"], **case.get("turn", {}))
+    assert [frame for frame in adapter.frames if case["text"] in frame] == [case["text"]]
+
+
+@pytest.mark.parametrize("options", [{"interim": False}, {"streamed": TEXT}])
+@pytest.mark.asyncio
+async def test_text_that_is_hidden_or_already_shown_is_not_repeated_on_the_card(options):
+    adapter, _ = await turn(TEXT, *PAIR, **options)
+    assert adapter.frames and not any(TEXT in frame for frame in adapter.frames)
+
+
+@pytest.mark.asyncio
+async def test_a_stop_before_the_first_row_keeps_the_text():
+    adapter, _ = await turn(TEXT, *PAIR, stop=True)
+    assert list(adapter.bubbles.values()) == [box(TEXT)]
+
+
+@pytest.mark.asyncio
+async def test_a_header_is_redacted():
+    adapter, _ = await turn("Checking key sk-proj-abcdefghijklmnopqrstuvwxyz123456", *PAIR)
+    (card,) = adapter.bubbles.values()
+    assert card.startswith("```\nChecking key ") and "klmnop" not in card
