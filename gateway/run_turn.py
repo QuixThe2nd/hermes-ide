@@ -6320,10 +6320,9 @@ class GatewayTurnMixin:
 
         from gateway.overlap_restart import admits_local_drain_turn
         if self._draining and (pending_event or pending) and not admits_local_drain_turn(self, source):
-            # A hub transport must not start another turn here. The follow-up
-            # returns to this chat's queue, which goes to the newest gateway once
-            # the chat is idle. A non-handoff adapter admitted its follow-up
-            # locally and runs it as the next turn of this process.
+            # A hub transport must not start another turn here: the follow-up goes
+            # to the newest gateway once the chat is idle. A non-handoff adapter
+            # admitted its follow-up locally and runs it as this process's next turn.
             if pending_event is not None:
                 from gateway.overlap_drain import keep_follow_up
                 keep_follow_up(self, adapter, session_key, pending_event)

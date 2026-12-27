@@ -60,12 +60,11 @@ async def hand_event_to_hub(adapter: Any, hub_label: str, handoff_field: str,
                             target_pid: Optional[int] = None) -> bool:
     """Return an event to the hub, for every hub-attached client adapter.
 
-    An internal event this gateway started itself was never delivered by the
-    hub, so the handoff fence has no delivery to match it with. Several of them
-    share one anchor message id, and the fence would refuse all but the first.
-    They are routed as new work, with this generation on the trail so that the
-    hub does not deliver them back. The hub keeps a routed record it cannot
-    deliver yet, so any answer means it has the event.
+    The hub never delivered an internal event this gateway started itself, so
+    the handoff fence cannot match it, and would refuse all but the first of
+    several that share one anchor message id. They are routed as new work, with
+    this generation on the trail so that they do not come back. The hub keeps a
+    routed record it cannot deliver yet, so any answer means it has the event.
     """
     from gateway.run_drain_queue import serialize_drain_event
 

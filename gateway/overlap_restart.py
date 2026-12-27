@@ -717,10 +717,9 @@ async def handoff_overlap_event(
     to the caller's durable drain queue — the crash-only fallback for a hub
     that will never route it.
 
-    An event goes to the hub only while a newer gateway can take it from there
-    (``newer_gateway_expected``), whichever one that is: the direct successor may
-    have exited long ago. Otherwise the hub would exclude this generation and
-    retain the event with no one left to deliver it to, so it stays local.
+    An event goes to the hub only while a newer gateway, not just the direct
+    successor, can take it from there (``newer_gateway_expected``). Otherwise the
+    hub would retain it with no one left to deliver it to, so it stays local.
 
     An accepted handoff leaves the event unfinished here: the receiver owns its
     tick, its recovery record and its Goal Intent. The marks are set after the
@@ -1237,12 +1236,10 @@ async def watch_successor(
     the tripwire, OOM). Without this, the predecessor keeps answering every new
     message with the queued-for-next-turn notice until its last turn ends.
 
-    A successor that restarted into its own successor exits too, and then the
-    newer generation carries the restart line: respawning would fork a PARALLEL
-    newest generation, the duplicate the generation array exists to prevent.
-    The watcher follows the line instead and replaces it only once no newer
-    generation lives. Every cycle offers the events queued here to whichever
-    generation is newest.
+    A successor that restarted into its own successor exits too. The newer
+    generation then carries the restart line, and a respawn would fork a
+    PARALLEL newest one. The watcher follows the line, offers it the events
+    queued here, and spawns a replacement only once no newer generation lives.
     """
     from gateway.overlap_drain import hand_over_queued_events
     from gateway.status import _pid_exists
@@ -1264,20 +1261,16 @@ async def watch_successor(
         newest = (await _attested_generations(runner)).newer_than(os.getpid())
         if newest is not None:
             if pid:
-                logger.info(
-                    "Overlap successor PID %s exited; the newer gateway PID %d serves in its place",
-                    pid, newest.pid,
-                )
+                logger.info("Overlap successor PID %s exited; the newer gateway PID %d "
+                            "serves in its place", pid, newest.pid)
                 _forget_successor(runner)
             if newest.attached:
                 _notify_hub_adapters(runner, "mark_overlap_successor_ready")
             line_continued = True
             await hand_over_queued_events(runner)
             continue
-        # The replacement-spawn window has a successor coming just like the
-        # initial pre-attach window: mark it, before the dead one is forgotten,
-        # so the hub handoff keeps retaining new events instead of reading a
-        # successor-less drain.
+        # Marked before the dead successor is forgotten: the hub handoff keeps
+        # retaining new events instead of reading a successor-less drain.
         runner._overlap_successor_spawning = True
         try:
             if pid or line_continued:

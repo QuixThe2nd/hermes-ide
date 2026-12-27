@@ -158,11 +158,8 @@ class DiscordSessionRouter:
             self._client_pids.pop(generation_id, None)
         else:
             self._client_pids[generation_id] = int(gateway_pid)
-        if gateway_start_time or gateway_home:
-            self._client_origins[generation_id] = (
-                int(gateway_start_time or 0), hermes_home_key(gateway_home) if gateway_home else "")
-        else:
-            self._client_origins.pop(generation_id, None)
+        self._client_origins[generation_id] = (
+            int(gateway_start_time or 0), hermes_home_key(gateway_home) if gateway_home else "")
         self._current = generation_id
 
     def detach(self, generation_id: str) -> None:
@@ -495,8 +492,7 @@ class DiscordSessionRouter:
             # with no eligible generation; either way the caller must not queue it.
             # Only gateways newer than the one it belongs to now may have it next.
             holder = handoff_holder(self._routing_state(), generation_id, target_pid)
-            handed_record["_hub_handed_by"] = (
-                [holder.start_time, holder.home] if holder else None)
+            handed_record["_hub_handed_by"] = [holder.start_time, holder.home] if holder else None
             await self._route_locked(session_key, handed_record, target_pid=target_pid)
             if event_version is not None:
                 # Consumed only once the event is delivered or retained (the
