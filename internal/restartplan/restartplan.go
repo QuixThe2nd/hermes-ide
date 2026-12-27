@@ -451,12 +451,22 @@ var liveDelegationStates = map[string]bool{
 // publishing its result. That takes milliseconds, but a write that failed
 // leaves the record in this state for the life of the process, so it stops
 // blocking at CompletionHoldMaxSeconds like the delivery hold it precedes.
-// Other statuses ignore it: a running child may take as long as it needs.
-func DelegationBlocksRestart(status string, external bool, finalizingSeconds float64) bool {
+// Running and stalling ignore it: a child may take as long as it needs.
+//
+// outlivesGateway marks a run in a system service of its own that the
+// ledger row names (record_detached_run in
+// tools/async_delegation_handover.py). It has no time limit, no stop()
+// interrupts it, and the next gateway takes the row over and waits for it,
+// so a restart does not. Once it ended, only this process holds what it
+// reported: "finalizing" blocks as it does for every other record.
+func DelegationBlocksRestart(status string, external, outlivesGateway bool, finalizingSeconds float64) bool {
 	if external || !liveDelegationStates[status] {
 		return false
 	}
-	return status != "finalizing" || CompletionHoldLive(finalizingSeconds, CompletionHoldMaxSeconds)
+	if status == "finalizing" {
+		return CompletionHoldLive(finalizingSeconds, CompletionHoldMaxSeconds)
+	}
+	return !outlivesGateway
 }
 
 // CompletionHoldLive decides whether a completion-delivery hold of this

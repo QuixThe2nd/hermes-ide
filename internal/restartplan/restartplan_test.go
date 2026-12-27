@@ -55,11 +55,13 @@ type sharedCase struct {
 	// whether the draining predecessor may emit sd_notify STOPPING=1 for
 	// that action (nil = the row forgot its expectation).
 	ExpectNotify *bool `json:"expect_notify"`
-	// delegation_block inputs: one async-delegation record's status and
-	// whether it is externally driven (no runner in this process).
-	Status       string `json:"status"`
-	External     bool   `json:"external"`
-	ExpectBlocks *bool  `json:"expect_blocks"`
+	// delegation_block inputs: one async-delegation record's status,
+	// whether it is externally driven (no runner in this process), and
+	// whether its run survives this process and is known to the next one.
+	Status          string `json:"status"`
+	External        bool   `json:"external"`
+	OutlivesGateway bool   `json:"outlives_gateway"`
+	ExpectBlocks    *bool  `json:"expect_blocks"`
 	// completion_hold inputs: a delivery hold's age and its bound;
 	// expect_live is whether it still pins a restart.
 	AgeSeconds float64 `json:"age_seconds"`
@@ -179,10 +181,10 @@ func TestSharedTable(t *testing.T) {
 				if tc.ExpectBlocks == nil {
 					t.Fatalf("delegation_block case %q has no blocks expectation", tc.Name)
 				}
-				got := DelegationBlocksRestart(tc.Status, tc.External, tc.AgeSeconds)
+				got := DelegationBlocksRestart(tc.Status, tc.External, tc.OutlivesGateway, tc.AgeSeconds)
 				if got != *tc.ExpectBlocks {
-					t.Fatalf("DelegationBlocksRestart(%q, external=%t, finalizing for %vs) = %t, want %t",
-						tc.Status, tc.External, tc.AgeSeconds, got, *tc.ExpectBlocks)
+					t.Fatalf("DelegationBlocksRestart(%q, external=%t, outlives=%t, finalizing for %vs) = %t, want %t",
+						tc.Status, tc.External, tc.OutlivesGateway, tc.AgeSeconds, got, *tc.ExpectBlocks)
 				}
 			case "completion_hold":
 				if tc.ExpectLive == nil {
@@ -833,7 +835,7 @@ var delegationBlockSpace = []delegationBlockRow{
 // cell guards against.
 func TestDelegationBlocksRestartFullSpace(t *testing.T) {
 	for _, row := range delegationBlockSpace {
-		if got := DelegationBlocksRestart(row.status, row.external, 0); got != row.want {
+		if got := DelegationBlocksRestart(row.status, row.external, false, 0); got != row.want {
 			t.Fatalf("DelegationBlocksRestart(%q, external=%t) = %t, want %t — %s",
 				row.status, row.external, got, row.want, row.why)
 		}
@@ -849,7 +851,7 @@ func TestDelegationBlocksRestartExternalNeverBlocks(t *testing.T) {
 	statuses := append([]string{}, "running", "stalling", "finalizing",
 		"completed", "failed", "interrupted", "unknown_future_status", "")
 	for _, status := range statuses {
-		if DelegationBlocksRestart(status, true, 0) {
+		if DelegationBlocksRestart(status, true, false, 0) || DelegationBlocksRestart(status, true, true, 0) {
 			t.Fatalf("DelegationBlocksRestart(%q, external=true) = true — external records must never block a restart", status)
 		}
 	}
@@ -857,13 +859,20 @@ func TestDelegationBlocksRestartExternalNeverBlocks(t *testing.T) {
 
 // TestOnlyFinalizingIsTimeBounded walks the bound for every live status: a
 // record stuck in "finalizing" lets the restart go, while a child that has
-// been running for hours still holds it.
+// been running for hours still holds it. A run the next gateway takes over
+// holds it in "finalizing" alone, under the same bound.
 func TestOnlyFinalizingIsTimeBounded(t *testing.T) {
 	for _, seconds := range []float64{0, CompletionHoldMaxSeconds - 1, CompletionHoldMaxSeconds, 24 * 3600} {
 		for status := range liveDelegationStates {
-			want := status != "finalizing" || seconds < CompletionHoldMaxSeconds
-			if got := DelegationBlocksRestart(status, false, seconds); got != want {
-				t.Fatalf("DelegationBlocksRestart(%q, finalizing for %vs) = %t, want %t", status, seconds, got, want)
+			for _, outlives := range []bool{false, true} {
+				want := !outlives
+				if status == "finalizing" {
+					want = seconds < CompletionHoldMaxSeconds
+				}
+				if got := DelegationBlocksRestart(status, false, outlives, seconds); got != want {
+					t.Fatalf("DelegationBlocksRestart(%q, outlives=%t, finalizing for %vs) = %t, want %t",
+						status, outlives, seconds, got, want)
+				}
 			}
 		}
 	}
@@ -1022,19 +1031,19 @@ func TestDelegationBlocksRestartLiveStatesAreThePythonContract(t *testing.T) {
 	live := map[string]bool{"running": true, "stalling": true, "finalizing": true}
 	terminal := map[string]bool{"completed": true, "failed": true, "interrupted": true}
 	for status := range live {
-		if !DelegationBlocksRestart(status, false, 0) {
+		if !DelegationBlocksRestart(status, false, false, 0) {
 			t.Fatalf("live status %q does not block — the restart would interrupt a running child", status)
 		}
 	}
 	for status := range terminal {
-		if DelegationBlocksRestart(status, false, 0) {
+		if DelegationBlocksRestart(status, false, false, 0) {
 			t.Fatalf("terminal status %q blocks — a restart would wait on a dead child", status)
 		}
 	}
 	// Case and whitespace sensitivity: the producer writes exact lowercase
 	// tokens; a near-miss must not be treated as live.
 	for _, near := range []string{"Running", "RUNNING", " running", "running ", "running\u0000"} {
-		if DelegationBlocksRestart(near, false, 0) {
+		if DelegationBlocksRestart(near, false, false, 0) {
 			t.Fatalf("near-miss status %q blocks — statuses are exact tokens, not fuzzy matches", near)
 		}
 	}

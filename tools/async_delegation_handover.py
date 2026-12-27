@@ -29,7 +29,8 @@ _COLUMNS = (
 def record_detached_run(delegation_id: str, **run: Any) -> bool:
     """Name *run* on the delegation's row as the one a later gateway has to wait for.
 
-    False when no gateway would: there is no such running row, or this process is not a gateway."""
+    False when no gateway would: there is no such running row, or this process is not a gateway. The run
+    then belongs to this process alone, even if the row still names an earlier one."""
     from tools.process_registry import process_registry
 
     if not delegation_id or not process_registry._is_gateway:
@@ -41,10 +42,12 @@ def record_detached_run(delegation_id: str, **run: Any) -> bool:
     except Exception:
         logger.warning("Async delegation %s: a gateway that replaces this one will not know its run",
                        delegation_id, exc_info=True)
-        return False
+        recorded = False
     with _ad._records_lock:
-        if recorded and delegation_id in _ad._records:
-            _ad._records[delegation_id]["_outlives_gateway"] = True
+        record = _ad._records.get(delegation_id)
+        # A second note of the same run may fail: the row still names it.
+        if record is not None and (recorded or record.get("_outlives_gateway") != run["unit"]):
+            record["_outlives_gateway"] = run["unit"] if recorded else None
     return recorded
 
 
@@ -106,7 +109,7 @@ def _take_over(row: Dict[str, Any]) -> None:
         result_kind=task.get("result_kind") or "", interrupt_fn=None, progress_fn=None, startup_evidence=evidence,
         runner=partial(resume_lane, task["detached_run"], task["goal"], evidence),
         max_async_children=_get_max_async_children(), capacity_error=str,
-        adopted={"dispatched_at": row["dispatched_at"], "_outlives_gateway": True,
+        adopted={"dispatched_at": row["dispatched_at"], "_outlives_gateway": task["detached_run"]["unit"],
                  **{key: task[key] for key in ("goal_id", *_ad._ROUTING_KEYS) if key in task}})
     if dispatch["status"] == "dispatched":
         logger.info("Took over async delegation %s; waiting for its run %s", delegation_id, task["detached_run"]["unit"])

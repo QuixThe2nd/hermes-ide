@@ -14,6 +14,7 @@ import asyncio
 import concurrent.futures
 import os
 import queue
+import sqlite3
 import threading
 import time
 from collections import OrderedDict
@@ -33,6 +34,7 @@ from tests.gateway.test_queued_followup_processing_hooks import SESSION_KEY, _Tw
 from tools import async_delegation as ad
 from tools import async_delegation_restart as adr
 from tools import clarify_gateway
+from tools.async_delegation_handover import record_detached_run
 from tools.process_registry import process_registry
 
 
@@ -264,6 +266,39 @@ def test_external_record_never_blocks(_delegation_state, register):
     runner, _adapter = make_restart_runner()
     getattr(ad, register)(delegation_id="deleg_external", session_key=SESSION_KEY)
     assert (ad.active_count(), runner._active_work_count(), runner._authoritative_active_work_count()) == (1, 0, 0)
+
+
+@pytest.mark.asyncio
+async def test_restart_leaves_a_recorded_detached_run_to_the_next_gateway(_delegation_state, monkeypatch):
+    """Such a run has no time limit and survives this process, so nothing is gained by waiting for it. Once
+    it ended, only this process has its result: storing that holds the restart like any other."""
+    runner, _adapter = make_restart_runner()
+    monkeypatch.setattr(process_registry, "_is_gateway", True)
+    release = _dispatch_controlled("deleg_a")
+    assert runner._authoritative_active_work_count() == 1
+    assert record_detached_run("deleg_a", unit="hermes-harness-a.service")
+    assert await asyncio.wait_for(runner._await_active_work_before_restart(), timeout=5)
+    assert ad.active_count() == 1
+
+    monkeypatch.setattr(ad, "_push_completion_event", MagicMock(side_effect=RuntimeError("ledger locked")))
+    release.set()
+    _wait_for_status("deleg_a", "finalizing")
+    assert runner._authoritative_active_work_count() == 1
+
+
+@pytest.mark.parametrize("unnamed, held", [("hermes-harness-b.service", 1), ("hermes-harness-a.service", 0)])
+def test_restart_waits_for_a_detached_run_nobody_else_knows(_delegation_state, monkeypatch, unnamed, held):
+    """A lane may start a second run. If the ledger cannot name it, the next gateway only knows the first
+    one and would start the second again, beside the one still running. A run is noted twice, though: if
+    only its details could not be added, the next gateway knows it."""
+    runner, _adapter = make_restart_runner()
+    monkeypatch.setattr(process_registry, "_is_gateway", True)
+    release = _dispatch_controlled("deleg_a")
+    assert record_detached_run("deleg_a", unit="hermes-harness-a.service")
+    with patch.object(ad, "_update_delivery", side_effect=sqlite3.OperationalError("database is locked")):
+        assert not record_detached_run("deleg_a", unit=unnamed)
+    assert runner._authoritative_active_work_count() == held
+    release.set()
 
 
 @pytest.mark.asyncio

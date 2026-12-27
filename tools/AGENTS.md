@@ -140,7 +140,9 @@ implementation. The row also carries what a resume depends on (start time, `rest
 any new such state there and read it with a default, since rows of the previous version lack it. Only
 that row reports the run; its process entry has no watcher. A closing gateway does not interrupt such a
 delegation (`async_delegation.py::interrupt_all`): between two runs that would report the first one's
-failure as the result. `/stop` still ends it.
+failure as the result. Nor does a restart wait for it: neither has a time limit, and the next gateway can
+finish it. `/stop` still ends it. A run the row could not name belongs to this gateway alone: the restart
+waits for it, and a forced stop ends it.
 `recover_abandoned_delegations` leaves such rows alone, because CLI starts call it too. Goal lanes,
 claude lanes and subagent lanes record no run and still end as "outcome unknown".
 

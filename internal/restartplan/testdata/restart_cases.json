@@ -541,6 +541,32 @@
       "expect_blocks": true
     },
     {
+      "name": "delegation_block_running_that_outlives_the_gateway_is_left_running",
+      "op": "delegation_block",
+      "status": "running",
+      "external": false,
+      "outlives_gateway": true,
+      "expect_blocks": false
+    },
+    {
+      "name": "delegation_block_finalizing_blocks_even_if_its_run_outlived_the_gateway",
+      "op": "delegation_block",
+      "status": "finalizing",
+      "external": false,
+      "outlives_gateway": true,
+      "age_seconds": 299,
+      "expect_blocks": true
+    },
+    {
+      "name": "delegation_block_finalizing_that_outlived_the_gateway_is_bounded_too",
+      "op": "delegation_block",
+      "status": "finalizing",
+      "external": false,
+      "outlives_gateway": true,
+      "age_seconds": 300,
+      "expect_blocks": false
+    },
+    {
       "name": "delegation_block_running_external_never_blocks",
       "op": "delegation_block",
       "status": "running",
