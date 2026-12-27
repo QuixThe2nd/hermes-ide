@@ -467,11 +467,11 @@ To opt in to threading for free-response channels, set `discord.free_response_au
 
 The `outbox` channel created by `/sethomeserver` needs no `@mention`, and each message there gets its own thread. There is nothing to configure, and it works as soon as the home server is set up, without a restart.
 
-- It applies to the channel Hermes created, not to other channels named `outbox`. Each profile's bot answers only in its own home server's outbox.
+- It applies to the channel Mesmer created, not to other channels named `outbox`. Each profile's bot answers only in its own home server's outbox.
 - It applies to people. Messages from other bots follow the [bot handoff rules](#bot-to-bot-handoffs-tag-once-collect-the-burst) and still need a mention.
-- Hermes keeps replying in the threads it opened, unless `thread_require_mention` is on. In a thread someone else starts under the outbox, mention it once first.
+- Mesmer keeps replying in the threads it opened, unless `thread_require_mention` is on. In a thread someone else starts under the outbox, mention it once first.
 - Your own settings win. List the channel in `free_response_channels` to get inline replies, or in `no_thread_channels` to turn off its threads. `ignored_channels`, `allowed_channels`, `auto_thread: false` and the user and role allowlists work there as in any other channel.
-- If you had a home server before this became the default, your bot says so in the `outbox` once after the update, unless your settings mean it does not apply. The record is `home_server/outbox_notice.json` in the profile's Hermes home.
+- If you had a home server before this became the default, your bot says so in the `outbox` once after the update, unless your settings mean it does not apply. The record is `home_server/outbox_notice.json` in the profile's Mesmer home.
 
 #### `discord.free_response_auto_thread`
 
