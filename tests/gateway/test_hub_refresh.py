@@ -147,7 +147,7 @@ def test_failing_systemctl_or_a_busy_gateway_warns_and_keeps_the_hub(hubs, failu
     assert failure or busy.lock() == ""
     assert hubs.consume(Mock(side_effect=failure)) is True
     assert hubs.report()["success"] is False and hub.poll() is None
-    assert str(restart_hub.load_hub_report_line(hubs.home)).startswith("warning — ")
+    assert restart_hub.load_hub_report_line(hubs.home) == f"warning — {hubs.report()['warning']}; gateway restart continued"
 
 
 @pytest.mark.parametrize("reply, state", [
@@ -204,8 +204,10 @@ def test_detached_hub_is_stopped_and_the_next_left_to_the_first_adapter(hubs, mo
         hub.wait()
     assert hubs.kills == [(hub.pid, signal.SIGTERM)]
     assert (hubs.report()["old_pid"], hubs.report()["new_pid"]) == (hub.pid, None)
-    assert restart_hub.load_hub_report_line(hubs.home) == (
-        f"stopped the old Discord hub (pid {hub.pid}); its new pid is unknown until the first adapter starts it")
+    (log := hubs.home / "logs" / "gateway.log").parent.mkdir(exist_ok=True)
+    for pid, ending in ((hub.pid, "its new pid is unknown until the first adapter starts it"), (1, "Attached generation seen")):
+        log.write_text(f"[discord] Attached generation g2 to Discord hub pid {pid}\n", encoding="utf-8")
+        assert restart_hub.load_hub_report_line(hubs.home) == f"stopped the old Discord hub (pid {hub.pid}); {ending}"
 
 
 @pytest.mark.parametrize("cgroup, inside", [
