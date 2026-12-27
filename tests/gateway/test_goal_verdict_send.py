@@ -549,6 +549,18 @@ async def test_new_goal_does_not_wait_for_work_that_is_not_its_own(workers, monk
     assert ad._records[unit]["goal_id"] == tag
 
 
+def test_goal_does_not_adopt_work_of_a_session_continuing_its_own(workers):
+    from hermes_cli import goals
+
+    db = goals._get_session_db()
+    db.create_session("old", source="discord")
+    db.end_session("old", "compression")
+    db.create_session("new", source="discord", parent_session_id="old")
+    before, after = _dispatch_lane("old"), _dispatch_lane("new")
+    assert goals.GoalManager("old").set("x").adopted_delegations == [before]
+    assert goals.GoalManager("new").set("x").adopted_delegations == [after]
+
+
 def test_goals_adopting_at_once_do_not_share_work(workers):
     from hermes_cli import goals
     from tools import async_delegation as ad, async_delegation_goals as adg

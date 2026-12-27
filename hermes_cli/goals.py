@@ -1145,6 +1145,8 @@ class GoalManager:
             if db is None:
                 return  # the goal itself was not stored
             sessions = db.get_compression_lineage(self.session_id) or [self.session_id]
+            # Oldest first. A later session continues this one but is not this goal's conversation.
+            sessions = sessions[:sessions.index(self.session_id) + 1]
             adopted = adopt_for_goal(sessions, state.goal_id, time.time(), _MAX_BARRIER_WAIT_S)
         except Exception:
             logger.warning("goal %s: cannot adopt earlier delegations", self.session_id, exc_info=True)
