@@ -657,10 +657,16 @@ class DiscordHubClientAdapter(HubOverlapClientMixin, BasePlatformAdapter):
         }
 
     async def _platform_control(self, method: Any, params: Dict[str, Any]) -> Any:
-        if method != "invoke_picker_callback":
-            return await super()._platform_control(method, params)
-        picker_id = str(params.get("picker_id") or "")
-        callback = self._picker_callbacks.pop(picker_id, None)
+        handler = {"invoke_picker_callback": self._invoke_picker_callback,
+                   "resolve_slash_confirm": self._resolve_slash_confirm}.get(method)
+        return await (handler(params) if handler else super()._platform_control(method, params))
+
+    async def _resolve_slash_confirm(self, params: Dict[str, Any]) -> Optional[str]:
+        from tools.slash_confirm import resolve_click
+        return await resolve_click(*params["args"])
+
+    async def _invoke_picker_callback(self, params: Dict[str, Any]) -> Any:
+        callback = self._picker_callbacks.pop(str(params.get("picker_id") or ""), None)
         if not callable(callback):
             raise RuntimeError("Discord picker is no longer available")
         result = callback(*(params.get("args") or []))

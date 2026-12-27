@@ -20,6 +20,7 @@ _lock = threading.RLock()
 # Older pending confirms are discarded when the session's next message arrives (buttons live
 # as long as the adapter keeps callback_data).
 DEFAULT_TIMEOUT_SECONDS = 300
+INACTIVE_PROMPT = "This prompt is no longer active. Nothing was changed."
 
 
 def register(session_key: str, confirm_id: str, command: str,
@@ -84,6 +85,14 @@ async def resolve(session_key: str, confirm_id: str, choice: str,
         logger.error("Slash-confirm handler for /%s raised: %s", command, exc, exc_info=True)
         return f"❌ Error handling confirmation: {exc}"
     return result if isinstance(result, str) else None
+
+
+async def resolve_click(session_key: str, confirm_id: str, choice: str) -> Optional[str]:
+    """``resolve`` for a button: a prompt that expired or was replaced says so instead of going quiet."""
+    clear_if_stale(session_key)
+    if (get_pending(session_key) or {}).get("confirm_id") != confirm_id:
+        return INACTIVE_PROMPT
+    return await resolve(session_key, confirm_id, choice)
 
 
 # ---- BEGIN PLUGIN-COMPAT (revert-scheduled; see COMPAT_MANIFEST.md) ----

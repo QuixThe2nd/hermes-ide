@@ -7193,9 +7193,9 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
 
     async def send_slash_confirm(
         self, chat_id: str, title: str, message: str, session_key: str,
-        confirm_id: str, metadata: Optional[dict] = None, include_always: bool = True,
+        confirm_id: str, metadata: Optional[dict] = None, include_always: bool = True, resolver=None,
     ) -> SendResult:
-        """Send a slash-command confirmation prompt."""
+        """Send a slash-command confirmation prompt. ``resolver`` answers it in another process."""
         def _build(_channel):
             # Header-only card: the message lives in content only, so embed-rendering
             # clients don't see it twice (#114693).
@@ -7204,6 +7204,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             view = SlashConfirmView(
                 session_key=session_key, confirm_id=confirm_id, include_always=include_always,
                 allowed_user_ids=self._allowed_user_ids, allowed_role_ids=self._allowed_role_ids,
+                resolver=resolver,
             )
             return {"content": content, "embed": embed, "view": view}, view
         return await self._send_prompt(chat_id, metadata, _build)
@@ -8184,13 +8185,15 @@ def _define_discord_view_classes() -> None:
             await self._expire_embed("⏱ Prompt expired — no action taken")
 
     class SlashConfirmView(_HermesView):
-        """Slash-command confirmation; clicks call ``tools.slash_confirm.resolve``."""
+        """Slash-command confirmation; clicks call ``tools.slash_confirm.resolve_click`` unless the
+        prompt belongs to another process, whose ``resolver`` is called with the same arguments."""
 
         def __init__(self, session_key: str, confirm_id: str, allowed_user_ids: set,
-                     allowed_role_ids: Optional[set] = None, include_always: bool = True):
+                     allowed_role_ids: Optional[set] = None, include_always: bool = True, resolver=None):
             super().__init__(allowed_user_ids, allowed_role_ids, timeout=_DISCORD_PROMPT_TIMEOUT_DEFAULT)
             self.session_key = session_key
             self.confirm_id = confirm_id
+            self._resolver = resolver
             if not include_always:
                 for item in list(self.children):
                     if getattr(getattr(item, "callback", None), "__name__", "") == "approve_always":
@@ -8205,8 +8208,8 @@ def _define_discord_view_classes() -> None:
             await self._finalize_embed(interaction, color, f"{label} by {interaction.user.display_name}")
             # A returned follow-up message is posted in the same channel.
             try:
-                from tools import slash_confirm as _slash_confirm_mod
-                result_text = await _slash_confirm_mod.resolve(self.session_key, self.confirm_id, choice)
+                from tools.slash_confirm import resolve_click
+                result_text = await (self._resolver or resolve_click)(self.session_key, self.confirm_id, choice)
                 if result_text:
                     await interaction.followup.send(result_text)
                 logger.info(

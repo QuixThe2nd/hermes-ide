@@ -1351,6 +1351,15 @@ class DiscordHubServer:
                     {"picker_id": picker_id, "args": list(callback_args)}, timeout=120)
 
             kwargs[callback_keyword] = invoke_picker
+        elif method == "send_slash_confirm":
+            async def resolve_confirm(*answer: Any) -> Any:
+                if client.generation_id not in self._clients:
+                    from tools.slash_confirm import INACTIVE_PROMPT
+                    return INACTIVE_PROMPT
+                return await self._request_generation_control(
+                    client.generation_id, "resolve_slash_confirm", {"args": list(answer)}, timeout=120)
+
+            kwargs["resolver"] = resolve_confirm
         result = fn(*args, **kwargs)
         if inspect.isawaitable(result):
             result = await result
