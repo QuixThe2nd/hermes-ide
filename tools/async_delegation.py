@@ -351,7 +351,7 @@ def record_spawn_log_path(delegation_id: str, log_path: str) -> None:
     if not delegation_id or not str(log_path or "").strip():
         return
     try:
-        with _DB_LOCK, _transaction() as conn:
+        with _DB_LOCK, _transaction(immediate=True) as conn:
             row = conn.execute(
                 "SELECT task_json FROM async_delegations WHERE delegation_id=? AND state='running'",
                 (delegation_id,)).fetchone()

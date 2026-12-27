@@ -627,6 +627,27 @@ def test_replayed_result_names_the_goal_that_took_the_work(workers, monkeypatch,
     assert replayed.get_nowait()["goal_id"] == manager.state.goal_id
 
 
+def test_work_taken_while_its_log_is_recorded_keeps_its_goal(workers, monkeypatch):
+    import threading
+    from contextlib import nullcontext
+
+    from hermes_cli import goals
+    from tools import async_delegation as ad, workstart_bridge
+
+    unit, manager = _dispatch_lane("s"), goals.GoalManager("s")
+    monkeypatch.setattr(workstart_bridge, "_invoke", lambda *args: None)
+    # The goal is in another process, which only the database lock can hold back.
+    monkeypatch.setattr(ad, "_DB_LOCK", nullcontext())
+    other = threading.Thread(target=manager.set, args=("x",))
+    with patch.object(ad, "time", MagicMock(time=lambda: other.start() or other.join(1) or 1.0)):
+        ad.record_spawn_log_path(unit, "run.jsonl")
+    other.join()
+    assert manager.state.adopted_delegations == [unit]
+    with ad._transaction() as conn:
+        assert conn.execute("""SELECT json_extract(task_json, '$.goal_id'), json_extract(task_json, '$.log_path')
+                               FROM async_delegations""").fetchall() == [(manager.state.goal_id, "run.jsonl")]
+
+
 def test_goal_does_not_adopt_work_of_a_session_continuing_its_own(workers):
     from hermes_cli import goals
 
