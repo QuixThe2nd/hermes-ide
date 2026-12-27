@@ -1,5 +1,6 @@
 """Runtime downloads must not turn a transient transfer failure into a poisoned cache."""
 
+import tarfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -94,3 +95,16 @@ def test_failed_request_preserves_another_active_download(tmp_path, asset_server
     assert dest.read_bytes() == payload
     assert not list(tmp_path.glob("*.part"))
     assert len(requests) == 2
+
+
+def test_tar_extraction_reports_progress_without_tar_filters(tmp_path, no_tar_filters):
+    source = tmp_path / "llama-server"
+    source.write_bytes(b"x" * 10)
+    archive = tmp_path / "runtime.tar.gz"
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.add(source, "build/bin/llama-server")
+        tar.add(source, "build/bin/libllama.so")
+    ticks = []
+    binaries._extract(archive, tmp_path / "out", progress=lambda *tick: ticks.append(tick))
+    assert (tmp_path / "out/build/bin/llama-server").read_bytes() == b"x" * 10
+    assert ticks == [(10, 20), (20, 20)]
