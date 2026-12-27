@@ -331,7 +331,7 @@ class GatewayGoalsMixin:
                     source=source,
                     message_id=None,
                     channel_prompt=None,
-                    internal=True,
+                    internal=True, turn_trigger={"kind": "goal"},
                 )
                 self._enqueue_fifo(_quick_key, cont_event, adapter)
         except Exception as exc:
@@ -555,7 +555,7 @@ class GatewayGoalsMixin:
                     )
             synth_event = MessageEvent(
                 text=wakeup, message_type=MessageType.TEXT,
-                source=source, internal=True, message_id=_anchor,
+                source=source, internal=True, message_id=_anchor, turn_trigger={"kind": "loop"},
             )
             await adapter.handle_message(synth_event)
             # Slash-command loops dispatch through the command path and never hit the post-turn

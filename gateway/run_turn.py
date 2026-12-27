@@ -7420,6 +7420,7 @@ class GatewayTurnMixin:
         # no task ever drained — so they silently never appeared.
         progress_task = None
         if needs_progress_queue:
+            turn_runner.queue_trigger_row()  # before run_sync starts, so it is the first row
             progress_task = asyncio.create_task(send_progress_messages())
             # The ordering gate (TurnContext.wait_context_cards_delivered)
             # releases when this drain ends — bind the owning task so the gate

@@ -317,6 +317,27 @@ class TurnRunner(_TurnRunnerCore):
         ctx.last_progress_msg[0] = line
         ctx.repeat_count[0] = 0
 
+    def queue_trigger_row(self) -> None:
+        """Open the card of a turn no user started with the reason it runs. Display only: a
+        failure here costs the row, never the turn."""
+        ctx = self._ctx
+        event = ctx.turn_event
+        if not getattr(event, "internal", False):
+            return
+        try:
+            from gateway.context_injection_labels import text_queue_gate, turn_trigger_row
+            from gateway.run import (
+                _adapter_can_edit_progress, _is_mission_chat, _redact_gateway_user_facing_secrets,
+            )
+            from gateway.warning_notifications import diagnostic_wake_muted
+            if text_queue_gate(
+                ctx.tool_progress_enabled, ctx.progress_queue is not None,
+                ctx._native_slack_task_cards, _adapter_can_edit_progress(ctx._status_adapter),
+            ) and not diagnostic_wake_muted(event, ctx.user_config) and not _is_mission_chat(ctx._status_chat_id):
+                self._queue_non_tool_row(turn_trigger_row(event.turn_trigger, _redact_gateway_user_facing_secrets))
+        except Exception:
+            logger.debug("turn trigger row failed", exc_info=True)
+
     def _progress_subagent_notice(self, preview, kwargs: dict) -> None:
         """Only terminal failure statuses render (same notice rail as credit warnings)."""
         ctx = self._ctx

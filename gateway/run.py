@@ -1232,14 +1232,19 @@ def _mission_chat_suppresses_status(chat_id: Any, event_type: str, message: str)
     stays inside the plugin). Everything else — including the same notice in
     operator chats — passes through untouched.
 
-    The missions plugin is optional: import and lookup run inside try/except
-    and ANY failure (plugin absent, lookup error) returns False so the status
-    falls through to the existing ``_prepare_gateway_status_message`` flow.
     ``event_type`` is accepted for call-site symmetry with the status
     callback; the decision is message-shaped, not event-type-shaped.
     """
-    if not _FALLBACK_SWITCH_STATUS_RE.match(str(message or "").strip()):
-        return False
+    return bool(_FALLBACK_SWITCH_STATUS_RE.match(str(message or "").strip())) and _is_mission_chat(chat_id)
+
+
+def _is_mission_chat(chat_id: Any) -> bool:
+    """Whether an active mission is bound to this chat, so an end-user persona speaks there.
+
+    The missions plugin is optional: import and lookup run inside try/except
+    and ANY failure (plugin absent, lookup error) returns False, so the row or
+    status is shown like in any other chat.
+    """
     chat_key = str(chat_id or "").strip()
     if not chat_key:
         return False
@@ -9648,7 +9653,7 @@ class GatewayRunner(
             text="",
             message_type=MessageType.TEXT,
             source=restored,
-            internal=True,
+            internal=True, turn_trigger={"kind": "restart"},
             ledger_message_id=inbound_id,
         )
         task = asyncio.create_task(

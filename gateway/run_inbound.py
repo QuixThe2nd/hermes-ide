@@ -3591,7 +3591,7 @@ class GatewayInboundMixin:
             text=content,
             message_type=MessageType.TEXT,
             source=source,
-            internal=True,
+            internal=True, turn_trigger={"kind": "plugin", "name": plugin_id},
             allow_gateway_control=False,
             metadata={
                 "hermes_plugin_id": plugin_id,

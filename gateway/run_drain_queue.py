@@ -297,6 +297,7 @@ _EVENT_FIELDS = (
     "internal",
     "allow_gateway_control",
     "redelivered",
+    "turn_trigger",
 )
 
 

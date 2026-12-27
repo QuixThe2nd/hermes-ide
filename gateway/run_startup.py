@@ -934,7 +934,7 @@ class GatewayStartupMixin:
                 text="",
                 message_type=MessageType.TEXT,
                 source=source,
-                internal=True,
+                internal=True, turn_trigger={"kind": "restart"},
                 ledger_message_id=inbound_id,
             )
             task = asyncio.create_task(
@@ -1912,7 +1912,7 @@ class GatewayStartupMixin:
                 f"working on, so the user can continue from this device.]"
             ),
             source=dest.source,
-            internal=True,
+            internal=True, turn_trigger={"kind": "handoff"},
         )
         logger.info(
             "Handoff: dispatching synthetic turn for CLI session %s → %s "
