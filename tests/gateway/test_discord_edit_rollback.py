@@ -743,6 +743,14 @@ async def test_an_edit_during_a_restart_stops_the_old_reply(world, monkeypatch, 
         await until(lambda: old._find_queued_copy_by_message_id(KEY, message_id, adapter))
     assert len(world.model.asked) == 2 and not drained.done()
     if command:
+        send = adapter.send
+
+        async def slow_send(*args, **kwargs):  # the command's answer goes out before "third" starts
+            finish.set()
+            await until(lambda: all(w.finished() for w in old._session_state(KEY).persistent.turn_workers))
+            return await send(*args, **kwargs)
+
+        monkeypatch.setattr(adapter, "send", slow_send)
         world.discord.send("14", command)
         await until(lambda: any(text.startswith(TAKEN) for text in world.discord.texts))
     finish.set()
