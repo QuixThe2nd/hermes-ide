@@ -802,6 +802,7 @@ class DiscordHubServer:
         from gateway.config import PlatformConfig
         from gateway.platforms.helpers import ThreadParticipationTracker
         from gateway.profile_routing import parse_profile_routes
+        from plugins.platforms.discord import outbox_free
         from plugins.platforms.discord.adapter import DiscordAdapter
 
         if hermes_home is not None:
@@ -874,13 +875,15 @@ class DiscordHubServer:
                     # new watcher's boot reconciliation applies the profile's file.
                     adapter._hub_reaction_gate_reload_scope = next_scope
                     adapter._reaction_gate_start_reload_watcher()
+                # The tracker owner is pinned independently of the reaction-gate
+                # scope so the adoption rule also holds for home-only attaches;
+                # legacy adapters fall back to the gate identity computed above.
+                thread_owner = str(
+                    getattr(adapter, "_hub_thread_scope_profile", "") or ""
+                ).strip() or current_profile
+                adapter._profile_home = outbox_free.pinned_home(
+                    getattr(adapter, "_profile_home", None) or "", thread_owner, incoming_profile, hermes_home or "")
                 if hermes_home is not None:
-                    # The tracker owner is pinned independently of the reaction-gate
-                    # scope so the adoption rule also holds for home-only attaches;
-                    # legacy adapters fall back to the gate identity computed above.
-                    thread_owner = str(
-                        getattr(adapter, "_hub_thread_scope_profile", "") or ""
-                    ).strip() or current_profile
                     may_adopt_home = thread_owner == incoming_profile or (
                         thread_owner == "default" and incoming_profile != "default"
                     )
@@ -899,6 +902,8 @@ class DiscordHubServer:
                 # supplied, never substitute the hub process's default-profile home.
                 adapter._hub_reaction_gate_reload_scope = dict(reaction_gate_reload)
                 adapter._hub_reaction_gate_reload_scope["profile_name"] = profile_name
+            # Never None here: connect() would then capture the hub process's own home.
+            adapter._profile_home = hermes_home or ""
             if hermes_home is not None:
                 # Pin the thread tracker to the attaching profile's home before
                 # connect(); legacy attaches keep the hub-local default.

@@ -17,6 +17,7 @@ Before setup, here's the part most people want to know: how Hermes behaves once 
 | **DMs** | Hermes responds to every message. No `@mention` needed. Each DM has its own session. |
 | **Server channels** | By default, Hermes only responds when you `@mention` it. If you post in a channel without mentioning it, Hermes ignores the message. |
 | **Free-response channels** | You can make specific channels mention-free with `DISCORD_FREE_RESPONSE_CHANNELS`, or disable mentions globally with `DISCORD_REQUIRE_MENTION=false`. Messages in these channels are answered inline by default — auto-threading is skipped so the channel stays a lightweight chat, unless the channel is also listed in `discord.thread_free_response_channels`. Set `discord.free_response_auto_thread: true` to get both mention-free replies and a thread per top-level message. |
+| **Home server outbox** | In the `outbox` channel that `/sethomeserver` creates, no `@mention` is needed and every message gets its own thread. This is on by default; see [Home server outbox](#home-server-outbox). |
 | **Threads** | Hermes replies in the same thread. Mention rules still apply unless that thread or its parent channel is configured as free-response. Threads stay isolated from the parent channel for session history. |
 | **Shared channels with multiple users** | By default, Hermes isolates session history per user inside the channel for safety and clarity. Two people talking in the same channel do not share one transcript unless you explicitly disable that. |
 | **Messages mentioning other users** | When `DISCORD_IGNORE_NO_MENTION` is `true` (the default), Hermes stays silent if a message @mentions other users but does **not** mention the bot. This prevents the bot from jumping into conversations directed at other people. Set to `false` if you want the bot to respond to all messages regardless of who is mentioned. This only applies in server channels, not DMs. |
@@ -318,7 +319,7 @@ Discord behavior is controlled through two files: **`~/.hermes/.env`** for crede
 | `DISCORD_ALLOW_ALL_USERS` | No | `false` | Explicit opt-in to allow every Discord user who can reach the bot. This restores the pre-0.18 open behavior for Discord only; use only for trusted/private guilds or development. |
 | `GATEWAY_ALLOW_ALL_USERS` | No | `false` | Global allow-all opt-in for every gateway platform. Prefer the platform-specific `DISCORD_ALLOW_ALL_USERS` unless you intentionally want all connected platforms open. |
 | `DISCORD_COMMAND_SYNC_POLICY` | No | `"safe"` | Controls native slash-command startup sync. `"safe"` diffs existing global commands and only updates what changed, recreating commands when Discord metadata changes cannot be applied via patch. `"bulk"` preserves the old `tree.sync()` behavior. `"off"` skips startup sync entirely. |
-| `DISCORD_REQUIRE_MENTION` | No | `true` | When `true`, the bot only responds in server channels when `@mentioned`. Set to `false` to respond to all messages in every channel. |
+| `DISCORD_REQUIRE_MENTION` | No | `true` | When `true`, the bot only responds in server channels when `@mentioned`, except in free-response channels and the [home server outbox](#home-server-outbox). Set to `false` to respond to all messages in every channel. |
 | `DISCORD_THREAD_REQUIRE_MENTION` | No | `false` | When `true`, the in-thread mention shortcut is disabled — threads are gated the same as channels, requiring `@mention` even after the bot has already participated. Use this when multiple bots share a thread and you want each to fire only on explicit `@mention`. |
 | `DISCORD_FREE_RESPONSE_CHANNELS` | No | — | Comma-separated channel IDs where the bot responds without requiring an `@mention`, even when `DISCORD_REQUIRE_MENTION` is `true`. |
 | `DISCORD_IGNORE_NO_MENTION` | No | `true` | When `true`, the bot stays silent if a message `@mentions` other users but does **not** mention the bot. Prevents the bot from jumping into conversations directed at other people. Only applies in server channels, not DMs. |
@@ -422,7 +423,7 @@ group_sessions_per_user: true     # Isolate sessions per user in shared channels
 
 **Type:** boolean — **Default:** `true`
 
-When enabled, the bot only responds in server channels when directly `@mentioned`. DMs always get a response regardless of this setting.
+When enabled, the bot only responds in server channels when directly `@mentioned`. DMs always get a response regardless of this setting, and so do messages in [free-response channels](#discordfree_response_channels) and the [home server outbox](#home-server-outbox).
 
 #### `discord.thread_require_mention`
 
@@ -461,6 +462,15 @@ If a thread's parent channel is in this list, the thread also becomes mention-fr
 Free-response channels also **skip auto-threading** by default — the bot replies inline rather than spinning off a new thread per message. This keeps the channel usable as a lightweight chat surface. If you want threading behavior, either don't list the channel as free-response (use normal `@mention` flow instead), or — when the channel must stay mention-free — list it in [`thread_free_response_channels`](#discordthread_free_response_channels) so each message gets its own thread anyway.
 
 To opt in to threading for free-response channels, set `discord.free_response_auto_thread: true` (or `DISCORD_FREE_RESPONSE_AUTO_THREAD=true`). In that mode each new top-level message in a free channel still gets its own thread, but the channel remains @mention-free. Requires `discord.auto_thread: true`.
+
+##### Home server outbox
+
+The `outbox` channel created by `/sethomeserver` needs no `@mention`, and each message there gets its own thread. There is nothing to configure, and it works as soon as the home server is set up, without a restart.
+
+- It applies to the channel Hermes created, not to other channels named `outbox`. Each profile's bot answers only in its own home server's outbox.
+- It applies to people. Messages from other bots follow the [bot handoff rules](#bot-to-bot-handoffs-tag-once-collect-the-burst) and still need a mention.
+- Hermes keeps replying in the threads it opened, unless `thread_require_mention` is on. In a thread someone else starts under the outbox, mention it once first.
+- Your own settings win. List the channel in `free_response_channels` to get inline replies, or in `no_thread_channels` to turn off its threads. `ignored_channels`, `allowed_channels`, `auto_thread: false` and the user and role allowlists work there as in any other channel.
 
 #### `discord.free_response_auto_thread`
 
@@ -752,7 +762,7 @@ discord:
     max_attempts: 3
 ```
 
-If `channels` is empty, Hermes uses `discord.free_response_channels`. Set it to `"*"` only when the bot should inspect every reachable server text channel. The recovery ledger is stored per profile under `gateway/discord_message_recovery.db`, preventing a successfully answered message from being replayed again after a later restart. A message counts as answered once its turn delivered a final reply, whether or not that reply carried a Discord reply reference (`reply_to_mode: "off"`, streamed replies and media-only replies included).
+If `channels` is empty, Hermes uses `discord.free_response_channels` and the [home server outbox](#home-server-outbox). Set it to `"*"` only when the bot should inspect every reachable server text channel. The recovery ledger is stored per profile under `gateway/discord_message_recovery.db`, preventing a successfully answered message from being replayed again after a later restart. A message counts as answered once its turn delivered a final reply, whether or not that reply carried a Discord reply reference (`reply_to_mode: "off"`, streamed replies and media-only replies included).
 
 `max_dispatches` caps one scan; `max_attempts` (default 3) caps how many times a single message can ever be re-dispatched, so a message whose turn keeps failing is not re-run on every reconnect. `window_seconds` is always honoured: the per-channel scan cursor can narrow a scan but never reaches further back than the window.
 

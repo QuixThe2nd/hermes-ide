@@ -8,6 +8,7 @@ the attach payload; a legacy attach without it keeps the hub-local behavior.
 
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -174,3 +175,66 @@ def test_tracker_default_still_follows_get_hermes_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     tracker = ThreadParticipationTracker("discord")
     assert tracker._state_path() == tmp_path / "discord_threads.json"
+
+
+@pytest.fixture
+def outbox_hub(tmp_path, monkeypatch):
+    """Hub creating real adapters that never dial Discord; its own home has outbox 100."""
+    import plugins.platforms.discord.adapter as adapter_module
+
+    class OfflineAdapter(adapter_module.DiscordAdapter):
+        async def connect(self, **_):
+            return True
+
+    def home(name, outbox=None):
+        path = tmp_path / name / "home_server"
+        path.mkdir(parents=True)
+        if outbox:
+            (path / "state.json").write_text(json.dumps({"channels": {"chat": {"outbox": outbox}}}), "utf-8")
+        return str(path.parent)
+
+    monkeypatch.setattr(adapter_module, "DiscordAdapter", OfflineAdapter)
+    monkeypatch.setenv("HERMES_HOME", home("hub", "100"))
+    server = DiscordHubServer(None)
+
+    async def attach(generation, profile, home_path=None, token="fake-token"):
+        """Attach, then return the channels this token's adapter answers without a mention."""
+        await server._attach_adapter(
+            generation, {"token": token}, profile, [], None, hermes_home=home_path, gate_env={})
+        adapter = server._adapters[_token_key(token)]
+        free = adapter._discord_free_response_channels()
+        assert adapter._discord_thread_free_response_channels() == free
+        return free
+
+    return SimpleNamespace(home=home, attach=attach)
+
+
+def test_hub_adapter_only_exempts_the_outbox_of_its_own_profile(outbox_hub):
+    async def scenario():
+        alpha, beta = outbox_hub.home("alpha", "200"), outbox_hub.home("beta")
+        assert await outbox_hub.attach("gen-a", "alpha", alpha, "token-a") == {"200"}
+        assert await outbox_hub.attach("gen-b", "beta", beta, "token-b") == set()
+        # An old gateway names no home: the hub's own outbox is not a fallback.
+        assert await outbox_hub.attach("gen-c", "gamma", None, "token-c") == set()
+
+    run(scenario())
+
+
+def test_cached_adapter_rebind_moves_the_outbox_to_the_new_owner_home(outbox_hub):
+    async def scenario():
+        default, named = outbox_hub.home("default", "300"), outbox_hub.home("named", "400")
+        assert await outbox_hub.attach("gen-1", "default", default) == {"300"}
+        assert await outbox_hub.attach("gen-2", "default") == {"300"}, "same owner keeps its home"
+        assert await outbox_hub.attach("gen-3", "named", named) == {"400"}
+        sibling = outbox_hub.home("sibling", "500")
+        assert await outbox_hub.attach("gen-4", "sibling", sibling) == {"400"}, "a sibling cannot take over"
+
+    run(scenario())
+
+
+def test_new_owner_without_a_home_does_not_inherit_the_previous_outbox(outbox_hub):
+    async def scenario():
+        assert await outbox_hub.attach("gen-1", "default", outbox_hub.home("default", "300")) == {"300"}
+        assert await outbox_hub.attach("gen-2", "named") == set()
+
+    run(scenario())
