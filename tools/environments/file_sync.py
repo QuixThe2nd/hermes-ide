@@ -409,9 +409,11 @@ class FileSyncManager:
                     tar_size, max_bytes, _SYNC_BACK_MAX_BYTES_KEY)
                 return
 
+            from pm.untar import untar
+
             with tempfile.TemporaryDirectory(prefix=_sync_back_temp_prefix()) as staging:
                 with tarfile.open(tar_path) as tar:
-                    tar.extractall(staging, filter="data")
+                    untar(tar, staging)
 
                 upload_only = self._upload_only_host_paths | _credential_host_paths()
                 applied = 0

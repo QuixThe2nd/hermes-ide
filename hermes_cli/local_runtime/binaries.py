@@ -193,20 +193,24 @@ def _extract(archive: Path, dest: Path,
     """Extract member by member so ``progress(done, total)`` can tick in uncompressed bytes."""
     if archive.name.endswith(".zip"):
         opener, list_members, size = zipfile.ZipFile, "infolist", "file_size"
-        kwargs = {}
+        unpack = zipfile.ZipFile.extractall
     else:
         import tarfile
+        from pm.untar import untar as unpack
         opener, list_members, size = tarfile.open, "getmembers", "size"
-        kwargs = {"filter": "data"}
     with opener(archive) as ar:
         members = getattr(ar, list_members)()
         total = sum(getattr(m, size) for m in members)
-        done = 0
-        for m in members:
-            ar.extract(m, dest, **kwargs)
-            done += getattr(m, size)
-            if progress is not None:
-                progress(done, total)
+
+        def ticking():
+            done = 0
+            for m in members:
+                yield m
+                done += getattr(m, size)
+                if progress is not None:
+                    progress(done, total)
+
+        unpack(ar, dest, ticking())
 
 
 def server_binary(install_dir: Path) -> Path:

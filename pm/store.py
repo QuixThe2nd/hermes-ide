@@ -12,6 +12,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from pm.untar import untar
+
 _UA = {"User-Agent": "hermes-pm"}
 
 
@@ -93,7 +95,7 @@ def extract(archive: Path, dest: Path) -> None:
     name = archive.name.lower()
     if name.endswith((".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2")):
         with tarfile.open(archive) as tf:
-            tf.extractall(dest, filter="data")
+            untar(tf, dest)
     elif name.endswith(".zip"):
         _extract_zip(archive, dest)
     else:

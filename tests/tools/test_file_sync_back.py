@@ -234,6 +234,10 @@ class TestSyncBackAppliesChanged:
 
         assert host_file.read_bytes() == remote_content
 
+    def test_sync_back_works_without_tar_filters(self, tmp_path, no_tar_filters):
+        """Python 3.11.0-3.11.3 lost every remote change to a TypeError."""
+        self.test_sync_back_applies_changed_file(tmp_path)
+
 
 class TestSyncBackNewRemoteFile:
     """File created on remote (not in _pushed_hashes) is applied via _infer_host_path."""

@@ -17,6 +17,7 @@ from pm.ensure import uv as pm_uv
 from pm.package import InstallError
 from pm.registry import get_package
 from pm.store import ALL_TARGETS, current_target, hash_url
+from pm.untar import untar
 from pm.update import Resolved, resolve_package
 
 
@@ -559,7 +560,7 @@ def cmd_bundle(args) -> int:
     import tarfile
 
     with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
-        tar.extractall(repo_dir, filter="data")
+        untar(tar, repo_dir)
     print(f"✓ repo ({ref})")
 
     os.environ["HERMES_RUNTIME_DIR"] = str(store_dir)
