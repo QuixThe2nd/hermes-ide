@@ -4,6 +4,7 @@
 managers that can be told to time out, fail to start, or exit nonzero.
 """
 
+import errno
 import json
 import os
 import subprocess
@@ -366,7 +367,52 @@ def test_launch_that_was_given_up_can_never_run(systemd, clock, tmp_path, monkey
     assert not (tmp_path / "out.code").exists()
     assert systemd.stopped == [LAUNCHED]
     assert LAUNCHED in error and "120 seconds" in error
+    assert "may still start" not in error
     assert 120 <= gave_up_after < 125
+
+
+def _launch_without_a_claim(systemd, tmp_path, monkeypatch):
+    """The error of a launch that cannot create its claim file. The wrapper, another process, still can."""
+    touch = Path.touch
+
+    def on_a_full_disk(path, *args, **kwargs):
+        if path.suffix == ".claim":
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(path))
+        return touch(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "touch", on_a_full_disk)
+    try:
+        return _launch_on_a_busy_host(systemd, tmp_path)[1]
+    except OSError as exc:
+        return repr(exc)  # unlike its text, this leaves out the path, which names the unit
+
+
+def test_launch_that_was_given_up_without_a_claim_stops_its_unit(systemd, clock, tmp_path, monkeypatch):
+    error = _launch_without_a_claim(systemd, tmp_path, monkeypatch)
+
+    assert systemd.stopped == [LAUNCHED]
+    assert LAUNCHED in error and "120 seconds" in error
+    assert "may still start" not in error
+
+
+@pytest.mark.parametrize("stop_raises", [False, True])
+def test_launch_that_was_neither_claimed_nor_stopped_may_still_start(
+        systemd, clock, tmp_path, monkeypatch, stop_raises):
+    def failing_stop(unit):
+        systemd.stopped.append(unit)
+        if stop_raises:
+            raise OSError("Resource temporarily unavailable")
+        return False
+
+    monkeypatch.setattr("tools.process_registry._stop_systemd_unit", failing_stop)
+
+    error = _launch_without_a_claim(systemd, tmp_path, monkeypatch)
+    systemd.start(LAUNCHED)
+
+    assert _runs(tmp_path) == 1
+    assert "may still start" in error
+    assert LAUNCHED in error and "120 seconds" in error
+    assert systemd.stopped == [LAUNCHED]
 
 
 def test_unit_that_was_given_up_does_not_take_the_place_of_the_next_launch(systemd, clock, tmp_path):
