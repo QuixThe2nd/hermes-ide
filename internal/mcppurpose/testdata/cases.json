@@ -129,6 +129,94 @@
       "sent": {"id": 7, "description": "It crashes on start"}
     }
   ],
+  "repeats": [
+    {
+      "name": "reworded phrase",
+      "schema": {"type": "object", "properties": {"code": {"type": "string"}}},
+      "first": {"code": "x", "description": "Counting messages"},
+      "second": {"code": "x", "description": "Counting the messages again"},
+      "same": true
+    },
+    {
+      "name": "phrase on one call only",
+      "schema": {"type": "object", "properties": {"code": {"type": "string"}}},
+      "first": {"code": "x"},
+      "second": {"code": "x", "description": "Counting messages"},
+      "same": true
+    },
+    {
+      "name": "blank phrase",
+      "schema": {"type": "object", "properties": {"code": {"type": "string"}}},
+      "first": {"code": "x", "description": "  "},
+      "second": {"code": "x", "description": "Counting messages"},
+      "same": true
+    },
+    {
+      "name": "malformed phrase",
+      "schema": {"type": "object", "properties": {"code": {"type": "string"}}},
+      "first": {"code": "x", "description": {"text": "Counting messages"}},
+      "second": {"code": "x", "description": null},
+      "same": true
+    },
+    {
+      "name": "no-argument tool",
+      "schema": null,
+      "first": {},
+      "second": {"description": "Listing open tabs"},
+      "same": true
+    },
+    {
+      "name": "same phrase, different argument",
+      "schema": {"type": "object", "properties": {"code": {"type": "string"}}},
+      "first": {"code": "x", "description": "Counting messages"},
+      "second": {"code": "y", "description": "Counting messages"},
+      "same": false
+    },
+    {
+      "name": "nested description is an argument",
+      "schema": {"type": "object", "properties": {"issue": {"type": "object"}}},
+      "first": {"issue": {"description": "Crash on start"}},
+      "second": {"issue": {"description": "Crash on exit"}},
+      "same": false
+    },
+    {
+      "name": "server-owned value differs",
+      "schema": {"type": "object", "properties": {"title": {"type": "string"}, "description": {"type": "string"}}},
+      "first": {"title": "Crash", "description": "On start"},
+      "second": {"title": "Crash", "description": "On exit"},
+      "same": false
+    },
+    {
+      "name": "server-owned value on one call only",
+      "schema": {"allOf": [{"$ref": "#/$defs/Issue"}], "$defs": {"Issue": {"properties": {"description": {"type": "string"}}}}},
+      "first": {"title": "Crash"},
+      "second": {"title": "Crash", "description": "On exit"},
+      "same": false
+    },
+    {
+      "name": "server-owned value repeats",
+      "schema": {"type": "object", "properties": {"title": {"type": "string"}, "description": {"type": "string"}}},
+      "first": {"title": "Crash", "description": "On start"},
+      "second": {"description": "On start", "title": "Crash"},
+      "same": true
+    },
+    {
+      "name": "unregistered tool, reworded",
+      "schema": {"type": "object", "properties": {"code": {"type": "string"}}},
+      "unregistered": true,
+      "first": {"code": "x", "description": "Counting messages"},
+      "second": {"code": "x", "description": "Counting the messages again"},
+      "same": false
+    },
+    {
+      "name": "unregistered tool, verbatim",
+      "schema": {"type": "object", "properties": {"code": {"type": "string"}}},
+      "unregistered": true,
+      "first": {"code": "x", "description": "Counting messages"},
+      "second": {"code": "x", "description": "Counting messages"},
+      "same": true
+    }
+  ],
   "labels": [
     {"tool": "mcp__browse__execute", "label": "Using browse: execute"},
     {"tool": "mcp__google_drive__list_recent_files", "label": "Using google drive: list recent files"},

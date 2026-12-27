@@ -12,14 +12,19 @@
 //     reject it as an unknown argument, and must not receive it on any attempt.
 //   - Inputs are never mutated: the progress row and the transcript read the
 //     same arguments the call was built from.
+//   - Rewording a Hermes-owned phrase does not make a new call. Loop detection
+//     compares what the server receives, or a model stuck on one call would
+//     escape it by describing each attempt differently.
 //
 // The Python twin is tools/mcp_tool_schema.py (server_owns_purpose,
 // _convert_mcp_schema, mcp_tool_label) with the argument filter applied in
-// tools/mcp_tool_handlers.py. Both sides assert testdata/cases.json.
+// tools/mcp_tool_handlers.py and call identity in agent/tool_guardrails.py.
+// Both sides assert testdata/cases.json.
 package mcppurpose
 
 import (
 	"maps"
+	"reflect"
 	"strings"
 )
 
@@ -140,6 +145,18 @@ func Outbound(raw, args map[string]any) map[string]any {
 		}
 	}
 	return sent
+}
+
+// Repeats reports whether two calls to one tool are the same call to loop
+// detection. raw is the server's schema as recorded at registration. An
+// unregistered tool has no recorded owner for Field, so every argument counts:
+// treating a real change as a repeat would block legitimate work, while the
+// opposite mistake only delays a loop warning.
+func Repeats(raw map[string]any, registered bool, first, second map[string]any) bool {
+	if registered {
+		first, second = Outbound(raw, first), Outbound(raw, second)
+	}
+	return maps.EqualFunc(first, second, func(a, b any) bool { return reflect.DeepEqual(a, b) })
 }
 
 // Label names the server and tool of an MCP call that came without a usable

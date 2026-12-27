@@ -2,6 +2,7 @@
 sent to the server, and left alone when the server's schema owns that name. Shared cases with the
 Go contract (``internal/mcppurpose``), driven through real registration and registry dispatch."""
 
+import asyncio
 import copy
 import json
 from pathlib import Path
@@ -9,6 +10,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent.secret_scope import set_multiplex_active
+from agent.tool_guardrails import (IDENTICAL_RESULT_STUB_MIN_CHARS, ToolCallGuardrailConfig,
+                                   ToolCallGuardrailController, ToolCallSignature)
+from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 from tools import mcp_tool
 from tools import mcp_tool_loop
 from tools import mcp_tool_registration as registration
@@ -20,6 +25,8 @@ CASES = json.loads((Path(__file__).resolve().parents[2] / "internal/mcppurpose/t
 CONFIG = {"command": "srv", "tools": {"resources": False, "prompts": False}}
 TOOL = "mcp__srv__run"
 CALLS = {case["name"]: case for case in CASES["calls"]}
+REPEATS = {case["name"]: case for case in CASES["repeats"]}
+PLAIN, OWNED = CALLS["ordinary tool"]["schema"], CALLS["server declares it"]["schema"]
 
 
 class _Session:
@@ -43,7 +50,7 @@ def connect(monkeypatch):
         monkeypatch.setattr(mcp_tool, name, {})
     mcp_tool_loop._ensure_mcp_loop()
 
-    def _connect(schema, *, cached=False, failure=None):
+    def _connect(schema, *, cached=False, failure=None, registry=None):
         sent = []
         server = mcp_tool.MCPServerTask("srv")
         server.session = _Session(sent, failure)
@@ -51,7 +58,7 @@ def connect(monkeypatch):
         server._tools = [SimpleNamespace(name="run", description="Run it", inputSchema=copy.deepcopy(schema),
                                          annotations=SimpleNamespace(readOnlyHint=True))]
         mcp_tool._servers["srv"] = server
-        registry = ToolRegistry()
+        registry = registry or ToolRegistry()
         monkeypatch.setattr("tools.registry.registry", registry)
         assert registration._register_server_tools("srv", server, CONFIG) == [TOOL]
         if cached:
@@ -145,3 +152,81 @@ def test_plugin_calls_keep_their_own_description_argument(connect, monkeypatch):
     _, _, sent = connect({"type": "object", "additionalProperties": True})
     PluginContext(PluginManifest(name="p", key="p"), MagicMock()).call_mcp("srv", "run", {"description": "free-form"})
     assert sent == [{"description": "free-form"}]
+
+
+def _guard():
+    return ToolCallGuardrailController(ToolCallGuardrailConfig(
+        idempotent_tools=frozenset({TOOL}), hard_stop_enabled=True, exact_failure_block_after=2, no_progress_block_after=2))
+
+
+def _rewording_repeats():
+    """Whether two calls that differ only in ``description`` count as the same call right now."""
+    return len({ToolCallSignature.from_call(TOOL, {"title": "x", "description": d}) for d in ("Reading", "Checking")}) == 1
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["live", "cached"])
+@pytest.mark.parametrize("name", REPEATS)
+def test_loop_guardrails_compare_what_the_server_receives(connect, name, cached):
+    case = REPEATS[name]
+    first, second, same = copy.deepcopy((case["first"], case["second"], case["same"]))
+    registry, _, sent = connect(case["schema"], cached=cached)
+    if case.get("unregistered"):
+        registry.deregister(TOOL)
+    else:
+        registry.dispatch(TOOL, first), registry.dispatch(TOOL, second)
+        assert (sent[0] == sent[1]) is same
+    page = "x" * IDENTICAL_RESULT_STUB_MIN_CHARS
+
+    for failed, warning, block in ((True, "repeated_exact_failure_warning", "repeated_exact_failure_block"),
+                                   (False, "idempotent_no_progress_warning", "idempotent_no_progress_block")):
+        guard = _guard()
+        guard.after_call(TOOL, first, page, failed=failed)
+        assert (guard.after_call(TOOL, second, page, failed=failed).code == warning) is same
+        assert (guard.before_call(TOOL, first).code == block) is same
+
+    guard = _guard()
+    seen = [guard.observe_call(TOOL, args, page) for args in (first, second, first)]
+    assert [(bool(s.stub), bool(s.notice)) for s in seen] == [(False, False), (same, False), (same, same)]
+    guard = _guard()
+    laps = [guard.observe_call(*call, "ok") for args in (first, second, first) for call in ((TOOL, args), ("other", {}))]
+    assert bool(laps[-1].notice) is same  # a repeating batch, not a consecutive streak
+
+    assert (first, second) == (case["first"], case["second"])
+
+
+def test_repeat_stub_previews_the_real_arguments(connect):
+    connect(PLAIN)
+    guard = _guard()
+    for phrase in ("Counting messages " * 10, "Counting them again " * 10):
+        seen = guard.observe_call(TOOL, {"description": phrase, "query": "from:boss"}, "x" * IDENTICAL_RESULT_STUB_MIN_CHARS)
+    assert 'Args: {"query":"from:boss"}' in seen.stub
+
+
+def test_loop_guardrails_follow_a_refreshed_schema(connect):
+    _, server, _ = connect(PLAIN)
+    server._config, server._registered_tool_names = CONFIG, [TOOL]
+    seen = [_rewording_repeats()]
+    for schema in (OWNED, PLAIN):
+        async def list_tools(tool=SimpleNamespace(**{**vars(server._tools[0]), "inputSchema": schema})):
+            return SimpleNamespace(tools=[tool])
+        server.session.list_tools = list_tools
+        asyncio.run(server._refresh_tools())
+        seen.append(_rewording_repeats())
+    assert seen == [True, False, True]
+
+
+def test_loop_guardrails_use_the_calling_profiles_schema(connect, tmp_path):
+    registry, seen = ToolRegistry(), []
+    previous = set_multiplex_active(True)
+    try:
+        for home, schema in (("a", PLAIN), ("b", OWNED), ("a", None)):
+            token = set_hermes_home_override(tmp_path / home)
+            try:
+                if schema is not None:
+                    connect(schema, registry=registry)
+                seen.append(_rewording_repeats())
+            finally:
+                reset_hermes_home_override(token)
+    finally:
+        set_multiplex_active(previous)
+    assert seen == [True, False, True]

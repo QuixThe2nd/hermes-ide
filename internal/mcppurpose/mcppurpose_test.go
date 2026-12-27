@@ -24,6 +24,14 @@ type cases struct {
 		Tool  string  `json:"tool"`
 		Label *string `json:"label"`
 	} `json:"labels"`
+	Repeats []struct {
+		Name         string         `json:"name"`
+		Schema       map[string]any `json:"schema"`
+		Unregistered bool           `json:"unregistered"`
+		First        map[string]any `json:"first"`
+		Second       map[string]any `json:"second"`
+		Same         bool           `json:"same"`
+	} `json:"repeats"`
 }
 
 func loadCases(t *testing.T) cases {
@@ -36,7 +44,7 @@ func loadCases(t *testing.T) cases {
 	if err := json.Unmarshal(raw, &table); err != nil {
 		t.Fatal(err)
 	}
-	if len(table.Calls) == 0 || len(table.Labels) == 0 {
+	if len(table.Calls) == 0 || len(table.Labels) == 0 || len(table.Repeats) == 0 {
 		t.Fatal("shared cases are empty")
 	}
 	return table
@@ -73,6 +81,23 @@ func TestSharedCalls(t *testing.T) {
 				t.Error("the server's schema was mutated")
 			}
 			if encode(t, c.Args) != argsBefore {
+				t.Error("the caller's arguments were mutated")
+			}
+		})
+	}
+}
+
+func TestSharedRepeats(t *testing.T) {
+	for _, c := range loadCases(t).Repeats {
+		t.Run(c.Name, func(t *testing.T) {
+			before := encode(t, []any{c.First, c.Second})
+			if got := Repeats(c.Schema, !c.Unregistered, c.First, c.Second); got != c.Same {
+				t.Errorf("Repeats(first, second) = %v, want %v", got, c.Same)
+			}
+			if got := Repeats(c.Schema, !c.Unregistered, c.Second, c.First); got != c.Same {
+				t.Errorf("Repeats(second, first) = %v, want %v", got, c.Same)
+			}
+			if encode(t, []any{c.First, c.Second}) != before {
 				t.Error("the caller's arguments were mutated")
 			}
 		})
