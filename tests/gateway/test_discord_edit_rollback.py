@@ -6,6 +6,7 @@ there is no hub and the gateway connects to Discord itself.
 """
 
 import asyncio
+import contextlib
 import json
 import re
 import sys
@@ -26,6 +27,7 @@ import discord
 from agent.context_compressor import _SUMMARY_END_MARKER, HISTORICAL_TASK_HEADING, SUMMARY_PREFIX
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.run import GatewayRunner
+from gateway.stream_consumer import GatewayStreamConsumer
 from hermes_state import SessionDB
 from openai.types.chat import ChatCompletion
 from plugins.platforms.discord.adapter import DiscordAdapter
@@ -558,6 +560,47 @@ async def test_a_waiting_message_runs_after_the_edited_one(world):
     finish.set()
     await world.says("answer to third")
     assert world.model.asked[2:] == [["first", "changed"], ["first", "changed", "third"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("moment", ["flushing", "sending"])
+async def test_a_message_next_in_line_runs_after_the_edited_one(world, monkeypatch, moment):
+    """The finished reply has taken the next message off the queue, but not started on it."""
+    await world.say(("10", "first"))
+    world.runner._agent_has_active_subagents = lambda _agent: True  # follow-ups wait instead of steering
+    adapter, reached = world.gateways[0].adapter, asyncio.Event()
+    run, send = GatewayStreamConsumer.run, adapter.send
+
+    async def slow_run(consumer):
+        await run(consumer)
+        if not reached.is_set():
+            reached.set()
+            while world.runner._is_session_running(KEY):  # like a last flush, it outlives being cancelled
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.sleep(0.02)
+
+    async def slow_send(chat_id, content, *args, **kwargs):
+        if content == "answer to second":
+            reached.set()
+            await asyncio.Event().wait()
+        return await send(chat_id, content, *args, **kwargs)
+
+    if moment == "flushing":
+        monkeypatch.setattr(GatewayStreamConsumer, "run", slow_run)
+    else:
+        monkeypatch.setattr(adapter, "send", slow_send)
+    finish = await world.hold({"content": "answer to second"})
+    for message_id, text in (("12", "third"), ("13", "fourth")):
+        world.discord.send(message_id, text)
+        await until(lambda: world.runner._find_queued_copy_by_message_id(KEY, message_id, adapter))
+    finish.set()
+    await reached.wait()
+    world.discord.edit("11", "changed")
+    await world.says("answer to fourth")
+    await world.idle()
+    assert world.model.asked[2:] == [
+        ["first", "changed"], ["first", "changed", "third"], ["first", "changed", "third", "fourth"]]
+    assert "answer to second" not in world.discord.texts and world.discord.texts.count("answer to third") == 1
 
 
 @pytest.mark.asyncio

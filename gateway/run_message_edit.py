@@ -139,6 +139,8 @@ class _EditedSession:
         # The guard keeps new messages waiting until the edited one has started.
         self.task, self.guard = adapter._session_tasks.get(key), asyncio.Event()
         adapter._active_sessions[key], self.interrupted = self.guard, running is not None
+        while self.state.turn.next_up:  # taken off the queue by the stopped reply, which will not run it now
+            runner._requeue_next(key, adapter, self.state.turn.next_up.pop())
         try:
             runner._interrupt_running_turn(
                 key, interrupt_reason=_INTERRUPT_REASON_STOP, invalidation_reason="message_edited")

@@ -5611,7 +5611,8 @@ class GatewayTurnMixin:
         """Profile-scoping wrapper around ``_run_agent_inner`` (same keyword parameters; pass-through
         when multiplexing is off)."""
         if turn_kwargs.get("session_key"):
-            self._session_state(turn_kwargs["session_key"]).turn.event = turn_kwargs.get("turn_event")
+            turn = self._session_state(turn_kwargs["session_key"]).turn
+            turn.event, turn.next_up = turn_kwargs.get("turn_event"), []
         with self._profile_scope_for_source(source):
             return await self._run_agent_inner(message, context_prompt, history, source, session_id, **turn_kwargs)
 
@@ -7671,7 +7672,7 @@ class GatewayTurnMixin:
                             _edit_err,
                         )
 
-        pending_event = None
+        pending_event, next_up = None, []
         try:
             # Run in thread pool to not block.  Use an *inactivity*-based
             # timeout instead of a wall-clock limit: the agent can run for
@@ -8075,6 +8076,9 @@ class GatewayTurnMixin:
                         adapter.queue_message(session_key, pending)
                     return result_holder[0] or {"final_response": response, "messages": history}
 
+                if pending_event:
+                    next_up.append(pending_event)
+                    self._session_state(session_key).turn.next_up = next_up
                 was_interrupted = result.get("interrupted")
                 # A muted diagnostic wake suppresses this turn's reply on the outermost frame
                 # (base.py's ``diagnostic_wake_muted`` final gate); the queued lane below sends
@@ -8088,16 +8092,15 @@ class GatewayTurnMixin:
                     # Skip if streaming already delivered it.
                     _sc = stream_consumer_holder[0]
                     if _sc and stream_task:
-                        try:
-                            await asyncio.wait_for(stream_task, timeout=5.0)
-                        except (asyncio.TimeoutError, asyncio.CancelledError):
+                        # Unlike wait_for, wait raises only when this turn is cancelled, which must end it:
+                        # the session may be someone else's by now.
+                        await asyncio.wait({stream_task}, timeout=5.0)
+                        if not stream_task.done():
                             stream_task.cancel()
-                            try:
-                                await stream_task
-                            except asyncio.CancelledError:
-                                pass
-                        except Exception as e:
-                            logger.debug("Stream consumer wait before queued message failed: %s", e)
+                            await asyncio.wait({stream_task})
+                        if not stream_task.cancelled() and stream_task.exception():
+                            logger.debug("Stream consumer wait before queued message failed: %s",
+                                         stream_task.exception())
                     # The queued branch needs raw ``result`` for interruption,
                     # history, and recursion state, but delivery must use the
                     # finalized task result. The latter contains empty/failure
@@ -8290,9 +8293,10 @@ class GatewayTurnMixin:
                         turn_started_at=time.perf_counter(),
                     )
                 except asyncio.CancelledError:
-                    await _run_followup_processing_hook(
-                        _hook_adapter, pending_event, "on_processing_complete",
-                        _followup_cancel_outcome(_hook_adapter))
+                    if next_up:  # empty: back in the queue, so a later turn finishes it
+                        await _run_followup_processing_hook(
+                            _hook_adapter, pending_event, "on_processing_complete",
+                            _followup_cancel_outcome(_hook_adapter))
                     raise
                 except BaseException:
                     await _run_followup_processing_hook(
@@ -8315,7 +8319,8 @@ class GatewayTurnMixin:
                     user_config=user_config,
                 )
         finally:
-            settle_replay_completion(pending_event, ProcessingOutcome.DEFERRED)  # dequeued, then cut off before its turn
+            while next_up:  # dequeued, then cut off before its turn
+                settle_replay_completion(next_up.pop(), ProcessingOutcome.DEFERRED)
             # Capture the exact mutable object an early return may already have
             # evaluated before awaiting stream cleanup below.
             _held_agent_result = result_holder[0]
