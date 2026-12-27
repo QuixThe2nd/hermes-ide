@@ -8,6 +8,7 @@ logger = logging.getLogger(__name__)
 
 
 def register(ctx) -> None:
+    from hermes_cli.service_checkout import automatic_refresh
     from plugins.omp_viewer.cli import omp_viewer_command, register_cli
 
     ctx.register_cli_command(
@@ -23,6 +24,7 @@ def register(ctx) -> None:
         ),
     )
 
+    @automatic_refresh()
     def _on_gateway_start(**kwargs) -> None:
         from plugins.omp_viewer.lifecycle import reconcile_viewer_on_load
 
