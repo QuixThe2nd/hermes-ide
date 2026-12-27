@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from hermes_cli.plugins_state import _locked_plugin_state
 from plugins.home_server import notice_record
 
 HttpFn = Callable[[urllib.request.Request, float], Tuple[int, bytes]]
@@ -54,7 +55,7 @@ STATE_DIRNAME = "home_server"
 STATE_FILENAME = "state.json"
 
 # Reconcile is debounced to at most once per hour when driven from the
-# gateway-connect / cron entry point (``sync_if_due``). An explicit
+# gateway-start / cron entry point (``sync_if_due``). An explicit
 # ``/sethomeserver`` bypasses the debounce, and so does a template change
 # (the stored fingerprint no longer matching — see should_sync).
 SYNC_DEBOUNCE_SECONDS = 3600
@@ -1179,7 +1180,23 @@ def reconcile(
     }
     if not guild_id:
         return report
+    # Discord accepts duplicate names, so two overlapping runs (an old and a new gateway, cron,
+    # /sethomeserver) would each create what neither has listed yet. The later run waits, then
+    # finds everything in place. The lock file sits beside the state directory, so an unusable
+    # directory still fails as a HomeServerError.
+    with _locked_plugin_state(state_path().parent):
+        return _reconcile_guild(guild_id, modules, report, http_fn=http_fn, sleep_fn=sleep_fn, now_fn=now_fn)
 
+
+def _reconcile_guild(
+    guild_id: str,
+    modules: Mapping[str, bool],
+    report: Dict[str, Any],
+    *,
+    http_fn: HttpFn,
+    sleep_fn: SleepFn,
+    now_fn: NowFn,
+) -> Dict[str, Any]:
     prior = load_state()
     client = discord_client(http_fn=http_fn, sleep_fn=sleep_fn)
     channels = client.list_guild_channels(guild_id)
@@ -1304,11 +1321,11 @@ def sync_if_due(
     sleep_fn: SleepFn = time.sleep,
     now_fn: NowFn = time.time,
 ) -> Dict[str, Any]:
-    """Gateway-connect / cron entry point: reconcile at most once per hour.
+    """Gateway-start / cron entry point: reconcile at most once per hour.
 
     Only runs when the feature is configured (guild_id set) and a state file
     already exists — the very first provision must be an explicit
-    ``/sethomeserver``, never a side effect of connecting.
+    ``/sethomeserver``, never a side effect of starting.
     """
     if not is_configured(config_path):
         return {"success": True, "enabled": False, "synced": False}

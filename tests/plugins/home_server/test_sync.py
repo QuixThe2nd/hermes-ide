@@ -8,7 +8,9 @@ changed, which re-syncs immediately via the stored fingerprint.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import threading
 
 from plugins.home_server.core import (
     SYNC_DEBOUNCE_SECONDS,
@@ -124,3 +126,23 @@ def test_sync_if_due_runs_inside_debounce_when_fingerprint_is_stale(
 
     result = sync_if_due(http_fn=discord, now_fn=lambda: 1100.0)
     assert result["synced"] is True
+
+
+def test_overlapping_syncs_create_everything_once(hermes, make_discord):
+    """The old and the new gateway can sync at the same time during a restart."""
+    discord, listed = make_discord(), threading.Barrier(2)
+
+    def http(req, timeout):
+        response = discord(req, timeout)
+        if req.get_method() == "GET":  # hold each run here until both have seen the empty guild
+            with contextlib.suppress(threading.BrokenBarrierError):
+                listed.wait(2)
+        return response
+
+    syncs = [threading.Thread(target=reconcile, kwargs={"http_fn": http}) for _ in range(2)]
+    for sync in syncs:
+        sync.start()
+    for sync in syncs:
+        sync.join(30)
+    names = [channel["name"] for channel in discord.channels.values()]
+    assert sorted(names) == sorted(set(names))
