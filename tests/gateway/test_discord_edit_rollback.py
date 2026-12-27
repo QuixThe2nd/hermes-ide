@@ -828,7 +828,7 @@ async def test_a_rewind_that_fails_leaves_its_messages_to_recovery(world, monkey
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ending", ["failed", "died", "resumed", "retried"])
+@pytest.mark.parametrize("ending", ["failed", "died", "resumed", "retried", "stopped"])
 async def test_an_edited_message_counts_as_unanswered_until_its_rerun_is(world, monkeypatch, ids, ending):
     first, second, third, stop, retry, missed = ids
     await world.say((first, "first"), (second, "second"), (third, "third"))
@@ -845,11 +845,12 @@ async def test_an_edited_message_counts_as_unanswered_until_its_rerun_is(world, 
         world.discord.click("Approve Once")
         await world.says(DONE)
         await (world.idle() if ending == "failed" else until(world.held[-1].started.is_set))
-    if ending == "retried":
+    if ending in ("retried", "stopped"):
         world.discord.send(stop, "/stop")
         await world.idle()
         world.held[-1].finish.set()
         await until(lambda: all(w.finished() for w in world.runner._session_state(KEY).persistent.turn_workers))
+    if ending == "retried":
         world.discord.send(retry, "/retry")
         await world.says("answer to changed")
         await world.idle()
@@ -860,12 +861,12 @@ async def test_an_edited_message_counts_as_unanswered_until_its_rerun_is(world, 
     if ending == "resumed":
         assert world.runner._schedule_resume_pending_sessions() == 1
         await world.runner._finish_startup_restore()
-    else:
+    elif ending != "stopped":
         await world.says("answer to changed")
     await asyncio.sleep(1)
     await world.idle()
     asked = world.model.asked[before:]
-    assert asked == ([] if ending == "retried" else [["first", "changed"]])
+    assert asked == ([] if ending in ("retried", "stopped") else [["first", "changed"]])
     world.discord.post(missed, "fourth")
     await world.restart()
     await world.says("answer to fourth")

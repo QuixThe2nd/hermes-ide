@@ -3845,6 +3845,9 @@ class BasePlatformAdapter(ABC):
             # Stop typing BEFORE the post-delivery callback: a stuck callback must not keep it
             # alive.
             await self._stop_typing_refresh(event.source.chat_id, typing_task, metadata=_thread_metadata)
+            if event.edit_applied and getattr(interrupt_event, "taken_over", False):
+                # A command stopped the edited message; recovery runs those that nobody answered.
+                await self._run_processing_hook("settle_messages", [event.message_id])
             await self._fire_post_delivery_callback(session_key, interrupt_event)
             # Callback work or a late refresh may have recreated typing — one final bounded stop.
             await self._stop_typing_refresh(
