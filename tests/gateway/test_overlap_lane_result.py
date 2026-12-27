@@ -143,12 +143,18 @@ class LaneHost:
     def owner(self, delegation_id: str) -> int:
         return self._row(delegation_id, "owner_pid")[0]
 
+    def listed_run(self) -> dict:
+        """The entry of the only run. It is written after everything else a gateway notes of a launch."""
+        _wait_until(self.host.entries)
+        entry, = self.host.entries()
+        return entry
+
     def forget_run(self, delegation_id: str) -> None:
         """Leave of the delegation and its process what the previous version recorded."""
+        entry = self.listed_run()
         task = json.loads(self._row(delegation_id, "task_json")[0])
         task.pop("detached_run", None)
         self._rewrite_task(delegation_id, task)
-        entry, = self.host.entries()
         for field in ("output_path", "launcher_pid", "launcher_start_time", "receipt_path"):
             entry.pop(field)
         entry.update(notify_on_complete=True, watcher_interval=5)
@@ -156,6 +162,7 @@ class LaneHost:
 
     def forget_drop(self, delegation_id: str) -> None:
         """Leave of the run what a gateway recorded that did not know of dropped connections."""
+        self.listed_run()
         task = json.loads(self._row(delegation_id, "task_json")[0])
         del task["detached_run"]["dropped"]
         self._rewrite_task(delegation_id, task)
@@ -318,6 +325,7 @@ def test_run_that_was_killed_is_not_reported_as_finished(lane, report):
     """Nobody recorded an exit code, and systemd forgets a unit it stopped."""
     old = lane.gateway()
     lane.dispatch(old, "Build the widget")
+    lane.listed_run()
     new = lane.gateway()
     old.die()
     run, = new.call("running")

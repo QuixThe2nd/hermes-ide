@@ -167,14 +167,13 @@ def test_stop_command_ends_the_wait_of_a_run_that_was_taken_over(lane):
 def test_run_somebody_stopped_is_not_resumed_even_if_it_lost_a_connection(lane, taken_over):
     gateway = lane.gateway()
     delegation = lane.dispatch(gateway, "Build the widget")
+    unit = lane.listed_run()["systemd_unit"]
     if taken_over:
         gateway = _hand_over(lane, gateway, delegation)
     stdout, = lane.workdir.glob(".hermes-lane/*/.hermes-harness.stdout")
     stdout.write_text(_printed(_retried(_DROPPED))["stdout"])
-    _wait_until(lane.host.entries)
-    entry, = lane.host.entries()
     systemctl = lane.host.home.parent / "bin" / "systemctl"  # the stand-in, by its full path
-    subprocess.run([systemctl, "stop", entry["systemd_unit"]], check=True)
+    subprocess.run([systemctl, "stop", unit], check=True)
 
     assert "verdict: failed" in lane.only_delivery()["text"]
     assert lane.launches("widget") == [("provider/model", False)]
