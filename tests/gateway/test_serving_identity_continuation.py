@@ -238,16 +238,10 @@ def test_resume_message_names_the_serving_process_only_in_the_main_profile(
         tmp_path, profile, message):
     from gateway.run import _profile_runtime_scope, build_resume_recovery_note
     from gateway.serving_identity import serving_identity_clause
-    from hermes_cli.profiles import get_profile_dir
+    from tests.gateway.test_serving_transition import _profile_home
 
-    home = get_profile_dir(profile)
-    if profile == "linked":
-        (tmp_path / "data").mkdir()
-        home.parent.mkdir()
-        home.symlink_to(tmp_path / "data", target_is_directory=True)
-    home.mkdir(parents=True, exist_ok=True)
     history = [{"role": "user", "content": "deploy the service", "timestamp": time.time()}]
-    with _profile_runtime_scope(home):
+    with _profile_runtime_scope(_profile_home(tmp_path, profile)):
         agent, _store = _run_and_capture_agent(history, message, "restart_requester", {})
     run_message, _kwargs = agent.run_calls[0]
     is_main = profile == "default"

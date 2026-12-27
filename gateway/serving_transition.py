@@ -39,25 +39,26 @@ logger = logging.getLogger(__name__)
 META_KEY_PREFIX = "served_by:"
 
 
-def active_profile_gets_serving_notes() -> bool:
+def active_profile_gets_serving_notes(home: Optional[Path] = None) -> bool:
     """Whether the current turn belongs to the main install.
 
     The serving notes are for the agent that looks after the gateway, so a
     turn under a named profile gets none. Call it once per turn, inside the
     turn's profile scope, and never keep the answer: one multiplexed runner
     serves many profiles, and outside a scope this reads the launch profile.
-    A named profile's home sits directly under the profiles root. That is read
-    from the path as given, before a symlinked profile directory is followed,
-    and does not depend on the profile's name. Any other home is a main install,
-    wherever it is. If the lookup fails the turn counts as main, because losing
-    the notes there is worse than an extra note elsewhere. Shared contract with
+    Code that runs outside it passes the owner's *home* as the gateway was given
+    it. A named profile's home sits directly under the profiles root. That is
+    read before a symlinked profile directory is followed, and does not depend
+    on the profile's name. Any other home is a main install, wherever it is. If
+    the lookup fails the turn counts as main, because losing the notes there is
+    worse than an extra note elsewhere. Shared contract with
     ``internal/servingidentity``.
     """
     try:
         from hermes_cli.profiles import _get_profiles_root
         from hermes_constants import get_hermes_home
 
-        home = Path(os.path.abspath(get_hermes_home()))
+        home = Path(os.path.abspath(home or get_hermes_home()))
         profiles_root = _get_profiles_root().resolve()
         # Only the parent is resolved at first, so a linked profile keeps its own name.
         located = home.parent.resolve() / home.name

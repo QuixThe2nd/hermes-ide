@@ -14,11 +14,14 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
 from gateway.shutdown_flush import (
     flush_overflow_to_file,
     flush_pending_to_file,
     recover_pending_to_db,
 )
+from hermes_constants import get_hermes_home
 
 DEAD_PID = 999_999_007  # probed as dead via the monkeypatched tri-state helper
 
@@ -80,8 +83,10 @@ def test_overflow_flush_during_restart_stamped_and_noted_on_recovery(
     assert not list(flush_dir.glob("*.json"))
 
 
-def test_slot_flush_during_restart_dead_pid_noted(tmp_path, monkeypatch):
-    """Same as (1) for the queue-head slot flush route."""
+@pytest.mark.parametrize("home, noted", [("", True), ("profiles/coder", False)])
+def test_slot_flush_during_restart_dead_pid_noted(tmp_path, monkeypatch, home, noted):
+    """Same as (1) for the queue-head slot flush; a named profile's own gateway adds no note."""
+    monkeypatch.setenv("HERMES_HOME", str(get_hermes_home() / home))
     flush_dir = _make_flush_dir(tmp_path)
     monkeypatch.setattr("gateway.shutdown_flush._get_flush_dir", lambda: flush_dir)
     assert flush_pending_to_file(
@@ -98,7 +103,7 @@ def test_slot_flush_during_restart_dead_pid_noted(tmp_path, monkeypatch):
     db = MagicMock()
     assert recover_pending_to_db(db) == 1
     content = db.append_message.call_args.kwargs["content"]
-    assert content.startswith("[Gateway restart completed")
+    assert content.startswith("[Gateway restart completed") is noted
     assert "head during restart" in content
 
 
@@ -196,3 +201,37 @@ def test_flushed_stamp_negative_classes_yield_no_note(tmp_path, monkeypatch):
     for call in db.append_message.call_args_list:
         assert "[Gateway restart completed" not in call.kwargs["content"]
     assert db.append_message.call_count == len(cases)
+
+
+@pytest.mark.parametrize("main_first", [True, False])
+@pytest.mark.parametrize("profile", ["coder", "custom", "linked"])
+def test_one_recovery_pass_adds_the_receipt_only_to_the_main_profiles_message(
+        tmp_path, monkeypatch, profile, main_first):
+    from gateway.config import GatewayConfig, Platform
+    from gateway.run import _profile_runtime_scope
+    from gateway.session import SessionSource, SessionStore
+    from hermes_state import SessionDB
+    from tests.gateway.test_serving_transition import _profile_home
+
+    _probe_dead(monkeypatch, False)
+    flush_dir = _make_flush_dir(tmp_path)
+    monkeypatch.setattr("gateway.shutdown_flush._get_flush_dir", lambda: flush_dir)
+    store = SessionStore(tmp_path / "sessions", GatewayConfig(multiplex_profiles=True))
+    sessions = {}
+    for owner in ("default", profile):
+        home = _profile_home(tmp_path, owner)
+        with _profile_runtime_scope(home):
+            entry = store.get_or_create_session(SessionSource(
+                platform=Platform.DISCORD, profile=owner, chat_id="1", chat_type="dm"))
+        sessions[owner] = home / "state.db", entry.session_id
+        # Files are recovered in name order.
+        name = "1.json" if (owner == "default") is main_first else "2.json"
+        (flush_dir / name).write_text(json.dumps({
+            "session_key": entry.session_key, "data": {"text": "queued text"},
+            "restart_drain": {"requested": True, "pid": DEAD_PID}}), encoding="utf-8")
+    assert recover_pending_to_db(session_resolver=store.resolve_session_id_for_key) == 2
+    [main], named = (
+        [row["content"] for row in SessionDB(db_path=path).get_messages(session_id)]
+        for path, session_id in sessions.values())
+    assert named == ["queued text"]
+    assert main.startswith("[Gateway restart completed") and main.endswith("]\n\nqueued text")

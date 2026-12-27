@@ -597,6 +597,20 @@ def test_persist_sidecar_stamp_settles_the_delta_channel(tmp_path, monkeypatch):
 # ── only the main profile's turns get serving notes ────────────────────────
 
 
+def _profile_home(tmp_path, profile):
+    """The home of an existing profile; the one called ``linked`` is a symlink."""
+    from hermes_cli.profiles import get_profile_dir
+
+    home = get_profile_dir(profile)
+    if profile == "linked":
+        (tmp_path / "data").mkdir()
+        home.parent.mkdir(exist_ok=True)
+        home.symlink_to(tmp_path / "data", target_is_directory=True)
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.yaml").touch()
+    return home
+
+
 def _profile_turn(home, runner, session_id, tool_names=()):
     """Wire one turn as a multiplexed gateway does: the profile scope is entered
     on the event loop and the wiring runs on an executor thread."""
@@ -614,7 +628,6 @@ def test_one_runner_gives_serving_notes_to_main_turns_and_none_to_named_ones(
         tmp_path, monkeypatch, profile):
     from gateway import serving_transition
     from gateway.context_injection_labels import tag_turn_note
-    from hermes_cli.profiles import get_profile_dir
 
     db = _db(tmp_path)
     monkeypatch.setattr(si, "_static_identity_fields", lambda: _current_identity())
@@ -623,11 +636,7 @@ def test_one_runner_gives_serving_notes_to_main_turns_and_none_to_named_ones(
         db.set_meta(f"served_by:{session_id}", stored)
     runner = _runner(session_store=db, _consume_pending_turn_sidecar_notes=lambda _key: [
         tag_turn_note("session_reset", "reset note"), "legacy plain note"])
-    main, named_home = get_profile_dir("default"), get_profile_dir(profile)
-    if profile == "linked":
-        (tmp_path / "data").mkdir()
-        named_home.parent.mkdir()
-        named_home.symlink_to(tmp_path / "data", target_is_directory=True)
+    main, named_home = _profile_home(tmp_path, "default"), _profile_home(tmp_path, profile)
     with _canned_delta(), patch.object(
             serving_transition, "session_turn_notes",
             wraps=serving_transition.session_turn_notes) as staged:
