@@ -419,6 +419,27 @@ async def test_a_queued_message_is_replaced_where_it_waits(world):
 
 
 @pytest.mark.asyncio
+async def test_waiting_messages_keep_their_order_when_a_reply_fails(world, monkeypatch):
+    await world.say(("10", "first"))
+    queued = asyncio.Event()
+
+    async def fail(*_args, **_kwargs):
+        await queued.wait()
+        raise RuntimeError("broken")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(world.runner, "_run_agent", fail)
+        for message_id, text in (("11", "second"), ("12", "third"), ("13", "fourth")):
+            world.discord.send(message_id, text)
+            await until(lambda: world.runner._is_session_running(KEY) if text == "second" else (
+                world.runner._find_queued_copy_by_message_id(KEY, message_id, world.gateways[0].adapter)))
+    queued.set()
+    await until(lambda: len(world.model.asked) == 3)
+    await world.idle()
+    assert re.findall("first|second|third|fourth", " ".join(world.history)) == ["first", "second", "third", "fourth"]
+
+
+@pytest.mark.asyncio
 async def test_a_failed_rewind_never_runs_the_edited_text(world, monkeypatch):
     await world.say(("10", "first"), ("11", "second"))
 

@@ -100,6 +100,8 @@ class MessageEvent:
     _gateway_accepted: bool = field(default=False, init=False, repr=False, compare=False)
     # A queued/deferred handler result is not a delivered answer. Execution admission clears this.
     _gateway_processing_deferred: bool = field(default=False, init=False, repr=False, compare=False)
+    # First in its session's queue when it was started: whatever still waits came after it.
+    _gateway_queue_head: bool = field(default=False, init=False, repr=False, compare=False)
     # Session key whose Goal Intent waits until this process, not another, is known to own the event.
     _goal_intent_held: Optional[str] = field(default=None, init=False, repr=False, compare=False)
     # (text, task) of this event's Goal Intent; a merged follow-up changes the text and is classified anew.

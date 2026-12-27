@@ -3860,6 +3860,7 @@ class BasePlatformAdapter(ABC):
         """Hand the session to a fresh task for a queued follow-up — never recurse (chained
         follow-ups grew the C stack to SIGSEGV). Clearing (not deleting) the Event keeps the guard
         live for concurrent inbound; ownership moves so stale-lock detection works."""
+        pending_event._gateway_queue_head = True
         self._clear_session_guard(session_key)
         if (guard := self._active_sessions.get(session_key)) is not None:
             guard.event = pending_event
