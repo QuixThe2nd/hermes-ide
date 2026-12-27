@@ -125,10 +125,7 @@ def remove_wrapper_script():
         content = wrapper.read_text(encoding="utf-8-sig")
         return _unlink_if('hermes_cli' in content or 'hermes-agent' in content, wrapper)
 
-    candidates = (
-        bin_dir / name
-        for bin_dir in (Path.home() / ".local" / "bin", Path("/usr/local/bin"))
-        for name in ("hermes", "hermes-agent"))
+    candidates = (bin_dir / name for bin_dir in _node_symlink_candidate_dirs() for name in ("hermes", "hermes-agent"))
     return _remove_each((w for w in candidates if w.exists()), _unlink_ours)
 
 
@@ -140,10 +137,9 @@ def _unlink_if(ours: bool, path: Path) -> bool:
 
 
 def _node_symlink_candidate_dirs() -> "list[Path]":
-    """Directories where the installer may have placed node/npm/npx symlinks."""
-    dirs: list[Path] = [Path.home() / ".local" / "bin"]
-    if sys.platform == "linux":  # root FHS installs put links in /usr/local/bin
-        dirs.append(Path("/usr/local/bin"))
+    """Directories where the installer may have placed launchers and node/npm/npx symlinks."""
+    # /usr/local/bin: root FHS installs.
+    dirs: list[Path] = [Path.home() / ".local" / "bin", Path("/usr/local/bin")]
     prefix = os.environ.get("PREFIX", "")
     if "com.termux" in prefix:  # Termux installs put links in $PREFIX/bin
         dirs.append(Path(prefix) / "bin")
