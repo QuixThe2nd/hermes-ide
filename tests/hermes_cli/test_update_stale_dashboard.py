@@ -16,6 +16,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import signal
 import subprocess
 import sys
 from unittest.mock import patch, MagicMock
@@ -225,24 +226,67 @@ class TestScanClassifiesByRealSubcommand:
         assert result["matched"] == result["killed"] == [server]
 
     def test_every_way_of_launching_a_backend_is_found(self, command):
-        rows = list(enumerate((
-            launch.format(command) + f" {flags}{subcommand} --port 9119"
+        """``ps`` text does not show where a path with spaces ends, so each row has its real arguments too."""
+        argvs = dict(enumerate((
+            [part.format(command) for part in launch] + flags.split() + [subcommand, "--port", "9119"]
             for launch in (
-                "{}",
-                "/usr/local/bin/{}",
-                "/opt/app/.venv/bin/python3.12 /opt/app/.venv/bin/{}",
-                "/home/a b/.venv/bin/{}",
-                "python -m hermes_cli.main",
-                "/opt/app/.venv/bin/python -u -X utf8 -m hermes_cli.main",
-                "/Users/me/Library/Application Support/app/.venv/bin/python -m hermes_cli.main",
-                "python hermes_cli/main.py",
-                "/usr/bin/python3 /opt/app/hermes_cli/main.py",
+                ["{}"],
+                ["/usr/local/bin/{}"],
+                ["/opt/app/.venv/bin/python3.12", "/opt/app/.venv/bin/{}"],
+                ["/home/a b/.venv/bin/{}"],
+                ["/home/a b/.venv/bin/python", "/home/a b/.venv/bin/{}"],
+                ["python", "-m", "hermes_cli.main"],
+                ["/opt/app/.venv/bin/python", "-u", "-X", "utf8", "-m", "hermes_cli.main"],
+                ["/Users/me/Library/Application Support/app/.venv/bin/python", "-m", "hermes_cli.main"],
+                ["python", "hermes_cli/main.py"],
+                ["/usr/bin/python3", "/opt/app/hermes_cli/main.py"],
             )
-            for flags in ("", "--profile p ", "-p serve --reasoning high ")
+            for flags in ("", "--profile p", "-p serve --reasoning high")
             for subcommand in ("serve", "dashboard")
         ), start=900_001))
-        with patch.object(dashboard_procs, "_iter_process_table", return_value=rows):
+        rows = [(pid, " ".join(argv)) for pid, argv in argvs.items()]
+        with patch.object(dashboard_procs, "_iter_process_table", return_value=rows), \
+             patch.object(dashboard_procs, "_pid_argv", side_effect=argvs.get):
             assert dashboard_procs._scan_dashboard_processes() == rows
+
+    @pytest.mark.parametrize("argv", [
+        ["/usr/bin/sudo", "vim", "docs/{}", "serve"],
+        ["/usr/bin/env", "python", "notes.py", "bin/{}", "dashboard"],
+        ["/bin/bash", "scripts/run.sh", "bin/{}", "serve"],
+        ["/usr/bin/vim", "docs/{}", "serve"],
+        ["/usr/bin/python3", "/opt/tool.py", "docs/{}", "serve"],
+    ], ids=" ".join)
+    def test_an_argument_is_not_the_end_of_a_path_with_spaces(self, command, argv):
+        """In ``ps`` text ``/usr/bin/vim docs/hermes serve`` looks like a server under ``/usr/bin/vim docs/``.
+        The real arguments decide, and a process whose arguments cannot be read is left alone."""
+        argv = [part.format(command) for part in argv]
+        with patch.object(dashboard_procs, "_iter_process_table", return_value=[(900_001, " ".join(argv))]):
+            for real in (argv, None):
+                with patch.object(dashboard_procs, "_pid_argv", return_value=real):
+                    assert dashboard_procs._scan_dashboard_processes() == []
+
+    @pytest.mark.platforms("posix")
+    def test_live_processes_are_told_apart_by_their_real_arguments(self, command, tmp_path):
+        """The scan against the real process table: a stand-in server on a path with spaces is found, a
+        script that only receives the same words and a shell that names them are not."""
+        script = tmp_path / "a b" / command
+        script.parent.mkdir()
+        script.write_text("import time; time.sleep(60)")
+        other = tmp_path / "notes.py"
+        other.write_text(script.read_text())
+        launches = {
+            "server": [sys.executable, str(script), "serve"],
+            "mention": [sys.executable, str(other), f"docs/{command}", "serve"],
+            "shell": ["bash", "-c", "sleep 60; :", "--", command, "serve"],
+        }
+        procs = {name: subprocess.Popen(argv, start_new_session=True) for name, argv in launches.items()}
+        try:
+            found = dict(dashboard_procs._scan_dashboard_processes())
+            assert {name for name, proc in procs.items() if proc.pid in found} == {"server"}
+        finally:
+            for proc in procs.values():
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
 
     @pytest.mark.parametrize("carrier", [
         ["bash", "-c", "sleep 30; :", "--", "{}", "serve"],

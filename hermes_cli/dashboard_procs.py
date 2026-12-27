@@ -43,6 +43,20 @@ def _iter_process_table() -> list[tuple[int, str]]:
     return rows
 
 
+def _runs_backend(pid: int, command: str) -> bool:
+    """Whether *pid*, shown by ``ps`` as *command*, runs ``serve``/``dashboard``.
+
+    When the text matches only as a path containing spaces, the real argument list decides. Arguments that
+    cannot be read mean no: killing someone else's process is worse than missing a stale server.
+    """
+    from hermes_cli.process_identity import _hermes_holder_subcommand
+    kinds = ("serve", "dashboard")
+    if _hermes_holder_subcommand(command) not in kinds:
+        return False
+    return (_hermes_holder_subcommand(command.split()) in kinds
+            or _hermes_holder_subcommand(_pid_argv(pid) or []) in kinds)
+
+
 def _scan_dashboard_processes(*, exclude_pids: set[int] | None = None) -> list[tuple[int, str]]:
     """``(pid, cmdline)`` of running ``dashboard``/``serve`` processes; empty on any scan error.
 
@@ -57,10 +71,8 @@ def _scan_dashboard_processes(*, exclude_pids: set[int] | None = None) -> list[t
     process; ``_kill_stale_dashboard_processes`` reads it and passes it here. (#37532)
     """
     skip = {os.getpid(), *(exclude_pids or ())}
-    from hermes_cli.process_identity import _hermes_holder_subcommand
     try:
-        found = [(pid, cmd) for pid, cmd in _iter_process_table()
-                 if pid not in skip and _hermes_holder_subcommand(cmd) in ("serve", "dashboard")]
+        found = [(pid, cmd) for pid, cmd in _iter_process_table() if pid not in skip and _runs_backend(pid, cmd)]
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         return []
     # Spawn-ledger augmentation: ``ps`` text can hide the subcommand (a rewritten process title); the
@@ -306,22 +318,16 @@ def _caller_ancestor_pids() -> set[int]:
     return ancestors
 
 
-def _argv_head_command(pid: int) -> str | None:
-    """Basename of *pid*'s first argv token, best-effort; ``None`` when unreadable."""
-    try:
+def _pid_argv(pid: int) -> list[str] | None:
+    """Real argument list of *pid* (psutil, then /proc); ``None`` when unreadable."""
+    with contextlib.suppress(Exception):
         import psutil
-
-        argv = psutil.Process(pid).cmdline()
-        if argv:
-            return os.path.basename(str(argv[0]))
-    except Exception:
-        pass
+        return psutil.Process(pid).cmdline()
     try:
         raw = Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
         return None
-    head = raw.split(b"\x00", 1)[0].decode("utf-8", "replace")
-    return head.rsplit("/", 1)[-1] or None
+    return raw.decode("utf-8", "replace").rstrip("\0").split("\0")
 
 
 def _is_caller_wrapper_shell(pid: int, ancestors: set[int]) -> bool:
@@ -333,7 +339,8 @@ def _is_caller_wrapper_shell(pid: int, ancestors: set[int]) -> bool:
     """
     if pid not in ancestors:
         return False
-    return (_argv_head_command(pid) or "") in _WRAPPER_HEAD_COMMANDS
+    argv = _pid_argv(pid)
+    return bool(argv) and os.path.basename(argv[0]) in _WRAPPER_HEAD_COMMANDS
 
 
 

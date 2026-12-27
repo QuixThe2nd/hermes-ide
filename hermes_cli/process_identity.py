@@ -411,7 +411,7 @@ _FREE_TEXT_FLAGS = ("-z", "--oneshot", "-c", "--continue", "-r", "--resume")
 _PYTHON_NAME = re.compile(r"(?:python|pypy)[\d.]*w?(?:\.exe)?")
 
 
-def _entry_index(tokens: list[str]) -> int | None:
+def _entry_index(tokens: list[str], *, exact: bool = False) -> int | None:
     """Index of the token that starts this CLI, or None when another program only mentions it.
 
     ``claude -p why does hermes serve fail`` holds an entry-shaped token too. The entry is the program itself,
@@ -424,8 +424,9 @@ def _entry_index(tokens: list[str]) -> int | None:
         return path.rsplit("/", 1)[-1] in CLI_COMMAND_NAMES or path.endswith("hermes_cli/main.py")
 
     def _path_end(start: int, matches) -> int | None:
-        """Last token of the matching path at *start*: ``ps`` splits an absolute path containing spaces."""
-        for i in range(start, len(paths)):
+        """Last token of the matching path at *start*. ``ps`` splits an absolute path containing spaces; in an
+        *exact* argument list a path is always one token."""
+        for i in range(start, min(start + 1, len(paths)) if exact else len(paths)):
             if i > start and (not paths[start].startswith("/") or paths[i].startswith(("-", "/"))):
                 return None
             if matches(paths[i]) and (i == start or "/" in paths[i]):
@@ -445,21 +446,27 @@ def _entry_index(tokens: list[str]) -> int | None:
     return None
 
 
-def _hermes_holder_subcommand(cmdline: str) -> str | None:
+def _hermes_holder_subcommand(cmdline: str | list[str]) -> str | None:
     """The actual Hermes SUBCOMMAND a venv-holder argv runs, or None (callers must NOT guess a label).
 
     Token-based, never substring (``chat --preserve-cache`` contains "serve"): find the token that starts this
     CLI (``_entry_index``), return the first following token that isn't a flag or a flag's value.
 
+    ``ps`` text does not show where one argument ends, so text naming a path with spaces is a guess:
+    ``/usr/bin/vim docs/hermes serve`` reads as "serve". Pass the real argument list for an exact answer.
+
     Profile selectors (``--profile X``, ``-p X``) are skipped like the canonical gateway matcher does. See
     #90778.
     """
-    try:
-        tokens = shlex.split(cmdline, posix=False)
-    except Exception:
-        tokens = cmdline.split()
+    if isinstance(cmdline, list):
+        tokens = cmdline
+    else:
+        try:
+            tokens = shlex.split(cmdline, posix=False)
+        except Exception:
+            tokens = cmdline.split()
 
-    entry_idx = _entry_index(tokens)
+    entry_idx = _entry_index(tokens, exact=isinstance(cmdline, list))
     if entry_idx is None:
         return None
     value_flags = _holder_value_flags()
