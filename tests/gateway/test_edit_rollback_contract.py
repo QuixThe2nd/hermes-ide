@@ -131,6 +131,9 @@ class Session:
     def __init__(self, case):
         self.case, self.steps, self.interrupted = case, [], False
 
+    def taken(self):
+        return "taken_at" in self.case and any(step.startswith(self.case["taken_at"]) for step in self.steps)
+
     async def stop(self):
         self.steps.append("stop")
         self.interrupted = bool(self.case.get("running")) and not self.case.get("untouched")
@@ -151,6 +154,9 @@ class Session:
     async def restore(self):
         self.steps.append("restore")
 
+    async def drop(self):
+        self.steps.append("drop")
+
     async def rewind(self, row_id):
         self.steps.append(f"rewind {row_id}")
         if self.case.get("rewind_fails"):
@@ -159,7 +165,7 @@ class Session:
     async def say(self, text):
         self.steps.append(f"say {text}")
 
-    async def run(self):
+    def run(self):
         self.steps.append("run")
 
     async def release(self):

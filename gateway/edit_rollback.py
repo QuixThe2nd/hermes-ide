@@ -321,18 +321,32 @@ def take(rows: List[Row], decision: Decision, turn: str) -> Snapshot:
 
 async def rollback(edit: Edit, seen: Snapshot, running: Optional[Running], turn: str, session) -> bool:
     """Carry out a rollback. Every step that can fail comes before the edited text runs, and whichever
-    fails, the author hears of it once and the session is released."""
+    fails, the author hears of it once and the session is released. A command such as /stop can take the
+    session over during any await; the edited text then never runs."""
+    async def give_way(rewound: bool) -> bool:
+        await session.drop()
+        await session.say(taken_text(rewound))
+        await session.release()
+        return False
+
     async def refuse(text) -> bool:
+        if session.taken():
+            return await give_way(False)
         await session.say(text(session.interrupted))
         await session.release()
         return False
 
     try:
         await session.stop()
+        if session.taken():
+            return await give_way(False)
         decision = decide(edit, rows := await session.load(), running)
-        if seen.changed(rows, decision, turn):
+        if session.taken() or seen.changed(rows, decision, turn):
             return await refuse(changed_text)
         await session.settle(removed(rows, decision.row_id, edit.message_id))
+        if session.taken():
+            await session.restore()
+            return await give_way(False)
         if decision.row_id:
             try:
                 await session.rewind(decision.row_id)
@@ -342,8 +356,12 @@ async def rollback(edit: Edit, seen: Snapshot, running: Optional[Running], turn:
     except Exception:
         logger.warning("Could not roll back to edited message %s", edit.message_id, exc_info=True)
         return await refuse(failed_text)
+    if session.taken():
+        return await give_way(True)
     await session.say(done_text(decision.tools))
-    await session.run()
+    if session.taken():
+        return await give_way(True)
+    session.run()  # not awaited: nothing may come between the last look at who owns the session and this
     return True
 
 
@@ -371,3 +389,9 @@ def changed_text(stopped: bool) -> str:
 def failed_text(stopped: bool) -> str:
     return ("The conversation could not be rolled back, so your edited message was not run."
             + (_STOPPED if stopped else ""))
+
+
+def taken_text(rewound: bool) -> str:
+    return ("A newer command took over, so your edited message was not run."
+            + (" The conversation was already rolled back, so send the message again if you still want it."
+               if rewound else ""))

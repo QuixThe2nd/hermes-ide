@@ -3,13 +3,17 @@ package editrollback
 import "fmt"
 
 // Session is what a rollback does to one conversation. The Python twin is an
-// object with the same steps, each of them awaited.
+// object with the same steps, each of them awaited except Taken and Run.
 type Session interface {
 	// Stop ends the reply in progress, if there is one. An error means that no
 	// reply was touched, or that one was and may still write to the conversation.
 	Stop() error
 	// Interrupted reports whether Stop cut a reply off, also when it failed.
 	Interrupted() bool
+	// Taken reports whether a command such as /stop or /new has taken the
+	// session over since Stop began. From then on the session belongs to the
+	// command and the messages behind it, for good.
+	Taken() bool
 	// Load reads the conversation again.
 	Load() ([]Row, error)
 	// Settle records, in one write, that the removed messages need no answer any
@@ -19,11 +23,15 @@ type Session interface {
 	Settle(removed []string) error
 	// Restore takes back what Settle recorded.
 	Restore()
+	// Drop records that the edited message needs no answer any more: a restart
+	// must not run an edit that a command has ended.
+	Drop()
 	// Rewind removes the row and everything after it, or changes nothing.
 	Rewind(rowID int64) error
 	// Say posts one short message to the author.
 	Say(text string)
-	// Run starts the edited message as a new turn.
+	// Run starts the edited message as a new turn. Nothing may come between the
+	// last look at Taken and this.
 	Run()
 	// Release lets waiting messages go on without the edit, as soon as a reply
 	// that was cut off can no longer write to the conversation.
@@ -35,15 +43,28 @@ type Session interface {
 // a failure never leaves it running on top of the old history. Whichever step
 // fails, the author hears of it once and the session is released.
 //
+// A command can arrive during any step, so each is followed by a look at who
+// owns the session. Once that is the command, the history is left as it is and
+// the edited message never runs.
+//
 // running is the reply that is being stopped, nil for none: its messages may
 // have been saved, or not, by the time it has stopped.
 func Rollback(edit Edit, seen Snapshot, running *Running, turn string, session Session) bool {
+	giveWay := func(rewound bool) bool {
+		session.Drop()
+		session.Say(TakenText(rewound))
+		session.Release()
+		return false
+	}
 	refuse := func(text func(stopped bool) string) bool {
+		if session.Taken() {
+			return giveWay(false)
+		}
 		session.Say(text(session.Interrupted()))
 		session.Release()
 		return false
 	}
-	if err := session.Stop(); err != nil {
+	if err := session.Stop(); err != nil || session.Taken() {
 		return refuse(FailedText)
 	}
 	rows, err := session.Load()
@@ -51,11 +72,15 @@ func Rollback(edit Edit, seen Snapshot, running *Running, turn string, session S
 		return refuse(FailedText)
 	}
 	decision := Decide(edit, rows, running)
-	if seen.Changed(rows, decision, turn) {
+	if session.Taken() || seen.Changed(rows, decision, turn) {
 		return refuse(ChangedText)
 	}
 	if err := session.Settle(Removed(rows, decision.RowID, edit.MessageID)); err != nil {
 		return refuse(FailedText)
+	}
+	if session.Taken() {
+		session.Restore()
+		return giveWay(false)
 	}
 	if decision.RowID != 0 {
 		if err := session.Rewind(decision.RowID); err != nil {
@@ -63,7 +88,13 @@ func Rollback(edit Edit, seen Snapshot, running *Running, turn string, session S
 			return refuse(FailedText)
 		}
 	}
+	if session.Taken() {
+		return giveWay(true)
+	}
 	session.Say(DoneText(decision.Tools))
+	if session.Taken() {
+		return giveWay(true)
+	}
 	session.Run()
 	return true
 }
@@ -123,6 +154,17 @@ func FailedText(stopped bool) string {
 	text := "The conversation could not be rolled back, so your edited message was not run."
 	if stopped {
 		text += SaidStopped
+	}
+	return text
+}
+
+// TakenText reports a rollback that a command such as /stop ended. An edit of a
+// message that is no longer in the conversation does nothing, so the author has
+// to send it again.
+func TakenText(rewound bool) string {
+	text := "A newer command took over, so your edited message was not run."
+	if rewound {
+		text += " The conversation was already rolled back, so send the message again if you still want it."
 	}
 	return text
 }

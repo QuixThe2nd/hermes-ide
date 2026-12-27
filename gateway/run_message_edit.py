@@ -153,8 +153,13 @@ class _EditedSession:
                 if adapter._session_tasks.pop(key, None) is not None:
                     self.task.cancel()
                 raise
-        if not await self._reply_ended(_STOP_SECONDS):
+        if not await self._reply_ended(_STOP_SECONDS) and not self.taken():
             raise TimeoutError("the stopped reply can still write to the conversation")
+
+    def taken(self) -> bool:
+        """Whether a command has replaced the guard. A guard that is merely gone does not say so: shutting
+        down clears them all, and then the edit is still owed to its author."""
+        return getattr(self.guard, "taken_over", False)
 
     async def _reply_ended(self, seconds: float) -> bool:
         """Wait until the stopped reply can no longer write to the conversation, then line up the message
@@ -186,6 +191,12 @@ class _EditedSession:
     async def restore(self) -> None:
         await _restore_records(self.adapter, self.settled)
 
+    async def drop(self) -> None:
+        if settle := getattr(self.adapter, "settle_messages", None):
+            with _log_suppressed(logging.WARNING, "A restart may run the edit of message %s that a command ended: %s",
+                                 self.event.message_id):
+                await settle([self.event.message_id])
+
     async def rewind(self, row_id: int) -> None:
         entry = self.store.lookup_by_session_key(self.key)
         self.runner._evict_cached_agent(self.key)
@@ -202,7 +213,7 @@ class _EditedSession:
         except Exception:
             logger.warning("Could not post about edited message %s", self.event.message_id, exc_info=True)
 
-    async def run(self) -> None:
+    def run(self) -> None:
         self.event.edit_applied = True
         self.adapter._start_session_processing(self.event, self.key, interrupt_event=self.guard)
 

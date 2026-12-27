@@ -95,6 +95,7 @@ type caseFile struct {
 		LoadFails   bool         `json:"load_fails"`
 		SettleFails bool         `json:"settle_fails"`
 		RewindFails bool         `json:"rewind_fails"`
+		TakenAt     string       `json:"taken_at"`
 		Ran         bool         `json:"ran"`
 		Steps       []string     `json:"steps"`
 	} `json:"sequences"`
@@ -289,11 +290,14 @@ type recorder struct {
 	rows                                          []Row
 	stopFails, loadFails, settleFails, rewindFail bool
 	interrupted                                   bool
+	takenAt                                       string // the step during which a command takes the session over
+	taken                                         bool
 	steps                                         []string
 }
 
 func (r *recorder) step(format string, args ...any) {
 	r.steps = append(r.steps, fmt.Sprintf(format, args...))
+	r.taken = r.taken || r.takenAt != "" && strings.HasPrefix(r.steps[len(r.steps)-1], r.takenAt)
 }
 
 func (r *recorder) Stop() error {
@@ -305,6 +309,7 @@ func (r *recorder) Stop() error {
 }
 
 func (r *recorder) Interrupted() bool { return r.interrupted }
+func (r *recorder) Taken() bool       { return r.taken }
 
 func (r *recorder) Load() ([]Row, error) {
 	r.step("load")
@@ -323,6 +328,7 @@ func (r *recorder) Settle(removed []string) error {
 }
 
 func (r *recorder) Restore() { r.step("restore") }
+func (r *recorder) Drop()    { r.step("drop") }
 
 func (r *recorder) Rewind(rowID int64) error {
 	r.step("rewind %d", rowID)
@@ -345,7 +351,7 @@ func TestSequenceCases(t *testing.T) {
 		seen := Take(rows, Decide(tableEdit, rows, running), turn)
 		session := &recorder{
 			rows: rows, stopFails: c.StopFails, loadFails: c.LoadFails, settleFails: c.SettleFails,
-			rewindFail: c.RewindFails, interrupted: running != nil && !c.Untouched,
+			rewindFail: c.RewindFails, interrupted: running != nil && !c.Untouched, takenAt: c.TakenAt,
 		}
 		if c.After != nil {
 			session.rows = rowsOf(c.After)

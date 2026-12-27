@@ -13,6 +13,9 @@ func (c *chat) step() {
 	if c.dies--; c.dies == 0 {
 		panic(died{})
 	}
+	if c.command--; c.command == 0 {
+		c.commanded = true
+	}
 }
 
 // survives reports whether the gateway lived through some work. A gateway that

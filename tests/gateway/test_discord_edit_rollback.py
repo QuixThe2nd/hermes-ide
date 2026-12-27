@@ -43,6 +43,8 @@ DONE = "Rolled back to your edited message."
 NOT_UNDONE = f"{DONE} Actions taken by the removed replies were not undone."
 NOT_RUN = "The conversation could not be rolled back, so your edited message was not run."
 STOPPED_NOT_RUN = f"{NOT_RUN} The reply in progress was stopped."
+TAKEN = "A newer command took over, so your edited message was not run."
+TAKEN_CUT = f"{TAKEN} The conversation was already rolled back, so send the message again if you still want it."
 TOOL_CALL = {"tool_calls": [{"id": "t", "type": "function", "function": {"name": "todo", "arguments": "{}"}}]}
 
 
@@ -616,6 +618,72 @@ async def test_a_failed_rewind_never_runs_the_edited_text(world, monkeypatch):
         await world.says("The conversation could not be rolled back, so your edited message was not run.")
     await world.say(("12", "third"))
     assert world.model.asked[2:] == [["first", "second", "third"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command, moment", [
+    ("/stop", "ending"), ("/stop", "settling"), ("/stop", "rewinding"), ("/stop", "telling"), ("/new", "ending"),
+    ("/new", "telling")])
+async def test_a_command_during_a_rollback_ends_the_edit(world, monkeypatch, ids, command, moment):
+    first, second, third, stop, fourth, _ = ids
+    await world.say((first, "first"))
+    world.runner._agent_has_active_subagents = lambda _agent: True  # follow-ups wait instead of steering
+    finish = await world.hold({"content": "too late"}, second)
+    adapter = world.gateways[0].adapter
+    settle, send, rewind = adapter.settle_messages, adapter.send, SessionDB.rewind_to_message
+    reached, go = threading.Event(), threading.Event()
+
+    async def slow_settle(message_ids, reopened=""):
+        if reopened:
+            reached.set()
+            await until(go.is_set)
+        return await settle(message_ids, reopened)
+
+    def slow_rewind(*args, **kwargs):
+        result = rewind(*args, **kwargs)
+        reached.set()
+        assert go.wait(60)
+        return result
+
+    async def slow_send(chat_id, content, *args, **kwargs):
+        if moment == "telling" and content == DONE:
+            reached.set()
+            await until(go.is_set)
+        elif moment == "ending":  # the command has the session, and its answer goes out before "third" starts
+            finish.set()
+            await until(lambda: all(w.finished() for w in world.runner._session_state(KEY).persistent.turn_workers))
+        return await send(chat_id, content, *args, **kwargs)
+
+    if moment == "settling":
+        monkeypatch.setattr(adapter, "settle_messages", slow_settle)
+    if moment == "rewinding":
+        monkeypatch.setattr(SessionDB, "rewind_to_message", slow_rewind)
+    if moment in ("ending", "telling"):
+        monkeypatch.setattr(adapter, "send", slow_send)
+    world.discord.send(third, "third")
+    await until(lambda: adapter._pending_messages.get(KEY))
+    world.discord.edit(second, "changed")
+    await until(lambda: not world.runner._is_session_running(KEY))
+    if moment != "ending":
+        finish.set()
+        await until(reached.is_set)
+    posted = len(world.discord.posts)
+    world.discord.send(stop, command)
+    await until(lambda: len(world.discord.posts) > posted)
+    go.set()
+    finish.set()
+    await world.says("answer to third")
+    await until(lambda: any(text.startswith(TAKEN) for text in world.discord.texts))
+    await world.idle()
+    cut = moment in ("rewinding", "telling")
+    kept = [] if command != "/stop" else ["first"] if cut else ["first", "second"]
+    assert [text for text in world.discord.texts if "edited message" in text] == [
+        *([DONE] if moment == "telling" else []), TAKEN_CUT if cut else TAKEN]
+    assert world.model.asked[2:] == [[*kept, "third"]] and "too late" not in world.discord.texts
+    await world.restart()
+    await world.say((fourth, "fourth"))
+    await asyncio.sleep(1)
+    assert world.model.asked[3:] == [[*kept, "third", "fourth"]]
 
 
 @pytest.mark.asyncio

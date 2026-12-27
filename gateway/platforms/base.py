@@ -3325,6 +3325,8 @@ class BasePlatformAdapter(ABC):
         current_guard = self._active_sessions.get(session_key)
         command_guard = asyncio.Event()
         self._active_sessions[session_key] = command_guard
+        if current_guard is not None:
+            current_guard.taken_over = True  # an edit being applied must give way, see gateway/edit_rollback.py
         try:
             # Send BEFORE cancelling so cancellation side effects can't drop the "/new"
             # confirmation.

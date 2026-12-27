@@ -36,7 +36,9 @@ type chat struct {
 	unwritable  bool
 	unsettled   bool        // the ledger cannot be written
 	dies        int         // the gateway dies before this many more steps are done, 0 for never
+	command     int         // a command takes the session over this many steps from now, 0 for never
 	whileEnding func(*chat) // what the reply still does before it stops
+	commanded   bool        // whether a command has taken the session over
 
 	current Edit     // the edit being rolled back to
 	stopped []string // the messages of the reply that was cut off
@@ -188,6 +190,7 @@ func (c *chat) Stop() error {
 }
 
 func (c *chat) Interrupted() bool { return c.interrupted }
+func (c *chat) Taken() bool       { return c.commanded }
 
 func (c *chat) Load() ([]Row, error) {
 	c.step()
@@ -207,6 +210,7 @@ func (c *chat) Settle(removed []string) error {
 }
 
 func (c *chat) Restore() { c.recovery().Restore(c.settled) }
+func (c *chat) Drop()    { c.recovery().Settle([]string{c.current.MessageID}, "") }
 
 func (c *chat) Rewind(rowID int64) error {
 	c.step()
@@ -260,7 +264,7 @@ func (c *chat) apply(p pending) bool {
 		c.Say(ChangedText(false))
 		return false
 	}
-	c.current, c.interrupted = p.edit, false
+	c.current, c.interrupted, c.commanded = p.edit, false, false
 	return Rollback(p.edit, p.seen, c.reply, c.replyID, c)
 }
 
@@ -544,6 +548,42 @@ func TestFailuresNeverRunTheEditOnOldHistory(t *testing.T) {
 	}
 }
 
+// TestACommandEndsTheEdit has /stop arrive during each step of a rollback.
+func TestACommandEndsTheEdit(t *testing.T) {
+	texts := map[string]string{"9": "first", "10": "new"}
+	for _, running := range []bool{false, true} {
+		for step, during := range []string{"stopping", "reading", "settling", "rewinding", "telling", "running"} {
+			s := &chat{}
+			s.turn("9", "first", false)
+			s.start("10", "old")
+			s.save()
+			if !running {
+				s.finish()
+			}
+			before := s.active()
+			p := s.decide(newEdit("10", "new"))
+			s.command = step + 1
+			applied := s.apply(p)
+			if during == "running" {
+				if !applied {
+					t.Error("a command stopped an edit that was already running")
+				}
+				continue
+			}
+			cut := during == "rewinding" || during == "telling"
+			if applied || len(s.ran) != 0 || s.said[len(s.said)-1] != TakenText(cut) || s.released != 1 {
+				t.Errorf("%s: applied %v, ran %v, said %q, released %d times", during, applied, s.ran, s.said, s.released)
+			}
+			if want := map[bool][]string{false: before, true: before[:2]}[cut]; !slices.Equal(s.active(), want) {
+				t.Errorf("%s: conversation is %q, want %q", during, s.active(), want)
+			}
+			if ran := s.restart(t, texts); len(ran) != 0 {
+				t.Errorf("%s: a restart ran %v", during, ran)
+			}
+		}
+	}
+}
+
 // TestRandomConversations drives long random conversations and checks what must
 // hold after every edit, whatever came before it.
 func TestRandomConversations(t *testing.T) {
@@ -614,7 +654,7 @@ func TestRandomConversations(t *testing.T) {
 			checkConversation(t, seed, step, c)
 		}
 	}
-	for _, outcome := range []string{Ignore, Explain, Confirm, RollBack, "applied", "refused", "failed", "retried"} {
+	for _, outcome := range []string{Ignore, Explain, Confirm, RollBack, "applied", "refused", "failed", "taken", "retried"} {
 		if outcomes[outcome] == 0 {
 			t.Errorf("no random conversation reached %q: %v", outcome, outcomes)
 		}
@@ -634,18 +674,40 @@ func anyMessage(random *rand.Rand, texts map[string]string) string {
 	return ids[random.IntN(len(ids))]
 }
 
-// checkApply carries out a decision, sometimes with a fault, and checks that
-// the conversation is either rolled back to the message or left alone.
+// checkApply carries out a decision, sometimes with a fault or a command that
+// arrives meanwhile, and checks that the conversation is either rolled back to
+// the message or left alone.
 func checkApply(t *testing.T, seed uint64, step int, c *chat, p pending, texts map[string]string, random *rand.Rand) string {
 	t.Helper()
 	fault := random.IntN(15)
 	c.stuck, c.unreadable, c.unwritable, c.taken, c.unsettled = fault == 0, fault == 1, fault == 2, fault == 3, fault == 4
-	defer func() { c.stuck, c.unreadable, c.unwritable, c.taken, c.unsettled = false, false, false, false, false }()
+	if random.IntN(5) == 0 {
+		c.command = 1 + random.IntN(6)
+	}
+	defer func() {
+		c.stuck, c.unreadable, c.unwritable, c.taken, c.unsettled, c.command = false, false, false, false, false, 0
+	}()
 
 	before, ran, said, ledger := c.active(), len(c.ran), len(c.said), maps.Clone(c.recovery().Records)
 	held := Removed(c.rows, firstActive(c.rows), "")
 	later := Decide(p.edit, c.rows, c.reply).Later
 	applied := c.apply(p)
+	if strings.HasPrefix(c.said[len(c.said)-1], TakenText(false)) {
+		cut, after := c.said[len(c.said)-1] == TakenText(true), c.active()
+		if applied || len(c.ran) != ran || !c.commanded || c.ledger.Due(p.edit.MessageID) {
+			t.Fatalf("seed %d step %d: a command did not end the edit", seed, step)
+		}
+		if !cut && len(after) != len(before) || !slices.Equal(after, before[:len(after)]) {
+			t.Fatalf("seed %d step %d: a command left %q of %q, cut %v", seed, step, after, before, cut)
+		}
+		records := maps.Clone(c.ledger.Records)
+		delete(records, p.edit.MessageID)
+		delete(ledger, p.edit.MessageID)
+		if !cut && !maps.Equal(records, ledger) {
+			t.Fatalf("seed %d step %d: an edit that a command ended changed the ledger", seed, step)
+		}
+		return "taken"
+	}
 	if len(c.said) != said+1 {
 		t.Fatalf("seed %d step %d: an edit was answered %d times", seed, step, len(c.said)-said)
 	}
