@@ -118,7 +118,7 @@ as an optional **completion contract** attached to the goal:
 | `verification` | The specific test / command / artifact that *proves* the outcome. |
 | `constraints` | What must not change or regress. |
 | `boundaries` | Which files, dirs, tools, or systems are in scope. |
-| `stop_when` | The condition under which Hermes should stop and ask for input. |
+| `stop_when` | The condition under which Hermes should stop and ask for input. Usually empty. |
 
 When a contract is set, both prompts change: the **continuation prompt** tells
 the agent to target the verification surface and respect the constraints, and
@@ -133,7 +133,10 @@ not a loose "looks done" claim.
 `goal_judge` auxiliary model drafts a contract from the message (plus the
 assistant's last reply as context when there is one). If drafting is
 unavailable, the goal is set free-form and no `🎯` line is posted — drafting
-never blocks goal creation.
+never blocks goal creation. The drafter is told to treat your message as approval
+for the steps it asks for: it adds a `stop_when` only if you stated one, or if
+finishing needs something your message does not cover (irreversible data loss,
+spending money, messaging other people, or access only you can give).
 
 **2. Inline, in your message.** Write `field: value` lines directly in the
 task message:
