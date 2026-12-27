@@ -3781,12 +3781,14 @@ class DiscordAdapter(DiscordMessageEditsMixin, DiscordMediaMixin, BasePlatformAd
                 response_message_id = survivor[0] if survivor else None
                 conn.executemany(
                     """
-                    UPDATE discord_messages
-                       SET status='responded', replied=1, outage_response=0,
-                           response_message_id=COALESCE(?, response_message_id), updated_at=?
-                     WHERE message_id=?
+                    INSERT INTO discord_messages (message_id, status, replied, response_message_id, updated_at)
+                    VALUES (?, 'responded', 1, ?, ?)
+                    ON CONFLICT(message_id) DO UPDATE SET
+                        status='responded', replied=1, outage_response=0,
+                        response_message_id=COALESCE(excluded.response_message_id, response_message_id),
+                        updated_at=excluded.updated_at
                     """,
-                    [(response_message_id, now, absorbed_id) for absorbed_id in message_ids],
+                    [(absorbed_id, response_message_id, now) for absorbed_id in message_ids],
                 )
             self._with_discord_recovery_db(_complete)
             return
