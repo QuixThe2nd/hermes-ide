@@ -36,6 +36,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from plugins.home_server import notice_record
+
 HttpFn = Callable[[urllib.request.Request, float], Tuple[int, bytes]]
 SleepFn = Callable[[float], None]
 NowFn = Callable[[], float]
@@ -1243,6 +1245,14 @@ def reconcile(
     # Every module is resolved now — seat the managed categories and channels
     # in template order (Notifications at the top of the managed block).
     _apply_positions(client, channels, modules, state, report)
+
+    # An outbox that never needed a ping has no change to announce. Recorded first: once the
+    # state is saved, a connecting bot may read the outbox and post.
+    if not ((prior.get("channels") or {}).get("chat") or {}).get("outbox"):
+        try:
+            notice_record.record(_hermes_home(), "not_needed")
+        except OSError as exc:
+            raise HomeServerError(f"cannot write {notice_record.record_path(_hermes_home())}: {exc}") from exc
 
     # Persist before wiring: the hermes_starts hook discovers the shared inbox
     # by reading this state file, so it must exist on the very first run too.

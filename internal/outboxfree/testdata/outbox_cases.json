@@ -1,0 +1,48 @@
+{
+  "comment": "Shared contract of the mention-free home server outbox. internal/outboxfree (Go) and plugins/platforms/discord/outbox_free.py (Python) must both give these answers. state_cases: home_server/state.json text -> recorded outbox ID, \"\" for none. rule_cases: recorded outbox + configured lists + where the message came from (null = no message, the caller wants the channel list) -> effective lists, sorted. home_cases: home pinned on a shared connection + a profile attaching to it -> home pinned afterwards, \"\" for none.",
+  "state_cases": [
+    {"name": "provisioned", "state": "{\"guild_id\": \"1\", \"channels\": {\"chat\": {\"inbox\": \"8000\", \"outbox\": \"8001\"}}}", "outbox": "8001"},
+    {"name": "byte order mark", "state": "\ufeff{\"channels\": {\"chat\": {\"outbox\": \"8001\"}}}", "outbox": "8001"},
+    {"name": "odd sibling values do not hide it", "state": "{\"guild_id\": 7, \"channels\": {\"memory\": [], \"chat\": {\"inbox\": null, \"outbox\": \"8001\"}}}", "outbox": "8001"},
+    {"name": "no outbox recorded", "state": "{\"channels\": {\"chat\": {\"inbox\": \"8000\"}}}", "outbox": ""},
+    {"name": "outbox outside the chat module", "state": "{\"outbox\": \"8001\", \"channels\": {\"outbox\": \"8001\"}}", "outbox": ""},
+    {"name": "empty file", "state": "", "outbox": ""},
+    {"name": "truncated file", "state": "{\"channels\": {\"chat\": {\"outbox\": \"80", "outbox": ""},
+    {"name": "document is a list", "state": "[\"8001\"]", "outbox": ""},
+    {"name": "document is null", "state": "null", "outbox": ""},
+    {"name": "channels is a list", "state": "{\"channels\": [\"8001\"]}", "outbox": ""},
+    {"name": "channels is null", "state": "{\"channels\": null}", "outbox": ""},
+    {"name": "chat is a string", "state": "{\"channels\": {\"chat\": \"8001\"}}", "outbox": ""},
+    {"name": "outbox is null", "state": "{\"channels\": {\"chat\": {\"outbox\": null}}}", "outbox": ""},
+    {"name": "outbox is a number", "state": "{\"channels\": {\"chat\": {\"outbox\": 8001}}}", "outbox": ""},
+    {"name": "outbox is a list", "state": "{\"channels\": {\"chat\": {\"outbox\": [\"8001\"]}}}", "outbox": ""},
+    {"name": "outbox is empty", "state": "{\"channels\": {\"chat\": {\"outbox\": \"\"}}}", "outbox": ""},
+    {"name": "a name is not an ID", "state": "{\"channels\": {\"chat\": {\"outbox\": \"outbox\"}}}", "outbox": ""},
+    {"name": "a wildcard is not an ID", "state": "{\"channels\": {\"chat\": {\"outbox\": \"*\"}}}", "outbox": ""},
+    {"name": "non-ASCII digits are not an ID", "state": "{\"channels\": {\"chat\": {\"outbox\": \"\u0668\u0660\u0660\u0661\"}}}", "outbox": ""}
+  ],
+  "rule_cases": [
+    {"name": "human message in the outbox", "outbox": "8001", "free": [], "thread_free": [], "from": {"channel_id": "8001", "bot": false}, "want_free": ["8001"], "want_thread_free": ["8001"]},
+    {"name": "configured channels are kept", "outbox": "8001", "free": ["5"], "thread_free": ["6"], "from": {"channel_id": "8001", "bot": false}, "want_free": ["5", "8001"], "want_thread_free": ["6", "8001"]},
+    {"name": "channel list question includes the outbox", "outbox": "8001", "free": ["5"], "thread_free": [], "from": null, "want_free": ["5", "8001"], "want_thread_free": ["8001"]},
+    {"name": "message in another channel", "outbox": "8001", "free": ["5"], "thread_free": [], "from": {"channel_id": "8002", "bot": false}, "want_free": ["5"], "want_thread_free": []},
+    {"name": "bot message in the outbox", "outbox": "8001", "free": [], "thread_free": [], "from": {"channel_id": "8001", "bot": true}, "want_free": [], "want_thread_free": []},
+    {"name": "listing the outbox as free keeps inline replies", "outbox": "8001", "free": ["8001"], "thread_free": [], "from": {"channel_id": "8001", "bot": false}, "want_free": ["8001"], "want_thread_free": []},
+    {"name": "wildcard keeps inline replies", "outbox": "8001", "free": ["*"], "thread_free": [], "from": {"channel_id": "8001", "bot": false}, "want_free": ["*"], "want_thread_free": []},
+    {"name": "listing the outbox in both lists keeps both", "outbox": "8001", "free": ["8001"], "thread_free": ["8001"], "from": {"channel_id": "8001", "bot": false}, "want_free": ["8001"], "want_thread_free": ["8001"]},
+    {"name": "listing it only as thread-free is not an opt-out", "outbox": "8001", "free": [], "thread_free": ["8001"], "from": {"channel_id": "8001", "bot": false}, "want_free": ["8001"], "want_thread_free": ["8001"]},
+    {"name": "no outbox changes nothing", "outbox": "", "free": ["5"], "thread_free": ["6"], "from": null, "want_free": ["5"], "want_thread_free": ["6"]},
+    {"name": "no outbox and no channel ID do not match each other", "outbox": "", "free": [], "thread_free": [], "from": {"channel_id": "", "bot": false}, "want_free": [], "want_thread_free": []}
+  ],
+  "home_cases": [
+    {"name": "same profile names its home", "current": "", "attach": {"owner": "alpha", "incoming": "alpha", "home": "/alpha"}, "want": "/alpha"},
+    {"name": "same profile moved its home", "current": "/alpha", "attach": {"owner": "alpha", "incoming": "alpha", "home": "/alpha-2"}, "want": "/alpha-2"},
+    {"name": "same profile names no home", "current": "/alpha", "attach": {"owner": "alpha", "incoming": "alpha", "home": ""}, "want": "/alpha"},
+    {"name": "nobody ever named a home", "current": "", "attach": {"owner": "default", "incoming": "default", "home": ""}, "want": ""},
+    {"name": "named profile takes over from default", "current": "/default", "attach": {"owner": "default", "incoming": "alpha", "home": "/alpha"}, "want": "/alpha"},
+    {"name": "named profile takes over without a home", "current": "/default", "attach": {"owner": "default", "incoming": "alpha", "home": ""}, "want": ""},
+    {"name": "named profile cannot take over a sibling", "current": "/alpha", "attach": {"owner": "alpha", "incoming": "beta", "home": "/beta"}, "want": "/alpha"},
+    {"name": "sibling without a home changes nothing", "current": "/alpha", "attach": {"owner": "alpha", "incoming": "beta", "home": ""}, "want": "/alpha"},
+    {"name": "default cannot take a connection back", "current": "/alpha", "attach": {"owner": "alpha", "incoming": "default", "home": "/default"}, "want": "/alpha"}
+  ]
+}

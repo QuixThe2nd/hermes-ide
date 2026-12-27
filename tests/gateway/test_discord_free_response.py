@@ -1,9 +1,11 @@
 """Tests for Discord free-response defaults and mention gating."""
 
 import asyncio
+import json
 import os
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 import sys
@@ -1403,3 +1405,104 @@ async def test_bare_mention_acks_with_eyes_and_starts_no_turn(adapter, monkeypat
     assert await adapter._handle_message(message) is False
     adapter.handle_message.assert_not_awaited()
     adapter._add_reaction.assert_awaited_once_with(message, "👀")
+
+
+# ── Home server outbox: no mention needed, one thread per message ──
+
+OUTBOX, INLINE, THREADED, IGNORED = 8001, "8001", "9001", None
+
+
+def record_outbox(state=None):
+    path = Path(os.environ["HERMES_HOME"]) / "home_server" / "state.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if state is None:
+        state = json.dumps({"guild_id": "1", "channels": {"chat": {"outbox": str(OUTBOX)}}})
+    path.write_text(state, encoding="utf-8")
+
+
+@pytest.fixture
+def post(adapter, monkeypatch):
+    """Send one message through live ingress; returns the chat its turn runs in, or None."""
+    for var in ("DISCORD_THREAD_FREE_RESPONSE_CHANNELS", "DISCORD_BOTS_REQUIRE_INLINE_MENTION"):
+        monkeypatch.delenv(var, raising=False)
+    adapter._ready_event.set()
+    adapter._allowed_user_ids = {"42"}
+    adapter._auto_create_thread = AsyncMock(return_value=FakeThread(channel_id=int(THREADED)))
+
+    async def send(channel=None, *, author_id=42, bot=False, mentions=()):
+        channel = channel or FakeTextChannel(channel_id=OUTBOX, name="outbox")
+        message = make_message(channel=channel, content="please look at this", mentions=mentions)
+        message.id = time.monotonic_ns()
+        message.guild = SimpleNamespace(id=1, name="Hermes Server")
+        message.author.id, message.author.bot = author_id, bot
+        adapter.handle_message.reset_mock()
+        await adapter._dispatch_discord_message(message)
+        call = adapter.handle_message.await_args
+        return call.args[0].source.chat_id if call else IGNORED
+
+    return send
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("config, message, expected", [
+    pytest.param({}, {}, THREADED, id="plain"),
+    pytest.param({}, {"mentions": [SimpleNamespace(id=43, bot=False)]}, THREADED, id="pings-another-human"),
+    pytest.param({}, {"channel": FakeTextChannel(8002, "outbox")}, IGNORED, id="other-channel-named-outbox"),
+    pytest.param({}, {"channel": FakeTextChannel(8002, INLINE)}, IGNORED, id="other-channel-named-like-the-id"),
+    pytest.param({}, {"channel": FakeThread(8003, parent=FakeTextChannel(OUTBOX))}, IGNORED, id="unjoined-thread"),
+    pytest.param({}, {"author_id": 77}, IGNORED, id="unauthorised-user"),
+    pytest.param({"allow_bots": "mentions"}, {"bot": True}, IGNORED, id="bot-mentions-only"),
+    pytest.param({"allow_bots": "all", "bots_require_inline_mention": False}, {"bot": True}, IGNORED, id="bot-all"),
+    pytest.param({"free_response_channels": INLINE}, {}, INLINE, id="listed-free"),
+    pytest.param({"free_response_channels": "#outbox"}, {}, INLINE, id="listed-free-by-name"),
+    pytest.param({"free_response_channels": "*"}, {}, INLINE, id="wildcard-free"),
+    pytest.param({"free_response_channels": INLINE, "thread_free_response_channels": INLINE}, {}, THREADED,
+                 id="listed-free-and-thread-free"),
+    pytest.param({"no_thread_channels": INLINE}, {}, INLINE, id="no-thread-channel"),
+    pytest.param({"auto_thread": False}, {}, INLINE, id="auto-thread-off"),
+    pytest.param({"ignored_channels": INLINE}, {}, IGNORED, id="ignored-channel"),
+    pytest.param({"allowed_channels": "8002"}, {}, IGNORED, id="outside-allowed-channels"),
+])
+async def test_outbox_messages_start_threaded_turns_within_existing_rules(adapter, post, config, message, expected):
+    record_outbox()
+    adapter.config.extra.update(config)
+    assert await post(**message) == expected
+
+
+@pytest.mark.asyncio
+async def test_outbox_provisioned_while_running_needs_no_restart(post):
+    from plugins.home_server.core import save_state
+
+    assert await post() is IGNORED
+    save_state({"guild_id": "1", "channels": {"chat": {"inbox": "8000", "outbox": INLINE}}})
+    assert await post() == THREADED
+    for broken in ("{not json", '{"channels": ["8001"]}', "[" * 200_000):
+        record_outbox(broken)
+        assert await post() is IGNORED
+    record_outbox()
+    assert await post() == THREADED
+
+
+@pytest.mark.asyncio
+async def test_outbox_messages_missed_while_offline_are_recovered(adapter, post):
+    record_outbox()
+    assert adapter._missed_message_backfill_channels() == {INLINE}
+    message = make_message(channel=FakeTextChannel(OUTBOX, "outbox"), content="sent while offline")
+    assert await adapter._dispatch_recovered_message(message) is True
+    assert adapter.handle_message.await_args.args[0].source.chat_id == THREADED
+
+
+def test_outbox_rule_matches_the_shared_go_table():
+    from plugins.platforms.discord import outbox_free
+
+    table = json.loads(
+        (Path(__file__).resolve().parents[2] / "internal/outboxfree/testdata/outbox_cases.json").read_text("utf-8"))
+    for case in table["state_cases"]:
+        assert outbox_free.recorded_outbox(case["state"].encode()) == case["outbox"], case["name"]
+    assert outbox_free.recorded_outbox(b'{"x": "\xff", "channels": {"chat": {"outbox": "8001"}}}') == ""
+    for case in table["rule_cases"]:
+        origin = case["from"] and (case["from"]["channel_id"], case["from"]["bot"])
+        got = outbox_free.resolve(case["outbox"], set(case["free"]), set(case["thread_free"]), origin)
+        assert got == (set(case["want_free"]), set(case["want_thread_free"])), case["name"]
+    for case in table["home_cases"]:
+        assert outbox_free.pinned_home(case["current"], **case["attach"]) == case["want"], case["name"]

@@ -345,11 +345,10 @@ def _home_server_inbox() -> Dict[str, str]:
         path = get_hermes_home() / "home_server" / "state.json"
         with path.open("r", encoding="utf-8-sig") as fh:
             data = json.load(fh)
-    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
-    if not isinstance(data, dict):
-        return {}
-    chat = data.get("channels", {}).get("chat", {})
+    channels = data.get("channels") if isinstance(data, dict) else None
+    chat = channels.get("chat") if isinstance(channels, dict) else None
     if not isinstance(chat, dict):
         return {}
     channel_id = str(chat.get("inbox") or "")

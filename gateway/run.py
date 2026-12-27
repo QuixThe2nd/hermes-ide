@@ -7630,7 +7630,7 @@ class GatewayRunner(
         # _finish_startup_restore awaits it (bounded) before opening the gate.
         self._start_startup_warmup()
 
-        # Opt-in hub bounce (restart_hub / /restart --hub): consume the marker
+        # Replace a hub on old code, or on request (restart_hub / /restart --hub): consume the marker
         # and bounce hermes-discord-hub.service BEFORE any adapter attaches.
         # Overlap successors defer attach until they are authoritative; bouncing
         # here would consume the marker while the predecessor is still attached.
@@ -11603,7 +11603,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
             _control_server = await _start_gateway_start_control_socket(runner)
             runner._control_server = _control_server
             _best_effort(_lifecycle_record_startup, "Lifecycle ledger startup record failed: %s")
-            # Opt-in hub bounce (restart_hub): consume the marker and bounce
+            # Replace a hub on old code, or on request (restart_hub): consume the marker and bounce
             # hermes-discord-hub.service BEFORE adapters attach. Off-loop —
             # systemctl can block for seconds. Never raises, never fails boot.
             try:
