@@ -6,6 +6,7 @@ profile's runtime scope, and every store the served profile wrote must be recove
 import asyncio
 import json
 import threading
+import time
 from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ import pytest
 
 from agent.secret_scope import set_multiplex_active
 from gateway.config import Platform, PlatformConfig
+from gateway.platforms.event import ProcessingOutcome
 from gateway.run import GatewayRunner, _profile_runtime_scope
 from gateway.session import SessionSource
 from hermes_constants import get_hermes_home
@@ -161,3 +163,35 @@ def test_served_profile_process_checkpoint_is_recovered_at_startup(served, monke
     assert [w["session_id"] for w in registry.pending_watchers] == ["proc_alpha01"]
     # Idempotent across homes: the process-global registry already tracks it.
     assert runner._recover_secondary_process_checkpoints(registry) == 0
+
+
+def test_served_profiles_results_come_back_from_its_own_ledger(served, monkeypatch):
+    """alpha's ledger is no part of the launch profile's startup restore. The watcher recovers the
+    child that died with the last gateway, and takes back a result that was handed back since."""
+    from tests.gateway.test_completion_delivery import _distinct_async_event, _persist_pending_completion
+    from tools import async_delegation, process_registry
+
+    runner, registry, ran = served.runner, process_registry.ProcessRegistry(), []
+    monkeypatch.setattr(process_registry, "process_registry", registry)
+    monkeypatch.setattr("gateway.status._pid_exists", lambda _pid: False)
+    gone = served.root / "profiles" / "gone"  # deleted, and not yet unrouted
+    runner._served_profile_homes = {"default": served.root, "gone": gone, "alpha": served.alpha}
+
+    async def handle(event):
+        event._gateway_accepted = True
+        ran.append((str(get_hermes_home()), event.text))
+        event._gateway_replay_completion(ProcessingOutcome.SUCCESS)
+        runner._running = len(ran) < 2
+
+    served.alpha_adapter.handle_message = handle
+    monkeypatch.setattr(asyncio, "sleep", lambda _delay, sleep=asyncio.sleep: sleep(0.01))
+    with _profile_runtime_scope(served.alpha):
+        for number, name in enumerate(["finished", "lost"]):
+            event = _distinct_async_event(name, f"agent:alpha:discord:dm:{number}") | {"completed_at": time.time()}
+            _persist_pending_completion(event)
+        with async_delegation._transaction() as conn:
+            conn.execute("UPDATE async_delegations SET state='running', event_json=NULL WHERE delegation_id='lost'")
+    asyncio.run(asyncio.wait_for(runner._async_delegation_watcher(), 20))
+    assert sorted((home, "outcome unknown" in text) for home, text in ran) == [
+        (str(served.alpha), False), (str(served.alpha), True)]
+    assert served.default_adapter.calls == [] and not gone.exists()

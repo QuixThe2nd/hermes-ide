@@ -165,7 +165,7 @@ def build_omp_argv(
 ) -> list[str]:
     """Build the non-interactive argv; credentials never appear in arguments."""
     argv = [
-        binary, "-p", "--mode", "json", "--auto-approve", "--model", model,
+        binary, "-p", "--mode", "json", "--auto-approve", "--model", model, "--wait-async",
     ]
     if session_dir is not None:
         argv.extend(["--session-dir", str(session_dir)])

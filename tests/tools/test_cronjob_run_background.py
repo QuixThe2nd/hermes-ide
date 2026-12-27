@@ -72,6 +72,7 @@ class TestBackgroundDispatch:
                  patch("tools.cronjob_tools.get_job",
                        return_value={"last_status": "ok", "last_error": None}):
                 res = _try_dispatch_background_run(_job('job-bg-01'))
+                assert run_started.wait(timeout=5.0), "job never started in background"
 
         try:
             # Returned BEFORE the job finished — that's the whole point.
@@ -80,8 +81,6 @@ class TestBackgroundDispatch:
             assert res["dispatched"] is True
             assert res["delegation_id"]
             m_claim.assert_called_once_with("job-bg-01", manual=True, return_job=True)
-            # The job actually starts on the daemon executor.
-            assert run_started.wait(timeout=5.0), "job never started in background"
         finally:
             run_release.set()
 
