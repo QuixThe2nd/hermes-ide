@@ -16,7 +16,9 @@ back as plain 2-lists, so both shapes classify.
 from __future__ import annotations
 
 import re
-from typing import Any, Iterable, List, Mapping, Optional, Sequence, Tuple
+import unicodedata
+from collections import Counter
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from agent.context_injection_cards import display_model_name
 
@@ -283,3 +285,143 @@ def join_turn_notes(entries: Iterable[Any]) -> Tuple[str, List[Optional[str]]]:
     texts = [turn_note_text(entry) for entry in materialized]
     kinds = [turn_note_kind(entry) for entry in materialized]
     return "\n\n".join(texts), kinds
+
+
+# ── Trigger row: what started a turn the user did not start ──
+# Twin of internal/injectionlabels/trigger.go, which states the contract. The producer of an
+# internal event stores ``turn_trigger_from_events(...)`` on it; the turn renders that as the
+# first row of its progress card. Display-only.
+TURN_TRIGGER_PREFIX = "⏰ Started by: "
+_GENERIC_TRIGGER = "an automatic event, not a message"
+_TRIGGER_LINES = {
+    "watch_match": "a background command printed something I was watching for",
+    "watch_disabled": "output watching was switched off for a background command",
+    "watch_overflow_tripped": "output watching was paused, too many matches at once",
+    "watch_overflow_released": "output watching is back on",
+    "loop": "scheduled /loop check",
+    "goal": "continuing your goal",
+    "restart": "picking up after a restart",
+    "handoff": "this session was moved here from the command line",
+    "plugin": "a plugin",
+}
+_TRIGGER_NOUNS = {
+    "async_delegation": "background task",
+    "completion": "background command",
+    "task_failure": "one task in a background batch",
+}
+_DELEGATION_OUTCOMES = {
+    **dict.fromkeys(("completed", "success"), "finished"),
+    **dict.fromkeys(("failed", "error", "timeout", "stalled", "rejected"), "failed"),
+    **dict.fromkeys(("interrupted", "cancelled"), "stopped"),
+}
+_COMMAND_OUTCOMES = {"killed": "stopped", "failed_start": "failed", "lost": "unknown"}
+_NOTED_OUTCOMES = {"failed": "{} failed", "stopped": "{} stopped", "unknown": "{} with unknown result"}
+_TRIGGER_DETAIL_LIMIT = 100
+
+
+def turn_trigger_from_events(events: Iterable[Any]) -> Dict[str, Any]:
+    """The trigger of a turn that delivers *events*, primary first. Never raises: the caller
+    would take an error for a failed delivery and deliver the result again."""
+    events = [event for event in events if isinstance(event, Mapping)]
+    finished = {_text(event.get("delegation_id")) for event in events if event.get("task_failure_notice") is not True}
+    # A batch result already counts the task an early failure notice was about.
+    events = [event for event in events if event.get("task_failure_notice") is not True
+              or (_text(event.get("delegation_id")) or None) not in finished]
+    kind = _text(events[0].get("type")) if events else ""
+    if kind not in _TRIGGER_NOUNS and not kind.startswith("watch_"):
+        return {"kind": "unknown"}
+    trigger: Dict[str, Any] = {"kind": kind}
+    if kind in _TRIGGER_NOUNS:
+        trigger["outcomes"] = [outcome for event in events for outcome in _event_outcomes(event)]
+    if len(events) > 1:
+        return trigger
+    event = events[0]
+    if description := _event_description(event):
+        trigger["description"] = description
+    if event.get("task_failure_notice") is True:
+        trigger["kind"] = "task_failure"
+    if kind == "completion" and trigger["outcomes"] == ["failed"] and event.get("completion_reason") != "failed_start":
+        trigger["exit_code"] = event["exit_code"]
+    return trigger
+
+
+def _text(value: Any) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _event_outcomes(event: Mapping[str, Any]) -> List[str]:
+    if event.get("type") == "completion":
+        code = event.get("exit_code")
+        by_code = "unknown" if type(code) is not int else "failed" if code else "finished"
+        return [_COMMAND_OUTCOMES.get(_text(event.get("completion_reason")), by_code)]
+    # Per task: a batch's own status says "completed" as soon as one task succeeded.
+    results = event.get("results")
+    units = [r for r in results if isinstance(r, Mapping)] if isinstance(results, list) else []
+    return [_DELEGATION_OUTCOMES.get(_text(unit.get("status")), "unknown") for unit in units or [event]]
+
+
+def _event_description(event: Mapping[str, Any]) -> str:
+    """The caller's description, else the first line of a delegation's real goal."""
+    if _text(event.get("description")).strip():
+        return event["description"]
+    if event.get("type") != "async_delegation" or event.get("role") == "cron_run":
+        return ""  # a command has no other safe text; a manual cron run's goal holds the job id
+    goal = event.get("goal")
+    goals = event["goals"] if isinstance(event.get("goals"), list) else []
+    if event.get("task_failure_notice") is True:
+        try:
+            index = event["results"][0]["task_index"]
+            goal = goals[index] if index >= 0 else ""
+        except (KeyError, IndexError, TypeError):
+            return ""
+    elif event.get("is_batch") and goal not in goals:
+        return ""  # the made-up "N parallel subagents: ..." goal
+    return re.sub(r"^/goal\s+", "", _text(goal).strip()).partition("\n")[0].strip()
+
+
+def turn_trigger_row(trigger: Optional[Mapping[str, Any]], redact: Callable[[str], str]) -> str:
+    """Render *trigger* as one card row; *redact* scrubs secrets before anything is shortened."""
+    trigger = trigger or {}
+    kind = trigger.get("kind")
+    if kind in _TRIGGER_NOUNS:
+        line = _outcome_line(_TRIGGER_NOUNS[kind], trigger.get("outcomes") or [], trigger.get("exit_code"))
+    elif kind in _TRIGGER_LINES:
+        line = _TRIGGER_LINES[kind]
+    else:
+        return TURN_TRIGGER_PREFIX + _GENERIC_TRIGGER
+    if kind == "plugin" and (name := _clean_detail(trigger.get("name"), redact)):
+        line = f"plugin {name}"
+    detail = _clean_detail(trigger.get("description"), redact)
+    return f"{TURN_TRIGGER_PREFIX}{line}: {detail}" if detail else TURN_TRIGGER_PREFIX + line
+
+
+def _outcome_line(noun: str, outcomes: Sequence[str], exit_code: Optional[int]) -> str:
+    counts = Counter(o if o == "finished" or o in _NOTED_OUTCOMES else "unknown" for o in outcomes)
+    if len(outcomes) > 1:
+        noun = f"{len(outcomes)} {noun}s"
+    if len(counts) > 1:
+        verb = "finished" if counts["finished"] else "ended"
+        notes = ", ".join(note.format(counts[o]) for o, note in _NOTED_OUTCOMES.items() if counts[o])
+        return f"{noun} {verb} ({notes})"
+    outcome = next(iter(counts), "unknown")
+    if outcome == "unknown":
+        return f"{noun} ended, result unknown"
+    failed_code = outcome == "failed" and len(outcomes) == 1 and exit_code is not None
+    return f"{noun} {outcome} (exit code {exit_code})" if failed_code else f"{noun} {outcome}"
+
+
+def _clean_detail(text: Any, redact: Callable[[str], str]) -> str:
+    """Caller-supplied words as one short line a chat client will not act on. Scrubbed twice: some
+    patterns need the original line breaks, others the invisible characters gone."""
+    if not isinstance(text, str) or not text.strip():
+        return ""
+    line = redact(_single_line(redact(text))).replace("`", "'").replace("@", "@\u200b")
+    line = line.replace("<#", "<\u200b#").replace("<!", "<\u200b!")
+    return line if len(line) <= _TRIGGER_DETAIL_LIMIT else line[:_TRIGGER_DETAIL_LIMIT - 1].rstrip(" ") + "…"
+
+
+_REPLACED_CATEGORIES = {"Cf": "", "Cc": " ", "Cs": "\ufffd"}  # invisible, control, half a surrogate pair
+
+
+def _single_line(text: str) -> str:
+    return " ".join("".join(_REPLACED_CATEGORIES.get(unicodedata.category(c), c) for c in text).split())
