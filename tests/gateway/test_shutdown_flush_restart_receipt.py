@@ -203,10 +203,11 @@ def test_flushed_stamp_negative_classes_yield_no_note(tmp_path, monkeypatch):
     assert db.append_message.call_count == len(cases)
 
 
-@pytest.mark.parametrize("main_first", [True, False])
+@pytest.mark.parametrize("launcher, owners", [("main", "main named"), ("main", "named main"),
+    ("named", "main named"), ("named", "named main"), ("named", "named")])  # the last is standalone
 @pytest.mark.parametrize("profile", ["coder", "custom", "linked"])
 def test_one_recovery_pass_adds_the_receipt_only_to_the_main_profiles_message(
-        tmp_path, monkeypatch, profile, main_first):
+        tmp_path, monkeypatch, profile, launcher, owners):
     from gateway.config import GatewayConfig, Platform
     from gateway.run import _profile_runtime_scope
     from gateway.session import SessionSource, SessionStore
@@ -214,24 +215,23 @@ def test_one_recovery_pass_adds_the_receipt_only_to_the_main_profiles_message(
     from tests.gateway.test_serving_transition import _profile_home
 
     _probe_dead(monkeypatch, False)
-    flush_dir = _make_flush_dir(tmp_path)
-    monkeypatch.setattr("gateway.shutdown_flush._get_flush_dir", lambda: flush_dir)
-    store = SessionStore(tmp_path / "sessions", GatewayConfig(multiplex_profiles=True))
+    homes = {"main": _profile_home(tmp_path, "default"), "named": _profile_home(tmp_path, profile)}
+    monkeypatch.setenv("HERMES_HOME", str(homes[launcher]))
+    monkeypatch.setattr("hermes_state.DEFAULT_DB_PATH", homes[launcher] / "state.db")
+    store = SessionStore(tmp_path / "sessions", GatewayConfig(multiplex_profiles="main" in owners))
     sessions = {}
-    for owner in ("default", profile):
-        home = _profile_home(tmp_path, owner)
-        with _profile_runtime_scope(home):
-            entry = store.get_or_create_session(SessionSource(
-                platform=Platform.DISCORD, profile=owner, chat_id="1", chat_type="dm"))
-        sessions[owner] = home / "state.db", entry.session_id
-        # Files are recovered in name order.
-        name = "1.json" if (owner == "default") is main_first else "2.json"
-        (flush_dir / name).write_text(json.dumps({
+    for position, owner in enumerate(owners.split()):  # files are recovered in name order
+        with _profile_runtime_scope(homes[owner]):
+            entry = store.get_or_create_session(SessionSource(platform=Platform.DISCORD, chat_id="1",
+                chat_type="dm", profile="default" if owner == "main" else profile))
+        # The launching process keeps the main profile's sessions.
+        sessions[owner] = homes[launcher if owner == "main" else owner] / "state.db", entry.session_id
+        (_make_flush_dir(homes[launcher]) / f"{position}.json").write_text(json.dumps({
             "session_key": entry.session_key, "data": {"text": "queued text"},
             "restart_drain": {"requested": True, "pid": DEAD_PID}}), encoding="utf-8")
-    assert recover_pending_to_db(session_resolver=store.resolve_session_id_for_key) == 2
-    [main], named = (
-        [row["content"] for row in SessionDB(db_path=path).get_messages(session_id)]
-        for path, session_id in sessions.values())
-    assert named == ["queued text"]
-    assert main.startswith("[Gateway restart completed") and main.endswith("]\n\nqueued text")
+    assert recover_pending_to_db(session_resolver=store.resolve_session_id_for_key) == len(sessions)
+    for owner, (path, session_id) in sessions.items():
+        [row] = SessionDB(db_path=path).get_messages(session_id)
+        receipt, _, text = row["content"].rpartition("]\n\n")
+        assert text == "queued text"
+        assert receipt.startswith("[Gateway restart completed") if owner == "main" else not receipt

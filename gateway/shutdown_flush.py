@@ -295,15 +295,16 @@ def _resolve_session_id_for_key(session_db, session_key: str) -> str:
     return str(row[0]) if row else ""
 
 
-def _owner_home(session_key: str) -> Path:
-    """Home of the profile that owns *session_key*, by the rule ``SessionStore._db_for_key`` picks
-    its store: the unnamed namespace is the process's own home, whatever scope is active. The
+def _owner_home(session_key: str, session_resolver=None) -> Path:
+    """Home of the profile that owns *session_key*, whatever scope is active. The unnamed namespace
+    is the default profile's when the resolver's store is multiplexed, else the process's own. The
     store's own path will not do, a symlinked profile's is already resolved."""
     from gateway.session import SessionStore
     from hermes_cli.profiles import get_profile_dir
     from hermes_constants import get_process_hermes_home
-    profile = SessionStore._profile_from_session_key(session_key)
-    if profile and profile != "default":
+    profile = SessionStore._profile_from_session_key(session_key) or "default"
+    config = getattr(getattr(session_resolver, "__self__", None), "config", None)
+    if profile != "default" or getattr(config, "multiplex_profiles", False):
         with contextlib.suppress(Exception):  # a failed lookup must not block the recovery
             return get_profile_dir(profile)
     return get_process_hermes_home()
@@ -365,14 +366,14 @@ def _recover_one_payload(session_db, path: Path, payload: Dict[str, Any], *,
     # format_drain_restart_receipt — removed with the drain-snapshot replay)
     # would duplicate: that seam read an event attribute the flushed-recovery
     # path never sets, while the note here is already part of the stored user
-    # content the turn replays. A named profile's message is stored as the user wrote it.
+    # content the turn replays.
     from gateway.run_drain_queue import (
         drain_restart_receipt_for_record,
         render_drain_restart_receipt,
     )
     from gateway.serving_transition import active_profile_gets_serving_notes
     receipt = drain_restart_receipt_for_record(payload)
-    if receipt is not None and active_profile_gets_serving_notes(_owner_home(session_key)):
+    if receipt is not None and active_profile_gets_serving_notes(_owner_home(session_key, session_resolver)):
         text = f"{render_drain_restart_receipt(receipt)}\n\n{text}"
     target_db.append_message(session_id=session_id, role="user", content=text,
                              timestamp=payload.get("ts", int(time.time())))
