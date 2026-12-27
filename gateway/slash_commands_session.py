@@ -168,7 +168,9 @@ class GatewaySessionCommandsMixin:
         self._evict_cached_agent(session_key)
         # Conversation boundary: ALL conversation-scoped per-session state + security state in one
         # funnel call (see _CONVERSATION_SCOPED_STATE in gateway/run.py).
-        self._clear_conversation_scope(session_key, reason="session_reset")
+        # A message in the adapter's slot runs after this command, so those behind it stay in line too.
+        waiting = getattr(self._adapter_for_source(source), "_pending_messages", None) or ()
+        self._clear_conversation_scope(session_key, reason="session_reset", keep_messages=session_key in waiting)
         # In-flight async delegations end WITH the conversation: once the id rotates their
         # completions have no live owner. Expire by durable id, routing key as legacy fallback.
         with contextlib.suppress(Exception):

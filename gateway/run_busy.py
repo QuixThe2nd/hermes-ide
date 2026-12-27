@@ -1364,6 +1364,7 @@ class GatewayBusySessionMixin:
         await self._interrupt_and_clear_session(
             quick_key, source, interrupt_reason=_INTERRUPT_REASON_RESET, invalidation_reason="new_command",
         )
+        self._drop_queued_events(quick_key)
         return await self._handle_reset_command(event)
 
     async def _busy_incognito_command(self, event: MessageEvent, quick_key: str, source):
@@ -1373,6 +1374,7 @@ class GatewayBusySessionMixin:
         await self._interrupt_and_clear_session(
             quick_key, source, interrupt_reason=_INTERRUPT_REASON_RESET, invalidation_reason="incognito_command",
         )
+        self._drop_queued_events(quick_key)
         return await self._handle_incognito_command(event)
 
     async def _busy_queue_command(self, event: MessageEvent, quick_key: str, source):

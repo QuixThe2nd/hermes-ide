@@ -3327,6 +3327,8 @@ class BasePlatformAdapter(ABC):
         self._active_sessions[session_key] = command_guard
         if current_guard is not None:
             current_guard.taken_over = True  # an edit being applied must give way, see gateway/edit_rollback.py
+        if (waiting := self._pending_messages.get(session_key)) is not None:
+            waiting._gateway_queue_head = True  # it runs next, ahead of the messages queued behind it
         try:
             # Send BEFORE cancelling so cancellation side effects can't drop the "/new"
             # confirmation.
@@ -3337,8 +3339,9 @@ class BasePlatformAdapter(ABC):
             if self._active_sessions.get(session_key) is command_guard:
                 if session_key in self._session_tasks and current_guard is not None:
                     self._active_sessions[session_key] = current_guard
+                    current_guard.taken_over = False
                 else:
-                    self._release_session_guard(session_key, guard=command_guard)
+                    await self._drain_pending_after_session_command(session_key, command_guard)
             raise
         await self._drain_pending_after_session_command(session_key, command_guard)
 

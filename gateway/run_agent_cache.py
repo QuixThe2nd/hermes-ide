@@ -545,7 +545,18 @@ class GatewayAgentCacheMixin:
             logger.debug("Failed to rebind turn lease", exc_info=True)
             return False
 
-    def _clear_conversation_scope(self, session_key: str, *, reason: str) -> None:
+    def _drop_queued_events(self, session_key: str, *, keep_messages: bool = False) -> None:
+        """Empty the queue behind the adapter's slot, but for what people wrote if ``keep_messages``."""
+        if (state := self._peek_session_state(session_key)) is None:
+            return
+        queued, state.conversation.queued_events = state.conversation.queued_events, []
+        for event in queued:
+            if keep_messages and not event.internal:
+                state.conversation.queued_events.append(event)
+            else:  # a background result goes back to its ledger row
+                settle_replay_completion(event, ProcessingOutcome.DEFERRED)
+
+    def _clear_conversation_scope(self, session_key: str, *, reason: str, keep_messages: bool = False) -> None:
         """Clear ALL conversation-scoped per-session state for ``session_key``.
 
         THE single conversation-boundary funnel. Call this — and nothing
@@ -584,10 +595,10 @@ class GatewayAgentCacheMixin:
         # call — no per-attribute pop-list to drift.
         state = self._peek_session_state(session_key)
         if state is not None:
-            dropped = state.conversation.queued_events
+            self._drop_queued_events(session_key, keep_messages=keep_messages)
+            kept = state.conversation.queued_events
             state.conversation.clear()
-            for event in dropped:  # a background result among them goes back to its ledger row
-                settle_replay_completion(event, ProcessingOutcome.DEFERRED)
+            state.conversation.queued_events = kept
         # Legacy plain-dict stores still registered in
         # _CONVERSATION_SCOPED_STATE (not yet folded into SessionState),
         # e.g. _pending_model_notes.  SessionState-backed names resolve to

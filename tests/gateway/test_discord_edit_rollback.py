@@ -623,9 +623,9 @@ async def test_a_failed_rewind_never_runs_the_edited_text(world, monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command, moment", [
     ("/stop", "ending"), ("/stop", "settling"), ("/stop", "rewinding"), ("/stop", "telling"), ("/new", "ending"),
-    ("/new", "telling")])
+    ("/new", "telling"), ("/new", "failing")])
 async def test_a_command_during_a_rollback_ends_the_edit(world, monkeypatch, ids, command, moment):
-    first, second, third, stop, fourth, _ = ids
+    first, second, third, fourth, stop, fifth = ids
     await world.say((first, "first"))
     world.runner._agent_has_active_subagents = lambda _agent: True  # follow-ups wait instead of steering
     finish = await world.hold({"content": "too late"}, second)
@@ -646,10 +646,11 @@ async def test_a_command_during_a_rollback_ends_the_edit(world, monkeypatch, ids
         return result
 
     async def slow_send(chat_id, content, *args, **kwargs):
-        if moment == "telling" and content == DONE:
+        if moment in ("telling", "failing") and content == DONE:
             reached.set()
             await until(go.is_set)
-        elif moment == "ending":  # the command has the session, and its answer goes out before "third" starts
+        elif moment == "ending" and not world.runner._is_session_running(KEY):
+            # The command has the session, and its answer goes out before "third" starts.
             finish.set()
             await until(lambda: all(w.finished() for w in world.runner._session_state(KEY).persistent.turn_workers))
         return await send(chat_id, content, *args, **kwargs)
@@ -658,10 +659,14 @@ async def test_a_command_during_a_rollback_ends_the_edit(world, monkeypatch, ids
         monkeypatch.setattr(adapter, "settle_messages", slow_settle)
     if moment == "rewinding":
         monkeypatch.setattr(SessionDB, "rewind_to_message", slow_rewind)
-    if moment in ("ending", "telling"):
+    if moment in ("ending", "telling", "failing"):
         monkeypatch.setattr(adapter, "send", slow_send)
-    world.discord.send(third, "third")
-    await until(lambda: adapter._pending_messages.get(KEY))
+    broken = AsyncMock(side_effect=RuntimeError("broken"))
+    if moment == "failing":
+        monkeypatch.setattr(world.runner, "_handle_reset_command", broken)
+    for message_id, text in ((third, "third"), (fourth, "fourth")):
+        world.discord.send(message_id, text)
+        await until(lambda: world.runner._find_queued_copy_by_message_id(KEY, message_id, adapter))
     world.discord.edit(second, "changed")
     await until(lambda: not world.runner._is_session_running(KEY))
     if moment != "ending":
@@ -669,21 +674,27 @@ async def test_a_command_during_a_rollback_ends_the_edit(world, monkeypatch, ids
         await until(reached.is_set)
     posted = len(world.discord.posts)
     world.discord.send(stop, command)
-    await until(lambda: len(world.discord.posts) > posted)
+    await until(lambda: len(world.discord.posts) > posted or broken.called)
     go.set()
     finish.set()
-    await world.says("answer to third")
+    await world.says("answer to fourth")
     await until(lambda: any(text.startswith(TAKEN) for text in world.discord.texts))
     await world.idle()
-    cut = moment in ("rewinding", "telling")
-    kept = [] if command != "/stop" else ["first"] if cut else ["first", "second"]
+    cut = moment not in ("ending", "settling")
+    kept = ["first"] if cut else ["first", "second"]
+    if command == "/new" and moment != "failing":
+        kept = []
     assert [text for text in world.discord.texts if "edited message" in text] == [
-        *([DONE] if moment == "telling" else []), TAKEN_CUT if cut else TAKEN]
-    assert world.model.asked[2:] == [[*kept, "third"]] and "too late" not in world.discord.texts
+        *([DONE] if moment in ("telling", "failing") else []), TAKEN_CUT if cut else TAKEN]
+    assert world.model.asked[2:] == [[*kept, "third"], [*kept, "third", "fourth"]]
+    assert "too late" not in world.discord.texts
+    if moment == "failing":
+        return  # recovery runs the /new that failed again, which ends this conversation
+    world.discord.post(fifth, "fifth")
     await world.restart()
-    await world.say((fourth, "fourth"))
+    await world.says("answer to fifth")
     await asyncio.sleep(1)
-    assert world.model.asked[3:] == [[*kept, "third", "fourth"]]
+    assert world.model.asked[4:] == [[*kept, "third", "fourth", "fifth"]]
 
 
 @pytest.mark.asyncio
