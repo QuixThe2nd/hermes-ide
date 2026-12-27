@@ -77,6 +77,11 @@ def routed_from(source: Any) -> Optional[Tuple[str, str]]:
     return _surface(source) if runs_elsewhere(source) else None
 
 
+def _log_refusal(session_key: str, source: Any, reason: str) -> None:
+    logger.info("Session %s does not handle a message in %s: %s", session_key,
+                source.thread_id or source.chat_id, reason)
+
+
 class GatewaySessionRouteMixin:
     """Resolving a route, holding it to its rules, and what the model is told about it."""
 
@@ -112,16 +117,26 @@ class GatewaySessionRouteMixin:
             return source
         note, key, session_id, user_id = (
             str(found.get(name) or "") for name in ("note", "session_key", "session_id", "user_id"))
-        if not key or user_id != str(source.user_id or ""):
+        if not key:
+            return replace_source(source, route=SessionRoute(note))
+        if user_id != str(source.user_id or ""):
+            _log_refusal(key, source, "the sender is not the user it was named for")
             return replace_source(source, route=SessionRoute(note))
         own = replace_source(source, participant_session=True)
         own_key = self._session_key_for_source(own)
         detached = self.session_store.get_session_metadata(own_key, _DETACHED, False)
         command = event.get_command()
-        if not (detached or self._awaits_input(own_key)) and (
-                not command or command in _OWN_TURN_COMMANDS and self._turn_surface(key) == _surface(source)):
-            if home := self._route_home(source, key, session_id):
+        if not command or command in _OWN_TURN_COMMANDS and self._turn_surface(key) == _surface(source):
+            home = None
+            if detached:
+                refusal = "the sender chose another session for this thread"
+            elif self._awaits_input(own_key):
+                refusal = "the sender's own session in this thread awaits the message"
+            else:
+                home, refusal = self._route_home(source, key, session_id)
+            if home:
                 return replace_source(source, route=SessionRoute(note, key, session_id, home))
+            _log_refusal(key, source, refusal)
         return replace_source(own, route=SessionRoute(note, history_id="" if detached else session_id))
 
     def _awaits_input(self, session_key: str) -> bool:
@@ -134,28 +149,50 @@ class GatewaySessionRouteMixin:
             or clarify_gateway.get_pending_for_session(session_key, include_choice_prompts=True)
             or slash_confirm.get_pending(session_key))
 
-    def _route_home(self, source: Any, session_key: str, session_id: str) -> Any:
-        """The chat of the named session if it is live and *source*'s sender may use it, else None."""
+    def _tip_row(self, session_key: str, session_id: str) -> Optional[dict]:
+        """The database row of the session that *session_id* goes on in after its compressions."""
+        db = self.session_store._db_for_key(session_key)
+        return db.get_session(db.get_compression_tip(session_id) or session_id)
+
+    def _route_home(self, source: Any, session_key: str, session_id: str) -> Tuple[Any, str]:
+        """The chat of the named session if it is live and *source*'s sender may use it, else None
+        and the check that refused it."""
         store = self.session_store
         entry = store.lookup_by_session_key(session_key)
         origin = entry and entry.origin
         own_key = self._session_key_for_source(replace_source(source, route=None))
-        if (not origin or entry.suspended or entry.transport_profile != transport_profile_of(source)
-                or store._profile_from_session_key(session_key) != store._profile_from_session_key(own_key)
-                or not self._may_use_session_of(origin, source)):
-            return None
-        db = store._db_for_key(session_key)
-        tip = db.get_compression_tip(entry.session_id) or entry.session_id
-        row = db.get_session(tip)
-        if not row or row["end_reason"] or tip != (db.get_compression_tip(session_id) or session_id):
-            return None
+        if not origin:
+            return None, "its chat is not on record"
+        if entry.suspended:
+            return None, "it is suspended"
+        if store._profile_from_session_key(session_key) != store._profile_from_session_key(own_key):
+            return None, "it belongs to another profile"
+        if not self._may_use_session_of(origin, source):
+            return None, "the sender may not use its chat"
+        row = self._tip_row(session_key, entry.session_id)
+        if not row:
+            return None, "it is not in the database"
+        if row["end_reason"]:
+            return None, f"it ended ({row['end_reason']})"
+        if row["id"] != (store._db_for_key(session_key).get_compression_tip(session_id) or session_id):
+            return None, "its chat went on to another session"
+        # Entries written before the field existed name no receiving bot; the row may. Either can
+        # refuse, and without any the bot is unknown: neither the origin nor the key tells it.
+        receiver, recorded = transport_profile_of(source), {entry.transport_profile}
+        if self._multiplex_on():
+            recorded = set(filter(None, (entry.transport_profile, row["transport_profile"])))
+        if recorded != {receiver}:
+            return None, (f"its receiving bot is {' and '.join(sorted(map(str, recorded))) or 'unknown'}, "
+                          f"the message came through {receiver}")
         home = self._get_cached_session_source(session_key) or origin
         if self._is_shared_session_source(home):
             home = dataclasses.replace(
                 home, user_id=source.user_id, user_id_alt=source.user_id_alt, user_name=source.user_name)
         # The receiving bot's provenance on the origin's chat.
         home = replace_source(source, **{f.name: getattr(home, f.name) for f in dataclasses.fields(home)})
-        return home if self._session_key_for_source(home) == session_key else None
+        if self._session_key_for_source(home) != session_key:
+            return None, "its chat now has another session key"
+        return home, ""
 
     def _may_use_session_of(self, origin: Any, source: Any) -> bool:
         return origin.platform == source.platform and (
@@ -211,11 +248,12 @@ class GatewaySessionRouteMixin:
         route = _route(source)
         if not runs_elsewhere(source):
             return True
-        if await asyncio.to_thread(self._route_home, source, route.session_key, route.session_id):
+        home, refusal = await asyncio.to_thread(self._route_home, source, route.session_key, route.session_id)
+        if home:
             return True
         if getattr(event, "internal", False):
             # A turn going on after a restart: nothing would route it afresh, and its session is gone.
-            logger.info("Not resuming a turn of %s: that session ended", route.session_key)
+            logger.info("Not resuming a turn of %s: %s", route.session_key, refusal)
             return False
         again = copy.copy(event)
         again._goal_intent_task = None  # classified for the session that ended
@@ -244,12 +282,17 @@ class GatewaySessionRouteMixin:
             return own
         try:
             source = SessionSource.from_dict(kept["source"])
-            restore_identity(source, runner=self, transport_profile=entry.transport_profile)
-            home = self._route_home(source, entry.session_key, kept["session_id"])
+            transport = entry.transport_profile or (
+                self._tip_row(entry.session_key, entry.session_id) or {}).get("transport_profile")
+            restore_identity(source, runner=self, transport_profile=transport)
+            home, refusal = self._route_home(source, entry.session_key, kept["session_id"])
         except Exception:
             logger.warning("Could not restore where the turn of %s is answered", entry.session_key, exc_info=True)
             return own
-        return own if home is None else replace_source(
+        if home is None:
+            _log_refusal(entry.session_key, source, refusal)
+            return own
+        return replace_source(
             source, route=SessionRoute(kept["note"], entry.session_key, kept["session_id"], home))
 
     async def _route_notes(self, source: Any, session_key: str) -> List[str]:
@@ -271,14 +314,13 @@ class GatewaySessionRouteMixin:
         from gateway.session import SessionSource
 
         db = self.session_store._db_for_key(session_key)
-        session_id = db.get_compression_tip(session_id) or session_id
-        row = db.get_session(session_id)
+        row = self._tip_row(session_key, session_id)
         if not row or not row.get("origin_json") or not self._may_use_session_of(
                 SessionSource.from_dict(json.loads(row["origin_json"])), source):
             return ""
         lines, room = [], _HISTORY_CHARS
         for message in reversed(db.get_messages_as_conversation(
-                session_id, include_ancestors=True, include_compacted=True)):
+                row["id"], include_ancestors=True, include_compacted=True)):
             text = flatten_message_text(message.get("content")).strip()
             if message["role"] not in ("user", "assistant") or message.get("display_kind") or not text:
                 continue

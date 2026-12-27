@@ -177,9 +177,10 @@ def gateway(tasks, hermes, monkeypatch):  # noqa: F811
         monkeypatch.setattr(run_agent.AIAgent, name, lambda self, *_a, **_k: None)
     runners = []
 
-    def start():
+    def start(multiplex=True):
         """A gateway process on the same home; the one before it is gone as after a crash."""
-        runner = gateway_run.GatewayRunner(GatewayConfig(sessions_dir=hermes / "sessions", multiplex_profiles=True))
+        runner = gateway_run.GatewayRunner(
+            GatewayConfig(sessions_dir=hermes / "sessions", multiplex_profiles=multiplex))
         monkeypatch.setattr(runner, "_resolve_session_agent_runtime", lambda **_: ("gpt-5-codex", {
             "base_url": "https://chatgpt.com/backend-api/codex", "api_key": "k", "api_mode": "codex_responses",
             "provider": "openai-codex", "skip_memory": True}))
@@ -303,20 +304,42 @@ async def test_reply_carries_the_open_question(gateway):
     assert "Rye or wheat?" not in json.dumps((await gateway.ask("msg-thanks", chat=task["thread_id"]))["input"][-1])
 
 
+def _older_install(gateway, origin, entry=None, row=None):
+    """Store the creating session as an older gateway left it: its routing entry and its live row name
+    these receiving bots. The next gateway that starts loads that."""
+    gateway.store.lookup_by_session_key(origin.session_key).transport_profile = entry
+    gateway.store._save()
+    gateway.store._db_for_key(origin.session_key)._execute_write(lambda db: db.execute(
+        "UPDATE sessions SET transport_profile = CASE WHEN end_reason IS NULL THEN ? END", (row,)))
+
+
 @pytest.mark.asyncio
-async def test_reply_follows_the_creating_session_through_compression(gateway):
-    task, origin = await gateway.task()
-    parent, db = origin.session_id, gateway.store._db
+@pytest.mark.parametrize("bot, older, multiplex", [
+    ("default", False, True), ("default", True, True), ("work", True, True),
+    ("default", True, False)])  # an install that has gone back to one profile
+async def test_reply_follows_the_creating_session_through_compression(gateway, bot, older, multiplex):
+    task, origin = await gateway.task(bot)
+    parent, db = origin.session_id, gateway.store._db_for_key(origin.session_key)
     db.end_session(parent, "compression")
     db.create_session("continued", "discord", user_id=OWNER, session_key=origin.session_key, chat_id=DM,
                       chat_type="dm", parent_session_id=parent)
     db.append_message("continued", "user", "the summary of before")
     db.append_message("continued", "assistant", "understood")
+    if older:
+        _older_install(gateway, origin, row=bot)
+        gateway = gateway.start(multiplex=multiplex)
+        assert gateway.store.lookup_by_session_key(origin.session_key).transport_profile is None
 
-    assert "the summary of before" in _text(await gateway.ask("msg-reply", chat=task["thread_id"]))
-    assert gateway.answers("msg-reply") == [task["thread_id"]]
+    assert "the summary of before" in _text(await gateway.ask("msg-reply", chat=task["thread_id"], bot=bot))
+    assert gateway.answers("msg-reply", bot) == [task["thread_id"]]
     assert gateway.entry(DM).session_id == "continued"
+    # It ran there, not in a session of the thread that opens with a copy of these messages.
+    assert "msg-reply" in json.dumps(gateway.store._db_for_key(origin.session_key).get_messages("continued"))
+    assert gateway.entry(task["thread_id"]) is None
     assert gateway.row(origin, parent)["end_reason"] == "compression"
+    # From here on the entry says it itself, also to the next gateway.
+    stored = gateway.start().store.lookup_by_session_key(origin.session_key)
+    assert (stored.session_id, stored.transport_profile) == ("continued", bot if multiplex else None)
 
 
 async def _restarted(gateway, origin):
@@ -331,9 +354,10 @@ async def _restarted(gateway, origin):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bot", ["default", "work"])
-@pytest.mark.parametrize("last", ["thread", "dm"])
-async def test_a_turn_cut_off_by_a_restart_goes_on_in_its_own_chat(gateway, bot, last):
+@pytest.mark.parametrize("bot, last, older", [
+    ("default", "thread", False), ("default", "dm", False), ("work", "thread", False), ("work", "dm", False),
+    ("default", "thread", True), ("work", "thread", True)])
+async def test_a_turn_cut_off_by_a_restart_goes_on_in_its_own_chat(gateway, bot, last, older):
     task, origin = await gateway.task(bot)
     here, there = (task["thread_id"], DM) if last == "thread" else (DM, task["thread_id"])
     await gateway.say("msg-before", chat=there, bot=bot)
@@ -341,6 +365,8 @@ async def test_a_turn_cut_off_by_a_restart_goes_on_in_its_own_chat(gateway, bot,
     async with asyncio.timeout(20):
         while not gateway.runner._snapshot_running_agents():
             await asyncio.sleep(0.01)
+    if older:
+        _older_install(gateway, origin, row=bot)
     await gateway.runner._notify_active_sessions_of_shutdown()
     assert gateway.bots[bot].sent[-1][0] == here
 
@@ -450,10 +476,18 @@ async def test_a_command_in_the_creating_chat_keeps_a_waiting_reply(gateway, com
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bot, ending", [("default", "new"), ("work", "new"), ("default", "suspended"),
-                                         ("default", "deleted"), ("default", "incomplete")])
-async def test_reply_falls_back_to_its_own_session(gateway, bot, ending):
+@pytest.mark.parametrize("bot, ending, check", [
+    ("default", "new", "another session"), ("work", "new", "another session"),
+    ("default", "suspended", "suspended"), ("default", "deleted", "database"),
+    ("default", "incomplete", "agent_close"),
+    # Received by another bot, going by (the routing entry, the session's row); or nobody knows which.
+    ("default", ("work", "default"), "bot"), ("default", ("default", "work"), "bot"),
+    ("default", (None, "work"), "bot"), ("default", (None, None), "bot")])
+async def test_reply_falls_back_to_its_own_session(gateway, bot, ending, check, caplog):
     task, origin = await gateway.task(bot)
+    if isinstance(ending, tuple):
+        _older_install(gateway, origin, *ending)
+        gateway = gateway.start()
     session, db = origin.session_id, gateway.store._db_for_key(origin.session_key)
     if ending == "new":
         await gateway.say("/new", bot=bot)
@@ -461,11 +495,13 @@ async def test_reply_falls_back_to_its_own_session(gateway, bot, ending):
         gateway.store.suspend_session(origin.session_key)
     elif ending == "deleted":
         db.delete_session(session)
-    else:
+    elif ending == "incomplete":
         db.end_session(session, "agent_close")
     closed = db.get_session(session)
 
-    first = _text(await gateway.ask("msg-reply", chat=task["thread_id"], bot=bot))
+    with caplog.at_level("INFO", logger="gateway.session_route"):
+        first = _text(await gateway.ask("msg-reply", chat=task["thread_id"], bot=bot))
+    refusals = [r.getMessage() for r in caplog.records if r.name == "gateway.session_route"]
     second = _text(await gateway.ask("msg-more", chat=task["thread_id"], bot=bot))
     assert gateway.answers("msg-reply", bot) == gateway.answers("msg-more", bot) == [task["thread_id"]]
     assert WHAT in first and "msg-reply" in second
@@ -474,6 +510,8 @@ async def test_reply_falls_back_to_its_own_session(gateway, bot, ending):
     assert (row and (row["ended_at"], row["end_reason"])) == (closed and (closed["ended_at"], closed["end_reason"]))
     if ending != "incomplete":
         assert "msg-reply" not in _text(await gateway.ask("msg-dm", bot=bot))
+    refusal, = refusals
+    assert check in refusal and "msg-reply" not in refusal
 
 
 @pytest.mark.asyncio
@@ -520,6 +558,26 @@ async def test_only_the_owner_reaches_the_creating_session(gateway, closed):
         assert gateway.answers(message, who.get("bot", "default")) == [task["thread_id"]]
     said = _text(await gateway.ask("msg-again", chat=task["thread_id"]))
     assert "msg-reply" in said and not any(message in said for message in strangers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("who, named_for, check", [
+    ({"user": OTHER}, OWNER, "sender"), ({"user": OTHER}, OTHER, "sender"), ({"bot": "work"}, OWNER, "profile")])
+async def test_a_session_named_for_the_wrong_sender_is_refused(gateway, monkeypatch, caplog, who, named_for, check):
+    """The plugin names a session only to its owner; the gateway does not rely on that."""
+    from hermes_cli import lifecycle
+
+    task, origin = await gateway.task()
+    invoke, named = lifecycle.invoke_hook, {
+        "user_id": named_for, "session_key": origin.session_key, "session_id": origin.session_id}
+    monkeypatch.setattr(lifecycle, "invoke_hook", lambda hook, **event: (
+        [named] if hook == "resolve_session_route" else invoke(hook, **event)))
+    with caplog.at_level("INFO", logger="gateway.session_route"):
+        said = _text(await gateway.ask("msg-other", chat=task["thread_id"], **who))
+    refusal, = [r.getMessage() for r in caplog.records if r.name == "gateway.session_route"]
+    assert check in refusal and "msg-other" not in refusal
+    assert SECRET not in said and gateway.answers("msg-other", who.get("bot", "default")) == [task["thread_id"]]
+    assert "msg-other" not in json.dumps(gateway.store._db_for_key(origin.session_key).get_messages(origin.session_id))
 
 
 @pytest.mark.asyncio
