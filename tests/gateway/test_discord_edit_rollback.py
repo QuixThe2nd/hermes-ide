@@ -6,6 +6,7 @@ the hub socket, the gateway's adapter and runner, the agent and its SessionDB.
 
 import asyncio
 import json
+import re
 import sys
 import threading
 from types import SimpleNamespace
@@ -28,6 +29,7 @@ from plugins.platforms.discord.adapter import DiscordAdapter
 from plugins.platforms.discord.hub import DiscordHubServer
 from plugins.platforms.discord.hub_client import DiscordHubClientAdapter
 from run_agent import AIAgent
+from tools import slash_confirm
 
 ALICE, BOB, BOT = "7", "8", "999"
 KEY = "agent:main:discord:dm:42"
@@ -81,23 +83,23 @@ class Discord:
     def _user(user_id):
         return {"id": user_id, "username": f"user{user_id}", "discriminator": "0", "avatar": None, "bot": user_id == BOT}
 
-    def _message(self, message_id, text, author, edited=None):
+    def _message(self, message_id, text, author, edited=None, **extra):
         return {"id": message_id, "channel_id": "42", "author": self._user(author), "content": text, "type": 0,
                 "timestamp": "2026-01-01T00:00:00+00:00", "edited_timestamp": edited, "tts": False, "pinned": False,
-                "mention_everyone": False, "mentions": [], "mention_roles": [], "attachments": [], "embeds": []}
+                "mention_everyone": False, "mentions": [], "mention_roles": [], "attachments": [], "embeds": [], **extra}
 
     def _push(self, event, data):
         self.client.loop.call_soon_threadsafe(getattr(self.client._connection, f"parse_{event}"), data)
 
-    def send(self, message_id, text, author=ALICE):
-        self._push("message_create", self._message(message_id, text, author))
+    def send(self, message_id, text, author=ALICE, **extra):
+        self._push("message_create", self._message(message_id, text, author, **extra))
 
-    def edit(self, message_id, text, author=ALICE, *, forget=False):
+    def edit(self, message_id, text, author=ALICE, *, forget=False, **extra):
         if forget:
             self.client.loop.call_soon_threadsafe(self.client._connection._messages.clear)
         self.edits += 1
         edited = f"2026-01-01T00:00:{self.edits:02d}+00:00"
-        self._push("message_update", self._message(message_id, text, author, edited))
+        self._push("message_update", self._message(message_id, text, author, edited, **extra))
 
     def click(self, label, prompt=-1, user=ALICE):
         message_id, post = self.prompts[prompt]
@@ -203,6 +205,9 @@ class World:
         for message_id, text in messages:
             self.discord.send(message_id, text)
             await self.says(f"answer to {text}")
+        await self.idle()
+
+    async def idle(self):
         adapter = self.runner.adapters[Platform.DISCORD]
         await until(lambda: not self.runner._is_session_running(KEY) and KEY not in adapter._active_sessions)
 
@@ -272,6 +277,27 @@ async def test_editing_the_latest_message_runs_it_again_each_time(world, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_the_rerun_keeps_the_replied_to_message_and_the_attachment(world, monkeypatch):
+    monkeypatch.setattr(discord.http.HTTPClient, "get_from_cdn", AsyncMock(return_value=b"what the file says"))
+    url = "https://cdn.invalid/notes.txt"
+    extra = {"type": 19, "message_reference": {"message_id": "9", "channel_id": "42"},
+             "referenced_message": world.discord._message("9", "an earlier answer", BOT),
+             "attachments": [{"id": "1", "filename": "notes.txt", "size": 18, "url": url, "proxy_url": url,
+                              "content_type": "text/plain"}]}
+    await world.say(("10", "first"))
+    world.model.script += [{"content": "second reply"}, {"content": "changed reply"}]
+    world.discord.send("11", "second", **extra)
+    await world.says("second reply")
+    await world.idle()
+    world.discord.edit("11", "changed", **extra)
+    await world.says("changed reply")
+    # Each download is saved under a name of its own.
+    sent, rerun = ([re.sub(r"doc_\w+_notes", "notes", turn) for turn in turns] for turns in world.model.asked[1:])
+    assert "an earlier answer" in sent[-1] and "what the file says" in sent[-1] and sent[-1].endswith("second")
+    assert rerun == ["first", sent[-1].removesuffix("second") + "changed"]
+
+
+@pytest.mark.asyncio
 async def test_updates_that_are_not_the_authors_edit_change_nothing(world, monkeypatch):
     await world.say(("10", "first"), ("11", "second"))
     before = len(world.discord.posts)
@@ -306,7 +332,7 @@ async def test_a_running_reply_is_stopped_before_the_history_changes(world):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ending", ["approved", "cancelled", "stale", "superseded"])
+@pytest.mark.parametrize("ending", ["approved", "cancelled", "expired", "stale", "superseded"])
 async def test_an_older_message_waits_for_its_author(world, ending):
     await world.say(("10", "first"), ("11", "second"), ("12", "third"))
     world.discord.edit("10", "changed")
@@ -315,6 +341,10 @@ async def test_an_older_message_waits_for_its_author(world, ending):
     world.discord.click("Approve Once", user=BOB)
     if ending == "cancelled":
         world.discord.click("Cancel")
+    if ending == "expired":
+        slash_confirm._pending[KEY]["created_at"] = 0
+        world.discord.click("Approve Once")
+        await world.says("This prompt is no longer active. Nothing was changed.")
     if ending == "stale":
         await world.say(("13", "fourth"))
         world.discord.click("Approve Once")
@@ -326,7 +356,7 @@ async def test_an_older_message_waits_for_its_author(world, ending):
         await world.says("This prompt is no longer active. Nothing was changed.")
     unchanged = ["first", "second", "third", *(["fourth"] if ending == "stale" else [])]
     assert world.history == unchanged and DONE not in world.discord.texts
-    if ending in ("cancelled", "stale"):
+    if ending in ("cancelled", "expired", "stale"):
         await world.say(("14", "fifth"))
         assert world.model.asked[-1] == [*unchanged, "fifth"]
         return
