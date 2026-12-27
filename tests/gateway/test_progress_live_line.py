@@ -13,7 +13,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent.display import get_tool_emoji
 from gateway import progress_live_line
 from gateway.platforms.base import SendResult
 from gateway.run_turn_runner import TurnRunner
@@ -243,11 +242,9 @@ def test_header_decision_matches_the_shared_table(case):
 
 @pytest.mark.asyncio
 async def test_short_text_heads_its_rows_on_one_card_and_is_never_a_message():
-    tools = ("terminal", "search_files", "read_file")
-    adapter, consumer = await turn(TEXT, *tools)
-    (card,) = adapter.bubbles.values()
-    header, *rows = card.split("\n")[1:-1]
-    assert (header, [row.split()[0] for row in rows]) == (TEXT, [get_tool_emoji(tool, default="⚙️") for tool in tools])
+    adapter, consumer = await turn(TEXT, "terminal", "search_files", "read_file", "terminal", "read_file")
+    assert list(adapter.bubbles.values()) == [box(
+        TEXT, "💻 Step 0", "🔎 Searching files to step 1", "📖 Reading to step 2", "💻 Step 3", "📖 Reading to step 4")]
     assert [text for text in adapter.frames if TEXT in text and not text.startswith("```")] == []
     assert consumer.has_durably_delivered_text(TEXT)  # an identical final is not sent again
 
@@ -255,8 +252,10 @@ async def test_short_text_heads_its_rows_on_one_card_and_is_never_a_message():
 @pytest.mark.parametrize("case", _TABLE["messages"], ids=lambda c: c["name"])
 @pytest.mark.asyncio
 async def test_other_text_stays_one_message_of_its_own(case):
-    adapter, _ = await turn(case["text"], *case["tools"], **case.get("turn", {}))
+    (adapter, _), (bare, _) = await asyncio.gather(
+        *(turn(text, *case["tools"], **case.get("turn", {})) for text in (case["text"], "")))
     assert [frame for frame in adapter.frames if case["text"] in frame] == [case["text"]]
+    assert list(adapter.bubbles.values()) == [case["text"], *bare.bubbles.values()]  # same rows as without the text
 
 
 @pytest.mark.parametrize("options", [{"interim": False}, {"streamed": TEXT}])
