@@ -14,14 +14,14 @@ import subprocess
 import sys
 from pathlib import Path
 
+from hermes_constants import CLI_COMMAND_NAMES
 from hermes_state_dbfile import _is_ephemeral_port_zero_backend
 
+# Ways this program's command line spells its own name.
+_LAUNCHERS = (*sorted(CLI_COMMAND_NAMES), "hermes_cli.main", "hermes_cli/main.py")
 # Cmdline substrings identifying the long-lived server (``serve`` = the headless name Desktop
 # spawns; reaped on update for the same reason).
-_DASHBOARD_PATTERNS = tuple(
-    f"{launcher} {cmd}"
-    for cmd in ("dashboard", "serve")
-    for launcher in ("hermes", "hermes_cli.main", "hermes_cli/main.py"))
+_DASHBOARD_PATTERNS = tuple(f"{launcher} {cmd}" for cmd in ("dashboard", "serve") for launcher in _LAUNCHERS)
 _PS_RUN_KWARGS = dict(capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
@@ -913,8 +913,7 @@ def _parse_dashboard_runtime(command: str) -> tuple[str, str, int] | None:
     """Best-effort parse of a dashboard/server cmdline into mode, host, and port."""
     mode = None
     for candidate in ("dashboard", "serve"):
-        patterns = (f"hermes {candidate}", f"hermes_cli.main {candidate}", f"hermes_cli/main.py {candidate}")
-        if any(pattern in command for pattern in patterns):
+        if any(f"{launcher} {candidate}" in command for launcher in _LAUNCHERS):
             mode = candidate
             break
     if mode is None:

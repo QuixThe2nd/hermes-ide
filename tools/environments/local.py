@@ -14,7 +14,7 @@ import time
 from collections.abc import Mapping
 from pathlib import Path
 
-from hermes_constants import get_process_hermes_home
+from hermes_constants import CLI_COMMAND_NAMES, get_process_hermes_home
 from tools.environments.base import BaseEnvironment
 from tools.environments.base_output import _pipe_stdin
 from tools.environments.local_env_policy import (
@@ -457,7 +457,7 @@ def _resolve_hermes_bin_dir() -> str | None:
     shim = "hermes"
     if which:
         candidate = os.path.dirname(which)
-    elif (os.path.isabs(argv0) and (base == "hermes" or base.startswith("hermes."))
+    elif (os.path.isabs(argv0) and base.split(".", 1)[0] in CLI_COMMAND_NAMES
             and os.path.isfile(argv0)):
         candidate = os.path.dirname(argv0)
     else:

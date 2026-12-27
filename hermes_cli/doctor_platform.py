@@ -445,9 +445,34 @@ def _check_gateway_supervision(should_fix: bool, f: Finding) -> None:
 
 @doctor_check()
 def _check_command_installation(should_fix: bool, f: Finding) -> None:
-    """Venv entry point and the ~/.local/bin (or $PREFIX/bin) symlink."""
+    """Venv entry point, the ~/.local/bin (or $PREFIX/bin) symlink, and the mesmer command."""
     from hermes_cli.doctor import PROJECT_ROOT
     _section("Command Installation")
+    _check_hermes_launcher(should_fix, f)
+    _check_mesmer_command(PROJECT_ROOT, should_fix, f)
+
+
+def _check_mesmer_command(root: Path, should_fix: bool, f: Finding) -> None:
+    from hermes_cli.mesmer_command import ensure_mesmer_command, find_mesmer_gaps
+    from hermes_cli.post_update import cli_exposure_enabled
+    if not cli_exposure_enabled():
+        return
+    if should_fix:
+        created, skipped = ensure_mesmer_command(root)
+        for path in created:
+            check_ok(f"Created {path}", "(same program as hermes)")
+            f.fixed += 1
+    else:
+        missing, skipped = find_mesmer_gaps(root)
+        for path in missing:
+            check_warn(f"{path} not found", "(the mesmer command)")
+            f.issues.append(f"Missing {path} — run 'hermes doctor --fix'")
+    for reason in skipped:
+        check_warn("mesmer command", f"({reason})")
+
+
+def _check_hermes_launcher(should_fix: bool, f: Finding) -> None:
+    from hermes_cli.doctor import PROJECT_ROOT
     venv_bin = next((c for c in (PROJECT_ROOT / n / "bin" / "hermes" for n in ("venv", ".venv")) if c.exists()), None)
     if venv_bin is None:
         check_warn("Venv entry point not found", "(hermes not in venv/bin/ or .venv/bin/ — reinstall with pip install -e '.[all]')")

@@ -18,7 +18,8 @@ from typing import Dict, List, Optional, Tuple
 
 from hermes_cli.archive_safe import archive_root_dirs, make_targz, normalize_archive_parts, safe_extract_targz
 from hermes_constants import (
-    LOCAL_RUNTIME_ROOT_DIRS, clear_named_profile_deleted, mark_named_profile_deleted, named_profile_has_identity,
+    CLI_COMMAND_NAMES, LOCAL_RUNTIME_ROOT_DIRS, clear_named_profile_deleted, mark_named_profile_deleted,
+    named_profile_has_identity,
     named_profile_is_deleted, named_profile_is_live,
 )
 
@@ -414,7 +415,9 @@ def check_alias_collision(name: str) -> Optional[str]:
         validate_alias_name(canon)
     except ValueError as exc:
         return str(exc)
-    if canon in _RESERVED_NAMES:
+    # CLI_COMMAND_NAMES here rather than in _RESERVED_NAMES: an existing profile called "mesmer"
+    # must keep working, but a wrapper of that name would replace the product's own command.
+    if canon in _RESERVED_NAMES or canon in CLI_COMMAND_NAMES:
         return f"'{canon}' is a reserved name"
     if canon in _HERMES_SUBCOMMANDS:
         return f"'{canon}' conflicts with a hermes subcommand"
@@ -1374,15 +1377,16 @@ _PYTHON_INTERPRETER_RE = re.compile(r"^python[\d.]*w?(\.exe)?$")
 # Console-script entry points this project ships (pyproject.toml [project.scripts]).
 # argv[1] is matched against exact names, not ``startswith("hermes")``: with a bare
 # interpreter argv[0], argv[1] can be ANY user script ("hermes-notes.py").
-_HERMES_CONSOLE_SCRIPT_NAMES = frozenset({"hermes", "hermes-agent"})
+_HERMES_CONSOLE_SCRIPT_NAMES = CLI_COMMAND_NAMES | {"hermes-agent"}
 
 
 def _is_hermes_argv(argv: list) -> bool:
-    """True for a Hermes process: entrypoint marker in argv, executable named ``hermes*``,
-    or a python interpreter directly exec'ing a known ``hermes`` console-script shim."""
+    """True for a Hermes process: entrypoint marker in argv, executable named ``hermes*`` or
+    ``mesmer``, or a python interpreter directly exec'ing a known console-script shim."""
     joined = " ".join(argv)
     exe_name = os.path.basename(argv[0]).lower()
-    if any(marker in joined for marker in _HERMES_ARGV_MARKERS) or exe_name.startswith("hermes"):
+    if (any(marker in joined for marker in _HERMES_ARGV_MARKERS) or exe_name.startswith("hermes")
+            or exe_name in CLI_COMMAND_NAMES):
         return True
     if len(argv) >= 2 and _PYTHON_INTERPRETER_RE.match(exe_name):
         script_name = os.path.basename(str(argv[1])).lower()

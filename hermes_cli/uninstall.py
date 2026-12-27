@@ -119,13 +119,18 @@ def remove_path_from_shell_configs():
 
 
 def remove_wrapper_script():
-    """Remove the hermes wrapper script if it exists."""
+    """Remove the command launchers this program installed, if they exist."""
     def _unlink_ours(wrapper: Path) -> bool:
+        # ``mesmer`` is only ever installed as a link to the ``hermes`` beside it.
+        if wrapper.name == "mesmer" and not (wrapper.is_symlink() and os.readlink(wrapper) == "hermes"):
+            return False
         # Only our wrapper (contains a hermes_cli / hermes-agent reference).
         content = wrapper.read_text(encoding="utf-8-sig")
         return _unlink_if('hermes_cli' in content or 'hermes-agent' in content, wrapper)
 
-    candidates = (bin_dir / name for bin_dir in _node_symlink_candidate_dirs() for name in ("hermes", "hermes-agent"))
+    # mesmer first: it is judged by reading the ``hermes`` it points at.
+    names = ("mesmer", "hermes", "hermes-agent")
+    candidates = (bin_dir / name for bin_dir in _node_symlink_candidate_dirs() for name in names)
     return _remove_each((w for w in candidates if w.exists()), _unlink_ours)
 
 

@@ -2296,6 +2296,16 @@ EOF
     chmod +x "$command_link_dir/hermes-agent"
     log_success "Installed hermes-agent launcher → $command_link_display_dir/hermes-agent"
 
+    # `mesmer` is the same program under the product's name. A relative link follows whatever
+    # `hermes` launcher sits beside it. Any other file of that name is not ours to replace.
+    local mesmer_link="$command_link_dir/mesmer"
+    if [ ! -e "$mesmer_link" ] && [ ! -L "$mesmer_link" ]; then
+        ln -s hermes "$mesmer_link"
+        log_success "Installed mesmer command → $command_link_display_dir/mesmer"
+    elif [ "$(readlink "$mesmer_link")" != "hermes" ]; then
+        log_warn "$command_link_display_dir/mesmer already exists and is not this program's command; left it unchanged (use 'hermes')"
+    fi
+
     # Also install the bundled claude-glm wrapper: delegate_claude_agent drives
     # Claude Code through it (z.ai anthropic-compatible endpoint, GLM primary +
     # flash fallback) and discovers it via CLAUDE_GLM_BIN → this dir → PATH, so

@@ -18,6 +18,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Optional
 
+from hermes_constants import CLI_COMMAND_NAMES
 from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
@@ -407,7 +408,7 @@ def _hermes_holder_subcommand(cmdline: str) -> str | None:
     """The actual Hermes SUBCOMMAND a venv-holder argv runs, or None (callers must NOT guess a label).
 
     Token-based, never substring (``chat --preserve-cache`` contains "serve"): find the ``hermes_cli.main`` /
-    ``hermes`` entry token, return the first following token that isn't a flag or a flag's value.
+    ``hermes`` / ``mesmer`` entry token, return the first following token that isn't a flag or a flag's value.
 
     Profile selectors (``--profile X``, ``-p X``) are skipped like the canonical gateway matcher does. See
     #90778.
@@ -420,7 +421,7 @@ def _hermes_holder_subcommand(cmdline: str) -> str | None:
     def _is_entry(i: int, token: str) -> bool:
         low = token.lower().strip('"')
         return (low.endswith("hermes_cli.main") and i > 0 and tokens[i - 1] == "-m") or (
-            low.rsplit("/", 1)[-1] == "hermes")
+            low.rsplit("/", 1)[-1] in CLI_COMMAND_NAMES)
 
     entry_idx = next((i for i, token in enumerate(tokens) if _is_entry(i, token)), None)
     if entry_idx is None:

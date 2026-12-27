@@ -885,8 +885,20 @@ def _print_profiles_without_credentials_notice() -> None:
     print_profiles_without_credentials_notice()
 
 
+def _link_mesmer_command() -> None:
+    from hermes_cli.mesmer_command import ensure_mesmer_command
+    from hermes_cli.post_update import _install_root, cli_exposure_enabled
+    if not cli_exposure_enabled():
+        return
+    created, skipped = ensure_mesmer_command(_install_root())
+    for path in created:
+        print(f"  ✓ Added the mesmer command: {path} (same program as hermes)")
+    for reason in skipped:
+        print(f"  ⚠ mesmer command: {reason}")
+
+
 def _print_post_update_notices_and_self_heals() -> None:
-    """Best-effort notices (FTS optimize, curator) and self-heals (FHS PATH, ACP launcher,
+    """Best-effort notices (FTS optimize, curator) and self-heals (FHS PATH, mesmer command,
     cua-driver refresh) that run after the summary."""
     from hermes_cli.update_cmd import _print_curator_first_run_notice, _print_curator_recent_run_notice
 
@@ -897,6 +909,7 @@ def _print_post_update_notices_and_self_heals() -> None:
         ('Curator first-run notice failed: %s', _print_curator_first_run_notice),
         ('Curator recent-run notice failed: %s', _print_curator_recent_run_notice),
         ('FHS PATH guard check failed: %s', _ensure_fhs_path_guard),
+        ('mesmer command link failed: %s', _link_mesmer_command),
         ('cua-driver refresh failed: %s', _refresh_cua_driver_after_update),
         ('Checkpoint footprint notice failed: %s', _print_checkpoint_footprint_notice),
         ('Plugin compat notice failed: %s', _print_plugin_compat_notice),
