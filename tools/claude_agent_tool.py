@@ -563,6 +563,7 @@ def delegate_claude_agent(
     tool_call_id: str | None = None,
     system_prompt_file: str | None = None,
     record: Optional[Callable[..., Any]] = None,
+    description: str = "",
 ) -> str:
     """Delegate one dev task to the Claude Code CLI.
 
@@ -758,6 +759,7 @@ def delegate_claude_agent(
             model_name=model_name,
             on_spawn=on_spawn,
             task_text=str(task),
+            description=description,
         )
 
     return _run_claude_agent_sync(
@@ -1027,6 +1029,7 @@ def _dispatch_claude_background(
     model_name: str,
     on_spawn: Optional[Callable[[Path], None]] = None,
     task_text: str = "",
+    description: str = "",
 ) -> str:
     """Return the background acceptance envelope, or a clear rejection.
 
@@ -1140,6 +1143,7 @@ def _dispatch_claude_background(
         tool="delegate_claude_agent",
         result_kind=RESULT_KIND_CLI_AGENT,
         goal=goal,
+        description=description,
         goals=[goal],
         runner=_runner,
         delegation_id=delegation_id,
@@ -1291,6 +1295,7 @@ def _handle_delegate_claude_agent(args, **kw):
         tool_call_id=kw.get("tool_call_id"),
         system_prompt_file=args.get("system_prompt_file"),
         record=kw.get("record"),
+        description=str(args.get("description") or ""),
     )
 
 

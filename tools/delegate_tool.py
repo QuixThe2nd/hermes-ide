@@ -863,7 +863,7 @@ _SUBAGENT_ONLY_PARAMS = (
 _CLAUDE_ONLY_PARAMS = ("allowed_tools", "permission_mode", "system_prompt_file")
 # Forwarded verbatim to the external backend when present. Delivery mode is
 # NOT among them: it is derived from the session in the backend's handler.
-_EXTERNAL_SHARED_PARAMS = ("model", "timeout_seconds")
+_EXTERNAL_SHARED_PARAMS = ("model", "timeout_seconds", "description")
 
 
 def _normalize_backend(value: Any) -> str:

@@ -222,7 +222,7 @@ def _configuration_error(name: str, error: Exception) -> str:
 
 def delegate_lane(
     lane_name: str, task: str, workdir: str, *, context: str = "",
-    timeout_seconds: int = 0, **dispatch_context,
+    timeout_seconds: int = 0, description: str = "", **dispatch_context,
 ) -> str:
     """Execute a lane's ordered model chain, advancing only on quota failures."""
     try:
@@ -260,7 +260,7 @@ def delegate_lane(
     if _ad.resolve_work_start_background():
         return _dispatch_lane_background(
             spec, task, prompt, workdir, context, timeout_seconds,
-            dispatch_context, claude_soul_file,
+            dispatch_context, claude_soul_file, description,
         )
     return _execute_lane_chain(
         spec, task, prompt, workdir, timeout_seconds, dispatch_context,
@@ -389,7 +389,7 @@ def resume_lane(run: Mapping[str, Any], task: str, evidence: Dict[str, Any]) -> 
 def _dispatch_lane_background(
     spec: Mapping[str, Any], task: str, prompt: str, workdir: str,
     context: str, timeout_seconds: int, dispatch_context: Dict[str, Any],
-    claude_soul_file: Optional[str],
+    claude_soul_file: Optional[str], description: str = "",
 ) -> str:
     """Detach the lane run on the async-delegation rail.
 
@@ -439,6 +439,7 @@ def _dispatch_lane_background(
         tool=f"delegate_{spec['name']}",
         result_kind=_ad.RESULT_KIND_LANE,
         goal=task,
+        description=description,
         runner=_runner,
         interrupt_fn=partial(interrupt_lane_children, delegation_id),
         delegation_id=delegation_id,
@@ -484,7 +485,8 @@ def _handle_registered_lane(lane_name, args, **kwargs):
     return delegate_lane(
         lane_name, str(args.get("task") or args.get("goal") or ""),
         str(args.get("workdir") or ""), context=str(args.get("context") or ""),
-        timeout_seconds=args.get("timeout_seconds", 0), **kwargs,
+        timeout_seconds=args.get("timeout_seconds", 0),
+        description=str(args.get("description") or ""), **kwargs,
     )
 
 
