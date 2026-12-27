@@ -48,6 +48,7 @@ class SessionRewindMixin:
     def rewind_user_turn(
         self, session_id: str, user_ordinal: int, *, warm_history: Optional[List[Dict[str, Any]]] = None,
         require_retryable: bool = False, require_composite: bool = False, adopt_row_ids: bool = False,
+        target_row: Optional[int] = None,
     ) -> RewindOutcome:
         """Rewind the active transcript to just before user turn ``user_ordinal`` (0 = oldest; negative counts
         back from the newest and clamps to the oldest, so ``-n`` is ``/undo n``). ``warm_history`` (CLI/TUI):
@@ -56,8 +57,9 @@ class SessionRewindMixin:
         ``require_retryable``: the live payload must be losslessly replayable as text (``ValueError`` from
         :func:`retryable_user_text` before any write). ``require_composite``: the target must be a compaction
         carrier. ``adopt_row_ids`` (TUI): copy durable ``_row_id`` identities onto the installed warm prefix so
-        clients can address follow-ups by row; the CLI leaves its history shape alone. Out-of-range /
-        wrong-shape targets raise :class:`RewindTargetUnavailableError`."""
+        clients can address follow-ups by row; the CLI leaves its history shape alone. ``target_row``: the turn's
+        durable row id, used instead of the ordinal. Out-of-range / wrong-shape targets raise
+        :class:`RewindTargetUnavailableError`."""
         from agent.context_compressor import (
             _DB_PERSISTED_MARKER, history_before_user_originated_turn, retryable_user_text,
             split_user_originated_turn)
@@ -67,6 +69,9 @@ class SessionRewindMixin:
         expected_active_ids = self.get_active_message_ids(session_id)
         durable = self.get_messages_as_conversation(session_id, include_row_ids=True)
         durable_user = _user_indices(durable)
+        if target_row is not None:
+            user_ordinal = next((ordinal for ordinal, index in enumerate(durable_user)
+                                 if durable[index].get("_row_id") == target_row), len(durable_user))
         if user_ordinal < 0:
             user_ordinal = max(len(durable_user) + user_ordinal, 0)
         if user_ordinal >= len(durable_user):

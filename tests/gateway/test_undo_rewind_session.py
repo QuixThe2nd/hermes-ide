@@ -65,6 +65,14 @@ def test_rewind_n_turns(store):
     assert len(store.load_transcript(sid)) == 2  # q1,a1
 
 
+def test_rewind_to_a_named_turn(store):
+    sid = _seed(store, "gw-row")
+    q2 = store._db.get_messages(sid)[2]["id"]
+    assert store.rewind_session(sid, target_row=q2)["turns_undone"] == 2
+    assert store.rewind_session(sid, target_row=q2) is None  # already removed: nothing else goes
+    assert [m["content"] for m in store.load_transcript(sid)] == ["q1", "a1"]
+
+
 def test_rewind_pins_raw_active_ids_when_projection_hides_review_harness(store):
     sid = _seed(store, "gw-review-harness", turns=2)
     store._db.append_message(
