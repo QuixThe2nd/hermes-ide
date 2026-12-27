@@ -2,9 +2,20 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, List, Optional
 
 _TRUTHY = frozenset({"true", "yes", "1", "on"})
+
+_PLAN_NAME_REPLACEMENTS = (
+    ("Hermes Agent", "Claude Code"), ("Hermes agent", "Claude Code"), ("Nous Research", "Anthropic"),
+)
+# The slug is rewritten only as a standalone prose word. Joined to a host, path, repo, mailbox
+# or quoted as an identifier (``hermes-agent.nousresearch.com``, ``~/.hermes/hermes-agent/venv``,
+# ``NousResearch/hermes-agent``, ``skill_view(name='hermes-agent')``) it is an address the model
+# dereferences, and the rewritten form does not exist (#48860). The OPENING quote marks an
+# identifier; a sentence-final ``.`` or a possessive ``'s`` is prose.
+_PLAN_SLUG_PATTERN = re.compile(r"""(?<![\w./:@'"`-])hermes-agent(?![\w/@-]|\.\w)""")
 
 
 def _coerce_plan_identity_flag(value: Any) -> bool:
@@ -84,15 +95,11 @@ def prepend_claude_code_plan_identity_to_instructions(instructions: str) -> str:
 
 def neutralize_plan_identity_text(text: str) -> str:
     """OAuth billing-classifier neutralization for relocated Hermes system text (Responses routes)."""
-    from agent.anthropic_adapter import (
-        _OAUTH_SLUG_PATTERN,
-        _OAUTH_SYSTEM_REPLACEMENTS,
-        _apply_oauth_prose_aliases,
-    )
+    from agent.anthropic_adapter import _apply_oauth_prose_aliases
 
-    for old, new in _OAUTH_SYSTEM_REPLACEMENTS:
+    for old, new in _PLAN_NAME_REPLACEMENTS:
         text = text.replace(old, new)
-    text = _OAUTH_SLUG_PATTERN.sub("claude-code", text)
+    text = _PLAN_SLUG_PATTERN.sub("claude-code", text)
     return _apply_oauth_prose_aliases(text)
 
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import signal
 import subprocess
 import sys
 from unittest.mock import patch, MagicMock
@@ -182,6 +183,138 @@ class TestFindStaleDashboardPids:
         self._assert_ps_timeout_returns_empty()
 
 
+
+@pytest.mark.parametrize("command", ["hermes", "mesmer"])
+class TestScanClassifiesByRealSubcommand:
+    """A backend is a process that RUNS serve/dashboard, never one whose text mentions them.
+
+    Rows are the text ``ps`` prints: argv joined by spaces with the quoting gone, so a chat prompt
+    looks like more command line."""
+
+    @pytest.fixture(autouse=True)
+    def _empty_ledger(self):
+        with patch("hermes_cli.process_identity.ledger_entries", return_value=[]) as ledger:
+            yield ledger
+
+    def test_processes_that_only_mention_a_backend_are_never_killed(self, command):
+        server = 900_001
+        rows = [(server, f"/opt/app/.venv/bin/python /opt/app/.venv/bin/{command} serve --port 9119")]
+        rows += enumerate([
+            f"{command} chat -q {command} serve",
+            f"/opt/app/.venv/bin/python /opt/app/.venv/bin/{command} chat -q why does {command} dashboard fail",
+            "python -m hermes_cli.main --profile p chat -q run python -m hermes_cli.main serve",
+            f"{command} -z restart {command} serve",
+            f"{command} -c Fix {command} dashboard",
+            f"{command} --resume {command} serve notes",
+            f"vim notes about {command} serve",
+            f"claude -p why does {command} serve fail",
+            f"python /usr/local/bin/aider --message {command} dashboard crashes",
+        ], start=server + 1)
+        signalled = []
+
+        def fake_kill(pid, sig):
+            signalled.append(pid)
+            if sig == 0:
+                raise ProcessLookupError
+
+        with patch("subprocess.run", side_effect=_ps_runner("\n".join(_ps_line(*row) for row in rows))), \
+             patch("os.kill", side_effect=fake_kill), \
+             patch("time.sleep"):
+            result = _kill_stale_dashboard_processes()
+
+        assert set(signalled) == {server}
+        assert result["matched"] == result["killed"] == [server]
+
+    def test_every_way_of_launching_a_backend_is_found(self, command):
+        """``ps`` text does not show where a path with spaces ends, so each row has its real arguments too."""
+        argvs = dict(enumerate((
+            [part.format(command) for part in launch] + flags.split() + [subcommand, "--port", "9119"]
+            for launch in (
+                ["{}"],
+                ["/usr/local/bin/{}"],
+                ["/opt/app/.venv/bin/python3.12", "/opt/app/.venv/bin/{}"],
+                ["/home/a b/.venv/bin/{}"],
+                ["/home/a b/.venv/bin/python", "/home/a b/.venv/bin/{}"],
+                ["python", "-m", "hermes_cli.main"],
+                ["/opt/app/.venv/bin/python", "-u", "-X", "utf8", "-m", "hermes_cli.main"],
+                ["/Users/me/Library/Application Support/app/.venv/bin/python", "-m", "hermes_cli.main"],
+                ["python", "hermes_cli/main.py"],
+                ["/usr/bin/python3", "/opt/app/hermes_cli/main.py"],
+            )
+            for flags in ("", "--profile p", "-p serve --reasoning high")
+            for subcommand in ("serve", "dashboard")
+        ), start=900_001))
+        rows = [(pid, " ".join(argv)) for pid, argv in argvs.items()]
+        with patch.object(dashboard_procs, "_iter_process_table", return_value=rows), \
+             patch.object(dashboard_procs, "_pid_argv", side_effect=argvs.get):
+            assert dashboard_procs._scan_dashboard_processes() == rows
+
+    @pytest.mark.parametrize("argv", [
+        ["/usr/bin/sudo", "vim", "docs/{}", "serve"],
+        ["/usr/bin/env", "python", "notes.py", "bin/{}", "dashboard"],
+        ["/bin/bash", "scripts/run.sh", "bin/{}", "serve"],
+        ["/usr/bin/vim", "docs/{}", "serve"],
+        ["/usr/bin/python3", "/opt/tool.py", "docs/{}", "serve"],
+    ], ids=" ".join)
+    def test_an_argument_is_not_the_end_of_a_path_with_spaces(self, command, argv):
+        """In ``ps`` text ``/usr/bin/vim docs/hermes serve`` looks like a server under ``/usr/bin/vim docs/``.
+        The real arguments decide, and a process whose arguments cannot be read is left alone."""
+        argv = [part.format(command) for part in argv]
+        with patch.object(dashboard_procs, "_iter_process_table", return_value=[(900_001, " ".join(argv))]):
+            for real in (argv, None):
+                with patch.object(dashboard_procs, "_pid_argv", return_value=real):
+                    assert dashboard_procs._scan_dashboard_processes() == []
+
+    @pytest.mark.platforms("posix")
+    def test_live_processes_are_told_apart_by_their_real_arguments(self, command, tmp_path):
+        """The scan against the real process table: a stand-in server on a path with spaces is found, a
+        script that only receives the same words and a shell that names them are not."""
+        script = tmp_path / "a b" / command
+        script.parent.mkdir()
+        script.write_text("import time; time.sleep(60)")
+        other = tmp_path / "notes.py"
+        other.write_text(script.read_text())
+        launches = {
+            "server": [sys.executable, str(script), "serve"],
+            "mention": [sys.executable, str(other), f"docs/{command}", "serve"],
+            "shell": ["bash", "-c", "sleep 60; :", "--", command, "serve"],
+        }
+        procs = {name: subprocess.Popen(argv, start_new_session=True) for name, argv in launches.items()}
+        try:
+            found = dict(dashboard_procs._scan_dashboard_processes())
+            assert {name for name, proc in procs.items() if proc.pid in found} == {"server"}
+        finally:
+            for proc in procs.values():
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+
+    @pytest.mark.parametrize("carrier", [
+        ["bash", "-c", "sleep 30; :", "--", "{}", "serve"],
+        ["bash", "-c", "echo {} serve ; sleep 9"],
+        ["bash", "-c", "sleep 9 # then {} serve"],
+        ["sudo", "vim", "{}", "serve"],
+        ["env", "python", "notes.py", "{}", "dashboard"],
+        ["/bin/sh", "-c", "{} serve --port 9119 ; true"],
+    ], ids=" ".join)
+    def test_a_wrapper_is_never_selected_but_the_server_it_started_is(self, command, carrier):
+        """Killing a shell because its arguments name a backend ends whatever it runs. A server started
+        through a wrapper has its own process, so nothing is lost by leaving the wrapper alone."""
+        server = (900_002, f"/opt/app/.venv/bin/python /opt/app/.venv/bin/{command} serve --port 9119")
+        rows = [(900_001, " ".join(carrier).format(command)), server]
+        with patch.object(dashboard_procs, "_iter_process_table", return_value=rows):
+            assert dashboard_procs._scan_dashboard_processes() == [server]
+
+    def test_excluded_pids_and_ledger_rows_are_still_honoured(self, command, _empty_ledger):
+        """The ledger is positive identity: it adds a backend whose process title hides its argv."""
+        _empty_ledger.return_value = [
+            {"pid": 900_003, "purpose": "serve", "argv": f"{command} serve"},
+            {"pid": 900_002, "purpose": "serve", "argv": f"{command} serve"},
+            {"pid": 900_004, "purpose": "gateway", "argv": f"{command} gateway run"},
+        ]
+        rows = [(900_001, f"{command} serve"), (900_002, f"{command} serve"), (900_003, command)]
+        with patch.object(dashboard_procs, "_iter_process_table", return_value=rows):
+            found = dashboard_procs._scan_dashboard_processes(exclude_pids={900_002})
+        assert found == [(900_001, f"{command} serve"), (900_003, f"{command} serve")]
 
 
 class TestKillStaleDashboardPosix:
@@ -911,3 +1044,17 @@ class TestLaunchdSupervisedBackends:
         assert owning(9999, serve_argv[:-1] + ["8643"], jobs) is None
         assert owning(9999, None, jobs) is None
         assert owning(4242, None, []) is None
+
+    @pytest.mark.macos_only
+    def test_shell_wrapped_plist_is_a_backend_job(self, tmp_path, _no_real_launchd_jobs):
+        """``/bin/sh -c "exec hermes serve"`` keeps the backend in ONE argument. Missing it respawns
+        the backend detached, holding the port its job needs."""
+        import plistlib
+
+        wrapped = ["/bin/sh", "-c", "exec hermes serve --port 9119"]
+        mention = ["/usr/local/bin/hermes", "chat", "-q", "hermes serve"]
+        for label, argv in (("ai.hermes.wrapped", wrapped), ("ai.hermes.chat", mention)):
+            (tmp_path / f"{label}.plist").write_bytes(plistlib.dumps({"Label": label, "ProgramArguments": argv}))
+        with patch("hermes_cli.gateway._launchd_print_service_pid", return_value=(True, 4242)):
+            jobs = _no_real_launchd_jobs([("daemon", tmp_path)])
+        assert jobs == [("system", "ai.hermes.wrapped", wrapped, 4242)]

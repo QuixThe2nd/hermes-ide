@@ -16,7 +16,7 @@ def register(ctx) -> None:
         setup_fn=register_cli,
         handler_fn=drift_watch_command,
         description=(
-            "Inventory the live Hermes checkout's uncommitted drift on a timer, "
+            "Inventory the live Mesmer checkout's uncommitted drift on a timer, "
             "auto-capture a patch plus untracked copies whenever the drift set "
             "changes, and attribute writes via auditd where available. Read-only "
             "toward git state: it never reverts or deletes drift."

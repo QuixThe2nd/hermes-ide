@@ -1,19 +1,19 @@
 ---
 sidebar_position: 16
 title: "Persistent Goals"
-description: "Automatic standing goals: task-like messages start the loop, and Hermes keeps working across turns until it's done. Our take on the Ralph loop."
+description: "Automatic standing goals: task-like messages start the loop, and Mesmer keeps working across turns until it's done. Our take on the Ralph loop."
 ---
 
 # Persistent Goals (auto-goal)
 
-A standing goal gives Hermes an objective that survives across turns. Every
+A standing goal gives Mesmer an objective that survives across turns. Every
 eligible message is classified by a Jev Decisions model
 (`jev-preview` via the litellm proxy): task-like messages **start a goal
 automatically**, follow-up task messages extend it, approvals resume a paused
 loop, and chases reopen work that finished or stalled. A retrospective pass
 reclassifies the completed exchange and can recover a task missed at arrival.
 After every turn a lightweight judge model checks whether the goal is
-satisfied by the assistant's last response; if not, Hermes feeds a
+satisfied by the assistant's last response; if not, Mesmer feeds a
 continuation prompt back into the same session and keeps working — until the
 goal is achieved, you say "stop", or the turn budget runs out.
 
@@ -21,12 +21,12 @@ It's our take on the **Ralph loop**, directly inspired by
 [Codex CLI 0.128.0's `/goal`](https://github.com/openai/codex) by Eric Traut
 (OpenAI). The core idea — keep a goal alive across turns and don't stop until
 it's achieved — is theirs. The implementation here is independent and adapted
-to Hermes' architecture: goals start from what you already typed, not from a
+to Mesmer's architecture: goals start from what you already typed, not from a
 command.
 
 ## When it kicks in
 
-Auto-goal is for tasks where you want Hermes to iterate on its own without you
+Auto-goal is for tasks where you want Mesmer to iterate on its own without you
 re-prompting every turn:
 
 - "Fix every lint error in `src/` and verify `ruff check` passes"
@@ -50,7 +50,7 @@ Nothing to enable — just send the task:
 ```
 You: why is tdarr down and can you get it back up
 
-Hermes: <starts diagnosing>
+Mesmer: <starts diagnosing>
 
   🎯 Done when: tdarr is back up and verified serving
 
@@ -109,7 +109,7 @@ and still drives every loop. `/subgoal` remains a registered command.
 
 A *vague* goal makes for vague judging — the judge can only check what you
 told it to want. A durable objective names **what done means, how to prove it,
-what not to break, what's in scope, and when to stop**. Hermes captures this
+what not to break, what's in scope, and when to stop**. Mesmer captures this
 as an optional **completion contract** attached to the goal:
 
 | Field | Meaning |
@@ -118,7 +118,7 @@ as an optional **completion contract** attached to the goal:
 | `verification` | The specific test / command / artifact that *proves* the outcome. |
 | `constraints` | What must not change or regress. |
 | `boundaries` | Which files, dirs, tools, or systems are in scope. |
-| `stop_when` | The condition under which Hermes should stop and ask for input. |
+| `stop_when` | The condition under which Mesmer should stop and ask for input. |
 
 When a contract is set, both prompts change: the **continuation prompt** tells
 the agent to target the verification surface and respect the constraints, and
@@ -179,7 +179,7 @@ same way.
 
 `/goal` waits only for asynchronous workers started for the current goal.
 Workers from an earlier goal in the same session don't count. While waiting,
-Hermes skips quality gates and judging, spends no goal turns, and queues no
+Mesmer skips quality gates and judging, spends no goal turns, and queues no
 continuation. It evaluates once on the turn that handles the last result,
 even if a worker failed or was cancelled.
 
@@ -228,7 +228,7 @@ barrier can never wedge the loop. Saying "stop" also drops it.
 
 ### The judge
 
-After each eligible turn that passes the quality gates, Hermes calls an auxiliary model with:
+After each eligible turn that passes the quality gates, Mesmer calls an auxiliary model with:
 
 - The standing goal text
 - The agent's most recent final response (last ~4 KB of text)
@@ -252,7 +252,7 @@ budget or having an impossible task waved through as complete.
 ### Fail-open semantics, bounded
 
 If the judge errors once (network blip, malformed response, unavailable aux
-client), Hermes treats the verdict as `continue` — a broken judge never wedges
+client), Mesmer treats the verdict as `continue` — a broken judge never wedges
 progress. Two failures **in a row** (parse or transport) auto-pause the goal
 with a message pointing at the `auxiliary.goal_judge` config, and the turn
 budget remains the real backstop.
@@ -260,7 +260,7 @@ budget remains the real backstop.
 ### Turn budget
 
 Default is 20 continuation turns (`goals.max_turns` in `config.yaml`). When
-the budget is hit, Hermes auto-pauses:
+the budget is hit, Mesmer auto-pauses:
 
 ```
 ⏸ Goal paused — 20/20 turns used. Send "go ahead" to keep going, or "stop" to end the goal.
@@ -299,7 +299,7 @@ left it (active, paused, or done).
 
 The continuation prompt is a plain user-role message appended to history. It
 does **not** mutate the system prompt, swap toolsets, or touch the
-conversation in any way that invalidates Hermes' prompt cache. Running a
+conversation in any way that invalidates Mesmer's prompt cache. Running a
 20-turn goal costs the same cache-wise as 20 turns of normal conversation.
 Arrival classification happens off-path. Retrospective classification runs at
 the post-turn boundary; neither pass adds anything to model context, and their
@@ -309,7 +309,7 @@ status lines are sent as non-conversational interim messages.
 
 ```yaml
 goals:
-  # Max continuation turns before Hermes auto-pauses. Default 20.
+  # Max continuation turns before Mesmer auto-pauses. Default 20.
   max_turns: 20
   auto:
     enabled: true
@@ -335,7 +335,7 @@ retry, then fails closed as `unknown`). The classifier needs `LITELLM_API_KEY`
 key, goals simply never start automatically, while the retrospective failure
 status remains visible and auditable.
 `jev-preview` is a moving alias: the latest preview when one exists, otherwise
-the same model as `jev-latest`, so verdicts can shift without a Hermes update.
+the same model as `jev-latest`, so verdicts can shift without a Mesmer update.
 Goal classification has no model setting; the Discord gates can be pinned to a
 versioned ID with [`model`](/user-guide/messaging/discord#discordresponse_gate).
 Internal/system events, bot-authored messages, blank
@@ -392,26 +392,26 @@ cheap fast model is usually the right call.
 ```
 You: create four files ~/.hermes/cache/scratch/note_{1..4}.txt, one per turn, each containing its number
 
-Hermes: Creating ~/.hermes/cache/scratch/note_1.txt now.
+Mesmer: Creating ~/.hermes/cache/scratch/note_1.txt now.
   💻 echo "1" > ~/.hermes/cache/scratch/note_1.txt   (0.1s)
   I've created ~/.hermes/cache/scratch/note_1.txt with the content "1". I'll continue with the remaining files on the next turn as you specified.
 
   🎯 Done when: create four files ~/.hermes/cache/scratch/note_{1..4}.txt, one per turn, each containing its number
   ↻ Continuing toward goal (1/20): Only 1 of 4 files has been created; 3 files remain.
 
-Hermes: [Continuing toward your standing goal]
+Mesmer: [Continuing toward your standing goal]
   💻 echo "2" > ~/.hermes/cache/scratch/note_2.txt   (0.1s)
   Created ~/.hermes/cache/scratch/note_2.txt. Two more to go.
 
   ↻ Continuing toward goal (2/20): 2 of 4 files created; 2 remain.
 
-Hermes: [Continuing toward your standing goal]
+Mesmer: [Continuing toward your standing goal]
   💻 echo "3" > ~/.hermes/cache/scratch/note_3.txt   (0.1s)
   Created ~/.hermes/cache/scratch/note_3.txt.
 
   ↻ Continuing toward goal (3/20): 3 of 4 files created; 1 remains.
 
-Hermes: [Continuing toward your standing goal]
+Mesmer: [Continuing toward your standing goal]
   💻 echo "4" > ~/.hermes/cache/scratch/note_4.txt   (0.1s)
   All four files have been created: ~/.hermes/cache/scratch/note_1.txt through ~/.hermes/cache/scratch/note_4.txt, each containing its number.
 
@@ -444,7 +444,7 @@ ambiguous or the model's response was.
 
 ## Attribution
 
-The standing-goal loop is Hermes' take on the **Ralph loop** pattern. The
+The standing-goal loop is Mesmer's take on the **Ralph loop** pattern. The
 user-facing design — keep a goal alive across turns, don't stop until it's
 achieved — was popularised and shipped in
 [Codex CLI 0.128.0](https://github.com/openai/codex) by Eric Traut on OpenAI's

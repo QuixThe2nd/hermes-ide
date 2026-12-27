@@ -822,11 +822,11 @@ def format_status(result: ReconcileResult) -> str:
     home = display_hermes_home()
     if not result.supported:
         return (
-            "Hermes auto-update scheduler is unavailable on this platform "
+            "Mesmer auto-update scheduler is unavailable on this platform "
             "(requires Linux with a functioning systemd installation)."
         )
     lines = [
-        f"Hermes auto-update ({home})",
+        f"Mesmer auto-update ({home})",
         f"  Timer unit: {TIMER_NAME}",
         f"  Service unit: {SERVICE_NAME}",
         f"  Scope: {'system' if result.scope and result.scope.system else 'user'}",

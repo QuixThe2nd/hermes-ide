@@ -280,7 +280,7 @@ def install_cua_driver(upgrade: bool = False, require_confirmed_update: bool = F
         return True
     if repair_existing:
         _print_warning(f"    Found cua-driver {contract.get('version') or 'unknown version'}, but "
-                       "Hermes cannot use its current runtime contract: "
+                       "Mesmer cannot use its current runtime contract: "
                        f"{contract.get('reason') or 'required runtime features are missing'}.")
         if override:
             return _fail("    Update the binary selected by HERMES_CUA_DRIVER_CMD, or unset the "
@@ -404,7 +404,7 @@ def _print_cua_platform_notes(is_linux: bool, *, fresh_install: bool) -> None:
         _print_info("      System Settings > Privacy & Security > Accessibility")
         _print_info("      System Settings > Privacy & Security > Screen Recording")
         if fresh_install:
-            _print_info("    Both must allow the terminal / Hermes process.")
+            _print_info("    Both must allow the terminal / Mesmer process.")
 
 
 def _kill_installer_tree(proc) -> None:

@@ -17,11 +17,13 @@ Each row reads `<label>: <remaining>% • <countdown>/<window length>`, e.g. `Cl
 |---|---|
 | Anthropic | the window's key: `five_hour` or `seven_day` |
 | Codex | `limit_window_seconds` on the displayed window |
-| Kimi, direct or through LiteLLM | nowhere: Kimi does not state the length of the displayed `usage` limit, so the row always reads `7d left`. A `limits[]` entry with the same reset time is a different limit |
+| Kimi, direct or through LiteLLM | nowhere: Kimi does not state the length of the limits the row is chosen from, so it always keeps the plain countdown. A `limits[]` entry with the same reset time is a different limit |
 | z.ai | `unit` × `number` on the displayed limit; unit 3 is hours, unit 6 is weeks, any other unit is unknown |
 | Grok | start and end of the usage period (billing config field 8), when that period ends at the displayed reset |
 
-Discovery and the countdown text run in a Go helper (`internal/modelaccounts`, built on demand and cached by source hash under `HERMES_HOME/cache/modelaccounts/`). If the helper is unavailable the tick falls back to the legacy config-driven 4-provider behaviour for that tick, whose names show the plain countdown — quota display keeps working.
+**Kimi** states several limits: `usage`, and one per entry of `usages` (5-hour, monthly, …). It refuses requests as soon as any one of them is spent, so the row shows the limit with the least left, compared before rounding; of two equally spent limits it shows the one that resets later. An unreadable `usages` entry is skipped, while an unreadable `usage` is a read error.
+
+Discovery, the Kimi reading and the countdown text run in a Go helper (`internal/modelaccounts`, built on demand and cached by source hash under `HERMES_HOME/cache/modelaccounts/`). If the helper is unavailable the tick falls back to the legacy config-driven 4-provider behaviour for that tick, whose names show the plain countdown. Kimi then reports a read error and its row stays as it was; the other providers keep working.
 
 ```yaml
 quota_channels:
@@ -42,9 +44,11 @@ The admin credential must resolve unambiguously. Without `key_file` the key is r
 
 ## LiteLLM quota endpoint (proxy side)
 
-Production LiteLLM omits upstream secrets from Admin `/model/info`, so masked deployments are read through a small read-only endpoint that runs **inside the LiteLLM proxy**, where the deployment keys live (`plugins/quota_channels/litellm_quota_proxy.py`). It exposes exactly `GET /quota/routes/<route_id>` → `{"remaining", "reset_seconds", "route_id"}`, authenticates with the proxy's master key, and denies everything else — unknown routes, non-GET methods, arbitrary paths, request-steered upstream URLs.
+Production LiteLLM omits upstream secrets from Admin `/model/info`, so masked deployments are read through a small read-only endpoint that runs **inside the LiteLLM proxy**, where the deployment keys live (`plugins/quota_channels/litellm_quota_proxy.py`). It exposes exactly `GET /quota/routes/<route_id>` → `{"usage", "usages", "route_id"}`, authenticates with the proxy's master key, and denies everything else — unknown routes, non-GET methods, arbitrary paths, request-steered upstream URLs.
 
-An already deployed copy of the module may also send `kimi_usage`; it is ignored.
+The endpoint does not interpret Kimi's reply. It relays `limit`, `used`, `remaining` and `resetTime` of `usage`, and `used_ratio` and `reset_time` of each `usages` entry (`usages` is absent when Kimi sends none), and drops every other upstream field. Hermes reads them with the same Go parser as a native Kimi key.
+
+**Upgrade order: Hermes first, then the proxy module.** Hermes still accepts the older reply, `{"remaining", "reset_seconds", "route_id"}` with or without a stray `kimi_usage`, but that reading covers `usage` alone, so a spent month shows only once the module is updated too. An older Hermes rejects the new reply (`litellm route quota: invalid payload`) and keeps its last reading. Roll back in reverse: the proxy module first, then Hermes.
 
 Deploy on the LiteLLM host:
 
@@ -65,7 +69,7 @@ Verify after restart (never paste a real key into tickets or docs):
 ```bash
 curl -fsS -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
   "https://litellm.internal/quota/routes/<model_info.id>"
-# {"remaining": 92, "reset_seconds": 6120.0, "route_id": "<model_info.id>"}
+# {"usage": {"limit": "100", "remaining": "92", "resetTime": "..."}, "usages": {"limit_month_total": {"used_ratio": 0.4, "reset_time": "..."}}, "route_id": "<model_info.id>"}
 ```
 
 

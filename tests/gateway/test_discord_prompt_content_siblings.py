@@ -62,7 +62,7 @@ async def test_clarify_with_choices_mirrors_question_into_content():
 
     assert result.success is True
     assert sent.get("view") is None
-    assert "Hermes needs your input" in sent["content"]
+    assert "Mesmer needs your input" in sent["content"]
     assert "Which environment should I deploy to?" in sent["content"]
     assert "1. staging" in sent["content"]
     assert "2. production" in sent["content"]

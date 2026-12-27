@@ -474,10 +474,10 @@ def _ollama_context_limit_error(agent: Any, request_tokens: int) -> Optional[str
         getattr(agent, "session_id", None) or "none",
     )
     return (
-        f"Ollama loaded `{model}` with only {runtime_ctx:,} tokens of runtime context, but Hermes "
+        f"Ollama loaded `{model}` with only {runtime_ctx:,} tokens of runtime context, but Mesmer "
         f"needs at least {MINIMUM_CONTEXT_LENGTH:,} tokens for reliable tool use.\n\n"
         "Increase the Ollama context for this model and restart/reload the model before trying "
-        "again. A known-good starting point is 65,536 tokens. In Hermes config, set "
+        "again. A known-good starting point is 65,536 tokens. In Mesmer config, set "
         "`model.ollama_num_ctx: 65536` (and `model.context_length: 65536` if you also override the "
         "displayed model context). If you manage the model through an Ollama Modelfile, set "
         "`PARAMETER num_ctx 65536` there instead."
@@ -2645,7 +2645,7 @@ def _run_conversation_inlined(
             failed = True
             _turn_exit_reason = "ollama_runtime_context_too_small"
             append_message(messages, {"role": "assistant", "content": final_response})
-            agent._emit_status("❌ Ollama runtime context is too small for Hermes tool use")
+            agent._emit_status("❌ Ollama runtime context is too small for Mesmer tool use")
             api_call_count -= 1
             agent._api_call_count = api_call_count
             try:
@@ -3810,7 +3810,7 @@ def _run_conversation_inlined(
                     )
                     _refusal_response = (
                         "⚠️  The model declined to respond to this request "
-                        "(safety refusal — not a Hermes/gateway failure).\n\n"
+                        "(safety refusal — not a Mesmer/gateway failure).\n\n"
                         f"{_refusal_detail}\n\n"
                         f"{CONTENT_POLICY_NEXT_STEPS}"
                     )
@@ -5237,7 +5237,7 @@ def _run_conversation_inlined(
                     print(f"{agent.log_prefix}   Troubleshooting:")
                     from hermes_constants import display_hermes_home as _dhh_fn
                     _dhh = _dhh_fn()
-                    print(f"{agent.log_prefix}     • Check ANTHROPIC_TOKEN in {_dhh}/.env for Hermes-managed OAuth/setup tokens")
+                    print(f"{agent.log_prefix}     • Check ANTHROPIC_TOKEN in {_dhh}/.env for Mesmer-managed OAuth/setup tokens")
                     print(f"{agent.log_prefix}     • Check ANTHROPIC_API_KEY in {_dhh}/.env for API keys or legacy token values")
                     print(f"{agent.log_prefix}     • For API keys: verify at https://platform.claude.com/settings/keys")
                     print(f"{agent.log_prefix}     • For Claude Code: run 'claude /login' to refresh, then retry")
@@ -5834,7 +5834,7 @@ def _run_conversation_inlined(
                         force=True,
                     )
                     agent._vprint(
-                        f"{agent.log_prefix}      request at ~8K tokens. Hermes' system prompt + tool schemas baseline",
+                        f"{agent.log_prefix}      request at ~8K tokens. Mesmer's system prompt + tool schemas baseline",
                         force=True,
                     )
                     agent._vprint(
@@ -6551,7 +6551,7 @@ def _run_conversation_inlined(
                             force=True,
                         )
                         agent._vprint(
-                            f"{agent.log_prefix}        in the OS certificate store — Hermes trusts what the machine trusts.",
+                            f"{agent.log_prefix}        in the OS certificate store — Mesmer trusts what the machine trusts.",
                             force=True,
                         )
                         agent._vprint(
@@ -6587,7 +6587,7 @@ def _run_conversation_inlined(
                     if classified.reason == FailoverReason.content_policy_blocked:
                         _policy_response = (
                             "⚠️  The model provider's safety filter blocked this request "
-                            "(not a Hermes/gateway failure).\n\n"
+                            "(not a Mesmer/gateway failure).\n\n"
                             f"Provider message: {_nonretryable_summary}\n\n"
                             f"{CONTENT_POLICY_NEXT_STEPS}"
                         )
@@ -6774,7 +6774,7 @@ def _run_conversation_inlined(
                             f"{agent.log_prefix}      1. Set "
                             f"`providers.{_provider}.models.{_model}.stale_timeout_seconds: 900` "
                             f"in `~/.hermes/config.yaml` to extend the per-call "
-                            f"timeout. (Hermes's built-in floor is 600s for "
+                            f"timeout. (Mesmer's built-in floor is 600s for "
                             f"known reasoning models — if you still see this "
                             f"after raising, the upstream cap is even shorter.)",
                             force=True,

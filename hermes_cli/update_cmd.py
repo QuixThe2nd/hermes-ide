@@ -509,7 +509,7 @@ def _stable_channel_active(args) -> bool:
         return False
 
 
-def _github_latest_release_tag(repo_slug: str = "quixthe2nd/hermes-ide"):
+def _github_latest_release_tag(repo_slug: str = "quixthe2nd/mesmer"):
     """Resolve the newest final-release tag for *repo_slug* with the GitHub API.
 
     The ZIP-fallback path uses this function. That path exists because git
@@ -711,7 +711,7 @@ def _repair_venv_on_current_checkout(
     healthy_after, detail_after = _venv_core_imports_healthy()
     if not healthy_after:
         print(f"⚠ Venv still unhealthy after repair: {detail_after}")
-        print("  Close all Hermes windows/gateways and re-run: hermes update")
+        print("  Close all Mesmer windows/gateways and re-run: hermes update")
         return False
     _m()._clear_update_incomplete_marker()
     print("✓ Dependencies repaired!")
@@ -1198,7 +1198,7 @@ def _handle_update_called_process_error(
         print(f"✗ {stage} (the code update itself succeeded).")
         _print_called_process_error_tail(e)
         print()
-        print("  Hermes may not start until the dependencies are installed. Fix the error above")
+        print("  Mesmer may not start until the dependencies are installed. Fix the error above")
         print("  (usually network or disk space), then run `hermes update` again.")
     else:
         print(f"✗ {stage}.")
@@ -1513,7 +1513,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
         _run_post_swap_phase(args, gateway_mode)
         return
 
-    print("☤ Updating Hermes Agent...")
+    print("☤ Updating Mesmer...")
     print()
 
     _pre_update_plan = _begin_update_receipt_and_plan(args)

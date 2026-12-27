@@ -378,7 +378,7 @@ def test_persist_sidecar_stamp_confirms_pending_note(tmp_path):
     db.create_session("sess-1", source="cli")
     db.append_message("sess-1", "user", content="hi")
     row_id = db.get_messages("sess-1")[0]["id"]
-    note = "[System note: This turn is served by Hermes gateway pid 1.]"
+    note = "[System note: This turn is served by Mesmer gateway pid 1.]"
     db.set_meta("served_by:sess-1", json.dumps({"pid": 1, "start_time": 2}))
     agent = SimpleNamespace(
         session_id="sess-1", _session_db=db, _last_compaction_in_place=False,
@@ -399,7 +399,7 @@ def test_persist_sidecar_without_stamp_leaves_proof_unwritten(tmp_path):
 
     db = _db(tmp_path)
     db.set_meta("served_by:sess-1", json.dumps({"pid": 1, "start_time": 2}))
-    note = "[System note: This turn is served by Hermes gateway pid 1.]"
+    note = "[System note: This turn is served by Mesmer gateway pid 1.]"
     agent = SimpleNamespace(
         session_id="sess-1", _session_db=db, _last_compaction_in_place=False,
         _gateway_serving_note_pending=note)
@@ -419,10 +419,10 @@ def test_wire_transition_after_handoff_on_both_channels(tmp_path, monkeypatch):
                 json.dumps({"pid": _OLD_PID, "start_time": _OLD_START}))
     agent = _wire(_runner(session_store=db), ctx)
     # The ordinary turn-note channel (current user message sidecar).
-    assert "moved to a new Hermes gateway process" in agent._gateway_turn_context_notes
+    assert "moved to a new Mesmer gateway process" in agent._gateway_turn_context_notes
     assert f"pid {_OLD_PID}" in agent._gateway_turn_context_notes
     # The transparent-continuation channel (no new user row) carries it too.
-    assert "moved to a new Hermes gateway process" in agent._gateway_continuation_note
+    assert "moved to a new Mesmer gateway process" in agent._gateway_continuation_note
     assert f"pid {_OLD_PID}" in agent._gateway_continuation_note
 
 
@@ -435,7 +435,7 @@ def test_wire_continuation_note_composes_identity_then_transition(tmp_path):
     agent = _wire(_runner(session_store=db), ctx)
     continuation = agent._gateway_continuation_note
     assert "This turn is served by" in continuation
-    assert "moved to a new Hermes gateway process" in continuation
+    assert "moved to a new Mesmer gateway process" in continuation
     assert continuation.index("This turn is served by") < continuation.index("moved to a new")
 
 
@@ -446,8 +446,8 @@ def test_continuation_sidecar_stamps_transition_note(tmp_path):
     from agent.turn_context import _stamp_continuation_note_sidecar
 
     note = (
-        "[System note: This turn is served by Hermes gateway pid 1. Generic body.]"
-        "\n\n[System note: This conversation moved to a new Hermes gateway process: "
+        "[System note: This turn is served by Mesmer gateway pid 1. Generic body.]"
+        "\n\n[System note: This conversation moved to a new Mesmer gateway process: "
         f"pid {_NEW_PID} replaced pid {_OLD_PID}. Revalidate process-local state.]"
     )
     agent = SimpleNamespace(_gateway_continuation_note=note)
@@ -525,15 +525,15 @@ def test_wire_handoff_build_change_carries_delta_on_both_channels(
     with _canned_delta():
         agent = _wire(_runner(session_store=db), ctx)
     # The ordinary turn-note channel: delta bytes tagged with their kind.
-    assert "The Hermes gateway build changed" in agent._gateway_turn_context_notes
+    assert "The Mesmer gateway build changed" in agent._gateway_turn_context_notes
     assert agent._gateway_turn_note_kinds[-1] == "code_delta"
     # The transparent-continuation channel carries it too.
-    assert "The Hermes gateway build changed" in agent._gateway_continuation_note
+    assert "The Mesmer gateway build changed" in agent._gateway_continuation_note
     # Ordering: identity → transition → delta.
     continuation = agent._gateway_continuation_note
     assert continuation.index("This turn is served by") < \
         continuation.index("moved to a new") < \
-        continuation.index("The Hermes gateway build changed")
+        continuation.index("The Mesmer gateway build changed")
 
 
 def test_wire_unacked_handoff_re_emits_delta(tmp_path, monkeypatch):
@@ -545,8 +545,8 @@ def test_wire_unacked_handoff_re_emits_delta(tmp_path, monkeypatch):
     with _canned_delta():
         first = _wire(_runner(session_store=db), ctx)
         second = _wire(_runner(session_store=db), ctx)
-    assert "The Hermes gateway build changed" in first._gateway_turn_context_notes
-    assert "The Hermes gateway build changed" in second._gateway_turn_context_notes
+    assert "The Mesmer gateway build changed" in first._gateway_turn_context_notes
+    assert "The Mesmer gateway build changed" in second._gateway_turn_context_notes
     assert second._gateway_turn_note_kinds[-1] == "code_delta"
 
 
@@ -563,9 +563,9 @@ def test_wire_suppressed_delta_after_the_ack(tmp_path, monkeypatch):
     confirm_served_note(db, "sess-w", agent._gateway_serving_note_pending)
     with _canned_delta():
         settled = _wire(_runner(session_store=db), ctx)
-    assert "The Hermes gateway build changed" not in (
+    assert "The Mesmer gateway build changed" not in (
         settled._gateway_turn_context_notes or "")
-    assert "The Hermes gateway build changed" not in (
+    assert "The Mesmer gateway build changed" not in (
         settled._gateway_continuation_note or "")
     assert "code_delta" not in (settled._gateway_turn_note_kinds or [])
 
@@ -578,7 +578,7 @@ def test_persist_sidecar_stamp_settles_the_delta_channel(tmp_path, monkeypatch):
     db.create_session("sess-1", source="cli")
     db.append_message("sess-1", "user", content="hi")
     row_id = db.get_messages("sess-1")[0]["id"]
-    note = "[System note: This turn is served by Hermes gateway pid 1.]"
+    note = "[System note: This turn is served by Mesmer gateway pid 1.]"
     db.set_meta("served_by:sess-1", json.dumps(
         {"pid": 1, "start_time": 2, "code_sha": _OLD_BUILD}))
     monkeypatch.setattr(si, "_static_identity_fields", lambda: _current_identity())

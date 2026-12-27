@@ -176,7 +176,7 @@ def _omp_lane_embed_spec(url: str) -> Dict[str, Any]:
         "url": url,
         "description": _format_discord_markdown_link("Watch live session", url),
         "color": 0xF0B429,
-        "footer": "Hermes · OMP lane",
+        "footer": "Mesmer · OMP lane",
     }
 
 
@@ -263,7 +263,7 @@ _NATIVE_SLASH_COMMANDS: tuple = (
     ("new", "Start a new conversation", (), "/new", "New conversation started~"),
     ("retry", "Retry your last message", (), "/retry", "Retrying~"),
     ("undo", "Remove the last exchange", (), "/undo", None),
-    ("status", "Show Hermes session status", (), "/status", "Status sent~"),
+    ("status", "Show Mesmer session status", (), "/status", "Status sent~"),
     ("model", "Show or change the model",
      (("name", str, "", "Model name (e.g. anthropic/claude-sonnet-4). Leave empty to see current.", None),),
      "/model {name}", None),
@@ -272,7 +272,7 @@ _NATIVE_SLASH_COMMANDS: tuple = (
     ("sethomeserver", "Provision and wire the Discord home server",
      (("confirm", str, "", "Type 'confirm' to move an existing home server to this server", None),),
      "/sethomeserver {confirm}", None),
-    ("stop", "Stop the running Hermes agent", (), "/stop", "Stop requested~"),
+    ("stop", "Stop the running Mesmer agent", (), "/stop", "Stop requested~"),
     ("plan", "Write a markdown implementation plan (no execution)",
      (("task", str, "", "What to plan. Leave empty to infer from the conversation.", None),),
      "/plan {task}", None),
@@ -289,10 +289,10 @@ _NATIVE_SLASH_COMMANDS: tuple = (
      "/insights {days}", None),
     ("reload-mcp", "Reload MCP servers from config", (), "/reload-mcp", None),
     ("reload-skills", "Re-scan ~/.hermes/skills/ for new or removed skills", (), "/reload-skills", None),
-    ("update", "Update Hermes Agent to the latest version", (), "/update", "Update initiated~"),
-    ("restart", "Gracefully restart the Hermes gateway", (), "/restart", "Restart requested~"),
+    ("update", "Update Mesmer to the latest version", (), "/update", "Update initiated~"),
+    ("restart", "Gracefully restart the Mesmer gateway", (), "/restart", "Restart requested~"),
     # /thread: template None -> registered by _register_thread_slash (auth-gated defer).
-    ("thread", "Create a new thread and start a Hermes session in it", (), None, None),
+    ("thread", "Create a new thread and start a Mesmer session in it", (), None, None),
     ("queue", "Queue a prompt for the next turn (doesn't interrupt)",
      (("prompt", str, _REQUIRED, "The prompt to queue", None),),
      "/queue {prompt}", "Queued for the next turn."),
@@ -533,7 +533,7 @@ def _format_privileged_intents_guidance(*, needs_members: bool) -> str:
     lines = [
         "Discord rejected the connection because privileged Gateway Intents "
         "are not enabled for this bot in the Developer Portal.",
-        "Hermes is requesting:",
+        "Mesmer is requesting:",
         "  - Message Content Intent (required to read message text)",
     ]
     if needs_members:
@@ -3563,9 +3563,9 @@ class DiscordAdapter(DiscordMessageEditsMixin, DiscordMediaMixin, BasePlatformAd
         return str(message.id) in self._recovering_edits or not await self._message_has_non_down_bot_response(message)
 
     def _is_down_notice_content(self, content: str) -> bool:
-        """Recognize only explicit Hermes/gateway outage notices."""
+        """Recognize only explicit Mesmer/gateway outage notices."""
         text = (content or "").lower()
-        subject = r"(?:hermes|the agent|agent|the gateway|gateway|bmo)"
+        subject = r"(?:hermes|mesmer|the agent|agent|the gateway|gateway|bmo)"
         state = r"(?:is|was|appears to be|is currently|was currently)"
         condition = r"(?:down|offline|unavailable|not running)"
         return re.search(rf"\b{subject}\s+{state}\s+{condition}\b", text) is not None
@@ -5680,7 +5680,7 @@ class DiscordAdapter(DiscordMessageEditsMixin, DiscordMediaMixin, BasePlatformAd
     def _register_thread_slash(self, tree, name: str, description: str) -> None:
         @tree.command(name=name, description=description)
         @discord.app_commands.describe(
-            name="Thread name", message="Optional first message to send to Hermes in the thread",
+            name="Thread name", message="Optional first message to send to Mesmer in the thread",
             auto_archive_duration="Auto-archive in minutes (60, 1440, 4320, 10080)",
         )
         async def slash_thread(
@@ -5860,7 +5860,7 @@ class DiscordAdapter(DiscordMessageEditsMixin, DiscordMediaMixin, BasePlatformAd
                 _desc, cmd_key = entry
                 await self._run_simple_slash(interaction, f"{cmd_key} {args}".strip())
             cmd = discord.app_commands.Command(
-                name="skill", description="Run a Hermes skill", callback=_skill_handler,
+                name="skill", description="Run a Mesmer skill", callback=_skill_handler,
             )
             tree.add_command(cmd)
             logger.info(
@@ -6758,7 +6758,7 @@ class DiscordAdapter(DiscordMessageEditsMixin, DiscordMediaMixin, BasePlatformAd
         content = re.sub(r"<@[!&]?\d+>", "", content)
         content = re.sub(r"<#\d+>", "", content)
         content = re.sub(r"\s+", " ", content).strip()
-        thread_name = content[:80] if content else "Hermes"
+        thread_name = content[:80] if content else "Mesmer"
         if len(content) > 80:
             thread_name = thread_name[:77] + "..."
         return thread_name
@@ -7093,7 +7093,7 @@ class DiscordAdapter(DiscordMessageEditsMixin, DiscordMediaMixin, BasePlatformAd
         if edit is None:
             return False
         try:
-            await edit(name=cleaned, reason="Hermes semantic session title")
+            await edit(name=cleaned, reason="Mesmer semantic session title")
             logger.info(
                 "[%s] Renamed Discord thread %s from %r to %r",
                 self.name, thread_id, current_name, cleaned,
@@ -7129,7 +7129,7 @@ class DiscordAdapter(DiscordMessageEditsMixin, DiscordMediaMixin, BasePlatformAd
             )
             return None
         thread_name = (name or "handoff").strip()[:80] or "handoff"
-        reason = "Hermes session handoff"
+        reason = "Mesmer session handoff"
         try:
             create = getattr(parent, "create_thread", None)
             if create is not None:
@@ -7144,7 +7144,7 @@ class DiscordAdapter(DiscordMessageEditsMixin, DiscordMediaMixin, BasePlatformAd
             send = getattr(parent, "send", None)
             if send is None:
                 return None
-            seed_msg = await send(f"\U0001f9f5 Hermes handoff: **{thread_name}**")
+            seed_msg = await send(f"\U0001f9f5 Mesmer handoff: **{thread_name}**")
             thread = await seed_msg.create_thread(
                 name=thread_name, auto_archive_duration=1440, reason=reason,
             )
@@ -7276,7 +7276,7 @@ class DiscordAdapter(DiscordMessageEditsMixin, DiscordMediaMixin, BasePlatformAd
 
             # Header-only card: the question and choices
             # live in content only, so embed-rendering clients don't see them twice (#114693).
-            embed = discord.Embed(title="❓ Hermes needs your input", color=discord.Color.orange())
+            embed = discord.Embed(title="❓ Mesmer needs your input", color=discord.Color.orange())
 
             # Normalise choices: LLMs sometimes emit `[{"description": "..."}]`
             # instead of bare strings, which would render as raw Python repr in
@@ -7356,7 +7356,7 @@ class DiscordAdapter(DiscordMessageEditsMixin, DiscordMediaMixin, BasePlatformAd
             if choice_lines:
                 prompt_body = "\n".join([prompt_body, ""] + choice_lines)
             content = self._self_contained_prompt_content(
-                "❓ **Hermes needs your input**", prompt_body,
+                "❓ **Mesmer needs your input**", prompt_body,
                 tail=f"\n\n{reply_hint}",
             )
             mention_user_id = self._clarify_mention_user_id(metadata)
@@ -7892,7 +7892,7 @@ class DiscordAdapter(DiscordMessageEditsMixin, DiscordMediaMixin, BasePlatformAd
                         # channel. Surface a short visible error so the user can retry once Discord
                         # recovers, and skip agent invocation for this message. See #20243.
                         await message.channel.send(
-                            "⚠️ Hermes could not create a Discord thread for "
+                            "⚠️ Mesmer could not create a Discord thread for "
                             "this message, so the request was not processed. Please retry."
                         )
                     except Exception as notify_error:

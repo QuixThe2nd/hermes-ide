@@ -180,7 +180,7 @@ def _print_parked_branch_kept_notice(current_branch: str, target_branch: str, un
 # The official repository's address before and after its rename to Mesmer. Installs keep whichever
 # origin they were cloned from, so both identify it.
 OFFICIAL_REPO_SLUGS = frozenset({"quixthe2nd/hermes-ide", "quixthe2nd/mesmer"})
-OFFICIAL_REPO_URL = "https://github.com/QuixThe2nd/hermes-ide.git"
+OFFICIAL_REPO_URL = "https://github.com/QuixThe2nd/mesmer.git"
 
 
 def _get_origin_url(git_cmd: list[str], cwd: Path) -> Optional[str]:

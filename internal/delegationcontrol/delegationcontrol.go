@@ -1,5 +1,5 @@
 // Package delegationcontrol is the Go twin of the delegate_agent control
-// plane for live CLI coding runs in QuixThe2nd/hermes-ide: the ownership,
+// plane for live CLI coding runs in QuixThe2nd/mesmer: the ownership,
 // list-inclusion, steer-outcome, and acceptance-envelope rules implemented by
 // tools/delegate_tool_registry.py (_owns_coding_run_record,
 // _owned_live_coding_run, _coding_run_list_entries, _coding_run_steer_reply,

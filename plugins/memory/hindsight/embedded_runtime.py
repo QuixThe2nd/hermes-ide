@@ -231,7 +231,7 @@ def _local_runtime_hint(reason: str | None) -> str:
     return (
         " The local_embedded runtime lives in an isolated environment"
         f" ({sideenv_root()}; hindsight-embed=={_EMBED_VERSION} +"
-        f" hindsight-api-slim[all]=={_API_SLIM_VERSION}), separate from Hermes"
+        f" hindsight-api-slim[all]=={_API_SLIM_VERSION}), separate from Mesmer"
         " itself. Reinstall it with 'hermes memory setup' (Local Embedded), or"
         " switch to cloud / local_external mode."
         + (f" Last probe failure: {text}" if text else "")

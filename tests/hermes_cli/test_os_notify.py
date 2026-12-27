@@ -125,16 +125,16 @@ def test_resolve_title_falls_back_to_title(state_db):
 
 
 def test_resolve_title_falls_back_to_hermes(state_db):
-    assert resolve_session_title("s4") == "Hermes"
+    assert resolve_session_title("s4") == "Mesmer"
     # Missing row.
-    assert resolve_session_title("no-such-session") == "Hermes"
+    assert resolve_session_title("no-such-session") == "Mesmer"
     # Empty/None id never reaches the database.
-    assert resolve_session_title("") == "Hermes"
-    assert resolve_session_title(None) == "Hermes"
+    assert resolve_session_title("") == "Mesmer"
+    assert resolve_session_title(None) == "Mesmer"
 
 
 def test_resolve_title_missing_database(no_state_db):
-    assert resolve_session_title("s1") == "Hermes"
+    assert resolve_session_title("s1") == "Mesmer"
 
 
 # ── notify_session_complete ─────────────────────────────────────────

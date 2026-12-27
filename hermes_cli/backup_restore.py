@@ -213,7 +213,7 @@ def _validate_backup_zip(zf: zipfile.ZipFile) -> tuple[bool, str]:
 
     if not found:
         return False, (
-            "zip does not appear to be a Hermes backup "
+            "zip does not appear to be a Mesmer backup "
             "(no config.yaml, .env, or state databases found)"
         )
 

@@ -1011,7 +1011,7 @@ class GatewayAgentCacheMixin:
             logger.debug("code identity read failed for restart note", exc_info=True)
         pid = info.get("pid") or os.getpid()
         return (
-            "[System note: Hermes restarted since your last message in this chat — "
+            "[System note: Mesmer restarted since your last message in this chat — "
             f"this turn is running on a new gateway instance ({build}pid {pid}). "
             "Conversation history is intact, but code/config/tool schemas may have "
             "changed; re-verify environment assumptions before claiming anything "

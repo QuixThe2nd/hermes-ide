@@ -122,7 +122,7 @@ async def test_send_notification_channel_startup_notification_preserves_thread_m
     assert delivered == {("discord", "parent-42", "777")}
     adapter.send.assert_called_once_with(
         "parent-42",
-        "♻️ Gateway online — Hermes is back and ready.",
+        "♻️ Gateway online — Mesmer is back and ready.",
         metadata={"thread_id": "777", "non_conversational": True},
     )
 
@@ -157,7 +157,7 @@ async def test_relay_fronted_logical_target_gets_startup_notification(tmp_path, 
     assert relay.send_for_platform.await_args.args[:3] == (
         Platform.SLACK,
         "D123",
-        "♻️ Gateway online — Hermes is back and ready.",
+        "♻️ Gateway online — Mesmer is back and ready.",
     )
     assert relay.send_for_platform.await_args.kwargs["metadata"]["user_id"] == "U123"
     assert relay.send_for_platform.await_args.kwargs["metadata"]["scope_id"] == "T123"

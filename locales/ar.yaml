@@ -115,7 +115,7 @@ gateway:
     header:                "**تم رفع تقرير التصحيح:**"
     auto_delete:           "⏱ ستُحذف اللصقات تلقائيًا خلال 6 ساعات."
     full_logs_hint:        "لرفع السجلات الكاملة، استخدم `hermes debug share` من واجهة الأوامر."
-    share_hint:            "شارك هذه الروابط مع فريق Hermes للحصول على الدعم."
+    share_hint:            "شارك هذه الروابط مع فريق Mesmer للحصول على الدعم."
 
   goal:
     unavailable:           "الأهداف غير متاحة في هذه الجلسة."
@@ -127,7 +127,7 @@ gateway:
     set:                   "⊙ حُدِّد الهدف (ميزانية {budget} دور): {goal}\nسأواصل العمل حتى يكتمل الهدف، أو توقفه/تمسحه، أو تنفد الميزانية.\nالتحكم: /goal status · /goal pause · /goal resume · /goal clear"
 
   help:
-    header:                "📖 **أوامر Hermes**\n"
+    header:                "📖 **أوامر Mesmer**\n"
     skill_header:          "\n⚡ **أوامر المهارات** ({count} نشطة):"
     more_use_commands:     "\n... و{count} آخر. استخدم `/commands` للقائمة الكاملة المُقسّمة إلى صفحات."
 
@@ -184,7 +184,7 @@ gateway:
     db_unavailable:        "قاعدة بيانات الجلسات غير متاحة."
     parse_error:           "⚠️ تعذّر تحليل وسائط `/resume`: {error}.\nاستخدم علامات اقتباس حول العناوين التي تحتوي مسافات، مثال: `/resume \"Project A Plan\"`."
     matrix_no_named_sessions: "لم يُعثر على جلسات مُسمّاة لغرفة Matrix هذه.\nاستخدم `/title My Session` لتسمية جلسة الغرفة الحالية، أو `/resume --all` لسرد كل جلسات Matrix، أو `/resume --cross-room <session name>` لتجاوز حدود الغرفة صراحةً."
-    matrix_blocked_no_origin: "⚠️ حُجب /resume في Matrix: هذه الجلسة المُسمّاة لا تملك أصل غرفة مُسجّلًا، لذا لن يستأنفها Hermes داخل الغرفة الحالية افتراضيًا. استخدم `/resume --cross-room {name}` إن كنت تريد عمدًا تجاوز حدود الغرفة."
+    matrix_blocked_no_origin: "⚠️ حُجب /resume في Matrix: هذه الجلسة المُسمّاة لا تملك أصل غرفة مُسجّلًا، لذا لن يستأنفها Mesmer داخل الغرفة الحالية افتراضيًا. استخدم `/resume --cross-room {name}` إن كنت تريد عمدًا تجاوز حدود الغرفة."
     matrix_blocked_other_room: "⚠️ حُجب /resume في Matrix: تلك الجلسة تخصّ غرفة Matrix مختلفة ({room}). استخدم `/resume --cross-room {name}` إن كنت تريد عمدًا استئنافها هنا."
     matrix_cross_room_success: "⚠️ استئناف عبر الغرف: استُؤنفت **{title}** داخل غرفة Matrix ‏**{room}**.\nستستخدم الرسائل المستقبلية في هذه الغرفة ذلك النص حتى `/reset` أو `/resume` آخر.{msg_part}"
     blocked_not_owner:     "⚠️ حُجب /resume: '**{name}**' تخصّ مستخدمًا أو محادثة مختلفة. يمكنك فقط استئناف جلسات هذه المحادثة."
@@ -249,7 +249,7 @@ gateway:
     success:               "✅ مُسحت قناة الإشعارات.\nتُتخطى إعلانات دورة حياة البوابة حتى يُضبط قناة إشعارات."
 
   status:
-    header:                "📊 **حالة بوابة Hermes**"
+    header:                "📊 **حالة بوابة Mesmer**"
     matrix_scope_header:   "**نطاق Matrix:**"
     matrix_scope_room:     "  الغرفة: {room}"
     matrix_scope_room_id:  "  معرّف الغرفة: {room_id}"
@@ -295,9 +295,9 @@ gateway:
   update:
     platform_not_messaging:  "✗ /update متاح فقط من منصّات المراسلة. شغّل `hermes update` من الطرفية."
     not_git_repo:            "✗ ليس مستودع git — لا يمكن التحديث."
-    hermes_cmd_not_found:    "✗ تعذّر تحديد موقع أمر `hermes`. Hermes يعمل، لكن أمر التحديث لم يجد الملف التنفيذي على PATH أو عبر مُفسّر Python الحالي. جرّب تشغيل `hermes update` يدويًا في طرفيتك."
+    hermes_cmd_not_found:    "✗ تعذّر تحديد موقع أمر `hermes`. Mesmer يعمل، لكن أمر التحديث لم يجد الملف التنفيذي على PATH أو عبر مُفسّر Python الحالي. جرّب تشغيل `hermes update` يدويًا في طرفيتك."
     start_failed:            "✗ فشل بدء التحديث: {error}"
-    starting:                "☤ جارٍ بدء تحديث Hermes… سأبثّ التقدّم هنا."
+    starting:                "☤ جارٍ بدء تحديث Mesmer… سأبثّ التقدّم هنا."
 
   verbose:
     not_enabled:           "الأمر `/verbose` غير مُفعّل لمنصّات المراسلة.\n\nفعّله في `config.yaml`:\n```yaml\ndisplay:\n  tool_progress_command: true\n```"

@@ -106,8 +106,8 @@ def _install_embedded_runtime() -> bool:
         print(f"    {_local_runtime_hint(str(e)).strip()}")
         return False
     print(f"  ✓ Isolated Hindsight runtime installed at {sideenv_root()}")
-    print("    (separate environment — the Hermes venv is not modified; the daemon")
-    print("    runs from it and Hermes connects over HTTP)")
+    print("    (separate environment — the Mesmer venv is not modified; the daemon")
+    print("    runs from it and Mesmer connects over HTTP)")
     return True
 
 

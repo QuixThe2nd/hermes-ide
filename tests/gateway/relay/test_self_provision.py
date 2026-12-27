@@ -244,10 +244,21 @@ def test_no_identity_token_is_non_fatal(monkeypatch):
 # ─────────────────────────── displayName (Phase 1 parity, gg#171) ───────────────────────────
 
 
-def test_relay_display_name_suppresses_stock_brand(monkeypatch):
-    """The default 'Hermes Agent' brand is identical on every install — forwarding
-    it would shadow the connector's linked-owner fallback (which actually
-    disambiguates) with a uniform label. Only customized names are forwarded."""
+def test_relay_display_name_suppresses_the_default_skins_brand(monkeypatch):
+    """The stock brand is identical on every install — forwarding it would shadow the
+    connector's linked-owner fallback (which actually disambiguates) with a uniform label."""
+    from hermes_cli.skin_engine import load_skin
+
+    monkeypatch.delenv("GATEWAY_RELAY_DISPLAY_NAME", raising=False)
+    monkeypatch.setattr("hermes_cli.skin_engine.get_active_skin", lambda: load_skin("default"))
+    assert relay.relay_display_name() is None
+    # A persona skin is a customized name and is forwarded.
+    monkeypatch.setattr("hermes_cli.skin_engine.get_active_skin", lambda: load_skin("ares"))
+    assert relay.relay_display_name() == "Ares Agent"
+
+
+def test_relay_display_name_suppresses_the_pre_rename_stock_brand(monkeypatch):
+    """A user skin copied from the default before the product became Mesmer still says 'Hermes Agent'."""
     monkeypatch.delenv("GATEWAY_RELAY_DISPLAY_NAME", raising=False)
 
     class _Skin:

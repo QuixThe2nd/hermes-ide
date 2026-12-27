@@ -430,7 +430,7 @@ def format_status(result: ReconcileResult, *, cfg: Optional[Mapping[str, object]
         scan_roots = [scan_roots]
     scan_display = ", ".join(str(r) for r in scan_roots) or "(run registry only)"
     lines = [
-        f"Hermes OMP delegate-lane session viewer ({home})",
+        f"Mesmer OMP delegate-lane session viewer ({home})",
         f"  Unit: {SERVICE_NAME}",
         f"  Scope: {'system' if result.scope and result.scope.system else 'user'}",
         f"  Bind: {bind}:{port}",

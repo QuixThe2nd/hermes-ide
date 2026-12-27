@@ -223,7 +223,7 @@ def parse_fallback_line(line: str) -> Optional[FallbackEvent]:
 
 def format_alert(event: FallbackEvent, suppressed: int = 0) -> str:
     message = (
-        "⚠️ Hermes primary model fallback activated\n"
+        "⚠️ Mesmer primary model fallback activated\n"
         f"Primary: `{event.from_model}`\n"
         f"Fallback: `{event.to_model}` via `{event.provider}`\n"
         f"Session: `{event.session}`\n"

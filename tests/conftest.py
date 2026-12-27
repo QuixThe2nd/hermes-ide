@@ -725,6 +725,28 @@ def mock_config():
     }
 
 
+@pytest.fixture()
+def no_tar_filters(monkeypatch):
+    """``tarfile`` as Python 3.11.0-3.11.3 ship it: without extraction filters."""
+    import tarfile
+
+    if not hasattr(tarfile, "data_filter"):
+        return
+    unpack = tarfile.TarFile.extractall
+    unpack_one = tarfile.TarFile.extract
+
+    def extractall(self, path=".", members=None, *, numeric_owner=False):
+        unpack(self, path, members, numeric_owner=numeric_owner, filter="fully_trusted")
+
+    def extract(self, member, path="", set_attrs=True, *, numeric_owner=False):
+        unpack_one(self, member, path, set_attrs, numeric_owner=numeric_owner,
+                   filter="fully_trusted")
+
+    monkeypatch.setattr(tarfile.TarFile, "extractall", extractall)
+    monkeypatch.setattr(tarfile.TarFile, "extract", extract)
+    monkeypatch.delattr(tarfile, "data_filter")
+
+
 # ── Per-test timeout — handled by the isolation plugin ─────────────────────
 #
 # The subprocess-per-test plugin enforces the configured ``isolate_timeout``

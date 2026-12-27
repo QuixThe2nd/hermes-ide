@@ -658,7 +658,7 @@ def finalize_turn(
     # notification below and the on_session_end payload, so shell hooks
     # get `title` without doing their own state.db lookup. Best-effort —
     # any failure falls back to the generic title.
-    _session_title = "Hermes"
+    _session_title = "Mesmer"
     try:
         from hermes_cli.os_notify import resolve_session_title
         _session_title = resolve_session_title(agent.session_id)

@@ -59,12 +59,12 @@ def _skin_color(key: str, fallback: str) -> str:
 
 from hermes_cli import __version__ as VERSION, __release_date__ as RELEASE_DATE
 
-HERMES_AGENT_LOGO = """[bold #FFD700]██╗  ██╗███████╗██████╗ ███╗   ███╗███████╗███████╗       █████╗  ██████╗ ███████╗███╗   ██╗████████╗[/]
-[bold #FFD700]██║  ██║██╔════╝██╔══██╗████╗ ████║██╔════╝██╔════╝      ██╔══██╗██╔════╝ ██╔════╝████╗  ██║╚══██╔══╝[/]
-[#FFBF00]███████║█████╗  ██████╔╝██╔████╔██║█████╗  ███████╗█████╗███████║██║  ███╗█████╗  ██╔██╗ ██║   ██║[/]
-[#FFBF00]██╔══██║██╔══╝  ██╔══██╗██║╚██╔╝██║██╔══╝  ╚════██║╚════╝██╔══██║██║   ██║██╔══╝  ██║╚██╗██║   ██║[/]
-[#CD7F32]██║  ██║███████╗██║  ██║██║ ╚═╝ ██║███████╗███████║      ██║  ██║╚██████╔╝███████╗██║ ╚████║   ██║[/]
-[#CD7F32]╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝╚══════╝╚══════╝      ╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝  ╚═══╝   ╚═╝[/]"""
+HERMES_AGENT_LOGO = """[bold #FFD700]███╗   ███╗███████╗███████╗███╗   ███╗███████╗██████╗ [/]
+[bold #FFD700]████╗ ████║██╔════╝██╔════╝████╗ ████║██╔════╝██╔══██╗[/]
+[#FFBF00]██╔████╔██║█████╗  ███████╗██╔████╔██║█████╗  ██████╔╝[/]
+[#FFBF00]██║╚██╔╝██║██╔══╝  ╚════██║██║╚██╔╝██║██╔══╝  ██╔══██╗[/]
+[#CD7F32]██║ ╚═╝ ██║███████╗███████║██║ ╚═╝ ██║███████╗██║  ██║[/]
+[#CD7F32]╚═╝     ╚═╝╚══════╝╚══════╝╚═╝     ╚═╝╚══════╝╚═╝  ╚═╝[/]"""
 
 HERMES_CADUCEUS = """[#CD7F32]⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣀⡀⠀⣀⣀⠀⢀⣀⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀[/]
 [#CD7F32]⠀⠀⠀⠀⠀⠀⢀⣠⣴⣾⣿⣿⣇⠸⣿⣿⠇⣸⣿⣿⣷⣦⣄⡀⠀⠀⠀⠀⠀⠀[/]
@@ -145,8 +145,8 @@ _last_compare_repo: Optional[str] = None
 # Returned when an update is known to exist but commits can't be counted (e.g. nix builds).
 UPDATE_AVAILABLE_NO_COUNT = -1
 
-_DEFAULT_REPO_SLUG = "quixthe2nd/hermes-ide"
-_DEFAULT_REPO_URL = "https://github.com/QuixThe2nd/hermes-ide.git"
+_DEFAULT_REPO_SLUG = "quixthe2nd/mesmer"
+_DEFAULT_REPO_URL = "https://github.com/QuixThe2nd/mesmer.git"
 
 
 def _canonical_github_remote(url: str | None) -> str:
@@ -352,7 +352,7 @@ def _github_branch_tip(repo_slug: str, branch: str) -> Optional[str]:
 
 
 def _upstream_main_sha() -> Optional[str]:
-    """Tip SHA of Hermes IDE main; API first, HTTPS ``ls-remote`` as fallback."""
+    """Tip SHA of Mesmer main; API first, HTTPS ``ls-remote`` as fallback."""
     sha = _github_branch_tip(_DEFAULT_REPO_SLUG, "main")
     if sha:
         return sha
@@ -363,7 +363,7 @@ def _upstream_main_sha() -> Optional[str]:
 
 
 def _check_via_rev(local_rev: str) -> Optional[int]:
-    """Compare an embedded git revision to Hermes IDE main (see ``_tips_behind``)."""
+    """Compare an embedded git revision to Mesmer main (see ``_tips_behind``)."""
     global _last_target_rev, _last_compare_repo
     _last_compare_repo = _DEFAULT_REPO_SLUG
     _last_target_rev = _upstream_main_sha()
@@ -411,7 +411,7 @@ def _read_json(path: Path) -> Optional[dict]:
 def check_for_updates(*, passive: bool = False) -> Optional[int]:
     """Check whether a Hermes update is available.
 
-    If ``HERMES_REVISION`` is set (nix builds embed it), compare it to Hermes IDE main; otherwise
+    If ``HERMES_REVISION`` is set (nix builds embed it), compare it to Mesmer main; otherwise
     compare the local checkout's HEAD with its configured origin. GitHub sources go through the
     GitHub API, never ``git fetch``.
     """
@@ -540,7 +540,7 @@ def get_latest_release_tag(repo_dir: Optional[Path] = None) -> Optional[tuple]:
 
 def format_banner_version_label() -> str:
     """Return the version label shown in the startup banner title."""
-    base = f"Hermes Agent v{VERSION} ({RELEASE_DATE})"
+    base = f"Mesmer v{VERSION} ({RELEASE_DATE})"
     state = get_git_banner_state()
     if not state:
         return base
