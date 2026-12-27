@@ -732,6 +732,12 @@ class TestBuildStatusPhrase:
         assert phrase.endswith("…")
 
 
+    def test_mcp_tools_read_as_server_and_tool(self):
+        from agent.display import build_status_phrase
+        for args in (None, {"code": "secret()"}):
+            assert build_status_phrase("mcp__browse__execute", args) == "is using browse: execute…"
+        assert build_status_phrase("my_plugin_tool", None) == "is using my_plugin_tool…"
+
     def test_respects_friendly_labels_toggle(self):
         from agent.display import build_status_phrase, set_friendly_tool_labels
         set_friendly_tool_labels(False)

@@ -1362,8 +1362,10 @@ def build_status_phrase(tool_name: str, args: dict | None, max_len: int = 49) ->
     """
     if not tool_name or tool_name == "_thinking" or not _friendly_tool_labels:
         return None
+    from tools.mcp_tool_schema import mcp_tool_label
     verb = _delegate_mode_verb(tool_name, args) or _TOOL_VERBS.get(tool_name)
-    phrase = f"is {verb[0].lower()}{verb[1:]}" if verb else f"is using {tool_name}"
+    label = verb or mcp_tool_label(tool_name) or f"using {tool_name}"
+    phrase = f"is {label[0].lower()}{label[1:]}"
     with_preview = args and verb and tool_name not in _TOOL_VERBS_NO_PREVIEW
     preview = build_tool_preview(tool_name, args, max_len=None) if with_preview else None
     if preview:  # previews can contain newlines (terminal commands); keep the first line
