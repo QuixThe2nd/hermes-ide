@@ -426,11 +426,15 @@ def adopt() -> bool:
     """First boot of a bundled install: verify the shipped payload, then
     make it THIS machine's installed state. The payload's own shipped
     ``pm/lock.json`` (inside the repo snapshot) is the offline authority:
-    for every package it pins, the shipped fact must record the shipped
-    identity, package.verify() must pass, and the recorded realized digest
-    must match a fresh tree_digest() over the actual bytes. Any failure:
-    log the offending package, do NOT write `.adopted`, return False —
-    adopt() refuses to vouch for bytes it could not prove.
+    for every REQUIRED, on-target package it pins, the shipped fact must
+    record the shipped identity, package.verify() must pass, and the
+    recorded realized digest must match a fresh tree_digest() over the
+    actual bytes. Any failure: log the offending package, do NOT write
+    `.adopted`, return False — adopt() refuses to vouch for bytes it could
+    not prove. Packages pm does not install by default (optional,
+    internal, or with no artifact for this target — check()'s own skip
+    rule) are skipped: they legitimately carry no fact and are not part of
+    the installed state being vouched for.
 
     Idempotent and cheap-ish: returns False when there is nothing to
     adopt (no shipped facts, or already adopted)."""
@@ -454,6 +458,16 @@ def adopt() -> bool:
             except KeyError:
                 continue
             if isinstance(package, StatePackage):
+                continue
+            if package.optional or package.internal or package.missing_reason(target) is not None:
+                # Packages pm does not install by default (on-demand,
+                # pm-internal machinery, or no artifact for this target)
+                # legitimately carry no fact in a payload that never staged
+                # them — they are not part of the installed state being
+                # vouched for, so they must not block the marker. The skip
+                # rule is check()'s own, so adopt() and check() agree on
+                # which packages count as payload. A REQUIRED package with
+                # no fact still refuses below.
                 continue
             fact = facts.get(name)
             if not facts.installed(
@@ -497,7 +511,10 @@ def check() -> list[str]:
     installs, never touches the network. An install pm has never touched
     (no installed-state file) reports nothing — pm only vouches for what
     it installed. Lockfile packages this build doesn't know (version skew
-    during a partial update) are skipped, not fatal."""
+    during a partial update) are skipped, not fatal. A venv fact without a
+    recorded "stamp" key is UNRECORDED state (pm never stamped this venv),
+    not drift: there is nothing to compare, so it is skipped too. Only a
+    recorded stamp that no longer matches uv.lock reports drift."""
     if not paths.facts_path().is_file() and not paths.runtime_facts_path().is_file():
         return []
 
@@ -522,7 +539,7 @@ def check() -> list[str]:
     except KeyError:
         venv = None
     fact = Facts(paths.runtime_facts_path()).get("venv") or facts.get("venv")
-    if venv is not None and fact is not None:
+    if venv is not None and fact is not None and "stamp" in fact:
         expected = venv.expected_stamp(fact.get("extras", []))
         if not _runtime_state_matches(fact, expected):
             problems.append("venv: out of sync with uv.lock")

@@ -679,6 +679,23 @@ def test_bundle_package_names_track_the_shipped_lock():
     the bundle (derived from the shipped lock, not a fake) carries no
     browsers — while python/ripgrep/node/npm ship and internal uv rides
     along via the explicit whitelist. Every pin resolves in the registry."""
+
+
+def test_check_ignores_unstamped_venv_fact(venv_env):
+    """A venv fact with no "stamp" key records nothing comparable — pm never
+    recorded a stamp for this venv, so there is nothing to drift from. Only
+    a RECORDED stamp that no longer matches uv.lock is drift."""
+    from pm.ensure import check, ensure
+
+    ensure("faketool", base_env={})
+    facts_path = paths.facts_path()
+    data = json.loads(facts_path.read_text(encoding="utf-8"))
+    data["packages"]["venv"] = {}
+    facts_path.write_text(json.dumps(data), encoding="utf-8")
+    assert check() == []
+
+
+def test_bundle_package_names_include_browsers(monkeypatch, tmp_path):
     from pm.cli import _bundle_package_names
     from pm.paths import lockfile_path
     from pm.registry import get_package
