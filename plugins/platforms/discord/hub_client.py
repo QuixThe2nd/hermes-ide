@@ -16,6 +16,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from gateway.completion_settlement import return_to_ledger
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, ProcessingOutcome, awaits_turn, settle_replay_completion
@@ -53,6 +54,36 @@ async def ack_hub_delivery(adapter: Any, hub_label: str, session_key: str,
     except Exception:
         logger.debug("[%s] %s delivery receipt failed",
                      adapter.name, hub_label, exc_info=True)
+
+
+async def register_local_turn(adapter: Any, event: MessageEvent, session_key: str) -> Any:
+    """Claim the session for a turn this generation starts itself.
+
+    An internal event also gets a name and the version of its claim. The hub never delivered it, so
+    without them it has nothing to show when it must go to the successor: a message id on it belongs
+    to the user message it answers. A hub that is older than the name returns no version for it.
+    """
+    params = {"session_key": session_key}
+    if event.internal:
+        params["event_id"] = event._hub_event_id = uuid.uuid4().hex
+    registration = await adapter._call("register", params)
+    if event.internal and isinstance(registration, dict):
+        event._hub_version = registration.get("event_version")
+    return registration
+
+
+def handoff_record(session_key: str, event: MessageEvent, handoffs_field: str) -> Dict[str, Any]:
+    """The wire record that hands *event* back to the hub."""
+    from gateway.run_drain_queue import serialize_drain_event
+
+    record = serialize_drain_event(session_key, event)
+    handoffs = list(getattr(event, "_hub_handoffs", None) or [])
+    if handoffs:
+        record[handoffs_field] = handoffs
+    event_id = getattr(event, "_hub_event_id", None)
+    if event_id:
+        record["event"]["hub_event_id"] = event_id
+    return record
 
 
 class HubControlClientMixin:
@@ -227,13 +258,8 @@ class HubOverlapClientMixin(HubControlClientMixin):
     async def handoff_event(self, event: MessageEvent, session_key: str, *,
                             target_pid: Optional[int] = None) -> bool:
         """Return an event to the hub; only an accepted RPC transfers its outcome."""
-        from gateway.run_drain_queue import serialize_drain_event
-
         try:
-            record = serialize_drain_event(session_key, event)
-            handoffs = list(getattr(event, "_hub_handoffs", None) or [])
-            if handoffs:
-                record[self._hub_version_handoff_field] = handoffs
+            record = handoff_record(session_key, event, self._hub_version_handoff_field)
             accepted = await self._call("handoff", {
                 "session_key": session_key,
                 "version": self._session_versions.get(session_key, 0),
@@ -614,7 +640,7 @@ class DiscordHubClientAdapter(HubOverlapClientMixin, BasePlatformAdapter):
         event._gateway_accepted = False
         try:
             session_key = self._event_session_key(event)
-            registration = await self._call("register", {"session_key": session_key})
+            registration = await register_local_turn(self, event, session_key)
             if not isinstance(registration, dict):
                 return
             owner = registration.get("owner")
@@ -623,6 +649,8 @@ class DiscordHubClientAdapter(HubOverlapClientMixin, BasePlatformAdapter):
                 # it here. Without one the event is declined and its durable owner keeps the claim.
                 # A background result goes only from a stopping gateway to its successor, never back.
                 if owner and (not awaits_turn(event) or getattr(self.gateway_runner, "_draining", False)):
+                    if return_to_ledger(event):
+                        return
                     record = serialize_drain_event(session_key, event)
                     generation = await self._call("route", {
                         "session_key": session_key,

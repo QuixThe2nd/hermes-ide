@@ -1547,7 +1547,7 @@ class GatewayNotificationsMixin:
     ) -> Optional[bool]:
         from gateway.completion_settlement import CompletionSettlement
         from gateway.wake import WakeNotAccepted
-        settlement = CompletionSettlement(self)
+        settlement = CompletionSettlement(self, synth_text)
         operation: Optional[str] = "release"
         try:
             for sibling, claim_id in sibling_claims:

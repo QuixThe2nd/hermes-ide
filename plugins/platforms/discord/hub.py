@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import hashlib
 import inspect
 import json
@@ -33,7 +34,7 @@ from gateway.generations import (
     register_decision,
     route_choice,
 )
-from gateway.generations_receipts import DeliveryLedger
+from gateway.generations_receipts import DeliveryLedger, OfferLedger
 from hermes_constants import get_default_hermes_root
 
 logger = logging.getLogger(__name__)
@@ -91,6 +92,9 @@ class DiscordSessionRouter:
         # Strong references to router-owned work whose caller was cancelled.
         self._owned_tasks: set[asyncio.Future] = set()
         self._transport = transport
+        # (session, generation) → handoff refusals already logged since its last accepted one.
+        self._refusals: Dict[tuple[str, str], set[str]] = {}
+        self._offers = OfferLedger(_LEDGER_CAPACITY_PER_SESSION)
         self._version_field = version_field
         self._handoff_field = f"{version_field}_handoffs"
 
@@ -160,6 +164,8 @@ class DiscordSessionRouter:
         self._client_pids.pop(generation_id, None)
         if self._current == generation_id:
             self._current = next(reversed(self._clients), None) if self._clients else None
+        for key in [key for key in self._refusals if key[1] == generation_id]:
+            del self._refusals[key]
 
     def unregister(self, session_key: str, generation_id: str, version: Optional[int] = None) -> bool:
         if self._owners.get(session_key) != generation_id:
@@ -176,8 +182,13 @@ class DiscordSessionRouter:
         del self._owners[session_key]
         return True
 
-    async def register(self, session_key: str, generation_id: str) -> Dict[str, Any]:
-        """Claim a locally-started turn without serializing away its in-memory callbacks."""
+    async def register(self, session_key: str, generation_id: str,
+                       event_id: Optional[str] = None) -> Dict[str, Any]:
+        """Claim a locally-started turn without serializing away its in-memory callbacks.
+
+        ``event_id`` is the client's own name for the event behind the turn. The claim then
+        counts as that event's delivery, so the client can hand it back like one the hub sent.
+        """
         if not session_key:
             raise ValueError("session_key is required")
         async with self._lock:
@@ -187,7 +198,11 @@ class DiscordSessionRouter:
             version = self._versions.get(session_key, 0) + 1
             self._versions[session_key] = version
             self._owners[session_key] = generation_id
-            return {"owner": generation_id, "version": version}
+            claim: Dict[str, Any] = {"owner": generation_id, "version": version}
+            if event_id:
+                self._ledger.record(session_key, version, generation_id, ("hub_event_id", str(event_id)))
+                claim["event_version"] = version
+            return claim
 
     def _routing_state(self) -> RoutingState:
         """Snapshot of the router state the canonical routing core sees."""
@@ -263,6 +278,26 @@ class DiscordSessionRouter:
         self._owners[session_key] = generation
         return generation
 
+    async def _route_once(self, session_key: str, record: Dict[str, Any], **choice: Any) -> Optional[str]:
+        """Route a turn its client started itself, once per background completion.
+
+        A client whose answer was lost offers the completion again, as a new event. The copy
+        the hub took stands while the hub retains it or its receiver is attached (``OfferLedger``).
+        The text is compared as well, because a queued completion can absorb a user message.
+        """
+        event = record.get("event")
+        event = event if isinstance(event, dict) else {}
+        completion = str(event.get("ledger_message_id") or "")
+        if not completion.startswith("watch:"):
+            return await self._route_locked(session_key, record, **choice)
+        offer = json.dumps([session_key, completion, event.get("text"), event.get("media_urls")])
+        holder = self._offers.holder(offer, self._clients)
+        if holder is not None:
+            return holder
+        generation = await self._route_locked(session_key, record, **choice)
+        self._offers.take(offer, generation or "")
+        return generation
+
     async def route(self, session_key: str, record: Dict[str, Any]) -> Optional[str]:
         if not session_key:
             raise ValueError("session_key is required")
@@ -270,7 +305,7 @@ class DiscordSessionRouter:
 
         async def locked() -> Optional[str]:
             async with self._lock:
-                return await self._route_locked(session_key, record, excluded=excluded)
+                return await self._route_once(session_key, record, excluded=excluded)
         return await self._router_owned(locked())
 
     def _router_owned(self, work: Awaitable[Any]) -> Awaitable[Any]:
@@ -412,11 +447,21 @@ class DiscordSessionRouter:
             target_pid=target_pid, event_version=event_version,
         ))
 
+    def _refuse_handoff(self, session_key: str, generation_id: str, reason: str) -> bool:
+        """Log why a handoff is refused, once: a draining client asks again every second."""
+        logged = self._refusals.setdefault((session_key, generation_id), set())
+        if reason not in logged:
+            logged.add(reason)
+            logger.warning("%s hub refused to take %s over from generation %s: %s",
+                           self._transport, session_key, generation_id, reason)
+        return False
+
     async def _handoff_fenced(self, session_key: str, generation_id: str,
                               version: int, record: Dict[str, Any],
                               handed_record: Dict[str, Any], visited: list[str], *,
                               target_pid: Optional[int],
                               event_version: Optional[int]) -> bool:
+        refuse = functools.partial(self._refuse_handoff, session_key, generation_id)
         async with self._lock:
             current = self._versions.get(session_key)
             if event_version is None:
@@ -424,7 +469,7 @@ class DiscordSessionRouter:
                     session_key, generation_id, version, record, current,
                 )
                 if not admissible:
-                    return False
+                    return refuse(f"no delivery to it matches the event at version {version} of {current}")
             if event_version is not None:
                 event_version = int(event_version)
                 if event_version <= 0:
@@ -432,7 +477,7 @@ class DiscordSessionRouter:
                     # event_version was never issued. Refuse it before the
                     # retry-token ack so it neither acknowledges nor routes,
                     # and never enters the consumed ledger.
-                    return False
+                    return refuse("the hub never issued this version")
                 token = (generation_id, event_version)
                 fingerprint = self._handoff_fingerprint(record)
                 consumed = self._handoff_consumed.get(session_key, {})
@@ -440,22 +485,24 @@ class DiscordSessionRouter:
                     # Routed already; the ack never reached the client.
                     # Acknowledge only the identical original event — a
                     # different record reusing the token is a conflict.
-                    return consumed[token] == fingerprint
+                    return consumed[token] == fingerprint or refuse(
+                        "the version was already used to hand over a different event")
                 if current is None or current < event_version:
-                    return False
+                    return refuse("the hub never issued this version")
                 # Only the generation the hub delivered this version to may
                 # hand it back, and only for the message it carried: a sibling
                 # replaying another generation's stamp, a register-only
                 # version, or a different message under a real stamp would
                 # otherwise route a second copy of an event already in flight.
                 if not self._issued_matches(session_key, event_version, generation_id, record):
-                    return False
+                    return refuse("the version was not issued to this generation for this event")
             elif current != version:
-                return False
+                return refuse(f"the client's version {version} is not the session's {current}")
             if target_pid is not None and not handoff_eligible(
                 self._routing_state(), visited=visited, target_pid=target_pid,
             ):
-                return False
+                return refuse(f"gateway {target_pid} cannot take it")
+            route = self._route_locked
             if event_version is not None:
                 # A handback proves the client received this delivery. If the
                 # original socket write failed ambiguously and the hub retained
@@ -467,9 +514,11 @@ class DiscordSessionRouter:
                 entry = self._ledger.get(session_key, event_version)
                 if entry is not None:
                     self._purge_retained(session_key, (entry.kind, entry.value))
+                    if entry.kind == "hub_event_id":
+                        route = self._route_once
             # None means the hub retained the record after a delivery failure or
             # with no eligible generation; either way the caller must not queue it.
-            await self._route_locked(
+            await route(
                 session_key, handed_record, excluded=frozenset(visited),
                 target_pid=target_pid,
             )
@@ -479,6 +528,7 @@ class DiscordSessionRouter:
                 # the consumed ledger above.
                 self._handoff_consumed.setdefault(session_key, {})[token] = fingerprint
                 self._ledger.consume(session_key, event_version)
+            self._refusals.pop((session_key, generation_id), None)
             return True
 
     async def replay_undelivered(self) -> int:
@@ -1147,7 +1197,7 @@ class DiscordHubServer:
                 int(version) if version is not None else None)
         if method == "register":
             return await (client.router or self.router).register(
-                str(params["session_key"]), client.generation_id,
+                str(params["session_key"]), client.generation_id, params.get("event_id"),
             )
         if method == "route":
             return await (client.router or self.router).route(

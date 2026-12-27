@@ -13,16 +13,13 @@ from pathlib import Path
 
 import pytest
 
-from gateway.generations_receipts import DeliveryLedger
+from gateway.generations_receipts import DeliveryLedger, OfferLedger
 
-_TABLE = (
-    Path(__file__).resolve().parents[2]
-    / "internal" / "generations" / "testdata" / "receipt-cases.json"
-)
+_TABLES = Path(__file__).resolve().parents[2] / "internal" / "generations" / "testdata"
 
 
-def _load_cases():
-    doc = json.loads(_TABLE.read_text())
+def _load_cases(name):
+    doc = json.loads((_TABLES / name).read_text())
     cases = doc.get("cases") or []
     assert cases, "shared receipt table is empty"
     return cases
@@ -63,9 +60,20 @@ def _replay(case):
             raise AssertionError(f"op {index}: unknown op {kind!r}")
 
 
-@pytest.mark.parametrize("case", _load_cases(), ids=lambda case: case["name"])
+@pytest.mark.parametrize("case", _load_cases("receipt-cases.json"), ids=lambda case: case["name"])
 def test_twin_replays_shared_table(case):
     _replay(case)
+
+
+@pytest.mark.parametrize("case", _load_cases("offer-cases.json"), ids=lambda case: case["name"])
+def test_offer_twin_replays_shared_table(case):
+    ledger = OfferLedger(case["capacity"])
+    for index, op in enumerate(case["ops"]):
+        if op["op"] == "take":
+            ledger.take(op["offer"], op["holder"])
+        else:
+            want = op.get("holder", "") if op["stands"] else None
+            assert ledger.holder(op["offer"], op["attached"]) == want, f"op {index}"
 
 
 def test_ledger_rejects_non_positive_capacity():

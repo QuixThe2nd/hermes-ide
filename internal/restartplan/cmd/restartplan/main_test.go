@@ -618,6 +618,19 @@ func TestBinaryTakeBackWireContract(t *testing.T) {
 	}
 }
 
+// TestBinaryHandOverWireContract pins the hand_over op. A request that names
+// no result must not claim that the ledger can bring one back.
+func TestBinaryHandOverWireContract(t *testing.T) {
+	bin := buildBinary(t)
+	for stdin, want := range map[string]string{
+		`{"op": "hand_over", "results": 2, "rows": 2}`: `{"route": "ledger"}`,
+		`{"op": "hand_over", "results": 2, "rows": 1}`: `{"route": "hub"}`,
+		`{"op": "hand_over"}`:                          `{"route": "hub"}`,
+	} {
+		assertJSONOutput(t, bin, stdin, want)
+	}
+}
+
 // TestBinaryHoldTraceWireContract pins the hold_trace op. A trace nobody can
 // play must fail loudly: an answer for part of it would read as agreement
 // between the twins about steps neither of them took.

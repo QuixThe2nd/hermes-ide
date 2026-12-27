@@ -687,10 +687,15 @@ async def handoff_overlap_event(
     to the caller's durable drain queue — the crash-only fallback for a hub
     that will never route it.
 
+    A background result does not need the hub: its row returns to the ledger, and the gateway that
+    runs next takes it back (``completion_settlement.return_to_ledger``).
+
     An accepted handoff leaves the event unfinished here: the receiver owns its
     tick, its recovery record and its Goal Intent. The marks are set after the
     record was serialized and are process-local, so the receiver starts clean.
     """
+    from gateway.completion_settlement import return_to_ledger
+
     adapter = _overlap_adapter(runner, event.source)
     if adapter is None:
         return False
@@ -709,8 +714,12 @@ async def handoff_overlap_event(
     handoff = getattr(adapter, "handoff_event", None)
     if not callable(handoff):
         return False
+    if target_pid is None and return_to_ledger(event):
+        event._gateway_processing_deferred = True
+        event._goal_intent_held = None
+        return True
     park_deadline: Optional[float] = None
-    retry_delay = 0.05
+    first_retry_delay = retry_delay = 0.05
     while True:
         if await handoff(event, session_key, target_pid=target_pid) is True:
             event._gateway_processing_deferred = True
@@ -721,6 +730,8 @@ async def handoff_overlap_event(
         event._gateway_accepted = False
         if not require_successor_ready:
             return False
+        if retry_delay == first_retry_delay:
+            logger.warning("The hub did not take the event for %s over; retrying until it does", session_key)
         if callable(ready) and ready(event.source):
             # Ready successor: an unbounded retry is correct below.
             park_deadline = None

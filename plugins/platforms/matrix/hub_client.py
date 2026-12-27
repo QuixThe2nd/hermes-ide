@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
 
+from gateway.completion_settlement import return_to_ledger
 from gateway.config import Platform, PlatformConfig
 from gateway.overlap_restart import overlap_attachment
 from gateway.platforms.base import SendResult
@@ -20,7 +21,8 @@ from gateway.platforms.event import MessageEvent, ProcessingOutcome, awaits_turn
 from hermes_constants import get_hermes_home
 from plugins.platforms.discord.hub import default_socket_path
 from plugins.platforms.discord.hub_client import (
-    DiscordHubClientAdapter, HubControlClientMixin, ack_hub_delivery,
+    DiscordHubClientAdapter, HubControlClientMixin, ack_hub_delivery, handoff_record,
+    register_local_turn,
 )
 from plugins.platforms.matrix.adapter import MatrixAdapter
 
@@ -259,13 +261,15 @@ class MatrixHubClientAdapter(HubControlClientMixin, MatrixAdapter):
         event._gateway_accepted = False
         try:
             session_key = self._event_session_key(event)
-            registration = await self._call("register", {"session_key": session_key})
+            registration = await register_local_turn(self, event, session_key)
             if not isinstance(registration, dict):
                 return
             owner = registration.get("owner")
             if owner != self._generation_id:
                 # A background result goes only from a stopping gateway to its successor, never back.
                 if owner and (not awaits_turn(event) or getattr(self.gateway_runner, "_draining", False)):
+                    if return_to_ledger(event):
+                        return
                     record = serialize_drain_event(session_key, event)
                     generation = await self._call("route", {
                         "session_key": session_key,
@@ -399,13 +403,8 @@ class MatrixHubClientAdapter(HubControlClientMixin, MatrixAdapter):
     async def handoff_event(self, event: MessageEvent, session_key: str, *,
                             target_pid: Optional[int] = None) -> bool:
         """Return an event to the hub; only an accepted RPC transfers its outcome."""
-        from gateway.run_drain_queue import serialize_drain_event
-
         try:
-            record = serialize_drain_event(session_key, event)
-            handoffs = list(getattr(event, "_hub_handoffs", None) or [])
-            if handoffs:
-                record["_matrix_hub_version_handoffs"] = handoffs
+            record = handoff_record(session_key, event, "_matrix_hub_version_handoffs")
             accepted = await self._call("handoff", {
                 "session_key": session_key,
                 "version": self._session_versions.get(session_key, 0),

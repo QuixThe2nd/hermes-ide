@@ -87,9 +87,14 @@ events keep their owning adapter, including raw progress/final notices. Adapter 
 schedules a turn, so it never acknowledges a durable result. The event carries its settlement
 (`completion_settlement.py`) as `_gateway_replay_completion`. Only three places deliver the row: the
 launch of the agent run that receives the text (`run_turn_runner.py`, or the proxy's accepted
-request), a confirmed handoff, and the stored transcript row of an API session. A result still
-unsettled when its event's processing ends (`settle_finished_event`) reached no agent: its row
-returns to pending, so an early return needs no settlement of its own.
+request), a handoff the hub confirmed, and the stored transcript row of an API session. A draining
+gateway gives a result away through its row, not through the hub (`return_to_ledger`): the claim on
+the row lets one gateway take it, whatever becomes of an answer or a successor. The hub gets it only
+when the rows cannot bring back all the event carries (`hand_over_route`): a result that absorbed a
+user message, or a completion without a row (`terminal(background)`). A client names each internal
+turn it registers (`register_local_turn`), and the hub admits the handoff by that name.
+A result still unsettled when its event's processing ends (`settle_finished_event`) reached no
+agent: its row returns to pending, so an early return needs no settlement of its own.
 `take_back_completions` reads such rows on every tick of the async-delegation watcher, for the
 launch profile and each served one, so a running gateway delivers them without a restart; a draining
 one takes nothing. A row whose source names no profile (rebuilt from an `agent:main` key, or a raw

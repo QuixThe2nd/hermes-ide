@@ -1,11 +1,13 @@
-"""Delivery-receipt ledger (Python twin of internal/generations/receipts.go).
+"""Delivery-receipt ledger (Python twin of internal/generations/receipts.go) and the ledger of
+repeated offers (twin of offers.go).
 
 The Go module is the canonical statement of the receipt ledger the
 transport hub keeps per session; this twin is what the hub runtime
 executes (deployments carry no Go toolchain, the same arrangement as
-``gateway/generations.py``). Both twins replay the shared scenario table
-``internal/generations/testdata/receipt-cases.json`` — Go in
-``receipts_test.go``, Python in ``tests/gateway/test_generations_receipts.py``.
+``gateway/generations.py``). Both twins replay the shared scenario tables
+``internal/generations/testdata/receipt-cases.json`` and ``offer-cases.json`` — Go in
+``receipts_test.go`` and ``offers_test.go``, Python in
+``tests/gateway/test_generations_receipts.py``.
 
 Semantics (identical on both sides):
 
@@ -32,7 +34,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Container, Dict, List, Optional, Tuple
 
 Identity = Tuple[str, str]
 
@@ -132,3 +134,22 @@ class DeliveryLedger:
     def session_len(self, session: str) -> int:
         """How many live stamps the session holds (bounded by capacity)."""
         return len(self._sessions.get(session, ()))
+
+
+class OfferLedger:
+    """Background completions the hub took over from the client that started their turn, each with
+    the generation holding it (``""`` while the hub retains it). Twin of ``offers.go``."""
+
+    def __init__(self, capacity: int = 1024) -> None:
+        self._capacity = capacity
+        self._holders: "OrderedDict[str, str]" = OrderedDict()
+
+    def take(self, offer: str, holder: str) -> None:
+        self._holders[offer] = holder
+        while len(self._holders) > self._capacity:
+            self._holders.popitem(last=False)
+
+    def holder(self, offer: str, attached: Container[str]) -> Optional[str]:
+        """Who holds the copy already taken, or None when a repeated offer has to be routed."""
+        holder = self._holders.get(offer)
+        return holder if not holder or holder in attached else None

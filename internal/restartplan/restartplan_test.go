@@ -80,6 +80,7 @@ type sharedCase struct {
 	watchdogCase
 	takeBackCase
 	holdTraceCase
+	handOverCase
 }
 
 // heldExpectation is the held_adapter wire answer.
@@ -210,6 +211,8 @@ func TestSharedTable(t *testing.T) {
 				checkTakeBackCase(t, tc)
 			case "hold_trace":
 				checkHoldTraceCase(t, tc)
+			case "hand_over":
+				checkHandOverCase(t, tc)
 			default:
 				t.Fatalf("unknown op %q", tc.Op)
 			}
@@ -605,7 +608,7 @@ func TestSharedTableNamesEveryOp(t *testing.T) {
 		"mainpid_datagram": false, "feed_start": false, "watchdog_tick": false,
 		"planned_exit_pass": false,
 		"delegation_block":  false, "completion_hold": false, "accepted_result": false,
-		"take_back": false, "retry_pause": false, "hold_trace": false,
+		"take_back": false, "retry_pause": false, "hold_trace": false, "hand_over": false,
 	}
 	for _, tc := range loadSharedCases(t) {
 		if _, known := ops[tc.Op]; !known {

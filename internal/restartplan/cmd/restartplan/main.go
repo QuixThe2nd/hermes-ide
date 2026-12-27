@@ -100,6 +100,10 @@
 //	  → prints {"holds": [bool]}: whether one result still holds a restart
 //	  after each step of its life (TraceHold). An unknown event exits 2.
 //
+//	{"op": "hand_over", "results": int, "rows": int}
+//	  → prints {"route": "ledger" | "hub"}: how a draining gateway gives away a
+//	  batch of finished results of which rows are stored (ResolveHandOver).
+//
 //	{"op": "stopping_ping", ...the stopping_notify inputs...}
 //	  → prints {"keep_pinging": bool}: must the stopping gateway keep sending
 //	  systemd WATCHDOG=1 until the stop has finished (KeepPingingOnAction)?
@@ -180,6 +184,9 @@ func main() {
 		Refusals        int      `json:"refusals"`
 
 		Steps []restartplan.HoldStep `json:"steps"`
+
+		Results int `json:"results"`
+		Rows    int `json:"rows"`
 
 		Status     string  `json:"status"`
 		External   bool    `json:"external"`
@@ -290,6 +297,10 @@ func main() {
 		emit(struct {
 			Holds []bool `json:"holds"`
 		}{holds})
+	case "hand_over":
+		emit(struct {
+			Route restartplan.HandOverRoute `json:"route"`
+		}{restartplan.ResolveHandOver(request.Results, request.Rows)})
 	case "stopping_ping":
 		emit(struct {
 			KeepPinging bool `json:"keep_pinging"`

@@ -13,7 +13,7 @@ import queue
 import time
 from pathlib import Path
 
-from gateway.platforms.event import ProcessingOutcome
+from gateway.platforms.event import ProcessingOutcome, awaits_turn, settle_replay_completion
 
 logger = logging.getLogger(__name__)
 
@@ -26,13 +26,31 @@ def settlement_operation(outcome: ProcessingOutcome) -> str:
     return "complete" if outcome is ProcessingOutcome.SUCCESS else "return"
 
 
+def hand_over_route(results: int, rows: int) -> str:
+    """How a draining gateway gives away an event with this many results, of which this many have a
+    ledger row to return. Twin of ``ResolveHandOver`` in ``internal/restartplan``."""
+    return "ledger" if results > 0 and rows == results else "hub"
+
+
+def return_to_ledger(event) -> bool:
+    """Give the event's results away through their rows: the next running gateway takes them back.
+    False when that would lose something, so that the event has to go through the hub."""
+    returnable = getattr(getattr(event, "_gateway_replay_completion", None), "returnable", None)
+    if not awaits_turn(event) or not callable(returnable) or not returnable(event):
+        return False
+    settle_replay_completion(event, ProcessingOutcome.DEFERRED)
+    event._gateway_accepted = True  # by the ledger: this gateway must not offer it again
+    return True
+
+
 class CompletionSettlement:
     """The ledger claims and dedup identities behind one result turn. Travels with the event as
     its replay completion callback; the first settlement wins."""
     needs_turn = True
 
-    def __init__(self, runner):
+    def __init__(self, runner, text: str = ""):
         self.claims, self._identities, self._holds = [], [], []
+        self._results, self._text = 0, text
         self._runner, self._renewed_at = runner, time.time()
         # The turn settles outside the profile scope that resolves these claims' ledger.
         self._scope = contextvars.copy_context()
@@ -40,8 +58,23 @@ class CompletionSettlement:
         self._open[id(self)] = self
 
     def add(self, evt: dict, claim_id: str) -> None:
+        self._results += 1
         if claim_id:
             self.claims.append((evt["delegation_id"], claim_id))
+
+    def returnable(self, event) -> bool:
+        """Whether the rows bring back all that *event* carries. A queued event may have absorbed a
+        user message, which has no row."""
+        if event.text != self._text or event.media_urls:
+            return False
+        from tools.async_delegation import get_durable_delegation
+        scope = self._scope.copy()
+        try:
+            rows = sum(scope.run(get_durable_delegation, unit) is not None for unit, _claim_id in self.claims)
+        except Exception:
+            logger.warning("Could not read the rows of a finished result; using the hub", exc_info=True)
+            return False
+        return hand_over_route(self._results, rows) == "ledger"
 
     def own_identity(self, evt: dict) -> bool:
         """False when another delivery of the same completion is under way or done."""

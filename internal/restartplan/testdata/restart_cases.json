@@ -816,6 +816,41 @@
       "expect_holds": [true, false]
     },
     {
+      "name": "hand_over_stored_result",
+      "op": "hand_over",
+      "results": 1,
+      "rows": 1,
+      "expect_route": "ledger"
+    },
+    {
+      "name": "hand_over_stored_batch",
+      "op": "hand_over",
+      "results": 3,
+      "rows": 3,
+      "expect_route": "ledger"
+    },
+    {
+      "name": "hand_over_result_without_a_row",
+      "op": "hand_over",
+      "results": 1,
+      "rows": 0,
+      "expect_route": "hub"
+    },
+    {
+      "name": "hand_over_batch_with_one_result_without_a_row",
+      "op": "hand_over",
+      "results": 3,
+      "rows": 2,
+      "expect_route": "hub"
+    },
+    {
+      "name": "hand_over_no_result",
+      "op": "hand_over",
+      "results": 0,
+      "rows": 0,
+      "expect_route": "hub"
+    },
+    {
       "name": "stopping_ping_live_managed_successor_keeps_pinging",
       "op": "stopping_ping",
       "successor_identity": "live",

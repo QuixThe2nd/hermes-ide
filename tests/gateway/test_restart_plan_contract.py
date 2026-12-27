@@ -44,7 +44,7 @@ from gateway.restart import (
     resolve_planned_restart_exit_code,
     restart_transport_plan,
 )
-from gateway.completion_settlement import settlement_operation
+from gateway.completion_settlement import hand_over_route, settlement_operation
 from gateway.platforms.event import MessageEvent, ProcessingOutcome, settle_finished_event, settle_replay_completion
 from gateway.run_shutdown import GatewayShutdownMixin
 from gateway.systemd_notify import SystemdWatchdog, handover_main_pid
@@ -268,6 +268,8 @@ _OPS = {
     "retry_pause": _Op(lambda case: retry_pause(case["refusals"]), itemgetter("pause_seconds"),
                        itemgetter("expect_pause_seconds")),
     "hold_trace": _Op(_hold_trace, itemgetter("holds"), itemgetter("expect_holds")),
+    "hand_over": _Op(lambda case: hand_over_route(case["results"], case["rows"]), itemgetter("route"),
+                     itemgetter("expect_route")),
     "stopping_ping": _Op(_keep_pinging, itemgetter("keep_pinging"), itemgetter("expect_keep_pinging")),
     "held_adapter": _Op(_held_adapter, dict, itemgetter("expect_held")),
     "mainpid_datagram": _Op(_mainpid_datagram, itemgetter("datagram"), itemgetter("expect_datagram")),
