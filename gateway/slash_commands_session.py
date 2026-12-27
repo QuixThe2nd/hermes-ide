@@ -423,6 +423,7 @@ class GatewaySessionCommandsMixin:
             text=last_user_msg, message_type=MessageType.TEXT, source=source,
             raw_message=event.raw_message, channel_prompt=event.channel_prompt, message_author=author,
             message_parts=[[message_id, said, ""] for message_id, said in parts.items()])
+        event._gateway_replay_message_ids += parts  # the answer to the retry is theirs, for restart recovery too
         adapter = self._adapter_for_source(source)
         if guard := getattr(adapter, "_active_sessions", {}).get(self._session_key_for_source(source)):
             guard.event = retry  # what the session is answering, until the turn itself says so
@@ -441,7 +442,7 @@ class GatewaySessionCommandsMixin:
             except ValueError:
                 return t("gateway.undo.invalid_count", arg=raw_args.split()[0])
         session_entry = await self.async_session_store.get_or_create_session(source)
-        result = await self.async_session_store.rewind_session(session_entry.session_id, n)
+        result = await self._undo_turns(source, session_entry.session_id, n)
         if result is None:
             return t("gateway.undo.nothing")
         session_entry.last_prompt_tokens = 0  # transcript was truncated

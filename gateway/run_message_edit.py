@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from gateway.edit_rollback import (
     CONFIRM_TITLE, Edit, Row, Running, author_of, changed_text, confirm_text, decide, explain_text, failed_text,
-    newer, replace_waiting, retried, rollback, stored_row, take,
+    newer, removed, replace_waiting, retried, rollback, stored_row, take, undone,
 )
 from gateway.platforms.event import MessageEvent
 from gateway.run_shutdown import _log_suppressed
@@ -77,6 +77,15 @@ def _read_rows(store: Any, session_id: str) -> Tuple[str, List[Row]]:
         if message["active"] or message["compacted"]]
 
 
+async def _restore_records(adapter: Any, records: List[list]) -> None:
+    """The rewind failed, so the conversation still holds the messages that were settled for it."""
+    try:
+        if records:
+            await adapter.restore_messages(records)
+    except Exception:
+        logger.warning("Restart recovery will not run messages that were not removed after all", exc_info=True)
+
+
 class _EditedSession:
     """The session an edit applies to, and the steps ``rollback`` takes in it."""
 
@@ -88,6 +97,7 @@ class _EditedSession:
         self.task: Optional[asyncio.Task] = None
         self.turn = self.tip = ""
         self.stopped: List[str] = []
+        self.settled: List[list] = []
         self.interrupted = False
 
     def running(self) -> Tuple[Optional[Running], str]:
@@ -98,7 +108,8 @@ class _EditedSession:
         event = turn.event or getattr(guard, "event", None)
         tools = bool(getattr(turn.agent, "_current_tool", None))
         if event is None or event.internal:
-            return Running(steered=dict(turn.steered_messages), tools=tools), "internal"
+            resumed = event.ledger_message_id if event and self.event.edit_recovered else None
+            return Running(str(resumed or ""), steered=dict(turn.steered_messages), tools=tools), "internal"
         return Running(str(event.message_id or ""), message_digests(event), dict(turn.steered_messages),
                        author_of(event), tools), str(event.edit_id or event.message_id or event.timestamp)
 
@@ -165,15 +176,21 @@ class _EditedSession:
             await asyncio.sleep(0.05)
         return False
 
+    async def settle(self, message_ids: List[str]) -> None:
+        edited = self.event.message_id
+        if settle := getattr(self.adapter, "settle_messages", None):
+            self.settled = await settle([i for i in [*message_ids, *self.stopped] if i != edited], edited)
+
+    async def restore(self) -> None:
+        await _restore_records(self.adapter, self.settled)
+
     async def rewind(self, row_id: int) -> None:
         entry = self.store.lookup_by_session_key(self.key)
         self.runner._evict_cached_agent(self.key)
-        removed = await asyncio.to_thread(self.store.rewind_session, self.tip, target_row=row_id)
-        if removed is None:
+        if await asyncio.to_thread(self.store.rewind_session, self.tip, target_row=row_id) is None:
             raise RuntimeError(f"session {self.tip} was not rewound to row {row_id}")
         entry.last_prompt_tokens = 0
-        await self.runner._forget_removed_messages(self.event.source, self.key, [
-            message_id for message_id in [*removed["message_ids"], *self.stopped] if message_id != self.event.message_id])
+        await self.runner._forget_removed_messages(self.event.source, self.key, None)
 
     async def say(self, text: str) -> None:
         source, runner = self.event.source, self.runner
@@ -186,6 +203,10 @@ class _EditedSession:
     async def run(self) -> None:
         self.event.edit_applied = True
         self.adapter._start_session_processing(self.event, self.key, interrupt_event=self.guard)
+
+    async def run_as_message(self) -> None:
+        self.event.edit_applied = True
+        await self.adapter.handle_message(self.event)
 
     async def release(self) -> None:
         if self.guard is not None:
@@ -223,7 +244,10 @@ class GatewayMessageEditMixin:
         edits = session.state.persistent.edits
         async with session.state.persistent.edit_lock:
             confirmed = event._edit_confirmed
-            if confirmed is None and not newer(event.edit_id, edits.get(event.message_id, "")):
+            seen = edits.get(event.message_id, "")
+            # Recovery repeats the edit it could not get answered; one made since then replaces it.
+            if confirmed is None and not newer(event.edit_id, seen) and (
+                    not event.edit_recovered or newer(seen, event.edit_id)):
                 return
             edits[event.message_id] = event.edit_id if confirmed is None else edits[event.message_id]
             try:
@@ -238,13 +262,12 @@ class GatewayMessageEditMixin:
         replaced = session.replace_queued()
         if replaced is not None:
             return None if replaced else await session.say(explain_text("merged"))
+        unanswered = event.edit_recovered and not await session.adapter.message_answered(event.message_id)
         entry = self.session_store.lookup_by_session_key(key)
-        if entry is None or entry.suspended:
-            return None
-        rows = await session.load()
-        if self.session_store._is_session_ended_in_db(session.tip):
-            return None
-        edit = Edit(event.message_id, event.source.user_id or "", event.message_parts[0][1], event.text)
+        rows = await session.load() if entry and not entry.suspended else None
+        if rows is None or self.session_store._is_session_ended_in_db(session.tip):
+            return await session.run_as_message() if unanswered else None
+        edit = Edit(event.message_id, event.source.user_id or "", event.message_parts[0][1], event.text, unanswered)
         running, session.turn = session.running()
         decision = decide(edit, rows, running)
         if confirmed is not None and (session.state.persistent.edits[event.message_id] != event.edit_id
@@ -252,6 +275,10 @@ class GatewayMessageEditMixin:
             return await session.say(changed_text(False))
         if decision.action == "ignore":
             return None
+        if decision.action == "run":
+            return await session.run_as_message()
+        if event.edit_recovered and decision.action in ("explain", "confirm"):
+            await session.adapter.settle_messages([event.message_id])  # the author is told once, not at every restart
         if decision.action == "explain":
             return await session.say(explain_text(decision.reason))
         blocked = (paused_reply() or self._active_session_limit_message(key)
@@ -286,6 +313,25 @@ class GatewayMessageEditMixin:
         except Exception:  # the retry itself is worth more than a later edit of it
             logger.warning("Edits of the message retried in %s will not be found", session_id, exc_info=True)
             return {}, ""
+
+    async def _undo_turns(self, source: Any, session_id: str, turns: int) -> Optional[Dict[str, Any]]:
+        """/undo's rewind. Restart recovery hears of it first, as in ``rollback``."""
+        adapter, settled = None, []
+        try:
+            adapter = self._adapter_for_source(source)
+            if settle := getattr(adapter, "settle_messages", None):
+                rows = (await asyncio.to_thread(_read_rows, self.session_store, session_id))[1]
+                settled = await settle(removed(rows, undone(rows, turns)))
+        except Exception:
+            logger.warning("A crash now may run messages removed from %s again", session_id, exc_info=True)
+        try:
+            result = await self.async_session_store.rewind_session(session_id, turns)
+        except Exception:
+            await _restore_records(adapter, settled)
+            raise
+        if result is None:
+            await _restore_records(adapter, settled)
+        return result
 
     def _start_turn_worker(self, session_key: Optional[str], agent_holder: List[Any], run: Callable[[], Any]) -> Any:
         worker = TurnWorker(agent_holder, run)

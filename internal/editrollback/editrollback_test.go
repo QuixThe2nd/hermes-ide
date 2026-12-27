@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -58,10 +59,11 @@ type caseFile struct {
 		NewText string      `json:"new_text"`
 	} `json:"replacements"`
 	Decisions []struct {
-		Name     string       `json:"name"`
-		Rows     []rowSpec    `json:"rows"`
-		Running  *runningSpec `json:"running"`
-		Decision decisionSpec `json:"decision"`
+		Name       string       `json:"name"`
+		Rows       []rowSpec    `json:"rows"`
+		Running    *runningSpec `json:"running"`
+		Unanswered bool         `json:"unanswered"`
+		Decision   decisionSpec `json:"decision"`
 	} `json:"decisions"`
 	Retries []struct {
 		Name   string            `json:"name"`
@@ -69,6 +71,20 @@ type caseFile struct {
 		Parts  map[string]string `json:"parts"`
 		Author string            `json:"author"`
 	} `json:"retries"`
+	Removals []struct {
+		Name    string    `json:"name"`
+		Rows    []rowSpec `json:"rows"`
+		Turns   int       `json:"turns"`
+		Edited  string    `json:"edited"`
+		RowID   int64     `json:"row_id"`
+		Removed []string  `json:"removed"`
+	} `json:"removals"`
+	Ledgers []struct {
+		Name   string     `json:"name"`
+		Steps  [][]string `json:"steps"`
+		Due    []string   `json:"due"`
+		Cursor string     `json:"cursor"`
+	} `json:"ledgers"`
 	Sequences []struct {
 		Name        string       `json:"name"`
 		Rows        []rowSpec    `json:"rows"`
@@ -77,6 +93,7 @@ type caseFile struct {
 		StopFails   bool         `json:"stop_fails"`
 		Untouched   bool         `json:"untouched"`
 		LoadFails   bool         `json:"load_fails"`
+		SettleFails bool         `json:"settle_fails"`
 		RewindFails bool         `json:"rewind_fails"`
 		Ran         bool         `json:"ran"`
 		Steps       []string     `json:"steps"`
@@ -236,7 +253,9 @@ func TestReplacementCases(t *testing.T) {
 
 func TestDecisionCases(t *testing.T) {
 	for _, c := range loadCases(t).Decisions {
-		if got := Decide(tableEdit, rowsOf(c.Rows), runningOf(c.Running)); got != Decision(c.Decision) {
+		edit := tableEdit
+		edit.Unanswered = c.Unanswered
+		if got := Decide(edit, rowsOf(c.Rows), runningOf(c.Running)); got != Decision(c.Decision) {
 			t.Errorf("%s: Decide = %+v, want %+v", c.Name, got, c.Decision)
 		}
 	}
@@ -267,10 +286,10 @@ func TestTextCases(t *testing.T) {
 
 // recorder writes down what Rollback asked of the session, in order.
 type recorder struct {
-	rows                             []Row
-	stopFails, loadFails, rewindFail bool
-	interrupted                      bool
-	steps                            []string
+	rows                                          []Row
+	stopFails, loadFails, settleFails, rewindFail bool
+	interrupted                                   bool
+	steps                                         []string
 }
 
 func (r *recorder) step(format string, args ...any) {
@@ -295,6 +314,16 @@ func (r *recorder) Load() ([]Row, error) {
 	return r.rows, nil
 }
 
+func (r *recorder) Settle(removed []string) error {
+	r.step("%s", strings.Join(append([]string{"settle"}, removed...), " "))
+	if r.settleFails {
+		return errors.New("ledger is locked")
+	}
+	return nil
+}
+
+func (r *recorder) Restore() { r.step("restore") }
+
 func (r *recorder) Rewind(rowID int64) error {
 	r.step("rewind %d", rowID)
 	if r.rewindFail {
@@ -315,8 +344,8 @@ func TestSequenceCases(t *testing.T) {
 		}
 		seen := Take(rows, Decide(tableEdit, rows, running), turn)
 		session := &recorder{
-			rows: rows, stopFails: c.StopFails, loadFails: c.LoadFails, rewindFail: c.RewindFails,
-			interrupted: running != nil && !c.Untouched,
+			rows: rows, stopFails: c.StopFails, loadFails: c.LoadFails, settleFails: c.SettleFails,
+			rewindFail: c.RewindFails, interrupted: running != nil && !c.Untouched,
 		}
 		if c.After != nil {
 			session.rows = rowsOf(c.After)

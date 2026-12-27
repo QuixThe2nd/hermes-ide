@@ -22,9 +22,7 @@ func Retried(rows []Row) (parts map[string]string, author string) {
 		if !row.Active {
 			continue
 		}
-		// A message added to a tool's result belongs to that reply. One saved by
-		// itself is what /retry sends when nothing was sent after it.
-		if !row.Turn && (len(row.Steered) == 0 || row.Tools) {
+		if !row.asks() {
 			if len(found) > 0 {
 				break
 			}
@@ -50,4 +48,11 @@ func Retried(rows []Row) (parts map[string]string, author string) {
 		}
 	}
 	return found, author
+}
+
+// asks reports whether a row is text that /retry sends again and /undo counts as
+// a turn. A message added to a tool's result belongs to that reply; one saved by
+// itself is what /retry sends when nothing was sent after it.
+func (r Row) asks() bool {
+	return r.Turn || len(r.Steered) > 0 && !r.Tools
 }

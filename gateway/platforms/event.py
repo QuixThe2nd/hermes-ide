@@ -93,6 +93,8 @@ class MessageEvent:
     # request to roll the session back until ``edit_applied``, and an ordinary message from then on.
     edit_id: Optional[str] = None
     edit_applied: bool = False
+    # Recovery brings it back after a restart: the edited message was never answered.
+    edit_recovered: bool = False
     # The platform messages this event's text came from, as [message id, digest of what was typed, text].
     message_parts: List[List[str]] = field(default_factory=list)
     # Who wrote those messages when the sender did not: /retry repeats someone else's. "" is unknown.

@@ -3336,7 +3336,8 @@ class DiscordAdapter(DiscordMessageEditsMixin, DiscordMediaMixin, BasePlatformAd
                 message_id = str(getattr(message, "id", ""))
                 self._record_discord_message_seen(message, status="discovered")
                 # Live events may race this REST scan: check without claiming; ingress owns the dedup write.
-                if self._dedup.contains(message_id):
+                # An unanswered edit is not in that race: the gateway takes each edit once.
+                if self._dedup.contains(message_id) and message_id not in self._recovering_edits:
                     continue
                 if not await self._should_backfill_discord_message(message):
                     continue
@@ -3384,6 +3385,8 @@ class DiscordAdapter(DiscordMessageEditsMixin, DiscordMediaMixin, BasePlatformAd
 
     async def _dispatch_recovered_message(self, message: Any) -> bool:
         """Run one recovered message through the live Discord ingress gates."""
+        if str(message.id) in self._recovering_edits:
+            return await self._take_recovered_edit(message)
         # Considered before the mention prefilter below: that prefilter's early return
         # would otherwise hide recovered ambient messages from the reaction gate, which
         # must see exactly what the live path sees (independent of the speaking rules).
@@ -3421,6 +3424,8 @@ class DiscordAdapter(DiscordMessageEditsMixin, DiscordMediaMixin, BasePlatformAd
             seconds=self._missed_message_backfill_window_seconds()
         )
         limit = self._missed_message_backfill_limit()
+        for message in await self._unanswered_edits(channel_ids, after):
+            yield message
         seen: set[str] = set()
         candidate_channels = []
         if "*" in channel_ids:
@@ -3458,9 +3463,11 @@ class DiscordAdapter(DiscordMessageEditsMixin, DiscordMediaMixin, BasePlatformAd
                     item = await iterator.__anext__()
                 except StopAsyncIteration:
                     continue
+                next_round.append(iterator)
+                if str(getattr(item, "id", "")) in self._recovering_edits:
+                    continue  # yielded above
                 yield item
                 yielded += 1
-                next_round.append(iterator)
                 if yielded >= limit:
                     return
             iterators = next_round
@@ -3532,6 +3539,8 @@ class DiscordAdapter(DiscordMessageEditsMixin, DiscordMediaMixin, BasePlatformAd
                 ON CONFLICT(channel_id) DO UPDATE SET
                     last_message_id=excluded.last_message_id,
                     updated_at=excluded.updated_at
+                -- The answer to an edited message comes after those to newer ones.
+                WHERE CAST(excluded.last_message_id AS INTEGER) > CAST(discord_recovery_cursors.last_message_id AS INTEGER)
                 """,
                 (channel_id, message_id, now),
             )
@@ -3549,8 +3558,9 @@ class DiscordAdapter(DiscordMessageEditsMixin, DiscordMediaMixin, BasePlatformAd
             return False
         if self._discord_message_attempts_exhausted(str(getattr(message, "id", ""))):
             return False
-        # A success reaction is only an ack, not evidence the substantive response completed.
-        return not await self._message_has_non_down_bot_response(message)
+        # A success reaction is only an ack, not evidence the substantive response completed. The reply
+        # an edited message already has answers its old text.
+        return str(message.id) in self._recovering_edits or not await self._message_has_non_down_bot_response(message)
 
     def _is_down_notice_content(self, content: str) -> bool:
         """Recognize only explicit Hermes/gateway outage notices."""
@@ -3772,7 +3782,7 @@ class DiscordAdapter(DiscordMessageEditsMixin, DiscordMediaMixin, BasePlatformAd
                 conn.executemany(
                     """
                     UPDATE discord_messages
-                       SET status='responded', replied=1,
+                       SET status='responded', replied=1, outage_response=0,
                            response_message_id=COALESCE(?, response_message_id), updated_at=?
                      WHERE message_id=?
                     """,
@@ -3845,12 +3855,6 @@ class DiscordAdapter(DiscordMessageEditsMixin, DiscordMediaMixin, BasePlatformAd
             channel_id = self._with_discord_recovery_db(_channel_for_message)
             if channel_id:
                 self._advance_discord_recovery_cursor(channel_id, reply_to)
-
-    async def settle_messages(self, message_ids: List[str]) -> None:
-        """Count messages as answered, so missed-message recovery never runs them again."""
-        for message_id in message_ids:
-            await asyncio.to_thread(self._record_discord_response, reply_to=message_id,
-                                    result=SendResult(success=True), content="", final=True)
 
     def _discord_message_is_persistently_complete(self, message_id: str) -> bool:
         if not message_id:
@@ -8046,7 +8050,7 @@ class DiscordAdapter(DiscordMessageEditsMixin, DiscordMediaMixin, BasePlatformAd
             media_text_inlined=media_text_inlined,
             reply_to_message_id=reply_to_id, reply_to_text=reply_to_text,
             timestamp=message.created_at, auto_skill=_skills, channel_prompt=_channel_prompt,
-            channel_context=_channel_context, edit_id=edit_id or None,
+            channel_context=_channel_context, edit_id=edit_id or None, edit_recovered=bool(edit_id) and recovered,
             message_parts=[[str(message.id), message_digest, ""]],
         )
         if _incognito:

@@ -1,6 +1,7 @@
 """The gateway's edit rules and their Go twin (internal/editrollback) read one case table."""
 
 import asyncio
+import dataclasses
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,6 +9,9 @@ from types import SimpleNamespace
 import pytest
 
 from gateway import edit_rollback as er
+from gateway.config import PlatformConfig
+from gateway.platforms.base import SendResult
+from plugins.platforms.discord.adapter import DiscordAdapter
 
 CASES = json.loads(
     (Path(__file__).resolve().parents[2] / "internal/editrollback/testdata/cases.json").read_text("utf-8"))
@@ -82,7 +86,40 @@ def test_stored_message(case):
 
 @cases("decisions")
 def test_decision(case):
-    assert er.decide(EDIT, rows_of(case["rows"]), running_of(case.get("running"))) == er.Decision(**case["decision"])
+    edit = dataclasses.replace(EDIT, unanswered=case.get("unanswered", False))
+    decision = er.decide(edit, rows_of(case.get("rows", [])), running_of(case.get("running")))
+    assert decision == er.Decision(**case["decision"])
+
+
+@cases("removals")
+def test_removed_messages(case):
+    rows = rows_of(case["rows"])
+    assert er.undone(rows, case["turns"]) == case["row_id"]
+    assert er.removed(rows, case["row_id"], case.get("edited", "")) == case["removed"]
+
+
+@cases("ledgers")
+def test_recovery_ledger(case, tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("DISCORD_MISSED_MESSAGE_BACKFILL", "true")
+    monkeypatch.setenv("DISCORD_MISSED_MESSAGE_BACKFILL_MAX_ATTEMPTS", "2")
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="fake-token"))
+    messages = {i: SimpleNamespace(id=i, channel=SimpleNamespace(id="42")) for i in ("9", "10", "11")}
+    for message in messages.values():
+        adapter._record_discord_message_seen(message, status="discovered")
+    replaced = []
+    for step, *ids in case["steps"]:
+        if step == "answer":
+            adapter._record_discord_response(reply_to=ids[0], result=SendResult(success=True), content="", final=True)
+        elif step == "attempt":
+            adapter._record_recovery_attempt(messages[ids[0]], status="queued")
+        elif step == "settle":
+            replaced = asyncio.run(adapter.settle_messages(ids[1:], ids[0]))
+        else:
+            asyncio.run(adapter.restore_messages(replaced))
+    assert [i for i in messages if not asyncio.run(adapter.message_answered(i))
+            and not adapter._discord_message_attempts_exhausted(i)] == case["due"]
+    assert adapter._discord_recovery_cursor("42") == case["cursor"]
 
 
 @cases("retries")
@@ -105,6 +142,14 @@ class Session:
         if self.case.get("load_fails"):
             raise OSError("database is locked")
         return rows_of(self.case.get("after", self.case["rows"]))
+
+    async def settle(self, removed):
+        self.steps.append(" ".join(["settle", *removed]))
+        if self.case.get("settle_fails"):
+            raise OSError("the ledger is locked")
+
+    async def restore(self):
+        self.steps.append("restore")
 
     async def rewind(self, row_id):
         self.steps.append(f"rewind {row_id}")

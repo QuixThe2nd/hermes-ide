@@ -24,6 +24,7 @@ import discord
 
 from agent.context_compressor import _SUMMARY_END_MARKER, HISTORICAL_TASK_HEADING, SUMMARY_PREFIX
 from gateway.config import GatewayConfig, Platform, PlatformConfig
+from gateway.run import GatewayRunner
 from hermes_state import SessionDB
 from openai.types.chat import ChatCompletion
 from plugins.platforms.discord.adapter import DiscordAdapter
@@ -46,7 +47,7 @@ class Discord:
     """Discord's servers: the events they push to the bot and the messages the bot posts."""
 
     def __init__(self, monkeypatch):
-        self.client, self.posts, self.prompts, self.missed, self.edits = None, [], [], [], 0
+        self.client, self.posts, self.prompts, self.messages, self.edits = None, [], [], {}, 0
         monkeypatch.setattr(discord.Client, "start", lambda client, _token: self._run(client))
         monkeypatch.setattr(discord.http.HTTPClient, "request", lambda _, route, **kw: self._request(route, **kw))
         monkeypatch.setattr(discord.webhook.async_.AsyncWebhookAdapter, "request",
@@ -71,7 +72,9 @@ class Discord:
         if route.method == "PATCH":
             return self._message(route.url.rpartition("/")[2], "", BOT)
         if route.path == "/channels/{channel_id}/messages":
-            return [self._message(message_id, text, ALICE) for message_id, text in reversed(self.missed)]
+            return [self.messages[message_id] for message_id in sorted(self.messages, reverse=True)]
+        if route.path == "/channels/{channel_id}/messages/{message_id}":
+            return self.messages[route.url.rpartition("/")[2]]
         return CHANNEL if route.path == "/channels/{channel_id}" else []
 
     async def _answer_click(self, *, payload=None, multipart=None, **_):
@@ -94,15 +97,19 @@ class Discord:
     def _push(self, event, data):
         self.client.loop.call_soon_threadsafe(getattr(self.client._connection, f"parse_{event}"), data)
 
+    def post(self, message_id, text, author=ALICE, edited=None, **extra):
+        self.messages[message_id] = self._message(message_id, text, author, edited, **extra)
+        return self.messages[message_id]
+
     def send(self, message_id, text, author=ALICE, **extra):
-        self._push("message_create", self._message(message_id, text, author, **extra))
+        self._push("message_create", self.post(message_id, text, author, **extra))
 
     def edit(self, message_id, text, author=ALICE, *, forget=False, **extra):
         if forget:
             self.client.loop.call_soon_threadsafe(self.client._connection._messages.clear)
         self.edits += 1
         edited = f"2026-01-01T00:00:{self.edits:02d}+00:00"
-        self._push("message_update", self._message(message_id, text, author, edited, **extra))
+        self._push("message_update", self.post(message_id, text, author, edited, **extra))
 
     def click(self, label, prompt=-1, user=ALICE):
         message_id, post = self.prompts[prompt]
@@ -166,10 +173,9 @@ class World:
     async def in_hub(self, call):
         await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(call, self.hub_loop))
 
-    async def add_gateway(self):
-        from gateway.run import GatewayRunner
-
+    async def add_gateway(self, starting=False):
         runner = GatewayRunner(GatewayConfig(sessions_dir=self.home / "sessions"))
+        runner._startup_restore_in_progress = starting
         self.monkeypatch.setattr(runner, "_run_post_turn_hooks", AsyncMock())
         runner._running = True
         adapter = DiscordHubClientAdapter(PlatformConfig(enabled=True, token="fake-token", typing_indicator=False))
@@ -214,12 +220,12 @@ class World:
         adapter = self.runner.adapters[Platform.DISCORD]
         await until(lambda: not self.runner._is_session_running(KEY) and KEY not in adapter._active_sessions)
 
-    async def restart(self):
+    async def restart(self, starting=False):
         await self.gateways[-1].adapter.disconnect()
         await self.in_hub(self.hub.stop())
         self.hub = DiscordHubServer(self.hub.socket_path)
         await self.in_hub(self.hub.start())
-        self.runner = (await self.add_gateway()).runner
+        self.runner = (await self.add_gateway(starting)).runner
 
     async def hold(self, reply, message_id="11"):
         """Send a second message and keep its reply from finishing."""
@@ -573,26 +579,37 @@ async def test_an_edit_during_a_restart_is_applied_once(world, busy):
     assert world.discord.texts.count(DONE) == world.discord.texts.count("answer to changed") == 1
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("removed_by", ["undo", "edit"])
-async def test_a_restart_does_not_run_a_removed_message_again(world, monkeypatch, removed_by):
-    """A stopped reply leaves its message unanswered, and recovery after a restart runs those."""
+@pytest.fixture
+def ids(monkeypatch):
+    """Turns on the recovery of messages a restart left unanswered. It looks at recent ones only."""
     monkeypatch.setenv("DISCORD_MISSED_MESSAGE_BACKFILL", "true")
     monkeypatch.setenv("DISCORD_MISSED_MESSAGE_BACKFILL_CHANNELS", "42")
     now = discord.utils.time_snowflake(discord.utils.utcnow())
-    first, removed, stop, undo, missed = (str(now + step) for step in range(5))
+    return [str(now + step) for step in range(6)]
+
+
+async def stopped_reply(world, message_id, stop):
+    finish = await world.hold({"content": "too late"}, message_id)
+    world.discord.send(stop, "/stop")
+    await until(lambda: not world.runner._is_session_running(KEY))
+    finish.set()
+    await until(lambda: all(w.finished() for w in world.runner._session_state(KEY).persistent.turn_workers))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("removed_by", ["undo", "edit"])
+async def test_a_restart_does_not_run_a_removed_message_again(world, ids, removed_by):
+    """A stopped reply leaves its message unanswered, and recovery after a restart runs those."""
+    first, removed, stop, undo, missed, _ = ids
     await world.say((first, "first"))
-    finish = await world.hold({"content": "too late"}, removed)
     if removed_by == "undo":
-        world.discord.send(stop, "/stop")
-        await until(lambda: not world.runner._is_session_running(KEY))
-        finish.set()
-        await until(lambda: all(w.finished() for w in world.runner._session_state(KEY).persistent.turn_workers))
+        await stopped_reply(world, removed, stop)
         world.runner.session_store.mark_resume_pending(KEY)
         world.discord.send(undo, "/undo")
         await until(lambda: any("Undid 1 turn" in text for text in world.discord.texts))
         assert world.history == ["first"]
     else:
+        finish = await world.hold({"content": "too late"}, removed)
         world.discord.edit(first, "changed")
         await until(lambda: world.discord.prompts)
         world.discord.click("Approve Once")
@@ -600,9 +617,134 @@ async def test_a_restart_does_not_run_a_removed_message_again(world, monkeypatch
         await world.says("answer to changed")
     await until(lambda: not world.runner._is_session_running(KEY))
     assert not world.hub.router.undelivered  # the next hub process has nothing to replay
-    world.discord.missed = [(removed, "second"), (missed, "third")]
+    world.discord.post(missed, "third")
     await world.restart()
     assert world.runner._schedule_resume_pending_sessions() == 0
     await world.says("answer to third")
     assert world.model.asked[-1] == ["first" if removed_by == "undo" else "changed", "third"]
     assert not any("second" in turns for turns in world.model.asked[2:])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("removed_by", ["undo", "edit"])
+async def test_a_crash_while_messages_are_removed_runs_none_of_them_again(world, monkeypatch, ids, removed_by):
+    first, removed, stop, undo, last, _ = ids
+    await world.say((first, "first"))
+    await stopped_reply(world, removed, stop)
+    steps = []
+
+    def dies_after_the_first(step):
+        def run(*args, **kwargs):
+            steps.append(step)
+            if len(steps) > 1:
+                raise asyncio.CancelledError
+            return step(*args, **kwargs)
+        return run
+
+    with monkeypatch.context() as crash:
+        crash.setattr(SessionDB, "rewind_to_message", dies_after_the_first(SessionDB.rewind_to_message))
+        crash.setattr(DiscordHubClientAdapter, "settle_messages",
+                      dies_after_the_first(DiscordHubClientAdapter.settle_messages))
+        if removed_by == "undo":
+            world.discord.send(undo, "/undo")
+        else:
+            world.discord.edit(first, "changed")
+            await until(lambda: world.discord.prompts)
+            world.discord.click("Approve Once")
+        await until(lambda: len(steps) == 2)
+    await world.restart()
+    if removed_by == "undo":  # it was not answered, so it runs again
+        await until(lambda: any("Undid 1 turn" in text for text in world.discord.texts))
+    else:
+        await until(lambda: len(world.discord.prompts) == 2)
+        world.discord.click("Approve Once")
+        await world.says("answer to changed")
+    await world.say((last, "third"))
+    expected = [["first", "third"]] if removed_by == "undo" else [["changed"], ["changed", "third"]]
+    assert world.model.asked[2:] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("removed_by", ["undo", "edit"])
+async def test_a_rewind_that_fails_leaves_its_messages_to_recovery(world, monkeypatch, ids, removed_by):
+    first, unanswered, stop, undo, _, _ = ids
+    await world.say((first, "first"))
+    await stopped_reply(world, unanswered, stop)
+    broken = Mock(side_effect=RuntimeError("database is locked"))
+    with monkeypatch.context() as failing:
+        failing.setattr(SessionDB, "rewind_to_message", broken)
+        if removed_by == "undo":
+            world.discord.send(undo, "/undo")
+        else:
+            world.discord.edit(first, "changed")
+            await until(lambda: world.discord.prompts)
+            world.discord.click("Approve Once")
+            await world.says(NOT_RUN)
+        await until(lambda: broken.called)
+        await world.idle()
+    await world.restart()
+    await world.says("answer to second")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["failed", "died", "resumed", "retried"])
+async def test_an_edited_message_counts_as_unanswered_until_its_rerun_is(world, monkeypatch, ids, ending):
+    first, second, third, stop, retry, missed = ids
+    await world.say((first, "first"), (second, "second"), (third, "third"))
+    # The turn of a gateway that died is a thread of this process.
+    monkeypatch.setattr("hermes_state._compression_lock_holder_process_is_dead", lambda _holder: True)
+    with monkeypatch.context() as patched:
+        if ending == "failed":
+            patched.setattr(world.runner, "_handle_message_with_agent", AsyncMock(side_effect=RuntimeError("broken")))
+        else:
+            world.held.append(Held({"content": "too late"}))
+            world.model.script.append(world.held[-1])
+        world.discord.edit(second, "changed")
+        await until(lambda: world.discord.prompts)
+        world.discord.click("Approve Once")
+        await world.says(DONE)
+        await (world.idle() if ending == "failed" else until(world.held[-1].started.is_set))
+    if ending == "retried":
+        world.discord.send(stop, "/stop")
+        await world.idle()
+        world.held[-1].finish.set()
+        await until(lambda: all(w.finished() for w in world.runner._session_state(KEY).persistent.turn_workers))
+        world.discord.send(retry, "/retry")
+        await world.says("answer to changed")
+        await world.idle()
+    before = len(world.model.asked)
+    if ending == "resumed":
+        world.runner.session_store.mark_resume_pending(KEY, "restart_interrupted")
+    await world.restart(starting=ending == "resumed")
+    if ending == "resumed":
+        assert world.runner._schedule_resume_pending_sessions() == 1
+        await world.runner._finish_startup_restore()
+    else:
+        await world.says("answer to changed")
+    await asyncio.sleep(1)
+    await world.idle()
+    asked = world.model.asked[before:]
+    assert asked == ([] if ending == "retried" else [["first", "changed"]])
+    world.discord.post(missed, "fourth")
+    await world.restart()
+    await world.says("answer to fourth")
+    await asyncio.sleep(1)
+    assert world.model.asked[before + len(asked):] == [["first", "changed", "fourth"]]
+
+
+@pytest.mark.asyncio
+async def test_a_rerun_that_keeps_failing_is_not_tried_forever(world, monkeypatch, ids):
+    monkeypatch.setenv("DISCORD_MISSED_MESSAGE_BACKFILL_MAX_ATTEMPTS", "1")
+    first = ids[0]
+    await world.say((first, "first"))
+    broken = AsyncMock(side_effect=RuntimeError("broken"))
+    monkeypatch.setattr(GatewayRunner, "_handle_message_with_agent", broken)
+    world.discord.edit(first, "changed")
+    await until(lambda: broken.await_count == 1)
+    await world.idle()
+    await world.restart()
+    await until(lambda: broken.await_count == 2)
+    await world.idle()
+    await world.restart()
+    await asyncio.sleep(1)
+    assert broken.await_count == 2

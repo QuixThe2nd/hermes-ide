@@ -12,6 +12,13 @@ type Session interface {
 	Interrupted() bool
 	// Load reads the conversation again.
 	Load() ([]Row, error)
+	// Settle records, in one write, that the removed messages need no answer any
+	// more and that the edited one needs one again, or changes nothing. It comes
+	// before the rewind: whatever a crash leaves behind, recovery then finds the
+	// edited message unanswered and runs none of the removed ones.
+	Settle(removed []string) error
+	// Restore takes back what Settle recorded.
+	Restore()
 	// Rewind removes the row and everything after it, or changes nothing.
 	Rewind(rowID int64) error
 	// Say posts one short message to the author.
@@ -47,8 +54,12 @@ func Rollback(edit Edit, seen Snapshot, running *Running, turn string, session S
 	if seen.Changed(rows, decision, turn) {
 		return refuse(ChangedText)
 	}
+	if err := session.Settle(Removed(rows, decision.RowID, edit.MessageID)); err != nil {
+		return refuse(FailedText)
+	}
 	if decision.RowID != 0 {
 		if err := session.Rewind(decision.RowID); err != nil {
+			session.Restore()
 			return refuse(FailedText)
 		}
 	}

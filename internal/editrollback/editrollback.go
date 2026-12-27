@@ -227,6 +227,9 @@ type Edit struct {
 	Author    string
 	Digest    string // of the new text as written
 	Text      string // as the conversation would store it
+	// Unanswered is set when recovery brings the edit back because the ledger
+	// still counts the message as unanswered (see Ledger).
+	Unanswered bool
 }
 
 // Row is one stored message, oldest first. Active rows are what the model sees;
@@ -272,6 +275,15 @@ type Decision struct {
 
 // Decide chooses what to do about an edit from the conversation as it is now.
 func Decide(edit Edit, rows []Row, running *Running) Decision {
+	decision := decide(edit, rows, running)
+	// What a summary replaced may be a copy the rollback itself has passed over.
+	if edit.Unanswered && (decision.Action == Ignore || decision.Reason == Compacted) {
+		return unanswered(edit, rows, running)
+	}
+	return decision
+}
+
+func decide(edit Edit, rows []Row, running *Running) Decision {
 	if running != nil {
 		if digest, held := running.Parts[edit.MessageID]; held {
 			if !sameAuthor(running.Author, edit.Author) || digest == edit.Digest {

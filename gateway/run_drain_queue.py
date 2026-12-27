@@ -299,6 +299,7 @@ _EVENT_FIELDS = (
     "redelivered",
     "edit_id",
     "edit_applied",
+    "edit_recovered",
     "message_parts",
     "message_author",
 )

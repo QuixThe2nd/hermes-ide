@@ -34,9 +34,14 @@ type chat struct {
 	stuck       bool // the reply is cut off but goes on writing
 	unreadable  bool
 	unwritable  bool
+	unsettled   bool        // the ledger cannot be written
+	dies        int         // the gateway dies before this many more steps are done, 0 for never
 	whileEnding func(*chat) // what the reply still does before it stops
 
-	current Edit // the edit being rolled back to
+	current Edit     // the edit being rolled back to
+	stopped []string // the messages of the reply that was cut off
+	ledger  *Ledger
+	settled map[string]*Record // what Settle replaced
 }
 
 const author = "7"
@@ -80,28 +85,40 @@ func (c *chat) steer(id, text string) {
 }
 
 func (c *chat) finish() {
+	c.step()
 	c.save()
+	c.step()
 	c.add(Row{Text: "answer to " + c.text})
+	for _, id := range c.reply.named() {
+		c.recovery().Answer(id)
+	}
 	c.reply, c.replyID = nil, ""
 }
 
-// asks reports whether a row is text /retry would send again.
-func asks(row Row) bool {
-	return row.Active && (row.Turn || len(row.Steered) > 0 && !row.Tools)
+func (r *Running) named() []string {
+	ids := slices.AppendSeq(slices.Collect(maps.Keys(r.Parts)), maps.Keys(r.Steered))
+	return slices.DeleteFunc(ids, func(id string) bool { return id == "" })
+}
+
+func (c *chat) recovery() *Ledger {
+	if c.ledger == nil {
+		c.ledger = &Ledger{Limit: 3, Records: map[string]Record{}}
+	}
+	return c.ledger
 }
 
 // retry removes the newest turn and sends its text again as a new message that
 // the platform knows nothing about. Messages next to each other go as one.
 func (c *chat) retry() bool {
 	last := len(c.rows) - 1
-	for last >= 0 && !asks(c.rows[last]) {
+	for last >= 0 && !(c.rows[last].Active && c.rows[last].asks()) {
 		last--
 	}
 	if last < 0 {
 		return false
 	}
 	first := last
-	for first > 0 && asks(c.rows[first-1]) {
+	for first > 0 && c.rows[first-1].Active && c.rows[first-1].asks() {
 		first--
 	}
 	parts, writer := Retried(c.rows)
@@ -152,10 +169,14 @@ func (c *chat) active() []string {
 }
 
 func (c *chat) Stop() error {
+	c.step()
+	c.stopped = nil
 	if c.taken {
 		return errors.New("another turn is running")
 	}
-	c.interrupted = c.reply != nil
+	if c.interrupted = c.reply != nil; c.interrupted {
+		c.stopped = c.reply.named()
+	}
 	if c.stuck {
 		return errors.New("still writing")
 	}
@@ -169,13 +190,26 @@ func (c *chat) Stop() error {
 func (c *chat) Interrupted() bool { return c.interrupted }
 
 func (c *chat) Load() ([]Row, error) {
+	c.step()
 	if c.unreadable {
 		return nil, errors.New("unreadable")
 	}
 	return append([]Row(nil), c.rows...), nil
 }
 
+func (c *chat) Settle(removed []string) error {
+	c.step()
+	if c.unsettled {
+		return errors.New("the ledger is locked")
+	}
+	c.settled = c.recovery().Settle(append(removed, c.stopped...), c.current.MessageID)
+	return nil
+}
+
+func (c *chat) Restore() { c.recovery().Restore(c.settled) }
+
 func (c *chat) Rewind(rowID int64) error {
+	c.step()
 	if c.unwritable {
 		return errors.New("unwritable")
 	}
@@ -189,10 +223,14 @@ func (c *chat) Rewind(rowID int64) error {
 	return errors.New("no such row")
 }
 
-func (c *chat) Say(text string) { c.said = append(c.said, text) }
-func (c *chat) Release()        { c.released++ }
+func (c *chat) Say(text string) {
+	c.step()
+	c.said = append(c.said, text)
+}
+func (c *chat) Release() { c.released++ }
 
 func (c *chat) Run() {
+	c.step()
 	c.ran = append(c.ran, c.current)
 	c.start(c.current.MessageID, c.current.Text)
 }
@@ -477,6 +515,7 @@ func TestFailuresNeverRunTheEditOnOldHistory(t *testing.T) {
 		{"reading fails after stopping", func(c *chat) { c.unreadable = true }, true, FailedText(true)},
 		{"rewinding fails when idle", func(c *chat) { c.unwritable = true }, false, FailedText(false)},
 		{"rewinding fails after stopping", func(c *chat) { c.unwritable = true }, true, FailedText(true)},
+		{"the ledger cannot be written", func(c *chat) { c.unsettled = true }, false, FailedText(false)},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s := &chat{}
@@ -486,7 +525,7 @@ func TestFailuresNeverRunTheEditOnOldHistory(t *testing.T) {
 			if !c.running {
 				s.finish()
 			}
-			before := s.active()
+			before, ledger := s.active(), maps.Clone(s.recovery().Records)
 			p := s.decide(newEdit("10", "new"))
 			c.break_(s)
 			if s.apply(p) || len(s.ran) != 0 {
@@ -494,6 +533,9 @@ func TestFailuresNeverRunTheEditOnOldHistory(t *testing.T) {
 			}
 			if !slices.Equal(s.active(), before) {
 				t.Error("a failed rollback changed the conversation")
+			}
+			if !maps.Equal(s.recovery().Records, ledger) {
+				t.Errorf("a failed rollback changed the ledger: %v, want %v", s.ledger.Records, ledger)
 			}
 			if !reflect.DeepEqual(s.said, []string{c.said}) || s.released != 1 {
 				t.Errorf("said %q, released %d times", s.said, s.released)
@@ -596,11 +638,12 @@ func anyMessage(random *rand.Rand, texts map[string]string) string {
 // the conversation is either rolled back to the message or left alone.
 func checkApply(t *testing.T, seed uint64, step int, c *chat, p pending, texts map[string]string, random *rand.Rand) string {
 	t.Helper()
-	fault := random.IntN(12)
-	c.stuck, c.unreadable, c.unwritable, c.taken = fault == 0, fault == 1, fault == 2, fault == 3
-	defer func() { c.stuck, c.unreadable, c.unwritable, c.taken = false, false, false, false }()
+	fault := random.IntN(15)
+	c.stuck, c.unreadable, c.unwritable, c.taken, c.unsettled = fault == 0, fault == 1, fault == 2, fault == 3, fault == 4
+	defer func() { c.stuck, c.unreadable, c.unwritable, c.taken, c.unsettled = false, false, false, false, false }()
 
-	before, ran, said := c.active(), len(c.ran), len(c.said)
+	before, ran, said, ledger := c.active(), len(c.ran), len(c.said), maps.Clone(c.recovery().Records)
+	held := Removed(c.rows, firstActive(c.rows), "")
 	later := Decide(p.edit, c.rows, c.reply).Later
 	applied := c.apply(p)
 	if len(c.said) != said+1 {
@@ -609,6 +652,9 @@ func checkApply(t *testing.T, seed uint64, step int, c *chat, p pending, texts m
 	if !applied {
 		if len(c.ran) != ran || !slices.Equal(c.active(), before) {
 			t.Fatalf("seed %d step %d: a refused edit changed the conversation", seed, step)
+		}
+		if !maps.Equal(c.ledger.Records, ledger) {
+			t.Fatalf("seed %d step %d: a refused edit changed the ledger", seed, step)
 		}
 		if strings.HasPrefix(c.said[said], ChangedText(false)) {
 			return "refused"
@@ -625,6 +671,15 @@ func checkApply(t *testing.T, seed uint64, step int, c *chat, p pending, texts m
 	for _, row := range c.rows {
 		if row.Active && row.holds(p.edit.MessageID) {
 			t.Fatalf("seed %d step %d: the old message is still in the conversation", seed, step)
+		}
+	}
+	if !c.ledger.Records[p.edit.MessageID].Reopened {
+		t.Fatalf("seed %d step %d: the edited message counts as answered before it ran", seed, step)
+	}
+	kept := Removed(c.rows, firstActive(c.rows), "")
+	for _, id := range held {
+		if id != p.edit.MessageID && !slices.Contains(kept, id) && c.ledger.Due(id) {
+			t.Fatalf("seed %d step %d: removed message %s would run again", seed, step, id)
 		}
 	}
 	if c.reply == nil || c.reply.Parts[p.edit.MessageID] != p.edit.Digest {

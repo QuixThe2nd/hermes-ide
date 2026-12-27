@@ -339,6 +339,68 @@
       "rows": [{"id": 1, "compacted": true, "turn": true, "parts": {"10": "old"}}, {"id": 2, "text": "summary"}],
       "running": {"parts": {"10": "old"}, "author": "7"},
       "decision": {"action": "explain", "reason": "compacted"}
+    },
+    {
+      "name": "recovery finds the older text",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}}, {"id": 2}],
+      "unanswered": true,
+      "decision": {"action": "rollback", "row_id": 1}
+    },
+    {
+      "name": "recovery finds the message gone",
+      "rows": [{"id": 1, "turn": true, "message_id": "9", "parts": {"9": "x"}}, {"id": 2}],
+      "unanswered": true,
+      "decision": {"action": "run"}
+    },
+    {
+      "name": "recovery finds the new text saved without an answer",
+      "rows": [{"id": 1, "turn": true, "message_id": "9", "parts": {"9": "x"}}, {"id": 2}, {"id": 3, "turn": true, "message_id": "10", "parts": {"10": "new"}}],
+      "unanswered": true,
+      "decision": {"action": "rollback", "row_id": 3}
+    },
+    {
+      "name": "recovery finds later messages after the new text",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "new"}}, {"id": 2, "turn": true, "message_id": "11"}, {"id": 3}],
+      "unanswered": true,
+      "decision": {"action": "run"}
+    },
+    {
+      "name": "recovery finds the new text saved together with another message",
+      "rows": [{"id": 1, "turn": true, "message_id": "11", "parts": {"10": "new", "11": "x"}}],
+      "unanswered": true,
+      "decision": {"action": "run"}
+    },
+    {
+      "name": "recovery finds an older copy in a summary",
+      "rows": [{"id": 1, "compacted": true, "turn": true, "message_id": "10", "parts": {"10": "old"}}, {"id": 2, "text": "summary"}],
+      "unanswered": true,
+      "decision": {"action": "run"}
+    },
+    {
+      "name": "recovery finds the new text being answered",
+      "running": {"message_id": "10", "parts": {"10": "new"}},
+      "unanswered": true,
+      "decision": {"action": "ignore"}
+    },
+    {
+      "name": "recovery finds the new text added to a reply",
+      "running": {"message_id": "9", "parts": {"9": "x"}, "steered": {"10": "new"}},
+      "unanswered": true,
+      "decision": {"action": "ignore"}
+    },
+    {
+      "name": "recovery finds a resumed turn answering the saved text",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "new"}}],
+      "running": {"message_id": "10"},
+      "unanswered": true,
+      "decision": {"action": "ignore"}
+    },
+    {
+      "name": "recovery finds another reply in progress",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "new"}}],
+      "running": {"message_id": "11", "parts": {"11": "x"}},
+      "unanswered": true,
+      "decision": {"action": "run"}
     }
   ],
   "retries": [
@@ -408,12 +470,82 @@
       "parts": {}, "author": ""
     }
   ],
+  "removals": [
+    {
+      "name": "one turn with a message added to its tool result",
+      "rows": [{"id": 1, "turn": true, "message_id": "9"}, {"id": 2}, {"id": 3, "turn": true, "message_id": "10", "parts": {"10": "old"}}, {"id": 4, "tools": true, "steered": {"11": "x"}}, {"id": 5}],
+      "turns": 1, "row_id": 3, "removed": ["10", "11"]
+    },
+    {
+      "name": "the edited message is not a removed one",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}}, {"id": 2}, {"id": 3, "turn": true, "message_id": "11"}],
+      "turns": 2, "edited": "10", "row_id": 1, "removed": ["11"]
+    },
+    {
+      "name": "messages saved as one, and a notice that answers another message",
+      "rows": [{"id": 1, "turn": true, "message_id": "12", "parts": {"11": "x", "12": "y"}}, {"id": 2}, {"id": 3, "message_id": "8"}],
+      "turns": 1, "row_id": 1, "removed": ["11", "12"]
+    },
+    {
+      "name": "a retried message and one without identity",
+      "rows": [{"id": 1, "turn": true, "parts": {"10": "old"}}, {"id": 2, "turn": true, "parts": {"": "", "10": "old"}}, {"id": 3, "turn": true}],
+      "turns": 3, "row_id": 1, "removed": ["10"]
+    },
+    {
+      "name": "a steered message saved by itself is a turn",
+      "rows": [{"id": 1, "turn": true, "message_id": "9"}, {"id": 2, "tools": true}, {"id": 3, "steered": {"10": "old"}}, {"id": 4}],
+      "turns": 1, "row_id": 3, "removed": ["10"]
+    },
+    {
+      "name": "more turns than there are, behind a summary",
+      "rows": [{"id": 1, "compacted": true, "turn": true, "message_id": "8"}, {"id": 2, "text": "summary"}, {"id": 3, "turn": true, "message_id": "9"}, {"id": 4}],
+      "turns": 5, "row_id": 3, "removed": ["9"]
+    },
+    {
+      "name": "nothing to undo",
+      "rows": [{"id": 1, "text": "summary"}],
+      "turns": 1, "row_id": 0, "removed": []
+    }
+  ],
+  "ledgers": [
+    {
+      "name": "a rollback reopens the edited message and settles the removed one",
+      "steps": [["answer", "9"], ["answer", "10"], ["settle", "10", "11"]],
+      "due": ["10"], "cursor": "10"
+    },
+    {
+      "name": "a rewind that failed changes nothing",
+      "steps": [["answer", "9"], ["answer", "10"], ["settle", "10", "11"], ["restore"]],
+      "due": ["11"], "cursor": "10"
+    },
+    {
+      "name": "the answer to an edited message leaves the newer ones answered",
+      "steps": [["answer", "9"], ["answer", "10"], ["answer", "11"], ["settle", "9"], ["answer", "9"]],
+      "due": [], "cursor": "11"
+    },
+    {
+      "name": "a second edit does not start the attempts again",
+      "steps": [["answer", "9"], ["answer", "11"], ["settle", "10"], ["attempt", "10"], ["settle", "10"], ["attempt", "10"], ["settle", "10"]],
+      "due": [], "cursor": "11"
+    },
+    {
+      "name": "an undone message is settled without an edited one",
+      "steps": [["answer", "9"], ["settle", "", "10", "10", "11"]],
+      "due": [], "cursor": "9"
+    }
+  ],
   "sequences": [
     {
       "name": "an idle conversation",
       "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}}, {"id": 2, "text": "reply"}],
       "ran": true,
-      "steps": ["stop", "load", "rewind 1", "say Rolled back to your edited message.", "run"]
+      "steps": ["stop", "load", "settle", "rewind 1", "say Rolled back to your edited message.", "run"]
+    },
+    {
+      "name": "messages after the edited one",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}}, {"id": 2}, {"id": 3, "turn": true, "message_id": "12", "parts": {"11": "x", "12": "y"}}, {"id": 4}],
+      "ran": true,
+      "steps": ["stop", "load", "settle 11 12", "rewind 1", "say Rolled back to your edited message.", "run"]
     },
     {
       "name": "the running turn had used a tool",
@@ -421,14 +553,14 @@
       "running": {"message_id": "10", "parts": {"10": "old"}, "tools": true},
       "after": [{"id": 1, "text": "earlier"}, {"id": 2, "turn": true, "message_id": "10", "parts": {"10": "old"}}, {"id": 3, "tools": true}],
       "ran": true,
-      "steps": ["stop", "load", "rewind 2", "say Rolled back to your edited message. Actions taken by the removed replies were not undone.", "run"]
+      "steps": ["stop", "load", "settle", "rewind 2", "say Rolled back to your edited message. Actions taken by the removed replies were not undone.", "run"]
     },
     {
       "name": "the running turn had saved nothing",
       "rows": [{"id": 1, "text": "earlier"}],
       "running": {"message_id": "10", "parts": {"10": "old"}},
       "ran": true,
-      "steps": ["stop", "load", "say Rolled back to your edited message.", "run"]
+      "steps": ["stop", "load", "settle", "say Rolled back to your edited message.", "run"]
     },
     {
       "name": "another turn took the conversation",
@@ -454,7 +586,7 @@
       "untouched": true,
       "rewind_fails": true,
       "ran": false,
-      "steps": ["stop", "load", "rewind 1", "say The conversation could not be rolled back, so your edited message was not run.", "release"]
+      "steps": ["stop", "load", "settle", "rewind 1", "restore", "say The conversation could not be rolled back, so your edited message was not run.", "release"]
     },
     {
       "name": "the conversation cannot be read",
@@ -464,12 +596,19 @@
       "steps": ["stop", "load", "say The conversation could not be rolled back, so your edited message was not run.", "release"]
     },
     {
+      "name": "the recovery ledger cannot be written",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}}],
+      "settle_fails": true,
+      "ran": false,
+      "steps": ["stop", "load", "settle", "say The conversation could not be rolled back, so your edited message was not run.", "release"]
+    },
+    {
       "name": "the rewind fails",
       "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}}],
       "running": {"message_id": "10", "parts": {"10": "old"}},
       "rewind_fails": true,
       "ran": false,
-      "steps": ["stop", "load", "rewind 1", "say The conversation could not be rolled back, so your edited message was not run. The reply in progress was stopped.", "release"]
+      "steps": ["stop", "load", "settle", "rewind 1", "restore", "say The conversation could not be rolled back, so your edited message was not run. The reply in progress was stopped.", "release"]
     },
     {
       "name": "a new turn was saved after the author was asked",

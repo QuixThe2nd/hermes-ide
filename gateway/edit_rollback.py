@@ -122,6 +122,7 @@ class Edit:
     author: str
     digest: str
     text: str
+    unanswered: bool = False  # recovery brings it back: the message is still owed an answer
 
 
 @dataclass
@@ -140,6 +141,9 @@ class Row:
 
     def holds(self, message_id: str) -> bool:
         return message_id in self.parts or (self.turn and self.message_id == message_id)
+
+    def asks(self) -> bool:
+        return self.turn or (bool(self.steered) and not self.tools)
 
     def unchanged(self, edit: Edit) -> bool:
         stored = self.parts.get(edit.message_id)
@@ -211,6 +215,24 @@ def _held_turn(edit: Edit, parts: Dict[str, str], author: str, unchanged: bool, 
 
 
 def decide(edit: Edit, rows: List[Row], running: Optional[Running]) -> Decision:
+    decision = _decide(edit, rows, running)
+    if edit.unanswered and (decision.action == "ignore" or decision.reason == "compacted"):
+        return _decide_unanswered(edit, rows, running)
+    return decision
+
+
+def _decide_unanswered(edit: Edit, rows: List[Row], running: Optional[Running]) -> Decision:
+    if running and edit.message_id in (running.message_id, *running.parts, *running.steered):
+        return _IGNORE
+    copies = [i for i, row in enumerate(rows) if row.active and row.holds(edit.message_id)]
+    if copies and len(rows[copies[-1]].parts) <= 1:
+        again = _act(edit, rows, copies[-1], running)
+        if again.action == "rollback":
+            return again
+    return Decision("run")
+
+
+def _decide(edit: Edit, rows: List[Row], running: Optional[Running]) -> Decision:
     message_id = edit.message_id
     if running and message_id in running.parts:
         copies = {row.active: i for i, row in enumerate(rows) if row.holds(message_id)}
@@ -252,12 +274,26 @@ def retried(rows: List[Row]) -> Tuple[Dict[str, str], str]:
     that follow each other as one text, so each of them is named; one without an id is named ""."""
     parts, authors = {}, set()
     for row in reversed([row for row in rows if row.active]):
-        if row.turn or (row.steered and not row.tools):
+        if row.asks():
             parts |= {**row.parts, **row.steered} or {row.message_id: ""}
             authors.add(row.author)
         elif parts:
             break
     return (parts, authors.pop() if len(authors) == 1 else "") if any(parts) else ({}, "")
+
+
+def undone(rows: List[Row], turns: int) -> int:
+    """The row /undo rewinds to, 0 for none."""
+    asked = [row.id for row in rows if row.active and row.asks()]
+    return asked[max(len(asked) - turns, 0)] if asked else 0
+
+
+def removed(rows: List[Row], row_id: int, edited: str = "") -> List[str]:
+    """The platform messages a rewind to a row takes out, without the edited one."""
+    first = next((i for i, row in enumerate(rows) if row.id == row_id), len(rows))
+    ids = [message_id for row in rows[first:] if row.active for message_id in sorted(
+        {*row.parts, *row.steered} | ({row.message_id} if row.turn and not row.parts else set()))]
+    return [message_id for message_id in dict.fromkeys(ids) if message_id not in ("", edited)]
 
 
 def _stamps(rows: List[Row]) -> List[Tuple[int, str]]:
@@ -296,8 +332,13 @@ async def rollback(edit: Edit, seen: Snapshot, running: Optional[Running], turn:
         decision = decide(edit, rows := await session.load(), running)
         if seen.changed(rows, decision, turn):
             return await refuse(changed_text)
+        await session.settle(removed(rows, decision.row_id, edit.message_id))
         if decision.row_id:
-            await session.rewind(decision.row_id)
+            try:
+                await session.rewind(decision.row_id)
+            except Exception:
+                await session.restore()
+                raise
     except Exception:
         logger.warning("Could not roll back to edited message %s", edit.message_id, exc_info=True)
         return await refuse(failed_text)

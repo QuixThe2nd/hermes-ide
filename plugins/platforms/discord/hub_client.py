@@ -969,8 +969,14 @@ class DiscordHubClientAdapter(HubOverlapClientMixin, BasePlatformAdapter):
                     "message_id": event.message_id, "emoji": "👀",
                 })
 
-    async def settle_messages(self, message_ids: list[str]) -> None:
-        await self._rpc("settle_messages", message_ids)
+    async def settle_messages(self, message_ids: list[str], reopened: str = "") -> list[list]:
+        return self._value(await self._rpc("settle_messages", message_ids, reopened))
+
+    async def restore_messages(self, records: list[list]) -> None:
+        await self._rpc("restore_messages", records)
+
+    async def message_answered(self, message_id: str) -> bool:
+        return self._value(await self._rpc("message_answered", message_id))
 
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         from gateway.run_drain_queue import serialize_drain_event
