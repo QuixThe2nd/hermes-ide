@@ -6,7 +6,11 @@ onto the local proxy and names :data:`quota_channels_quota_hook` in
 LiteLLM's ``litellm_settings.callbacks`` — where the deployment keys
 already live. It exposes exactly one route::
 
-    GET /quota/routes/<route_id>  ->  {"remaining": int, "reset_seconds": float}
+    GET /quota/routes/<route_id>  ->  {"usage": {...}, "usages": {...}, "route_id": str}
+
+``usage`` and ``usages`` are the limit, percentage and reset fields of Kimi's
+own reply, unread; every other upstream field is dropped. Hermes reads them
+with the parser it uses for a native Kimi key (``internal/modelaccounts``).
 
 ``route_id`` is the LiteLLM deployment id (``model_info.id``) or, when no id
 is set, the deployment's model name. The allowlist is derived from the
@@ -18,10 +22,7 @@ request in-memory and are never logged, returned, or persisted.
 
 The module is self-contained and imports safely without ``litellm`` or
 ``fastapi`` installed: the core (:func:`handle_quota_request`) takes injected
-routes/tokens/HTTP client, and the FastAPI wiring is lazy. The Kimi quota
-request deliberately mirrors the quota_channels core reader
-(``plugins/quota_channels/core.py::_kimi_quota_metrics``); a contract test
-keeps the two parsers in agreement.
+routes/tokens/HTTP client, and the FastAPI wiring is lazy.
 """
 
 from __future__ import annotations
@@ -35,7 +36,6 @@ import os
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 ROUTE_PREFIX = "/quota/routes/"
@@ -135,51 +135,26 @@ def _kimi_usage_url(api_base: str) -> str:
     return f"https://{host}{_KIMI_USAGE_PATH}"
 
 
-def _parse_kimi_usage(text: str, now_fn: NowFn) -> Tuple[int, float]:
-    """Mirror of quota_channels.core.parse_kimi_usage — kept self-contained
-    so the bind-mounted module needs nothing from the Hermes tree."""
-    try:
-        payload = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise QuotaProxyError("kimi: invalid usage payload JSON") from exc
-    if not isinstance(payload, dict):
-        raise QuotaProxyError("kimi: invalid usage payload JSON")
-    usage = payload.get("usage")
-    if not usage:
-        raise QuotaProxyError("kimi: no usage object in payload")
-    if not isinstance(usage, dict):
-        raise QuotaProxyError("kimi: invalid usage object in payload")
-    if "remaining" in usage:
-        try:
-            remaining = int(usage["remaining"])
-        except (TypeError, ValueError) as exc:
-            raise QuotaProxyError("kimi: invalid remaining in usage payload") from exc
-    else:
-        try:
-            limit = float(usage["limit"])
-            used = float(usage["used"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise QuotaProxyError("kimi: invalid limit/used in usage payload") from exc
-        if not (math.isfinite(limit) and math.isfinite(used)) or limit <= 0:
-            raise QuotaProxyError("kimi: invalid limit/used in usage payload")
-        remaining = min(100, max(0, round((limit - used) / limit * 100)))
-    reset_raw = usage.get("resetTime")
-    if not isinstance(reset_raw, str):
-        raise QuotaProxyError("kimi: invalid resetTime in usage payload")
-    try:
-        if reset_raw.endswith("Z"):
-            reset_raw = reset_raw[:-1] + "+00:00"
-        reset_at = datetime.fromisoformat(reset_raw)
-    except ValueError as exc:
-        raise QuotaProxyError("kimi: invalid resetTime in usage payload") from exc
-    if reset_at.tzinfo is None or reset_at.utcoffset() is None:
-        raise QuotaProxyError("kimi: invalid resetTime in usage payload")
-    now = datetime.fromtimestamp(now_fn(), tz=timezone.utc)
-    reset_secs = max(0.0, (reset_at - now).total_seconds())
-    return remaining, reset_secs
+def _finite_or_none(literal: str) -> Optional[float]:
+    """JSON number → float. NaN and infinities, which the JSON reply cannot
+    carry, become null: the caller then rejects that one value."""
+    value = float(literal)
+    return value if math.isfinite(value) else None
 
 
-def _kimi_quota(route: Mapping[str, str], http_get: HttpGet, now_fn: NowFn) -> Dict[str, Any]:
+def _pick(source: Mapping[str, Any], names: Sequence[str]) -> Dict[str, Any]:
+    """The named scalars of ``source``. An object or list under one of the names
+    could carry anything, so it is sent as null."""
+    return {
+        name: None if isinstance(source[name], (dict, list)) else source[name]
+        for name in names
+        if name in source
+    }
+
+
+def _kimi_quota(route: Mapping[str, str], http_get: HttpGet) -> Dict[str, Any]:
+    """Kimi's limits as it states them, and nothing else of its reply: Hermes
+    reads them, so the tightest-limit rule has one owner."""
     req = urllib.request.Request(
         _kimi_usage_url(str(route.get("api_base") or "")),
         headers={
@@ -192,8 +167,22 @@ def _kimi_quota(route: Mapping[str, str], http_get: HttpGet, now_fn: NowFn) -> D
     if status != 200:
         # Sanitized: upstream bodies can echo request material.
         raise QuotaProxyError(f"upstream quota read returned HTTP {status}")
-    remaining, reset_secs = _parse_kimi_usage(text, now_fn)
-    return {"remaining": int(remaining), "reset_seconds": float(reset_secs)}
+    try:
+        payload = json.loads(text, parse_float=_finite_or_none, parse_constant=_finite_or_none)
+    except json.JSONDecodeError as exc:
+        raise QuotaProxyError("kimi: invalid usage payload JSON") from exc
+    usage = payload.get("usage") if isinstance(payload, dict) else None
+    picked = _pick(usage, ("limit", "used", "remaining", "resetTime")) if isinstance(usage, dict) else {}
+    if not picked:
+        raise QuotaProxyError("kimi: no usage object in payload")
+    body: Dict[str, Any] = {"usage": picked}
+    if isinstance(payload.get("usages"), dict):
+        body["usages"] = {
+            name: _pick(entry, ("used_ratio", "reset_time"))
+            for name, entry in payload["usages"].items()
+            if isinstance(entry, dict)
+        }
+    return body
 
 
 _QUOTA_READERS = {
@@ -233,7 +222,6 @@ def handle_quota_request(
     allowed_tokens: Sequence[str],
     authorization: str = "",
     http_get: HttpGet,
-    now_fn: NowFn = time.time,
 ) -> Tuple[int, Dict[str, Any]]:
     """Pure request core: (status, body) for one endpoint call.
 
@@ -257,7 +245,7 @@ def handle_quota_request(
     if reader is None:
         return 501, {"error": f"provider {route.get('provider')!r} has no quota reader"}
     try:
-        body = reader(route, http_get, now_fn)
+        body = reader(route, http_get)
     except QuotaProxyError as exc:
         return 502, {"error": str(exc)}
     except Exception:

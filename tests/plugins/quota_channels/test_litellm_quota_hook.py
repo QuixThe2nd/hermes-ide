@@ -124,7 +124,7 @@ class TestFirstRequestResolution:
         _deploy(proxy_server, _deployment("dep-kimi-1", "kimi/claude-kimi-k3", "os.environ/KIMI_UPSTREAM_KEY"))
         status, body = _request(proxy_server, "GET", "/quota/routes/dep-kimi-1", token=f"Bearer {MASTER_KEY}")
         assert status == 200
-        assert body["remaining"] == 92 and body["route_id"] == "dep-kimi-1"
+        assert body["usage"]["remaining"] == 92 and body["route_id"] == "dep-kimi-1"
         # The upstream call carried the env-resolved secret, never the ref.
         assert seen[0].get_header("Authorization") == f"Bearer {KIMI_KEY}"
         assert proxy_server.app.routes == {("GET", "/health"): "ok"}
