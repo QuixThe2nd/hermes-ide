@@ -18,7 +18,10 @@
 //     service manager is used only when it names that same process, or serves
 //     this installation and can start the next hub.
 //   - A hub is left running when nothing could start the next one, or when
-//     stopping it would take gateways down with it.
+//     stopping it would take gateways down with it. That includes a hub inside
+//     the hub unit while the service manager cannot be asked about it. A failed
+//     lookup alone keeps no hub: machines without a service manager have
+//     nothing else to offer.
 package hubrefresh
 
 import "fmt"
@@ -73,8 +76,12 @@ type Host interface {
 	// Serves reports whether the hub unit in scope belongs to this
 	// installation and keeps starting its hub until that succeeds.
 	Serves(scope Scope) bool
-	// MainPID is the hub unit's process, or 0 and why it is unknown.
-	MainPID(scope Scope) (int, string)
+	// MainPID is the hub unit's process, or 0 when it definitely has none. A
+	// reason means the lookup failed and nothing is known.
+	MainPID(scope Scope) (pid int, failure string)
+	// InHubUnit reports whether pid runs inside the hub unit of any service
+	// manager, as the kernel sees it. False when that cannot be read.
+	InHubUnit(pid int) bool
 	// Property reads one property of the hub unit, or "" when unavailable.
 	Property(scope Scope, name string) string
 	// Restart restarts the hub unit and returns why it could not, or "".
@@ -156,14 +163,22 @@ func Refresh(host Host, checkout string, requestedAt float64) *Outcome {
 // replace ends the hub running as old. Unless adapters start the next hub
 // themselves, it returns once that one listens.
 func replace(host Host, old int) (Hub, string) {
-	scope := Detached
+	scope, failed := Detached, ""
 	for _, candidate := range scopes {
-		if pid, _ := host.MainPID(candidate); pid == old {
+		pid, failure := host.MainPID(candidate)
+		if pid == old {
 			scope = candidate
 			break
 		}
+		if failed == "" {
+			failed = failure
+		}
 	}
 	stop := scope == Detached
+	if stop && failed != "" && host.InHubUnit(old) {
+		return Hub{}, fmt.Sprintf("could not tell whether replacing the Discord hub (pid %d) would end gateways; "+
+			"it was left running: %s", old, failed)
+	}
 	if stop && !host.CanSpawn() {
 		for _, candidate := range scopes {
 			if host.Serves(candidate) {
@@ -225,9 +240,12 @@ func endsGateways(host Host, scope Scope, old int) string {
 // bounceUnit serves a request while no hub listens. Only the unit can be meant.
 func bounceUnit(host Host) *Outcome {
 	scope := host.InstalledScope()
-	old, why := host.MainPID(scope)
+	old, failure := host.MainPID(scope)
+	if failure != "" {
+		return &Outcome{Warning: failure}
+	}
 	if old == 0 {
-		return &Outcome{Warning: why}
+		return &Outcome{Warning: Unit + " is not running"}
 	}
 	if why := endsGateways(host, scope, old); why != "" {
 		return &Outcome{OldPID: old, Warning: why}

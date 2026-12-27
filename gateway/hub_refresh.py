@@ -29,6 +29,7 @@ from hermes_cli.process_identity import _process_create_time
 from hermes_constants import get_default_hermes_root
 
 HUB_UNIT = "hermes-discord-hub.service"
+_PROC = Path("/proc")
 
 ABSENT, UNREACHABLE, LEGACY, ANSWERED = "absent", "unreachable", "legacy", "answered"
 SYSTEM, USER, DETACHED = "system", "user", ""
@@ -90,9 +91,17 @@ def refresh(host: Any, checkout: str, requested_at: float) -> Optional[Outcome]:
 
 
 def _replace(host: Any, old: int) -> tuple[Hub, str]:
-    gone = Hub(ABSENT)
-    scope = next((s for s in (SYSTEM, USER) if host.main_pid(s)[0] == old), DETACHED)
+    gone, scope, failed = Hub(ABSENT), DETACHED, ""
+    for candidate in (SYSTEM, USER):
+        pid, failure = host.main_pid(candidate)
+        if pid == old:
+            scope = candidate
+            break
+        failed = failed or failure
     stop = scope == DETACHED
+    if stop and failed and host.in_hub_unit(old):
+        return gone, (f"could not tell whether replacing the Discord hub (pid {old}) would end gateways; "
+                      f"it was left running: {failed}")
     if stop and not host.can_spawn():
         scope = next((s for s in (SYSTEM, USER) if host.serves(s)), DETACHED)
         if scope == DETACHED:
@@ -129,7 +138,7 @@ def _bounce_unit(host: Any) -> Outcome:
     scope = host.installed_scope()
     old, why = host.main_pid(scope)
     if not old:
-        return Outcome(warning=why)
+        return Outcome(warning=why or f"{HUB_UNIT} is not running")
     if why := _ends_gateways(host, scope, old) or host.restart(scope):
         return Outcome(old, warning=why)
     while True:
@@ -226,8 +235,16 @@ class SystemHost:
 
     def main_pid(self, scope: str) -> tuple[int, str]:
         shown, why = self._systemctl(scope, "show", "-p", "MainPID", "--value")
-        pid = int(shown) if shown.isdigit() else 0
-        return pid, "" if pid else why or f"{HUB_UNIT} is not running"
+        if not why and not shown.isdigit():
+            why = f"systemctl show {HUB_UNIT} gave no MainPID"
+        return (0, why) if why else (int(shown), "")
+
+    def in_hub_unit(self, pid: int) -> bool:
+        try:
+            cgroups = (_PROC / str(pid) / "cgroup").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        return any(HUB_UNIT in line.split("/") for line in cgroups.splitlines())
 
     def property(self, scope: str, name: str) -> str:
         return self._systemctl(scope, "show", "-p", name, "--value")[0]

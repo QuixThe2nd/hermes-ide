@@ -15,6 +15,8 @@ type refreshCase struct {
 	RequestedAt  float64           `json:"requested_at"`
 	Probes       []Hub             `json:"probes"`
 	MainPIDs     map[Scope][]int   `json:"main_pids"`
+	LookupFails  []Scope           `json:"lookup_fails"`
+	InUnit       bool              `json:"in_unit"`
 	Unit         map[string]string `json:"unit"`
 	Installed    Scope             `json:"installed"`
 	Serves       []Scope           `json:"serves"`
@@ -80,6 +82,7 @@ func (s *scripted) Serves(scope Scope) bool           { return slices.Contains(s
 func (s *scripted) Property(_ Scope, n string) string { return s.Unit[n] }
 func (s *scripted) CanSpawn() bool                    { return s.refreshCase.CanSpawn }
 func (s *scripted) Pause() bool                       { s.pauses--; return s.pauses >= 0 }
+func (s *scripted) InHubUnit(int) bool                { return s.InUnit }
 
 func (s *scripted) InstalledScope() Scope {
 	if s.Installed == "" {
@@ -89,13 +92,13 @@ func (s *scripted) InstalledScope() Scope {
 }
 
 func (s *scripted) MainPID(scope Scope) (int, string) {
+	if slices.Contains(s.LookupFails, scope) {
+		return 0, "lookup failed"
+	}
 	script := s.MainPIDs[scope]
 	pid := next(&script)
 	if len(script) > 0 {
 		s.MainPIDs[scope] = script
-	}
-	if pid == 0 {
-		return 0, "unit is not running"
 	}
 	return pid, ""
 }

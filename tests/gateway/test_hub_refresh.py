@@ -57,10 +57,12 @@ def _table_host(case, actions):
     scripts, pauses = {"probes": case["probes"], **case.get("main_pids", {})}, iter([True] * 5)
     looks = {name: iter(script + script[-1:] * 50) for name, script in scripts.items()}
     act = lambda action, result=None: actions.append(action) or result
+    lookup = lambda scope: (0, "lookup failed") if scope in case.get("lookup_fails", []) else (
+        next(looks.get(scope, iter([])), 0), "")
     return SimpleNamespace(
         probe=lambda: Hub(**next(looks["probes"])), pause=lambda: next(pauses, False),
         lock=lambda: act("lock", case.get("lock_fails", "")), unlock=lambda: act("unlock"),
-        main_pid=lambda scope: (next(looks.get(scope, iter([])), 0), "unit is not running"),
+        main_pid=lookup, in_hub_unit=lambda _pid: case.get("in_unit", False),
         property=lambda _scope, name: case.get("unit", {}).get(name, ""),
         installed_scope=lambda: case.get("installed", "system"), serves=lambda scope: scope in case.get("serves", []),
         restart=lambda scope: act(f"restart {scope}", case.get("restart_fails", "")),
@@ -87,6 +89,7 @@ def hubs(monkeypatch, short_af_unix_path):
         monkeypatch.setenv(name, str(home))
     path = default_socket_path()
     path.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(hub_refresh, "_PROC", home / "proc")  # the runner may itself live in the hub's unit
     kills, calls, real_kill = [], [], os.kill
     monkeypatch.setattr(os, "kill", lambda *call: kills.append(call))
 
@@ -189,6 +192,12 @@ def test_detached_hub_is_stopped_and_the_next_left_to_the_first_adapter(hubs, mo
         monkeypatch.setattr(hub_refresh, "get_code_identity", lambda: {"sha": "updated"})
         # The faked signal ends nothing, so the endpoint goes away in its place.
         monkeypatch.setattr(os, "kill", lambda *call: (hubs.kills.append(call), hubs.path.unlink()))
+        cgroup = hubs.home / "proc" / str(hub.pid) / "cgroup"
+        cgroup.parent.mkdir(parents=True)
+        cgroup.write_text(f"0::/system.slice/{hub_refresh.HUB_UNIT}\n", encoding="utf-8")
+        assert hubs.consume(systemctl) is True
+        assert hubs.report()["success"] is False and hubs.kills == [], "it may share the unit with gateways"
+        cgroup.unlink()
         assert hubs.consume(systemctl) is True
     finally:
         hubs.real_kill(hub.pid, signal.SIGTERM)
@@ -197,6 +206,27 @@ def test_detached_hub_is_stopped_and_the_next_left_to_the_first_adapter(hubs, mo
     assert (hubs.report()["old_pid"], hubs.report()["new_pid"]) == (hub.pid, None)
     assert restart_hub.load_hub_report_line(hubs.home) == (
         f"stopped the old Discord hub (pid {hub.pid}); its new pid is unknown until the first adapter starts it")
+
+
+@pytest.mark.parametrize("cgroup, inside", [
+    ("0::/system.slice/hermes-discord-hub.service\n", True),
+    ("0::/user.slice/user@1000.service/app.slice/hermes-discord-hub.service/child\n", True),
+    ("12:pids:/user.slice\n1:name=systemd:/system.slice/hermes-discord-hub.service\n", True),
+    ("0::/system.slice/my-hermes-discord-hub.service/hermes-discord-hub.service.d\n", False), (None, False)])
+def test_hub_unit_membership_comes_from_the_cgroup(monkeypatch, tmp_path, cgroup, inside):
+    monkeypatch.setattr(hub_refresh, "_PROC", tmp_path)
+    (path := tmp_path / "42" / "cgroup").parent.mkdir()
+    path.write_text(cgroup, encoding="utf-8") if cgroup else path.mkdir()  # a directory cannot be read
+    host = SystemHost(tmp_path / "hub.sock")
+    assert (host.in_hub_unit(42), host.in_hub_unit(43)) == (inside, False)
+
+
+@pytest.mark.parametrize("code, shown, pid, failure", [
+    (0, "42\n", 42, ""), (0, "0\n", 0, ""), (0, "\n", 0, "no MainPID"), (1, "", 0, "no bus")])
+def test_only_a_shown_main_pid_is_an_answer(tmp_path, code, shown, pid, failure):
+    run = Mock(return_value=SimpleNamespace(returncode=code, stdout=shown, stderr="no bus"))
+    got, why = SystemHost(tmp_path / "hub.sock", run=run).main_pid("system")
+    assert got == pid and bool(why) is bool(failure) and failure in why
 
 
 @pytest.mark.parametrize("wrong", ["", "Restart", "StartLimitIntervalUSec", "WorkingDirectory", "Environment"])

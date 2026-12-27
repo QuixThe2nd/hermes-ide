@@ -36,12 +36,13 @@ type machine struct {
 	disk     string
 	spawns   bool
 	broken   bool // hubs no longer start
+	blind    bool // asking a service manager for the hub's process fails
 	clock    float64
 	lastPID  int
 
 	held         bool
 	ended        int
-	unsafe       bool // a hub unit restart that takes gateways down
+	unsafe       bool // the hub unit went down and took gateways with it
 	endedUnowned int  // processes ended that were not the hub
 }
 
@@ -107,10 +108,19 @@ func (m *machine) Serves(scope Scope) bool {
 func (m *machine) MainPID(scope Scope) (int, string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.blind {
+		return 0, "lookup failed"
+	}
 	if m.hub == nil || m.hub.owner != scope {
-		return 0, "unit is not running"
+		return 0, ""
 	}
 	return m.hub.pid, ""
+}
+
+func (m *machine) InHubUnit(pid int) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.hub != nil && m.hub.pid == pid && m.hub.owner != Detached
 }
 
 func (m *machine) Property(scope Scope, name string) string {
@@ -143,6 +153,9 @@ func (m *machine) Stop(pid int) bool {
 	if m.hub == nil || m.hub.pid != pid {
 		m.endedUnowned++
 		return false
+	}
+	if m.hub.owner != Detached && m.units[m.hub.owner].killMode != "process" {
+		m.unsafe = true
 	}
 	m.end()
 	return true
@@ -189,10 +202,11 @@ func everyMachine(visit func(name string, build func() *machine)) {
 				}
 				for _, killMode := range []string{"process", "control-group"} {
 					for _, restart := range []string{"always", "no"} {
-						for bits := range 16 {
+						for bits := range 32 {
 							ours, denied, spawns, broken := bits&1 != 0, bits&2 != 0, bits&4 != 0, bits&8 != 0
-							name := fmt.Sprintf("%s/owner=%q/unit=%q/%s/%s/ours=%t/denied=%t/spawns=%t/broken=%t",
-								hubName, owner, installed, killMode, restart, ours, denied, spawns, broken)
+							blind := bits&16 != 0
+							name := fmt.Sprintf("%s/owner=%q/unit=%q/%s/%s/ours=%t/denied=%t/spawns=%t/broken=%t/blind=%t",
+								hubName, owner, installed, killMode, restart, ours, denied, spawns, broken, blind)
 							visit(name, func() *machine {
 								var running *process
 								if hub != nil {
@@ -205,7 +219,7 @@ func everyMachine(visit func(name string, build func() *machine)) {
 									units[installed] = service{killMode, restart, ours, denied}
 								}
 								m := newMachine(running, units)
-								m.spawns, m.broken = spawns, broken
+								m.spawns, m.broken, m.blind = spawns, broken, blind
 								return m
 							})
 						}
@@ -234,7 +248,7 @@ func TestRefreshIsSafeOnEveryMachine(t *testing.T) {
 					fail("more than one hub was ended")
 				}
 				if m.unsafe {
-					fail("a restart took gateways down")
+					fail("ending the hub took gateways down")
 				}
 				if m.endedUnowned > 0 {
 					fail("tried to end a process that is not the hub")
@@ -351,6 +365,36 @@ func TestHubWithoutAServiceManager(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A failed lookup says nothing about the hub. It is kept only where it shares
+// the unit with gateways; elsewhere, as in a container without a service
+// manager, the lookup makes no difference.
+func TestFailedLookupsOnlyKeepHubsInsideTheUnit(t *testing.T) {
+	kept, replaced := 0, 0
+	everyMachine(func(name string, build func() *machine) {
+		blind, sighted := build(), build()
+		blind.blind, sighted.blind = true, false
+		if Judge("new", blind.Probe()) != Replace {
+			return
+		}
+		inside := blind.InHubUnit(50)
+		got, want := Refresh(blind, "new", 0), Refresh(sighted, "new", 0)
+		if inside {
+			kept++
+			if blind.ended != 0 || got.Warning == "" {
+				t.Errorf("%s: ended %d hubs with outcome %+v", name, blind.ended, got)
+			}
+			return
+		}
+		replaced += blind.ended
+		if *got != *want || blind.ended != sighted.ended {
+			t.Errorf("%s: outcome = %+v, but %+v with a working lookup", name, got, want)
+		}
+	})
+	if kept == 0 || replaced == 0 {
+		t.Fatalf("kept %d and replaced %d hubs", kept, replaced)
 	}
 }
 
