@@ -270,10 +270,15 @@ func Decide(edit Edit, rows []Row, running *Running) Decision {
 			if !sameAuthor(running.Author, edit.Author) || digest == edit.Digest {
 				return Decision{Action: Ignore}
 			}
+			target := newestTurn(edit, rows, true)
+			if target < 0 && newestTurn(edit, rows, false) >= 0 {
+				// The reply was long enough to summarise its own message.
+				return Decision{Action: Explain, Reason: Compacted}
+			}
 			if len(running.Parts) > 1 {
 				return Decision{Action: Explain, Reason: Merged}
 			}
-			return act(edit, rows, newestTurn(edit, rows), running)
+			return act(edit, rows, target, running)
 		}
 		if digest, held := running.Steered[edit.MessageID]; held {
 			return explain(Steered, digest == edit.Digest)
@@ -337,10 +342,10 @@ func (r Row) unchanged(edit Edit) bool {
 	return r.Text == edit.Text
 }
 
-// newestTurn finds the active row of a message, or -1.
-func newestTurn(edit Edit, rows []Row) int {
+// newestTurn finds the newest active or summarised row of a message, or -1.
+func newestTurn(edit Edit, rows []Row, active bool) int {
 	for i := len(rows) - 1; i >= 0; i-- {
-		if rows[i].Active && rows[i].holds(edit.MessageID) {
+		if rows[i].Active == active && rows[i].holds(edit.MessageID) {
 			return i
 		}
 	}

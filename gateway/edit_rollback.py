@@ -201,9 +201,10 @@ def _held_turn(edit: Edit, parts: Dict[str, str], author: str, unchanged: bool, 
 def decide(edit: Edit, rows: List[Row], running: Optional[Running]) -> Decision:
     message_id = edit.message_id
     if running and message_id in running.parts:
-        return _held_turn(edit, running.parts, running.author, running.parts[message_id] == edit.digest) or _act(
-            edit, rows, next((i for i in reversed(range(len(rows))) if rows[i].active and rows[i].holds(message_id)), -1),
-            running)
+        copies = {rows[i].active: i for i in range(len(rows)) if rows[i].holds(message_id)}
+        return _held_turn(
+            edit, running.parts, running.author, running.parts[message_id] == edit.digest, True in copies or not copies,
+        ) or _act(edit, rows, copies.get(True, -1), running)
     if running and message_id in running.steered:
         return _explain("steered", running.steered[message_id] == edit.digest)
     for active in (True, False):
