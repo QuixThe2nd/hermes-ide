@@ -963,6 +963,10 @@ memory:
   # every N user turns. Set to 0 to disable. Only active when memory is enabled.
   nudge_interval: 10        # Nudge every 10 user turns (0 = disabled)
 
+  # After updating to Mesmer, each existing profile gets one agent run that replaces the old
+  # product name (Hermes IDE) and repository address in its memories. false = never run it.
+  rename_update: true
+
 # =============================================================================
 # Session Continuity (Messaging Platforms)
 # =============================================================================
