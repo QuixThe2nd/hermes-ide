@@ -18,7 +18,8 @@ import time
 from contextlib import suppress
 from gateway.config import Platform
 from gateway.platforms.base import DeferredReply, EphemeralReply
-from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, awaits_turn, settle_replay_completion
+from gateway.platforms.event import (
+    MessageEvent, MessageType, ProcessingOutcome, awaits_turn, is_pending_edit, settle_replay_completion)
 from gateway.run_common import _UNSET
 from gateway.run_inbound_unauthorized import (
     PAIRING_RATE_LIMITED_REPLY, UnauthorizedOwnerNotifier, pairing_code_reply, pairing_profile_arg,
@@ -493,6 +494,8 @@ class GatewayInboundMixin:
         from tools import slash_confirm as _slash_confirm_mod
         _pending_confirm = _slash_confirm_mod.get_pending(_quick_key)
         if not _pending_confirm:
+            return None
+        if _pending_confirm["user_id"] not in (None, event.source.user_id):
             return None
         # Accept bang-prefixed replies (`!always`, `!cancel`) verbatim: Slack/Matrix show the `!`
         # prefix (typed `/` is blocked in Slack threads) and adapters only rewrite
@@ -1277,6 +1280,8 @@ class GatewayInboundMixin:
         """
         from gateway.overlap_restart import admits_local_drain_turn
 
+        if is_pending_edit(event):
+            return await self._handle_message_edit(event)
         if not admits_local_drain_turn(self, event.source):
             response = await self._handle_message_pipeline(event)
             self._release_held_goal_intent(event)

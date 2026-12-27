@@ -297,6 +297,9 @@ _EVENT_FIELDS = (
     "internal",
     "allow_gateway_control",
     "redelivered",
+    "edit_id",
+    "edit_applied",
+    "message_parts",
 )
 
 

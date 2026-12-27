@@ -21,6 +21,7 @@ from agent.session_activity import format_iteration_progress
 from gateway.config import Platform
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, settle_replay_completion
+from gateway.run_message_edit import message_digests
 from gateway.session import SessionSource
 from gateway.whatsapp_identity import canonical_whatsapp_identifier
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -707,6 +708,8 @@ class GatewayBusySessionMixin:
             "source_message_id": source.message_id,
         }
         origin = {key: value for key, value in origin.items() if value not in (None, "")}
+        if digests := message_digests(event):
+            origin["message_digests"] = digests  # lets a later edit of the message find it here
         # JSON preserves identifiers exactly (including colons/whitespace) instead of
         # normalizing them into another destination. Escape marker delimiters too.
         encoded = json.dumps(origin, ensure_ascii=True).replace("[", "\\u005b").replace("]", "\\u005d")
@@ -889,6 +892,8 @@ class GatewayBusySessionMixin:
                     redirected = True
                     if not force_backgrounded:
                         steered = True  # rail refused: plain steer, queue receipt would lie
+        if redirected and (turn_state := self._peek_session_state(session_key)):
+            turn_state.turn.steered_messages |= message_digests(event)
         return self._BusySteerOutcome(
             effective_mode=effective_mode, demoted_for_subagents=demoted_for_subagents,
             demoted_for_compression=demoted_for_compression, redirected=redirected,
@@ -1524,9 +1529,10 @@ class GatewayBusySessionMixin:
 
     async def _request_slash_confirm(
         self, *, event: MessageEvent, command: str, title: str, message: str, handler,
-        include_always: bool = True,
+        include_always: bool = True, user_id: Optional[str] = None,
     ) -> Optional[str]:
-        """Ask the user to confirm a slash command and invoke ``handler(choice)``."""
+        """Ask the user to confirm a slash command and invoke ``handler(choice)``; with ``user_id``,
+        only that person can answer."""
         from tools import slash_confirm as _slash_confirm_mod
         source = event.source
         session_key = self._session_key_for_source(source)
@@ -1540,7 +1546,7 @@ class GatewayBusySessionMixin:
         # Register FIRST so a fast button click cannot race the send_slash_confirm return.
         choices = ("once", "always", "cancel") if include_always else ("once", "cancel")
         _slash_confirm_mod.register(
-            session_key, confirm_id, command, handler, allowed_choices=choices)
+            session_key, confirm_id, command, handler, allowed_choices=choices, user_id=user_id)
 
         adapter = self._delivery_adapter_for(source)
         metadata = self._thread_metadata_for_source(source, self._reply_anchor_for_event(event))
@@ -1550,6 +1556,7 @@ class GatewayBusySessionMixin:
                 button_result = await adapter.send_slash_confirm(
                     chat_id=source.chat_id, title=title, message=message, session_key=session_key,
                     confirm_id=confirm_id, metadata=metadata, include_always=include_always,
+                    **({"user_id": user_id} if user_id else {}),
                 )
                 if button_result and getattr(button_result, "success", False):
                     return None  # buttons rendered — no redundant text ack

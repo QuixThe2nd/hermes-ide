@@ -3963,6 +3963,7 @@ from gateway.run_watchers import GatewaySessionWatchersMixin
 from gateway.run_notifications import GatewayNotificationsMixin
 from gateway.run_inbound import GatewayInboundMixin
 from gateway.run_goals import GatewayGoalsMixin
+from gateway.run_message_edit import GatewayMessageEditMixin
 from gateway.run_goal_intent import GatewayGoalIntentMixin
 from gateway.run_goal_auto import GatewayGoalAutoMixin
 from gateway.run_goal_retrospective import GatewayGoalRetrospectiveMixin
@@ -5925,7 +5926,8 @@ class GatewayRunner(
     GatewayShutdownMixin, GatewayBusySessionMixin, GatewayConfigLoadersMixin, GatewayStartupMixin,
     GatewaySessionWatchersMixin, GatewayNotificationsMixin, GatewayInboundMixin, GatewayGoalsMixin,
     GatewayGoalIntentMixin, GatewayGoalAutoMixin, GatewayGoalRetrospectiveMixin, GatewayAgentCacheMixin, GatewayProfileReconcileMixin,
-    GatewayHygieneCompressionMixin, GatewayIncognitoMixin, GatewayFrictionRetrospectiveMixin):
+    GatewayHygieneCompressionMixin, GatewayIncognitoMixin, GatewayFrictionRetrospectiveMixin,
+    GatewayMessageEditMixin):
     """Main gateway controller: manages adapter lifecycles, routes messages to/from the agent."""
 
     # Class-level defaults so partial construction in tests doesn't

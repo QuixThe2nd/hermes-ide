@@ -1,0 +1,426 @@
+"""Editing a Discord message rolls the conversation back to it and runs the new text.
+
+Everything between Discord's servers and the model is real: discord.py, the hub process's adapter,
+the hub socket, the gateway's adapter and runner, the agent and its SessionDB.
+"""
+
+import asyncio
+import json
+import sys
+import threading
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+import pytest_asyncio
+
+# tests/gateway/conftest.py installs a discord mock; these tests need the real library.
+if not hasattr(sys.modules.get("discord"), "__file__"):
+    for _name in [name for name in sys.modules if name.partition(".")[0] == "discord"]:
+        del sys.modules[_name]
+
+import discord
+
+from gateway.config import GatewayConfig, Platform, PlatformConfig
+from hermes_state import SessionDB
+from openai.types.chat import ChatCompletion
+from plugins.platforms.discord.adapter import DiscordAdapter
+from plugins.platforms.discord.hub import DiscordHubServer
+from plugins.platforms.discord.hub_client import DiscordHubClientAdapter
+from run_agent import AIAgent
+
+ALICE, BOB, BOT = "7", "8", "999"
+KEY = "agent:main:discord:dm:42"
+CHANNEL = {"id": "42", "type": 1, "recipients": [{"id": ALICE, "username": "alice", "discriminator": "0", "avatar": None}]}
+DONE = "Rolled back to your edited message."
+NOT_UNDONE = f"{DONE} Actions taken by the removed replies were not undone."
+TOOL_CALL = {"tool_calls": [{"id": "t", "type": "function", "function": {"name": "todo", "arguments": "{}"}}]}
+
+
+class Discord:
+    """Discord's servers: the events they push to the bot and the messages the bot posts."""
+
+    def __init__(self, monkeypatch):
+        self.client, self.posts, self.prompts, self.missed, self.edits = None, [], [], [], 0
+        monkeypatch.setattr(discord.Client, "start", lambda client, _token: self._run(client))
+        monkeypatch.setattr(discord.http.HTTPClient, "request", lambda _, route, **kw: self._request(route, **kw))
+        monkeypatch.setattr(discord.webhook.async_.AsyncWebhookAdapter, "request",
+                            lambda _, route, **kw: self._answer_click(**kw))
+        monkeypatch.setattr(DiscordAdapter, "_start_liveness_probe", lambda _self: None)
+
+    async def _run(self, client):
+        await client._async_setup_hook()
+        client._ready.set()
+        client._connection.user = discord.ClientUser(state=client._connection, data=self._user(BOT))
+        self.client = client
+        client.dispatch("ready")
+        await asyncio.Event().wait()
+
+    async def _request(self, route, *, form=None, **kwargs):
+        if route.method == "POST" and route.path.endswith("/messages"):
+            body = kwargs.get("json") or json.loads(form[0]["value"])
+            sent = self._post(body)
+            if body.get("components"):
+                self.prompts.append((sent["id"], body))
+            return sent
+        if route.method == "PATCH":
+            return self._message(route.url.rpartition("/")[2], "", BOT)
+        if route.path == "/channels/{channel_id}/messages":
+            return [self._message(message_id, text, ALICE) for message_id, text in reversed(self.missed)]
+        return CHANNEL if route.path == "/channels/{channel_id}" else []
+
+    async def _answer_click(self, *, payload=None, multipart=None, **_):
+        body = payload or json.loads(multipart[0]["value"])
+        return {**self._post(body.get("data") or body), "interaction": {"id": "1", "type": 3}}
+
+    def _post(self, body):
+        self.posts.append(body)
+        return self._message(str(5000 + len(self.posts)), body.get("content") or "", BOT)
+
+    @staticmethod
+    def _user(user_id):
+        return {"id": user_id, "username": f"user{user_id}", "discriminator": "0", "avatar": None, "bot": user_id == BOT}
+
+    def _message(self, message_id, text, author, edited=None):
+        return {"id": message_id, "channel_id": "42", "author": self._user(author), "content": text, "type": 0,
+                "timestamp": "2026-01-01T00:00:00+00:00", "edited_timestamp": edited, "tts": False, "pinned": False,
+                "mention_everyone": False, "mentions": [], "mention_roles": [], "attachments": [], "embeds": []}
+
+    def _push(self, event, data):
+        self.client.loop.call_soon_threadsafe(getattr(self.client._connection, f"parse_{event}"), data)
+
+    def send(self, message_id, text, author=ALICE):
+        self._push("message_create", self._message(message_id, text, author))
+
+    def edit(self, message_id, text, author=ALICE, *, forget=False):
+        if forget:
+            self.client.loop.call_soon_threadsafe(self.client._connection._messages.clear)
+        self.edits += 1
+        edited = f"2026-01-01T00:00:{self.edits:02d}+00:00"
+        self._push("message_update", self._message(message_id, text, author, edited))
+
+    def click(self, label, prompt=-1, user=ALICE):
+        message_id, post = self.prompts[prompt]
+        button = next(b for row in post["components"] for b in row["components"] if b["label"] == label)
+        self._push("interaction_create", {
+            "id": "1", "application_id": BOT, "type": 3, "token": "t", "version": 1, "channel": CHANNEL,
+            "attachment_size_limit": 0, "user": self._user(user), "message": self._message(message_id, "", BOT),
+            "data": {"custom_id": button["custom_id"], "component_type": 2}})
+
+    @property
+    def texts(self):
+        return [(post.get("content") or "").partition("\n\n")[0] for post in self.posts]
+
+
+class Held:
+    """A model call that ignores the interrupt and answers only when told to."""
+
+    def __init__(self, reply):
+        self.reply, self.started, self.finish = reply, threading.Event(), threading.Event()
+
+    def __call__(self):
+        self.started.set()
+        assert self.finish.wait(60)
+        return self.reply
+
+
+class Model:
+    """The model's side of the API: what it was sent and the replies it gives."""
+
+    def __init__(self, monkeypatch):
+        self.asked, self.script = [], []
+        for name in ("_interruptible_api_call", "_interruptible_streaming_api_call"):
+            monkeypatch.setattr(AIAgent, name, lambda _agent, kwargs, **_: self._reply(kwargs))
+
+    def _reply(self, kwargs):
+        turns = [m["content"].partition("\n\n[System note")[0] for m in kwargs["messages"] if m["role"] == "user"]
+        self.asked.append(turns)
+        step = self.script.pop(0) if self.script else {"content": f"answer to {turns[-1]}"}
+        message = step() if callable(step) else step
+        return ChatCompletion.model_validate({
+            "id": "c", "object": "chat.completion", "created": 0, "model": "test-model",
+            "choices": [{"index": 0, "finish_reason": "tool_calls" if "tool_calls" in message else "stop",
+                         "message": {"role": "assistant", "content": None, **message}}]})
+
+
+async def until(condition, seconds=60):
+    async with asyncio.timeout(seconds):
+        while not condition():
+            await asyncio.sleep(0.02)
+
+
+class World:
+    def __init__(self, home, socket_path, monkeypatch):
+        self.home, self.monkeypatch, self.gateways, self.held = home, monkeypatch, [], []
+        self.discord, self.model = Discord(monkeypatch), Model(monkeypatch)
+        self.hub = DiscordHubServer(socket_path)
+        # The hub is another process in production, and gateways block while they ask it things.
+        self.hub_loop = asyncio.new_event_loop()
+        threading.Thread(target=self.hub_loop.run_forever, daemon=True).start()
+
+    async def in_hub(self, call):
+        await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(call, self.hub_loop))
+
+    async def add_gateway(self):
+        from gateway.run import GatewayRunner
+
+        runner = GatewayRunner(GatewayConfig(sessions_dir=self.home / "sessions"))
+        self.monkeypatch.setattr(runner, "_run_post_turn_hooks", AsyncMock())
+        runner._running = True
+        adapter = DiscordHubClientAdapter(PlatformConfig(enabled=True, token="fake-token", typing_indicator=False))
+        adapter._socket_path = self.hub.socket_path
+        adapter.gateway_runner = runner
+        runner.adapters = {Platform.DISCORD: adapter}
+        runner._wire_adapter_handlers(adapter)
+        self.gateways.append(SimpleNamespace(runner=runner, adapter=adapter))
+        assert await adapter.connect()
+        return self.gateways[-1]
+
+    async def start(self):
+        await self.in_hub(self.hub.start())
+        self.runner = (await self.add_gateway()).runner
+        self.db = self.runner.session_store._db
+        for name in ("earlier", "another"):  # not the user's first contact, which adds an introduction
+            self.db.create_session(name, "discord")
+
+    async def stop(self):
+        for held in self.held:
+            held.finish.set()
+        try:
+            for gateway in self.gateways:  # a turn left running would retry the real API and keep pytest alive
+                gateway.runner._interrupt_running_turn(
+                    KEY, interrupt_reason="Stop requested", invalidation_reason="test over")
+                await gateway.adapter.disconnect()
+                await until(lambda: not gateway.runner._is_session_running(KEY))
+        finally:
+            await self.in_hub(self.hub.stop())
+            self.hub_loop.call_soon_threadsafe(self.hub_loop.stop)
+
+    async def says(self, text):
+        await until(lambda: text in self.discord.texts)
+
+    async def say(self, *messages):
+        for message_id, text in messages:
+            self.discord.send(message_id, text)
+            await self.says(f"answer to {text}")
+        adapter = self.runner.adapters[Platform.DISCORD]
+        await until(lambda: not self.runner._is_session_running(KEY) and KEY not in adapter._active_sessions)
+
+    async def restart(self):
+        await self.gateways[-1].adapter.disconnect()
+        await self.in_hub(self.hub.stop())
+        self.hub = DiscordHubServer(self.hub.socket_path)
+        await self.in_hub(self.hub.start())
+        self.runner = (await self.add_gateway()).runner
+
+    async def hold(self, reply, message_id="11"):
+        """Send a second message and keep its reply from finishing."""
+        self.held.append(Held(reply))
+        self.model.script.append(self.held[-1])
+        self.discord.send(message_id, "second")
+        await until(self.held[-1].started.is_set)
+        return self.held[-1].finish
+
+    @property
+    def session_id(self):
+        return self.runner.session_store.peek_session_id(KEY)
+
+    @property
+    def history(self):
+        """What people said, as the next turn will see it."""
+        rows = self.db.get_messages_as_conversation(self.session_id)
+        return [row["content"].partition("\n\n[System note")[0] for row in rows if row["role"] == "user"]
+
+
+@pytest_asyncio.fixture
+async def world(tmp_path, short_af_unix_path, monkeypatch):
+    monkeypatch.setenv("GOFLAGS", "-buildvcs=false")  # building the Go helpers must not lock the checkout's index
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    (home / "config.yaml").write_text(
+        "model: {provider: custom, default: test-model, base_url: 'http://127.0.0.1:1/v1', api_key: k,"
+        " context_length: 200000}\n"
+        "auxiliary: {title_generation: {enabled: false}}\ndisplay: {tool_progress: 'off'}\n")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("DISCORD_ALLOWED_USERS", f"{ALICE},{BOB}")
+    monkeypatch.setattr("gateway.run._hermes_home", home)
+    world = World(home, short_af_unix_path, monkeypatch)
+    await world.start()
+    yield world
+    await world.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("forgotten", [False, True], ids=["cached", "not-cached"])
+async def test_editing_the_latest_message_runs_it_again_each_time(world, monkeypatch, forgotten):
+    plugin_events = []
+    monkeypatch.setattr(DiscordAdapter, "_platform_events_subscribed", staticmethod(lambda: True))
+    monkeypatch.setattr(DiscordAdapter, "_fire_platform_event", AsyncMock(
+        side_effect=lambda event, _source: plugin_events.append(event["event_type"])))
+    await world.say(("10", "first"), ("11", "second"))
+    for text in ("changed", "changed again"):
+        world.discord.edit("11", text, forget=forgotten)
+        await world.says(f"answer to {text}")
+        assert world.model.asked[-1] == world.history == ["first", text]
+    assert world.discord.texts.count(DONE) == 2
+    assert plugin_events == ([] if forgotten else ["message_edited"] * 2)
+    # The rerun kept its message id, so a repeated delivery of the message is still recognised.
+    assert world.db.has_platform_message_id(world.session_id, "11")
+    world.discord.send("11", "changed again")
+    await world.say(("12", "third"))
+    assert world.model.asked[-1] == ["first", "changed again", "third"] and len(world.model.asked) == 5
+
+
+@pytest.mark.asyncio
+async def test_updates_that_are_not_the_authors_edit_change_nothing(world, monkeypatch):
+    await world.say(("10", "first"), ("11", "second"))
+    before = len(world.discord.posts)
+    world.discord.edit("11", "second", forget=True)  # a link preview loaded
+    world.discord.edit("11", "not mine", BOB)
+    world.discord.edit("11", "a bot", BOT)
+    world.discord.edit("9", "never taken")
+    await asyncio.sleep(0.5)
+    with monkeypatch.context() as revoked:
+        revoked.setenv("DISCORD_ALLOWED_USERS", BOB)
+        revoked.setattr(next(iter(world.hub._adapters.values())), "_allowed_user_ids", {BOB})
+        world.discord.send("12", "a new message is refused too")
+        world.discord.edit("11", "no longer allowed")
+        await asyncio.sleep(0.5)
+    assert len(world.discord.posts) == before
+    await world.say(("13", "third"))
+    assert world.model.asked[2:] == [["first", "second", "third"]]
+
+
+@pytest.mark.asyncio
+async def test_a_running_reply_is_stopped_before_the_history_changes(world):
+    await world.say(("10", "first"))
+    world.model.script.append(TOOL_CALL)
+    finish = await world.hold({"content": "too late"})
+    world.discord.edit("11", "changed")
+    await asyncio.sleep(1)
+    assert len(world.model.asked) == 3 and world.history == ["first", "second"]  # it can still write
+    finish.set()
+    await world.says("answer to changed")
+    assert world.model.asked[-1] == world.history == ["first", "changed"]
+    assert NOT_UNDONE in world.discord.texts and "too late" not in world.discord.texts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["approved", "cancelled", "stale", "superseded"])
+async def test_an_older_message_waits_for_its_author(world, ending):
+    await world.say(("10", "first"), ("11", "second"), ("12", "third"))
+    world.discord.edit("10", "changed")
+    await until(lambda: world.discord.prompts)
+    assert "removes 2 later messages" in json.dumps(world.discord.prompts[0][1])
+    world.discord.click("Approve Once", user=BOB)
+    if ending == "cancelled":
+        world.discord.click("Cancel")
+    if ending == "stale":
+        await world.say(("13", "fourth"))
+        world.discord.click("Approve Once")
+        await until(lambda: any(t.startswith("The conversation changed after your edit") for t in world.discord.texts))
+    if ending == "superseded":
+        world.discord.edit("10", "changed again")
+        await until(lambda: len(world.discord.prompts) == 2)
+        world.discord.click("Approve Once", prompt=0)
+        await world.says("This prompt is no longer active. Nothing was changed.")
+    unchanged = ["first", "second", "third", *(["fourth"] if ending == "stale" else [])]
+    assert world.history == unchanged and DONE not in world.discord.texts
+    if ending in ("cancelled", "stale"):
+        await world.say(("14", "fifth"))
+        assert world.model.asked[-1] == [*unchanged, "fifth"]
+        return
+    world.discord.click("Approve Once")
+    text = "changed" if ending == "approved" else "changed again"
+    await world.says(f"answer to {text}")
+    assert world.model.asked[-1] == world.history == [text]
+
+
+async def compacted(world):
+    await world.say(("10", "first"), ("11", "second"))
+    world.db.archive_and_compact(world.session_id, [{"role": "user", "content": "summary"}])
+
+
+async def merged(world):
+    world.discord.send("11", "second")
+    world.discord.send("12", "third")
+    await world.says("answer to second\nthird")
+
+
+async def steered(world):
+    world.model.script.append(TOOL_CALL)
+    finish = await world.hold({"content": "steered reply"})
+    world.discord.send("12", "also this")
+    await until(lambda: any("Steered" in text or "Redirected" in text for text in world.discord.texts))
+    finish.set()
+    await until(lambda: not world.runner._is_session_running(KEY))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arrange, message_id, reason", [
+    (compacted, "11", "is now part of a summary"),
+    (merged, "12", "was handled together with others"),
+    (steered, "12", "was added to a reply already in progress"),
+], ids=["compacted", "merged", "steered"])
+async def test_a_message_that_cannot_be_cut_out_is_left_alone(world, arrange, message_id, reason):
+    await arrange(world)
+    before, asked = world.history, len(world.model.asked)
+    world.discord.edit(message_id, "changed")
+    await world.says(f"Your edit was not applied: that message {reason}, so the conversation cannot be rolled "
+                     "back to it. Nothing was changed.")
+    assert world.history == before and len(world.model.asked) == asked
+
+
+@pytest.mark.asyncio
+async def test_a_queued_message_is_replaced_where_it_waits(world):
+    await world.say(("10", "first"))
+    world.runner._agent_has_active_subagents = lambda _agent: True  # follow-ups wait instead of steering
+    finish = await world.hold({"content": "second reply"})
+    for message_id, text in (("12", "third"), ("13", "fourth")):
+        world.discord.send(message_id, text)
+        await until(lambda: world.runner._find_queued_copy_by_message_id(
+            KEY, message_id, world.gateways[0].adapter) is not None)
+        world.discord.edit(message_id, f"{text} changed")
+    await asyncio.sleep(0.5)
+    finish.set()
+    await world.says("answer to fourth changed")
+    assert world.model.asked[-1] == ["first", "second", "third changed", "fourth changed"]
+    assert DONE not in world.discord.texts
+
+
+@pytest.mark.asyncio
+async def test_a_failed_rewind_never_runs_the_edited_text(world, monkeypatch):
+    await world.say(("10", "first"), ("11", "second"))
+
+    def fail(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(SessionDB, "rewind_to_message", fail)
+        world.discord.edit("11", "changed")
+        await world.says("The conversation could not be rolled back, so your edited message was not run.")
+    await world.say(("12", "third"))
+    assert world.model.asked[2:] == [["first", "second", "third"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy", [False, True], ids=["idle", "replying"])
+async def test_an_edit_during_a_restart_is_applied_once(world, busy):
+    await world.say(("10", "first"))
+    finish = await world.hold({"content": "too late"}) if busy else None
+    if not busy:
+        await world.say(("11", "second"))
+    old = world.runner
+    old._draining = old._restart_requested = old._restart_task_started = True
+    old._overlap_restart_successor_started = True
+    if busy:
+        await world.add_gateway()
+        finish.set()
+    world.discord.edit("11", "changed")
+    if not busy:
+        await until(lambda: world.hub.router.undelivered)
+        assert world.history == ["first", "second"]
+        await world.add_gateway()
+    await world.says("answer to changed")
+    assert world.model.asked[-1] == world.history == ["first", "changed"]
+    assert world.discord.texts.count(DONE) == world.discord.texts.count("answer to changed") == 1

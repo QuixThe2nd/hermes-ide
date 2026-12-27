@@ -26,6 +26,7 @@ from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome
 from gateway.platforms.event import MessageEvent, awaits_turn, settle_finished_event, settle_replay_completion
 from gateway.response_filters import display_kind_for_event, is_machinery_display_kind
+from gateway.run_message_edit import message_metadata
 from gateway.warning_notifications import diagnostic_metadata, diagnostic_turn_muted, diagnostic_wake_muted
 from gateway.session import (
     SessionSource, _session_key_namespace, build_channel_continuity_note,
@@ -4123,7 +4124,7 @@ class GatewayTurnMixin:
                 persist_user_timestamp=persist_user_timestamp,
                 persist_user_display_kind=persist_user_display_kind,
                 persist_user_display_metadata={
-                    "gateway_input_owner": persistence_owner, **diagnostic_metadata(event)},
+                    "gateway_input_owner": persistence_owner, **diagnostic_metadata(event), **message_metadata(event)},
                 message_type=event.message_type,
                 turn_started_at=_msg_start_time,
             )
@@ -4744,7 +4745,7 @@ class GatewayTurnMixin:
                                 else time.time()
                             ),
                             "display_metadata": {
-                                "gateway_input_owner": persistence_owner,
+                                "gateway_input_owner": persistence_owner, **message_metadata(event),
                             },
                         }
                         if 'persist_user_display_kind' in locals() and persist_user_display_kind:
@@ -5606,6 +5607,8 @@ class GatewayTurnMixin:
     ) -> Dict[str, Any]:
         """Profile-scoping wrapper around ``_run_agent_inner`` (same keyword parameters; pass-through
         when multiplexing is off)."""
+        if turn_kwargs.get("session_key"):
+            self._session_state(turn_kwargs["session_key"]).turn.event = turn_kwargs.get("turn_event")
         with self._profile_scope_for_source(source):
             return await self._run_agent_inner(message, context_prompt, history, source, session_id, **turn_kwargs)
 
@@ -7747,9 +7750,7 @@ class GatewayTurnMixin:
                     name=f"gateway-turn-watchdog-{_turn_task_id[:12]}",
                     daemon=True,
                 ).start()
-            _executor_task = asyncio.ensure_future(
-                self._run_in_executor_with_context(_run_sync_with_timeout_lifecycle)
-            )
+            _executor_task = self._start_turn_worker(session_key, agent_holder, _run_sync_with_timeout_lifecycle)
 
             _inactivity_timeout = False
             _POLL_INTERVAL = 5.0
@@ -8227,7 +8228,8 @@ class GatewayTurnMixin:
                     from gateway.run_inbound import strip_discord_triggering_note
                     next_persist_message = strip_discord_triggering_note(pending_event, next_message)
                     next_display_kind = display_kind_for_event(pending_event)
-                    next_display_metadata = diagnostic_metadata(pending_event) or None
+                    next_display_metadata = {
+                        **diagnostic_metadata(pending_event), **message_metadata(pending_event)} or None
                     next_inbound_id = (
                         str(pending_event.message_id) if getattr(pending_event, "message_id", None) else None
                     )

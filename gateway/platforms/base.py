@@ -292,8 +292,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.helpers import fence_state_after
+from gateway.edit_rollback import merge_parts
 from gateway.platforms.event import (
-    MessageEvent, MessageType, ProcessingOutcome, awaits_turn, settle_finished_event, settle_replay_completion)
+    MessageEvent, MessageType, ProcessingOutcome, awaits_turn, is_pending_edit, settle_finished_event,
+    settle_replay_completion)
 from gateway.warning_notifications import diagnostic_wake_muted
 from gateway.session import SessionSource, build_session_key
 from gateway.session_transcript import TranscriptReadError
@@ -1198,6 +1200,13 @@ def _append_text(existing: Optional[str], new: Optional[str]) -> str:
     return f"{existing}\n{new}" if existing else new
 
 
+def _absorb_parts(existing: MessageEvent, event: MessageEvent) -> None:
+    """Remember which messages a merged text came from; call before the texts are joined."""
+    existing.message_parts = merge_parts(
+        getattr(existing, "message_parts", None) or [], existing.text or "",
+        getattr(event, "message_parts", None) or [], event.text or "")
+
+
 @dataclass
 class _ExtractedResponse:
     """Deliverable parts of a handler response (see ``_extract_response_content``)."""
@@ -1369,6 +1378,7 @@ def merge_pending_message_event(pending_messages: Dict[str, MessageEvent], sessi
         # A photo burst always absorbs; otherwise merge only when media is involved on either
         # side. Captions merge in every absorbing case.
         if both_photo or existing.media_urls or incoming_has_media:
+            _absorb_parts(existing, event)
             if both_photo or incoming_has_media:
                 existing.media_urls.extend(event.media_urls)
                 existing.media_types.extend(event.media_types)
@@ -1382,6 +1392,7 @@ def merge_pending_message_event(pending_messages: Dict[str, MessageEvent], sessi
             return transfer_replay_completion(existing, event)
         both_text = existing_type == MessageType.TEXT and event.message_type == MessageType.TEXT
         if merge_text and both_text:
+            _absorb_parts(existing, event)
             if event.text:
                 existing.text = _append_text(existing.text, event.text)
             return transfer_replay_completion(existing, event)
@@ -2010,6 +2021,7 @@ class BasePlatformAdapter(ABC):
         if existing is None:
             existing = self._pending_text_batches[key] = event
         else:
+            _absorb_parts(existing, event)
             if event.text:
                 existing.text = _append_text(existing.text, event.text)
             if event.media_urls:
@@ -3248,6 +3260,7 @@ class BasePlatformAdapter(ABC):
         (False)."""
         guard = interrupt_event or asyncio.Event()
         self._active_sessions[session_key] = guard
+        guard.event = event  # what this session is answering, before its turn has claimed the slot
         task = asyncio.create_task(self._process_message_background(event, session_key))
         if not self._track_session_task(session_key, task):
             self._session_tasks.pop(session_key, None)
@@ -3354,6 +3367,10 @@ class BasePlatformAdapter(ABC):
         if expected_session_key and session_key != expected_session_key:
             logger.warning("Dropping internally routed event: expected session=%s derived=%s",
                            expected_session_key, session_key)
+            return
+        if is_pending_edit(event):  # runs beside the session it rolls back: a guard would make it wait for itself
+            event._gateway_accepted = True
+            await self._message_handler(event)
             return
         # On-entry self-heal: clear a guard whose owner task already exited.
         if session_key in self._active_sessions:
@@ -3843,6 +3860,8 @@ class BasePlatformAdapter(ABC):
         follow-ups grew the C stack to SIGSEGV). Clearing (not deleting) the Event keeps the guard
         live for concurrent inbound; ownership moves so stale-lock detection works."""
         self._clear_session_guard(session_key)
+        if (guard := self._active_sessions.get(session_key)) is not None:
+            guard.event = pending_event
         self._track_session_task(
             session_key,
             asyncio.create_task(self._process_message_background(pending_event, session_key)))

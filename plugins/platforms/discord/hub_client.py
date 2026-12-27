@@ -18,7 +18,8 @@ from typing import Any, Dict, Optional
 
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
-from gateway.platforms.event import MessageEvent, ProcessingOutcome, awaits_turn, settle_replay_completion
+from gateway.platforms.event import (
+    MessageEvent, ProcessingOutcome, awaits_turn, is_pending_edit, settle_replay_completion)
 from hermes_constants import get_default_hermes_root, get_hermes_home
 from plugins.platforms.discord.hub import default_socket_path
 
@@ -158,6 +159,8 @@ class HubOverlapClientMixin(HubControlClientMixin):
             self._decorate_hub_event(event, record)
             await self.handle_message(event)
             accepted = bool(getattr(event, "_gateway_accepted", False))
+            if is_pending_edit(event):  # no turn took the delivery, so nothing else releases the session
+                self._release_if_idle(session_key)
         except Exception:
             logger.exception("[%s] Could not admit %s event", self.name, self._hub_label)
         # Admission is the receipt: once this generation has durably taken the
@@ -176,8 +179,7 @@ class HubOverlapClientMixin(HubControlClientMixin):
         self._release_tasks.add(task)
         task.add_done_callback(self._release_tasks.discard)
 
-    def _cleanup_finished_session_task(self, session_key: str, interrupt_event) -> None:
-        super()._cleanup_finished_session_task(session_key, interrupt_event)
+    def _release_if_idle(self, session_key: str) -> None:
         if (
             session_key not in self._active_sessions
             and session_key not in self._pending_messages
@@ -185,17 +187,27 @@ class HubOverlapClientMixin(HubControlClientMixin):
         ):
             self._schedule_ownership_release(session_key)
 
+    async def claim_session(self, session_key: str) -> bool:
+        """Own the session before starting work in it that no delivery carried."""
+        try:
+            registration = await self._call("register", {"session_key": session_key})
+        except (ConnectionError, RuntimeError):
+            return False
+        if registration.get("owner") != self._generation_id:
+            return False
+        self._session_versions[session_key] = int(registration["version"])
+        return True
+
+    def _cleanup_finished_session_task(self, session_key: str, interrupt_event) -> None:
+        super()._cleanup_finished_session_task(session_key, interrupt_event)
+        self._release_if_idle(session_key)
+
     async def cancel_session_processing(self, session_key: str, *, release_guard: bool = True,
                                         discard_pending: bool = True) -> None:
         await super().cancel_session_processing(
             session_key, release_guard=release_guard, discard_pending=discard_pending,
         )
-        if (
-            session_key not in self._active_sessions
-            and session_key not in self._pending_messages
-            and session_key not in self._session_tasks
-        ):
-            self._schedule_ownership_release(session_key)
+        self._release_if_idle(session_key)
 
     def _heal_stale_session_lock(self, session_key: str) -> bool:
         healed = super()._heal_stale_session_lock(session_key)
@@ -205,12 +217,7 @@ class HubOverlapClientMixin(HubControlClientMixin):
 
     async def _drain_pending_after_session_command(self, session_key: str, command_guard) -> None:
         await super()._drain_pending_after_session_command(session_key, command_guard)
-        if (
-            session_key not in self._active_sessions
-            and session_key not in self._pending_messages
-            and session_key not in self._session_tasks
-        ):
-            self._schedule_ownership_release(session_key)
+        self._release_if_idle(session_key)
 
     async def _release_ownership(self, session_key: str, version: int) -> None:
         try:
@@ -578,7 +585,7 @@ class DiscordHubClientAdapter(HubOverlapClientMixin, BasePlatformAdapter):
                             future.set_exception(RuntimeError(message["error"]))
                         else:
                             future.set_result(message.get("result"))
-                elif message.get("type") == "event":
+                elif message.get("type") in ("event", "edit"):  # an older gateway drops an edit instead of running it
                     task = asyncio.create_task(self._receive_event(message))
                     self._inbound_tasks.add(task)
                     task.add_done_callback(self._inbound_tasks.discard)
@@ -796,10 +803,10 @@ class DiscordHubClientAdapter(HubOverlapClientMixin, BasePlatformAdapter):
 
     async def send_slash_confirm(self, chat_id: str, title: str, message: str, session_key: str,
                                  confirm_id: str, metadata: Optional[dict] = None,
-                                 include_always: bool = True) -> SendResult:
+                                 include_always: bool = True, user_id: Optional[str] = None) -> SendResult:
         return self._send_result(await self._rpc(
             "send_slash_confirm", chat_id, title, message, session_key, confirm_id,
-            metadata=metadata, include_always=include_always))
+            metadata=metadata, include_always=include_always, **({"user_id": user_id} if user_id else {})))
 
     async def send_update_prompt(self, chat_id: str, prompt: str, default: str = "", session_key: str = "",
                                  metadata: Optional[Dict[str, Any]] = None) -> SendResult:

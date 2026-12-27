@@ -13,7 +13,7 @@ from typing import Any, Awaitable, Callable, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
-# session_key -> {"confirm_id", "command", "handler", "created_at", "allowed_choices"}
+# session_key -> {"confirm_id", "command", "handler", "created_at", "allowed_choices", "user_id"}
 _pending: Dict[str, Dict[str, Any]] = {}
 _lock = threading.RLock()
 
@@ -25,12 +25,14 @@ INACTIVE_PROMPT = "This prompt is no longer active. Nothing was changed."
 
 def register(session_key: str, confirm_id: str, command: str,
              handler: Callable[[str], Awaitable[Optional[str]]],
-             allowed_choices: tuple[str, ...] = ("once", "always", "cancel")) -> None:
-    """Register a pending confirm, superseding any prior one for the session."""
+             allowed_choices: tuple[str, ...] = ("once", "always", "cancel"),
+             user_id: Optional[str] = None) -> None:
+    """Register a pending confirm, superseding any prior one for the session. ``user_id``: the only
+    person whose typed answer counts."""
     with _lock:
         _pending[session_key] = {
             "confirm_id": confirm_id, "command": command, "handler": handler,
-            "created_at": time.time(), "allowed_choices": allowed_choices,
+            "created_at": time.time(), "allowed_choices": allowed_choices, "user_id": user_id,
         }
 
 
