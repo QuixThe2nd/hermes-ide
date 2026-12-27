@@ -7,7 +7,8 @@ import "sort"
 //
 // The hub registry records ONLY spawned successors, in spawn order, each
 // verified live by PID + start-time fingerprint before it reaches this
-// layer (unverifiable rows are pruned upstream). Three kinds of generation
+// layer (unverifiable rows are pruned upstream). An exited process that its
+// parent has not reaped still has both, and is not live. Three kinds of generation
 // therefore never appear in it:
 //
 //   - the ORIGINAL gateway, which was nobody's successor — it exists in the

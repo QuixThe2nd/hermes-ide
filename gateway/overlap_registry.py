@@ -7,7 +7,7 @@ a PID file is not proof that the hub spawned a child.
 When given a ``state_path`` the hub also mirrors its records into that file
 (inside the hub's 0700 state directory, next to its socket) so a hub restart
 does not orphan a successor it spawned.  A reloaded record only counts while
-the exact process it names (PID plus kernel start time) is still alive, so a
+the exact process it names (PID plus kernel start time) is still running, so a
 stale or hand-written entry cannot vouch for a reused or foreign PID.
 
 A record also carries its lineage: the older generations it descends from, each
@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from gateway.status import get_process_start_time
+from gateway.status import _posix_is_zombie, get_process_start_time
 
 _STARTUP_GRACE_SECONDS = 300.0
 
@@ -120,7 +120,9 @@ class OverlapSuccessorRegistry:
 
     @staticmethod
     def _live_start(pid: int, expected: Optional[int]) -> bool:
-        return expected is not None and expected > 0 and get_process_start_time(pid) == expected
+        """An exited process keeps its pid and start time until its parent reaps it; it runs nothing."""
+        return (expected is not None and expected > 0 and get_process_start_time(pid) == expected
+                and not _posix_is_zombie(pid))
 
     def _lineage(self, predecessor_pid: int) -> tuple[tuple[int, int], ...]:
         """The predecessor and everything it descends from, nearest first."""

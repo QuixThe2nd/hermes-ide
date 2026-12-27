@@ -1,13 +1,18 @@
 """Behavior tests for hub-owned overlap successor attestation."""
 
+import asyncio
 import json
 import os
+import signal
+import subprocess
+import time
 from types import SimpleNamespace
 
 import pytest
 
 import gateway.overlap_registry as registry_module
-from gateway.overlap_registry import OverlapSuccessorRegistry
+from gateway.generations import array_from_registry
+from gateway.overlap_registry import OverlapSuccessorRegistry, read_live_rows
 from gateway.overlap_restart import generation_array_for_runner
 from gateway.status import get_process_start_time
 from hermes_constants import get_process_hermes_home
@@ -173,3 +178,52 @@ async def test_gateways_of_another_home_do_not_block(line, tmp_path):
     line.spawn(other_successor, other_original, tmp_path / "another-home")
     line.exits(line.a, line.b, line.c)
     assert await line.d_may_start()
+
+
+@pytest.mark.parametrize("view", ["hub", "mirror_file", "restarted_hub"])
+@pytest.mark.parametrize("first", ["oldest", "middle"])
+def test_an_exited_gateway_nobody_reaped_yet_is_not_alive(tmp_path, first, view):
+    """The hub is the parent of the gateways it spawned: one that exited kept its pid and start time as a
+    zombie, and WhatsApp stayed offline behind it."""
+    state, home, me = tmp_path / "hub-overlap-successors.json", str(tmp_path), os.getpid()
+    older = {name: subprocess.Popen(["sleep", "600"]) for name in ("oldest", "middle")}
+    try:
+        registry = OverlapSuccessorRegistry(state_path=state)
+        registry.record_spawn(older["middle"].pid, home, older["oldest"].pid)
+        registry.record_spawn(me, home, older["middle"].pid)
+
+        def i_may_start_whatsapp():
+            rows = {"hub": registry.snapshot, "mirror_file": lambda: read_live_rows(state),
+                    "restarted_hub": lambda: OverlapSuccessorRegistry(state_path=state).snapshot()}[view]()
+            array = array_from_registry(rows, me_pid=me, me_predecessor=older["middle"].pid, me_home=home)
+            return array.may_start_shared_adapters(me)
+
+        answers = [i_may_start_whatsapp()]
+        for name in sorted(older, key=lambda name: name != first):
+            older[name].kill()
+            os.waitid(os.P_PID, older[name].pid, os.WEXITED | os.WNOWAIT)  # it exited and stays a zombie
+            answers.append(i_may_start_whatsapp())
+        assert answers == [False, False, True]
+    finally:
+        for process in older.values():
+            process.kill()
+            process.wait()
+
+
+@pytest.mark.spawns_gateway_lookalike  # the child is a script that sleeps until this test ends it
+def test_the_hub_reaps_a_gateway_it_spawned(monkeypatch, tmp_path):
+    from plugins.platforms.discord.hub import DiscordHubServer
+
+    stand_in = tmp_path / "stand-in"
+    stand_in.write_text("#!/bin/sh\nexec sleep 600\n")
+    stand_in.chmod(0o700)
+    monkeypatch.setattr("gateway.restart.detached_restart_spawn_blocked", lambda: False)
+    monkeypatch.setattr("gateway.restart._replacement_interpreter", lambda _root: (str(stand_in), None))
+    hub = DiscordHubServer(tmp_path / "hub.sock")
+    pid = asyncio.run(hub._spawn_gateway({"hermes_home": str(tmp_path), "predecessor_pid": os.getpid()}))["pid"]
+    os.kill(pid, signal.SIGKILL)
+
+    deadline = time.monotonic() + 20
+    while get_process_start_time(pid) is not None and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert get_process_start_time(pid) is None

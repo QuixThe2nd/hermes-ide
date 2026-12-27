@@ -194,7 +194,9 @@ verify a fleet.
   `plugins/platforms/irc/adapter.py`.
   In an overlap successor, an adapter without a shared hub waits until no older live gateway of the
   same home is left (`overlap_restart.py::hold_adapter_at_start`, `generations.py`); the hub's
-  registry also holds rows of other homes. A `*_lock` conflict it still meets is queued for
+  registry also holds rows of other homes. A gateway that exited is not live even while its parent
+  has not reaped it (`overlap_registry.py::_live_start`), and whoever spawns a successor reaps it
+  (`overlap_spawn.py`). A `*_lock` conflict it still meets is queued for
   reconnect. At a cold start the same conflict is parked fatal (`retry_failed_connect`).
 - **Multiplex profile-scoped env reads MUST fail closed — never borrow from `os.environ`**
   (`agent/secret_scope.py`; #72348, #86905). Under `gateway.multiplex_profiles`, `os.environ` holds
