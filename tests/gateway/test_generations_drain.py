@@ -14,10 +14,8 @@ from gateway.generations import (
     drain_placement, handoff_barred, handoff_holder, route_choice, taker_expected,
 )
 
-_TABLE = json.loads((
-    Path(__file__).resolve().parents[2]
-    / "internal" / "generations" / "testdata" / "drain-cases.json"
-).read_text())
+_TABLE = json.loads((Path(__file__).resolve().parents[2]
+                     / "internal/generations/testdata/drain-cases.json").read_text())
 
 
 @pytest.mark.parametrize("case", _TABLE["arrays"], ids=lambda case: case["name"])
