@@ -49,6 +49,9 @@ Rules for tool code:
   its own state.
 - **No `offset`/`limit` on instructional tools** (skills, prompts, playbooks) — models read page 1
   and skip the rest (root rubric).
+- **`display_args` names arguments the handler never uses** (a progress phrase). Loop detection
+  ignores them, so a reworded phrase cannot hide a repeated call. Leave the phrase counted when the
+  result does not show whether the action progressed: `browser_press` Tab answers the same each time.
 - **`check_fn` answers reachability/opt-in for the profile it runs under, never surface.** Results
   are TTL-cached in `registry.py::_check_fn_cache` keyed by `hermes_home_key()`, and one process
   serves many sessions AND many profiles: a probe reads credentials through
