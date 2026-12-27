@@ -2,6 +2,7 @@
 
 import getpass
 import os
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -68,16 +69,23 @@ def during_update(monkeypatch):
     return run
 
 
-def _install(path, definition, checkout):
-    """Write *definition* to *path* as *checkout* would have generated it."""
-    text = definition.replace(gw.get_python_path(), f"{checkout}/.venv/bin/python")
-    path.write_text(text.replace(str(gw.PROJECT_ROOT), str(checkout)))
+def _install(checkout, path, installer, host):
+    """Run *installer* as *checkout* would; returns the definition it wrote to *path*."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(gw, "PROJECT_ROOT", checkout)
+        patch.setattr(gw, "get_python_path", lambda: f"{checkout}/.venv/bin/python")
+        installer()
+    host.clear()
     return path.read_text()
+
+
+def _install_system_unit():
+    gw.systemd_install(system=True, non_interactive=True)
 
 
 def test_setup_starts_the_installed_unit_without_moving_it(host, other, capsys):
     unit = gw.get_systemd_unit_path(system=True)
-    installed = _install(unit, gw.generate_systemd_unit(system=True), other)
+    installed = _install(other, unit, _install_system_unit, host)
 
     assert gw.ensure_gateway_service() is True
 
@@ -91,7 +99,7 @@ def test_setup_starts_the_installed_unit_without_moving_it(host, other, capsys):
 @pytest.mark.parametrize("missing", ["hermes_cli/main.py", ".venv/bin/python"])
 def test_refresh_repairs_a_unit_whose_install_is_gone(host, other, missing):
     unit = gw.get_systemd_unit_path(system=True)
-    _install(unit, gw.generate_systemd_unit(system=True), other)
+    _install(other, unit, _install_system_unit, host)
     (other / missing).unlink()
 
     assert gw.refresh_systemd_unit_if_needed(system=True) is True
@@ -100,7 +108,8 @@ def test_refresh_repairs_a_unit_whose_install_is_gone(host, other, missing):
 
 def test_refresh_updates_a_unit_of_the_same_checkout(host):
     unit = gw.get_systemd_unit_path(system=True)
-    unit.write_text(gw.generate_systemd_unit(system=True).replace("RestartSec=5", "RestartSec=9"))
+    _install_system_unit()
+    unit.write_text(unit.read_text().replace("RestartSec=5", "RestartSec=9"))
 
     assert gw.refresh_systemd_unit_if_needed(system=True) is True
     assert gw.systemd_unit_is_current(system=True)
@@ -108,20 +117,21 @@ def test_refresh_updates_a_unit_of_the_same_checkout(host):
 
 def test_only_an_explicit_install_moves_the_unit(host, other, during_update, capsys):
     unit = gw.get_systemd_unit_path(system=True)
-    installed = _install(unit, gw.generate_systemd_unit(system=True), other)
+    installed = _install(other, unit, _install_system_unit, host)
 
-    during_update(lambda: gw.systemd_install(system=True, non_interactive=True))
+    during_update(_install_system_unit)
     assert unit.read_text() == installed
     assert "definition updated" not in capsys.readouterr().out
 
-    gw.systemd_install(system=True, non_interactive=True)
+    _install_system_unit()
     assert gw.systemd_unit_is_current(system=True)
     assert "daemon-reload" in host
 
 
 def test_only_an_explicit_install_moves_the_shared_discord_hub(host, other):
     hub = gw.get_discord_hub_systemd_unit_path()
-    installed = _install(hub, gw.generate_discord_hub_systemd_unit(), other)
+    install_hub = partial(gw._ensure_discord_hub_systemd_unit, system=False, run_as_user=None, enable_on_startup=False)
+    installed = _install(other, hub, install_hub, host)
 
     assert gw.ensure_gateway_service() is True
     assert gw.get_systemd_unit_path().exists()
@@ -133,7 +143,7 @@ def test_only_an_explicit_install_moves_the_shared_discord_hub(host, other):
 
 def test_only_an_explicit_install_moves_the_launchd_job(host, other, during_update):
     plist = gw.get_launchd_plist_path()
-    installed = _install(plist, gw.generate_launchd_plist(), other)
+    installed = _install(other, plist, gw.launchd_install, host)
 
     assert gw.refresh_launchd_plist_if_needed() is False
     during_update(gw.launchd_install)
