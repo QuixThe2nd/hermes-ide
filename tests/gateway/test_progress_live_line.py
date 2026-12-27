@@ -1,4 +1,4 @@
-"""One live ``📤 Sending to LLM provider`` line, always last, on the editable card.
+"""One live ``📤 Sending to <model>`` line, always last, on the editable card.
 
 Drives the real ``TurnRunner.send_progress_messages`` pump. The card scenarios
 come from ``internal/progresscard/testdata/card_scenarios.json``, which the Go
@@ -67,12 +67,18 @@ async def play(steps, limit=1936, grouping="accumulate", edit_error=None, failed
         put(("__flush__", done))
         await asyncio.wait_for(done.wait(), timeout=15)
 
+    attempts = []
     for step in steps:
         verb, _, arg = step.partition(" ")
         if verb == "row":
             runner._progress_emit(arg)
         elif verb == "llm":
-            runner.progress_callback("llm.calling", "llm", None, {"model": "gpt-5.2", "attempt": int(arg)})
+            attempts.append(int(arg))
+            runner.progress_callback("llm.calling", "llm", None, {
+                "model": "gpt-5.2", "attempt": attempts[-1], "call": len(attempts)})
+        elif verb == "served":
+            runner.progress_callback("llm.served", "llm", None, {
+                "model": "claude-opus-5-6", "attempt": attempts[int(arg) - 1], "call": int(arg)})
         elif verb == "fold":
             put(("__dedup__", arg, 1))
         elif verb == "flush":
@@ -145,3 +151,11 @@ async def test_separate_grouping_sends_every_line_as_its_own_message():
     steps = ["llm 1", "flush", "row T1", "flush", "llm 1", "flush", "row T2", "flush"]
     adapter, _ = await play(steps, grouping="separate")
     assert adapter.frames == [box(LLM), box("T1"), box(LLM), box("T2")]
+
+
+@pytest.mark.parametrize("edit_error, grouping", [("forbidden", "accumulate"), (None, "separate")])
+@pytest.mark.asyncio
+async def test_a_correction_that_cannot_edit_the_line_sends_nothing(edit_error, grouping):
+    adapter, before = await play(["llm 1", "flush", "served 1", "idle"], grouping=grouping, edit_error=edit_error)
+    assert before == adapter.sent == [box(LLM)]
+    assert len(adapter.frames) == (2 if edit_error else 1)  # one refused edit, never retried

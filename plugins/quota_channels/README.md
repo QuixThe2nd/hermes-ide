@@ -1,6 +1,6 @@
 # quota_channels
 
-Discord voice-channel model quota display for **Codex**, **Kimi**, **z.ai**, and **Grok** under a **Models** category. Renames configured voice channels with remaining quota percentages, a granular time-until-reset countdown (days at 2+ days out, then hours, then minutes), rolling 7-day consumed tokens for Codex and z.ai, and pending usage-limit resets for Codex, Grok, and z.ai — all in the channel name. Codex, Kimi, and Grok each have one voice row; **z.ai has one row per credential-pool wallet** (`z.ai 1`, `z.ai 2`, …) keyed by the immutable pool entry id. Channels are ordered by this plugin's spendability score (see below), and the category label stays fresh between cron ticks.
+Discord voice-channel model quota display for **Codex**, **Kimi**, **z.ai**, and **Grok** under a **Models** category. Renames configured voice channels with remaining quota percentages, a granular time-until-reset countdown (days at 2+ days out, then hours, then minutes) shown with the length of its window where the provider states one (`2h/5h`), rolling 7-day consumed tokens for Codex and z.ai, and pending usage-limit resets for Codex, Grok, and z.ai — all in the channel name. Codex, Kimi, and Grok each have one voice row; **z.ai has one row per credential-pool wallet** (`z.ai 1`, `z.ai 2`, …) keyed by the immutable pool entry id. Channels are ordered by this plugin's spendability score (see below), and the category label stays fresh between cron ticks.
 
 ## Discovery-driven rows (default)
 
@@ -11,7 +11,17 @@ With only `guild_id` + `category_id` configured, one tick reconciles the categor
 
 Anthropic accounts are read via `GET https://api.anthropic.com/api/oauth/usage` (5-hour + weekly windows; the binding constraint wins the percentage) and de-duplicated across sources by `/api/oauth/profile` account UUID. Multiple accounts of one provider get stable numbered rows (`Claude`, `Claude 2`, …), the same rule z.ai wallets already used. An account whose quota read fails keeps its last-good reading with an error; a credential whose *first* read fails gets no row. A native credential whose read is rejected (401/403) is recorded auth-dead: it stops masking LiteLLM routes for its provider, and once a LiteLLM-served row for that provider reads successfully the dead native row is superseded — it keeps its channel, binding and last-good reading in state but is no longer refreshed, and returns if the replacement ever fails. Masked LiteLLM rows with no `api_base` and no credential are model aliases, never accounts, and masked routes for a provider native discovery already covers never double-count it. Rows are renamed in place — the plugin never deletes or recreates a channel, and an unlinked row stays untouched.
 
-Discovery runs in a Go helper (`internal/modelaccounts`, built on demand and cached by source hash under `HERMES_HOME/cache/modelaccounts/`). If the helper is unavailable the tick falls back to the legacy config-driven 4-provider behaviour for that tick — quota display keeps working.
+Each row reads `<label>: <remaining>% • <countdown>/<window length>`, e.g. `Claude a@example.org: 61% • 2h/5h` or `Codex: 98% • 7d/7d`. The percentage, the countdown and the length always describe the same window of the same response; the length is never guessed from the countdown or the provider. When the response does not state it, the row keeps the plain countdown, `4d left`:
+
+| Provider | Where the length comes from |
+|---|---|
+| Anthropic | the window's key: `five_hour` or `seven_day` |
+| Codex | `limit_window_seconds` on the displayed window |
+| Kimi, direct or through LiteLLM | nowhere: Kimi does not state the length of the displayed `usage` limit, so the row always reads `7d left`. A `limits[]` entry with the same reset time is a different limit |
+| z.ai | `unit` × `number` on the displayed limit; unit 3 is hours, unit 6 is weeks, any other unit is unknown |
+| Grok | start and end of the usage period (billing config field 8), when that period ends at the displayed reset |
+
+Discovery and the countdown text run in a Go helper (`internal/modelaccounts`, built on demand and cached by source hash under `HERMES_HOME/cache/modelaccounts/`). If the helper is unavailable the tick falls back to the legacy config-driven 4-provider behaviour for that tick, whose names show the plain countdown — quota display keeps working.
 
 ```yaml
 quota_channels:
@@ -32,7 +42,9 @@ The admin credential must resolve unambiguously. Without `key_file` the key is r
 
 ## LiteLLM quota endpoint (proxy side)
 
-Production LiteLLM omits upstream secrets from Admin `/model/info`, so masked deployments are read through a small read-only endpoint that runs **inside the LiteLLM proxy**, where the deployment keys live (`plugins/quota_channels/litellm_quota_proxy.py`). It exposes exactly `GET /quota/routes/<route_id>` → `{"remaining", "reset_seconds"}`, authenticates with the proxy's master key, and denies everything else — unknown routes, non-GET methods, arbitrary paths, request-steered upstream URLs.
+Production LiteLLM omits upstream secrets from Admin `/model/info`, so masked deployments are read through a small read-only endpoint that runs **inside the LiteLLM proxy**, where the deployment keys live (`plugins/quota_channels/litellm_quota_proxy.py`). It exposes exactly `GET /quota/routes/<route_id>` → `{"remaining", "reset_seconds", "route_id"}`, authenticates with the proxy's master key, and denies everything else — unknown routes, non-GET methods, arbitrary paths, request-steered upstream URLs.
+
+An already deployed copy of the module may also send `kimi_usage`; it is ignored.
 
 Deploy on the LiteLLM host:
 

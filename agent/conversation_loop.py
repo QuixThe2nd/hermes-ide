@@ -3349,8 +3349,8 @@ def _run_conversation_inlined(
                 _redirect_crossed_response = False
                 # Announce the real provider call on the progress rail (one row
                 # per iteration and per retry); display-only, best-effort.
-                from agent.context_injection_cards import emit_llm_call
-                emit_llm_call(agent, retry_count)
+                from agent.context_injection_cards import emit_llm_call, end_llm_call
+                emit_llm_call(agent, retry_count, api_kwargs.get("model"))
 
                 mark_request_start(agent)
                 try:
@@ -3372,6 +3372,7 @@ def _run_conversation_inlined(
                     )
                     _request_seconds = request_seconds(agent)
                 finally:
+                    end_llm_call()
                     if _redirect_lock is not None:
                         with _redirect_lock:
                             if _model_request_active is not None:

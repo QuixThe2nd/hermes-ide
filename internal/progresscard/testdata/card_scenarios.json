@@ -1,16 +1,20 @@
 {
   "comment": [
-    "Shared contract for the live 'Sending to LLM provider' line on an editable tool-progress card.",
+    "Shared contract for the live 'Sending to <model>' line on an editable tool-progress card.",
     "Asserted by internal/progresscard (Go) and by the real pump in tests/gateway/test_progress_live_line.py.",
     "steps: 'row X' = tool row X from the producer; 'llm N' = provider call, attempt N;",
+    "'served K' = the response to the K-th provider call of the scenario names another model;",
     "'flush' = deliver now, not a close; 'reset' / 'hold' = close markers; 'fold' = a raw repeat-counter update of row X.",
-    "Expected bubbles are lists of lines; '' is a batch gap; '<llm>' / '<retry>' are the live line.",
+    "Expected bubbles are lists of lines; '' is a batch gap; '<llm>' / '<retry>' are the live line, '<served>' / '<served retry>' the corrected one.",
     "open = bubbles before the turn's cancel drain, closed = after it.",
-    "max_calls = sends + edits the pump made for the same steps before the live line existed (ceiling, never a target)."
+    "max_calls = sends + edits the pump made for the same steps before the live line existed (ceiling, never a target).",
+    "A 'served' step that corrects a delivered line may add one edit, any other 'served' step adds none."
   ],
   "live": {
-    "<llm>": "📤 Sending to LLM provider (gpt-5.2)",
-    "<retry>": "📤 Sending to LLM provider (gpt-5.2, retry 2)"
+    "<llm>": "📤 Sending to gpt-5.2",
+    "<retry>": "📤 Sending to gpt-5.2 (retry 2)",
+    "<served>": "📤 Sending to claude-opus-5-6",
+    "<served retry>": "📤 Sending to claude-opus-5-6 (retry 2)"
   },
   "scenarios": [
     {
@@ -156,11 +160,96 @@
     },
     {
       "name": "live line that rolls into its own bubble becomes the next batch",
-      "limit": 136,
+      "limit": 121,
       "steps": ["row aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "flush", "llm 1", "flush", "row T1", "flush", "llm 1", "flush"],
       "open": [["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], ["T1", "<llm>"]],
       "closed": [["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], ["T1"]],
       "max_calls": 10
+    },
+    {
+      "name": "served model renames the delivered live line in place",
+      "steps": ["row T1", "llm 1", "flush", "served 1", "idle"],
+      "open": [["T1", "<served>"]],
+      "closed": [["T1"]],
+      "max_calls": 4
+    },
+    {
+      "name": "served model is in the first delivery when it comes before it",
+      "steps": ["row T1", "llm 1", "served 1", "flush"],
+      "open": [["T1", "<served>"]],
+      "closed": [["T1"]],
+      "max_calls": 3
+    },
+    {
+      "name": "a corrected retry keeps its number",
+      "steps": ["row T1", "llm 1", "flush", "llm 2", "flush", "served 2", "idle"],
+      "open": [["T1", "<served retry>"]],
+      "closed": [["T1"]],
+      "max_calls": 6
+    },
+    {
+      "name": "a late response never renames the retry that replaced its request",
+      "steps": ["row T1", "llm 1", "flush", "llm 2", "flush", "served 1", "idle"],
+      "open": [["T1", "<retry>"]],
+      "closed": [["T1"]],
+      "max_calls": 5
+    },
+    {
+      "name": "a late response never brings back a line that rows replaced",
+      "steps": ["llm 1", "flush", "row T1", "flush", "served 1", "idle"],
+      "open": [["T1"]],
+      "closed": [["T1"]],
+      "max_calls": 4
+    },
+    {
+      "name": "a late response leaves the next call of the same turn alone",
+      "steps": ["llm 1", "row T1", "llm 1", "flush", "served 1", "idle"],
+      "open": [["T1", "<llm>"]],
+      "closed": [["T1"]],
+      "max_calls": 3
+    },
+    {
+      "name": "a correction between repeats keeps the counter running",
+      "steps": ["llm 1", "row T1", "served 1", "row T1", "flush"],
+      "open": [["T1 (×2)"]],
+      "closed": [["T1 (×2)"]],
+      "max_calls": 3
+    },
+    {
+      "name": "a counter update under a corrected line hits the row",
+      "steps": ["row T1", "llm 1", "flush", "served 1", "fold T1", "flush"],
+      "open": [["T1 (×2)", "<served>"]],
+      "closed": [["T1 (×2)"]],
+      "max_calls": 5
+    },
+    {
+      "name": "the row after a corrected line still opens a new batch",
+      "steps": ["row T1", "llm 1", "served 1", "flush", "row T2", "flush"],
+      "open": [["T1", "", "T2"]],
+      "closed": [["T1", "", "T2"]],
+      "max_calls": 5
+    },
+    {
+      "name": "a correction after the card closed is dropped",
+      "steps": ["row T1", "llm 1", "flush", "reset", "served 1", "idle"],
+      "open": [["T1"]],
+      "closed": [["T1"]],
+      "max_calls": 4
+    },
+    {
+      "name": "a correction never touches a live line left on a closed card",
+      "steps": ["llm 1", "flush", "hold", "served 1", "idle"],
+      "open": [["<llm>"]],
+      "closed": [["<llm>"]],
+      "max_calls": 3
+    },
+    {
+      "name": "a longer name that would need another bubble is not shown",
+      "limit": 136,
+      "steps": ["row aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "llm 1", "flush", "served 1", "idle"],
+      "open": [["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "<llm>"]],
+      "closed": [["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]],
+      "max_calls": 3
     }
   ]
 }

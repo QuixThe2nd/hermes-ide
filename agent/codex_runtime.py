@@ -975,11 +975,9 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
     def _on_event(event: Any) -> None:  # TTFB/activity touch — once per SSE event.
         now = time.time()
         try:
-            from agent.served_model import capture_served_reasoning_effort_from_event, store_served_model
-            served_model = _event_field(event, "model")
-            if not isinstance(served_model, str):
-                served_model = _event_field(_event_field(event, "response"), "model")
-            store_served_model(agent, served_model)
+            from agent.served_model import (
+                capture_served_model_from_event, capture_served_reasoning_effort_from_event)
+            capture_served_model_from_event(agent, event)
             # Router-owned reasoning routes (``router_reasoning``): the terminal frame's
             # response.reasoning.effort is the only honest effort the footer can show.
             capture_served_reasoning_effort_from_event(agent, event)

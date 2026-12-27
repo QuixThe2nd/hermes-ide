@@ -149,9 +149,9 @@ class TestKimiQuotaRead:
         assert host == "api.kimi.com"
         assert path == "/coding/v1/usages"
         assert auth == f"Bearer {ROUTE_KEY}"
-        return 200, json.dumps(
-            {"usage": {"remaining": 92, "resetTime": "2030-01-01T00:00:00+00:00"}}
-        ).encode()
+        reset = "2030-01-01T00:00:00+00:00"
+        limit = {"window": {"duration": 300, "timeUnit": "TIME_UNIT_MINUTE"}, "detail": {"resetTime": reset}}
+        return 200, json.dumps({"usage": {"remaining": 92, "resetTime": reset}, "limits": [limit]}).encode()
 
     def test_success_normalized_shape(self):
         routes = routes_from_deployments(_deployments())
@@ -162,6 +162,7 @@ class TestKimiQuotaRead:
         assert body["remaining"] == 92
         assert body["reset_seconds"] > 0
         assert body["route_id"] == "kimi-deploy-1"
+        assert set(body) == {"remaining", "reset_seconds", "route_id"}
         assert ROUTE_KEY not in json.dumps(body)
 
     def test_upstream_failure_sanitized(self):

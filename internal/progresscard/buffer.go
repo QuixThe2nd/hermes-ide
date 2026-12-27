@@ -1,9 +1,9 @@
 // Package progresscard states where lines go on an editable tool-progress card.
 //
-// A card shows tool rows plus at most one live line, "📤 Sending to LLM
-// provider (...)", which means "a request is out right now". The live line is
-// always last. Rows of the response it announced take its place: the spot it
-// held becomes one blank line, so each response's rows form a visible batch.
+// A card shows tool rows plus at most one live line, "📤 Sending to <model>",
+// which means "a request is out right now". The live line is always last. Rows
+// of the response it announced take its place: the spot it held becomes one
+// blank line, so each response's rows form a visible batch.
 //
 // gateway/progress_live_line.py is the Python twin the gateway pump runs.
 // testdata/card_scenarios.json is asserted against this package and against the
@@ -24,16 +24,18 @@ const Gap = ""
 type Buffer struct {
 	Rows []string
 	Live string
+	call int // the provider call Live announces, 0 = unknown
 
 	// newBatch is set by a live line and consumed by the next row. It outlives
 	// Live: dropping the line does not merge two responses into one batch.
 	newBatch bool
 }
 
-// PlaceLive shows line as the live line. A retry or a second call with no rows
-// in between replaces the previous one and leaves no gap behind.
-func (b *Buffer) PlaceLive(line string) {
-	b.Live, b.newBatch = line, true
+// PlaceLive shows line as the live line of the given provider call. A retry or
+// a second call with no rows in between replaces the previous one and leaves no
+// gap behind.
+func (b *Buffer) PlaceLive(line string, call int) {
+	b.Live, b.call, b.newBatch = line, call, true
 }
 
 // PlaceRow appends a tool row. The first row after a live line takes over the
@@ -72,12 +74,13 @@ func (b *Buffer) Lines() []string {
 	return lines
 }
 
-// Producer is the agent-side repeat memory feeding a card. A provider call
-// clears it, so the same row in two responses stays two plain rows and only a
-// repeat inside one response becomes a counter.
+// Producer is the agent-side memory feeding a card. A provider call clears the
+// repeat count, so the same row in two responses stays two plain rows and only
+// a repeat inside one response becomes a counter.
 type Producer struct {
 	last    string
 	repeats int
+	calls   int
 }
 
 // Row records a tool row and returns how often it has repeated (0 = new row).
@@ -90,7 +93,8 @@ func (p *Producer) Row(row string) int {
 	return p.repeats
 }
 
-// Call records a provider call.
-func (p *Producer) Call() {
-	*p = Producer{}
+// Call records a provider call and returns its id, which is never reused.
+func (p *Producer) Call() int {
+	*p = Producer{calls: p.calls + 1}
+	return p.calls
 }

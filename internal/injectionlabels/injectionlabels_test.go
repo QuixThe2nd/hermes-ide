@@ -313,8 +313,8 @@ func TestLLMCallLabelDistinctFromInjectionHeadings(t *testing.T) {
 }
 
 // TestLLMCallHeadingMatchSharedTable drives every shared-table case through
-// the heading: first tries name the model, retries are numbered, unknown
-// models never leave empty parentheses.
+// the heading: the model is named without its vendor, retries are numbered,
+// an unknown model keeps the bare label.
 func TestLLMCallHeadingMatchSharedTable(t *testing.T) {
 	for _, tc := range loadTable(t).LLMCallCases {
 		if got := LLMCallHeading(tc.Model, tc.Attempt); got != tc.Expect {
@@ -328,24 +328,17 @@ func TestLLMCallHeadingMatchSharedTable(t *testing.T) {
 // attempt ≤ 1 is the first try (no retry marker), every attempt above
 // numbers the retry, with and without a model.
 func TestLLMCallHeadingAttemptTruthTable(t *testing.T) {
-	for _, model := range []string{"", "m", "openrouter/vendor/model"} {
+	for model, name := range map[string]string{
+		"": "LLM provider", " \t": "LLM provider",
+		"m": "m", "vendor/model": "model", "openrouter/vendor/model": "model",
+	} {
 		for _, attempt := range []int{-2, -1, 0, 1, 2, 3, 10} {
-			got := LLMCallHeading(model, attempt)
-			if !strings.HasPrefix(got, LLMCallLabel) {
-				t.Errorf("LLMCallHeading(%q, %d) = %q lost the label", model, attempt, got)
+			want := "📤 Sending to " + name
+			if attempt > 1 {
+				want += fmt.Sprintf(" (retry %d)", attempt)
 			}
-			hasRetry := strings.Contains(got, ", retry ") || strings.Contains(got, "(retry ")
-			if want := attempt > 1; hasRetry != want {
-				t.Errorf("LLMCallHeading(%q, %d) = %q, retry marker = %v, want %v",
-					model, attempt, got, hasRetry, want)
-			}
-			hasModel := model != "" && strings.Contains(got, model)
-			if want := model != ""; hasModel != want {
-				t.Errorf("LLMCallHeading(%q, %d) = %q, model named = %v, want %v",
-					model, attempt, got, hasModel, want)
-			}
-			if model == "" && strings.Contains(got, "()") {
-				t.Errorf("LLMCallHeading(%q, %d) = %q rendered empty parentheses", model, attempt, got)
+			if got := LLMCallHeading(model, attempt); got != want {
+				t.Errorf("LLMCallHeading(%q, %d) = %q, want %q", model, attempt, got, want)
 			}
 		}
 	}
@@ -353,8 +346,7 @@ func TestLLMCallHeadingAttemptTruthTable(t *testing.T) {
 
 // TestLLMCallHeadingSubstitutesVerbatim: the model string is display data,
 // never a format directive — percent signs, braces, and parentheses render
-// as-is, and the retry number always trails the model inside one pair of
-// parentheses.
+// as-is, and the retry number always trails the model.
 func TestLLMCallHeadingSubstitutesVerbatim(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -362,10 +354,9 @@ func TestLLMCallHeadingSubstitutesVerbatim(t *testing.T) {
 		attempt int
 		expect  string
 	}{
-		{"percent_is_not_a_directive", "vendor/100%", 1, LLMCallLabel + " (vendor/100%)"},
-		{"braces_render_as_is", "vendor/{model}", 2, LLMCallLabel + " (vendor/{model}, retry 2)"},
-		{"nested_parens_render_as_is", "v/m (beta)", 3, LLMCallLabel + " (v/m (beta), retry 3)"},
-		{"whitespace_only_model_is_kept", " ", 1, LLMCallLabel + " ( )"},
+		{"percent_is_not_a_directive", "vendor/100%", 1, "📤 Sending to 100%"},
+		{"braces_render_as_is", "vendor/{model}", 2, "📤 Sending to {model} (retry 2)"},
+		{"parens_render_as_is", "v/m (beta)", 3, "📤 Sending to m (beta) (retry 3)"},
 	}
 	for _, c := range cases {
 		if got := LLMCallHeading(c.model, c.attempt); got != c.expect {
@@ -519,7 +510,7 @@ func TestLLMCallRetryHeadingComposes(t *testing.T) {
 		t.Fatal("a same-request resend must emit")
 	}
 	got := LLMCallHeading("gpt-5.2", attempt)
-	want := LLMCallLabel + " (gpt-5.2, retry 3)"
+	want := "📤 Sending to gpt-5.2 (retry 3)"
 	if got != want {
 		t.Errorf("LLMCallHeading(gpt-5.2, %d) = %q, want %q", attempt, got, want)
 	}

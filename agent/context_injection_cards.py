@@ -1,5 +1,5 @@
 """Shared emitters for agent-side progress display: ``context.injected``
-cards and the per-provider-call ``llm.calling`` line.
+cards and the per-provider-call ``llm.calling`` / ``llm.served`` line.
 
 Display plumbing must never block the model call, and sha-gated cards record
 their gate BEFORE the callback fires so a broken presenter cannot re-fire a
@@ -15,8 +15,12 @@ cmd/injectionlabels binary in tests/gateway/test_context_injection_labels.py.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import logging
+import re
 import threading
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("run_agent")
@@ -142,35 +146,100 @@ def render_section_row(kind: str, detail: str = "") -> str:
     return SECTION_ROW_LABELS.get(kind, kind)
 
 
-def emit_card(agent: Any, payload: dict) -> bool:
-    """Fire one prebuilt ``context.injected`` payload; never raises."""
+def emit_card(agent: Any, payload: dict, event: str = "context.injected", name: str = "context") -> bool:
+    """Fire one prebuilt payload, a ``context.injected`` card by default; never raises."""
     callback = getattr(agent, "tool_progress_callback", None)
     if not callable(callback):
         return False
     try:
-        callback("context.injected", "context", None, payload)
+        callback(event, name, None, payload)
         return True
     except Exception:
-        logger.debug("injection card progress callback failed", exc_info=True)
+        logger.debug("%s progress callback failed", event, exc_info=True)
         return False
 
 
-def _emit_llm_call_row(agent: Any, attempt: int) -> bool:
-    """Fire one ``llm.calling`` payload; never raises. Subagents stay silent."""
-    if getattr(agent, "platform", None) == "subagent":
+@dataclass
+class _LLMCall:
+    """Twin of Go ``LLMCall``, plus the agent that sent it."""
+
+    agent: Any
+    id: int
+    route: Tuple[str, str, str]  # requested model, base URL, provider
+    attempt: int
+    shown: str
+
+
+# The announced request the running code belongs to. A request's worker thread runs in a
+# copy of this context, so a late response still finds its own call, not the newest one.
+_LLM_CALL: ContextVar[Optional[_LLMCall]] = ContextVar("hermes_llm_call", default=None)
+_LLM_CALL_IDS = itertools.count(1)
+_SNAPSHOT_DATE = re.compile(r"-[0-9]{4}(-[0-9]{2}-[0-9]{2}|[0-9]{4})")
+
+
+def display_model_name(model: str) -> str:
+    """Twin of ``DisplayModelName``: the name without vendor and router prefixes."""
+    model = model.strip()
+    return model.rsplit("/", 1)[-1] or model
+
+
+def same_model(a: str, b: str) -> bool:
+    """Twin of ``SameModel``: equal names, or one is the other's dated snapshot."""
+    short, long = sorted((display_model_name(a).lower(), display_model_name(b).lower()), key=len)
+    return short == long or bool(
+        short and long.startswith(short) and _SNAPSHOT_DATE.fullmatch(long, len(short)))
+
+
+def _served_models(agent: Any) -> Dict[Tuple[str, str, str], str]:
+    """The model that last served each route this agent has sent to."""
+    served = getattr(agent, "_served_model_by_route", None)
+    if not isinstance(served, dict):
+        served = agent._served_model_by_route = {}
+    return served
+
+
+def _fire_llm_line(event: str, call: _LLMCall) -> bool:
+    """Fire one progress-line payload; never raises. Subagents stay silent."""
+    if getattr(call.agent, "platform", None) == "subagent":
         return False
-    callback = getattr(agent, "tool_progress_callback", None)
-    if not callable(callback):
+    payload = {"model": call.shown, "attempt": call.attempt, "call": call.id}
+    return emit_card(call.agent, payload, event, "llm")
+
+
+def _announce_llm_call(agent: Any, route: Tuple[str, str, str], attempt: int) -> bool:
+    """Twin of ``ServedModels.Announce``: expect the model that last served this route."""
+    call = _LLMCall(agent, next(_LLM_CALL_IDS), route, attempt, _served_models(agent).get(route) or route[0])
+    _LLM_CALL.set(call)
+    return _fire_llm_line("llm.calling", call)
+
+
+def _llm_route(agent: Any, model: Any = None) -> Tuple[str, str, str]:
+    model = model or getattr(agent, "model", None)
+    return (model if isinstance(model, str) else "",
+            str(getattr(agent, "base_url", None) or ""), str(getattr(agent, "provider", None) or ""))
+
+
+def note_served_model(agent: Any, served: str, deployment: bool = False) -> bool:
+    """Twin of ``ServedModels.Served``: a response to the current call named its
+    model. Remember it for the route and correct the call's line if it differs."""
+    call = _LLM_CALL.get()
+    if call is None or call.agent is not agent:
         return False
-    try:
-        callback(
-            "llm.calling", "llm", None,
-            {"model": getattr(agent, "model", "") or "", "attempt": attempt},
-        )
-        return True
-    except Exception:
-        logger.debug("llm call progress callback failed", exc_info=True)
+    name, requested = display_model_name(served), display_model_name(call.route[0])
+    if not name or (not deployment and name.lower() == requested.lower()):
         return False
+    if same_model(name, requested):
+        name = requested
+    same = same_model(name, call.shown)
+    if same:
+        name = call.shown  # keep the spelling on the line for the next call too
+    _served_models(agent)[call.route] = call.shown = name
+    return not same and _fire_llm_line("llm.served", call)
+
+
+def end_llm_call() -> None:
+    """The announced call returned: a later response is not its response."""
+    _LLM_CALL.set(None)
 
 
 def llm_call_retry_attempt(base_request_id: Any, current_request_id: Any,
@@ -187,15 +256,16 @@ def llm_call_retry_attempt(base_request_id: Any, current_request_id: Any,
     return base_attempt + extra
 
 
-def emit_llm_call(agent: Any, retry_count: Any) -> bool:
+def emit_llm_call(agent: Any, retry_count: Any, model: Any = None) -> bool:
     """Queue one ``llm.calling`` row (model + 1-based attempt); never raises.
+    ``model`` is the one in the request, which can differ from ``agent.model``.
     Subagents stay silent; auxiliary calls never pass the emit site. Also
     pins the (request id, attempt) base so transport-level retries inside
     this call continue the count via ``emit_llm_call_retry``."""
     attempt = retry_count + 1 if isinstance(retry_count, int) else 1
     agent._llm_call_progress_base = (
         getattr(agent, "_current_api_request_id", None), attempt)
-    return _emit_llm_call_row(agent, attempt)
+    return _announce_llm_call(agent, _llm_route(agent, model), attempt)
 
 
 def emit_llm_call_retry(agent: Any, extra_attempt: Any) -> bool:
@@ -208,7 +278,11 @@ def emit_llm_call_retry(agent: Any, extra_attempt: Any) -> bool:
         return False
     attempt = llm_call_retry_attempt(
         base[0], getattr(agent, "_current_api_request_id", None), base[1], extra_attempt)
-    return _emit_llm_call_row(agent, attempt) if attempt is not None else False
+    if attempt is None:
+        return False
+    call = _LLM_CALL.get()
+    route = call.route if call is not None and call.agent is agent else _llm_route(agent)
+    return _announce_llm_call(agent, route, attempt)
 
 
 def session_inventory_card(

@@ -42,13 +42,17 @@
   ],
   "llm_call_label": "📤 Sending to LLM provider",
   "llm_call_cases": [
-    {"name": "first attempt names the model", "model": "claude-sonnet-4.5", "attempt": 1, "expect": "📤 Sending to LLM provider (claude-sonnet-4.5)"},
-    {"name": "retry of a failed call is numbered", "model": "gpt-5.2", "attempt": 2, "expect": "📤 Sending to LLM provider (gpt-5.2, retry 2)"},
-    {"name": "later retries keep counting", "model": "gpt-5.2", "attempt": 4, "expect": "📤 Sending to LLM provider (gpt-5.2, retry 4)"},
+    {"name": "first attempt names the model", "model": "claude-sonnet-4.5", "attempt": 1, "expect": "📤 Sending to claude-sonnet-4.5"},
+    {"name": "retry of a failed call is numbered", "model": "gpt-5.2", "attempt": 2, "expect": "📤 Sending to gpt-5.2 (retry 2)"},
+    {"name": "later retries keep counting", "model": "gpt-5.2", "attempt": 4, "expect": "📤 Sending to gpt-5.2 (retry 4)"},
     {"name": "unknown model renders the bare label", "model": "", "attempt": 1, "expect": "📤 Sending to LLM provider"},
     {"name": "retry without a model still numbers", "model": "", "attempt": 3, "expect": "📤 Sending to LLM provider (retry 3)"},
-    {"name": "attempt zero renders as the first call", "model": "m", "attempt": 0, "expect": "📤 Sending to LLM provider (m)"},
-    {"name": "model bytes substitute verbatim", "model": "openrouter/a%20b (x)", "attempt": 1, "expect": "📤 Sending to LLM provider (openrouter/a%20b (x))"}
+    {"name": "a blank model is an unknown model", "model": "  ", "attempt": 2, "expect": "📤 Sending to LLM provider (retry 2)"},
+    {"name": "attempt zero renders as the first call", "model": "m", "attempt": 0, "expect": "📤 Sending to m"},
+    {"name": "the vendor prefix is dropped, the maker name stays", "model": "anthropic/claude-opus-5-6", "attempt": 1, "expect": "📤 Sending to claude-opus-5-6"},
+    {"name": "a router and vendor prefix are both dropped", "model": "openrouter/zai/glm-5.3-flash:free", "attempt": 2, "expect": "📤 Sending to glm-5.3-flash:free (retry 2)"},
+    {"name": "a prefix with no name after it is kept", "model": "vendor/", "attempt": 1, "expect": "📤 Sending to vendor/"},
+    {"name": "model bytes substitute verbatim", "model": "openrouter/a%20b (x)", "attempt": 1, "expect": "📤 Sending to a%20b (x)"}
   ],
   "llm_call_gate_cases": [
     {"name": "progress on, run current, no interrupt renders", "tool_progress": true, "run_current": true, "interrupted": false, "expect_emit": true},

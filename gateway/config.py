@@ -429,6 +429,11 @@ class ChannelOverride:
         return cls(**{f.name: data.get(f.name) for f in fields(cls)}) if data else cls()
 
 
+#: Default judge model for both Discord gates. A moving alias (latest preview, else the
+#: same as ``jev-latest``); a versioned ID in the gate's ``model`` key pins it.
+DEFAULT_JEV_MODEL = "jev-preview"
+
+
 @dataclass
 class ResponseGateConfig:
     """Opt-in per-channel response gate (``<platform>.response_gate``).
@@ -464,8 +469,8 @@ class ResponseGateConfig:
     context_messages: int = 10
     #: Total character budget for the buffered context block.
     context_chars: int = 8000
-    #: Judge model; fixed default, no fallback chain.
-    model: str = "jev-1.14.0"
+    #: Judge model; no fallback chain.
+    model: str = DEFAULT_JEV_MODEL
     #: Optional judge-facing identity. ``None`` follows the connected user on each Discord READY.
     bot_name: Optional[str] = None
     #: Optional loopback-only override for the Decisions endpoint, so judge calls can
@@ -569,7 +574,7 @@ class ResponseGateConfig:
         context_chars = _response_gate_int(
             data, "context_chars", 8000, 1, cls.MAX_CONTEXT_CHARS, "response_gate.context_chars",
         )
-        model = str(data.get("model", "jev-1.14.0")).strip()
+        model = str(data.get("model", DEFAULT_JEV_MODEL)).strip()
         if not model:
             raise ValueError("response_gate: model must be a non-empty model slug")
         bot_name = data.get("bot_name")
@@ -823,8 +828,8 @@ class ReactionGateConfig:
     context_messages: int = 10
     #: Total character budget for the buffered context block.
     context_chars: int = 8000
-    #: Judge model; fixed default, no fallback chain.
-    model: str = "jev-1.14.0"
+    #: Judge model; no fallback chain.
+    model: str = DEFAULT_JEV_MODEL
     #: Optional loopback-only override for the Decisions endpoint (see ResponseGateConfig).
     decisions_url: Optional[str] = None
     #: The decision rule: one Boolean expression over ``abstain``/``none``/``other``/
@@ -930,7 +935,7 @@ class ReactionGateConfig:
         context_chars = _response_gate_int(
             data, "context_chars", 8000, 1, cls.MAX_CONTEXT_CHARS, "reaction_gate.context_chars",
         )
-        model = str(data.get("model", "jev-1.14.0")).strip()
+        model = str(data.get("model", DEFAULT_JEV_MODEL)).strip()
         if not model:
             raise ValueError("reaction_gate: model must be a non-empty model slug")
         decisions_url = data.get("decisions_url")
