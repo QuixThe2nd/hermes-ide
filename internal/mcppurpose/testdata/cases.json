@@ -1,0 +1,231 @@
+{
+  "property": {
+    "type": "string",
+    "description": "One short phrase (max ~80 chars) saying WHAT this call is for. Start with an -ing verb, e.g. \"Counting Gmail messages by sender\". Shown to the user as progress and never sent to the MCP server. Never put secrets, code or payload here."
+  },
+  "calls": [
+    {
+      "name": "ordinary tool",
+      "schema": {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"], "additionalProperties": false},
+      "server_owned": false,
+      "args": {"code": "print('payload')", "description": "counting Gmail messages by sender"},
+      "sent": {"code": "print('payload')"}
+    },
+    {
+      "name": "call without a purpose",
+      "schema": {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"]},
+      "server_owned": false,
+      "args": {"code": "print('payload')"},
+      "sent": {"code": "print('payload')"}
+    },
+    {
+      "name": "blank purpose",
+      "schema": {"type": "object", "properties": {"code": {"type": "string"}}},
+      "server_owned": false,
+      "args": {"code": "x", "description": "  "},
+      "sent": {"code": "x"}
+    },
+    {
+      "name": "non-string purpose",
+      "schema": {"type": "object", "properties": {"code": {"type": "string"}}},
+      "server_owned": false,
+      "args": {"code": "x", "description": {"text": "counting"}},
+      "sent": {"code": "x"}
+    },
+    {
+      "name": "no-argument tool",
+      "schema": {"type": "object", "properties": {}, "additionalProperties": false},
+      "server_owned": false,
+      "args": {"description": "listing open tabs"},
+      "sent": {}
+    },
+    {
+      "name": "empty schema",
+      "schema": {},
+      "server_owned": false,
+      "args": {"description": "listing open tabs"},
+      "sent": {}
+    },
+    {
+      "name": "missing schema",
+      "schema": null,
+      "server_owned": false,
+      "args": {"description": "listing open tabs"},
+      "sent": {}
+    },
+    {
+      "name": "schema annotation is not a property",
+      "schema": {"type": "object", "description": "Query options", "properties": {"q": {"type": "string", "description": "Query"}}},
+      "server_owned": false,
+      "args": {"q": "cats", "description": "searching for cats"},
+      "sent": {"q": "cats"}
+    },
+    {
+      "name": "nested description belongs to its parent",
+      "schema": {"type": "object", "properties": {"issue": {"type": "object", "properties": {"description": {"type": "string"}}}}},
+      "server_owned": false,
+      "args": {"issue": {"description": "It crashes"}, "description": "filing the crash report"},
+      "sent": {"issue": {"description": "It crashes"}}
+    },
+    {
+      "name": "required name without a property",
+      "schema": {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q", "description"]},
+      "server_owned": false,
+      "args": {"q": "cats", "description": "searching for cats"},
+      "sent": {"q": "cats"}
+    },
+    {
+      "name": "cyclic and dangling references",
+      "schema": {
+        "type": "object",
+        "$ref": "#/$defs/Node",
+        "$defs": {"Node": {"anyOf": [{"$ref": "#/$defs/Node"}, {"$ref": "#/$defs/Missing"}, {"$ref": "https://example.com/s.json"}]}}
+      },
+      "server_owned": false,
+      "args": {"id": 1, "description": "walking the tree"},
+      "sent": {"id": 1}
+    },
+    {
+      "name": "server declares it",
+      "schema": {"type": "object", "properties": {"title": {"type": "string"}, "description": {"type": "string", "description": "Issue body"}}, "required": ["title"]},
+      "server_owned": true,
+      "args": {"title": "Crash", "description": "It crashes on start"},
+      "sent": {"title": "Crash", "description": "It crashes on start"}
+    },
+    {
+      "name": "server declares it and the call omits it",
+      "schema": {"type": "object", "properties": {"title": {"type": "string"}, "description": {"type": "string"}}},
+      "server_owned": true,
+      "args": {"title": "Crash"},
+      "sent": {"title": "Crash"}
+    },
+    {
+      "name": "server requires a structured one",
+      "schema": {"type": "object", "properties": {"description": {"type": "object", "properties": {"text": {"type": "string"}}}}, "required": ["description"]},
+      "server_owned": true,
+      "args": {"description": {"text": "It crashes"}},
+      "sent": {"description": {"text": "It crashes"}}
+    },
+    {
+      "name": "server declares it behind a root reference",
+      "schema": {
+        "type": "object",
+        "$ref": "#/definitions/new~1issue",
+        "definitions": {"new/issue": {"type": "object", "properties": {"description": {"type": "string"}}}}
+      },
+      "server_owned": true,
+      "args": {"description": "It crashes on start"},
+      "sent": {"description": "It crashes on start"}
+    },
+    {
+      "name": "server declares it in a root union branch",
+      "schema": {
+        "type": "object",
+        "properties": {"id": {"type": "integer"}},
+        "anyOf": [{"required": ["id"]}, {"properties": {"description": {"type": "string"}}, "required": ["description"]}]
+      },
+      "server_owned": true,
+      "args": {"id": 7, "description": "It crashes on start"},
+      "sent": {"id": 7, "description": "It crashes on start"}
+    }
+  ],
+  "repeats": [
+    {
+      "name": "reworded phrase",
+      "schema": {"type": "object", "properties": {"code": {"type": "string"}}},
+      "first": {"code": "x", "description": "Counting messages"},
+      "second": {"code": "x", "description": "Counting the messages again"},
+      "same": true
+    },
+    {
+      "name": "phrase on one call only",
+      "schema": {"type": "object", "properties": {"code": {"type": "string"}}},
+      "first": {"code": "x"},
+      "second": {"code": "x", "description": "Counting messages"},
+      "same": true
+    },
+    {
+      "name": "blank phrase",
+      "schema": {"type": "object", "properties": {"code": {"type": "string"}}},
+      "first": {"code": "x", "description": "  "},
+      "second": {"code": "x", "description": "Counting messages"},
+      "same": true
+    },
+    {
+      "name": "malformed phrase",
+      "schema": {"type": "object", "properties": {"code": {"type": "string"}}},
+      "first": {"code": "x", "description": {"text": "Counting messages"}},
+      "second": {"code": "x", "description": null},
+      "same": true
+    },
+    {
+      "name": "no-argument tool",
+      "schema": null,
+      "first": {},
+      "second": {"description": "Listing open tabs"},
+      "same": true
+    },
+    {
+      "name": "same phrase, different argument",
+      "schema": {"type": "object", "properties": {"code": {"type": "string"}}},
+      "first": {"code": "x", "description": "Counting messages"},
+      "second": {"code": "y", "description": "Counting messages"},
+      "same": false
+    },
+    {
+      "name": "nested description is an argument",
+      "schema": {"type": "object", "properties": {"issue": {"type": "object"}}},
+      "first": {"issue": {"description": "Crash on start"}},
+      "second": {"issue": {"description": "Crash on exit"}},
+      "same": false
+    },
+    {
+      "name": "server-owned value differs",
+      "schema": {"type": "object", "properties": {"title": {"type": "string"}, "description": {"type": "string"}}},
+      "first": {"title": "Crash", "description": "On start"},
+      "second": {"title": "Crash", "description": "On exit"},
+      "same": false
+    },
+    {
+      "name": "server-owned value on one call only",
+      "schema": {"allOf": [{"$ref": "#/$defs/Issue"}], "$defs": {"Issue": {"properties": {"description": {"type": "string"}}}}},
+      "first": {"title": "Crash"},
+      "second": {"title": "Crash", "description": "On exit"},
+      "same": false
+    },
+    {
+      "name": "server-owned value repeats",
+      "schema": {"type": "object", "properties": {"title": {"type": "string"}, "description": {"type": "string"}}},
+      "first": {"title": "Crash", "description": "On start"},
+      "second": {"description": "On start", "title": "Crash"},
+      "same": true
+    },
+    {
+      "name": "unregistered tool, reworded",
+      "schema": {"type": "object", "properties": {"code": {"type": "string"}}},
+      "unregistered": true,
+      "first": {"code": "x", "description": "Counting messages"},
+      "second": {"code": "x", "description": "Counting the messages again"},
+      "same": false
+    },
+    {
+      "name": "unregistered tool, verbatim",
+      "schema": {"type": "object", "properties": {"code": {"type": "string"}}},
+      "unregistered": true,
+      "first": {"code": "x", "description": "Counting messages"},
+      "second": {"code": "x", "description": "Counting messages"},
+      "same": true
+    }
+  ],
+  "labels": [
+    {"tool": "mcp__browse__execute", "label": "Using browse: execute"},
+    {"tool": "mcp__google_drive__list_recent_files", "label": "Using google drive: list recent files"},
+    {"tool": "mcp__agent_plugin_shop_997167c9__shop__add_item", "label": "Using agent plugin shop 997167c9 shop: add item"},
+    {"tool": "mcp__browse___private", "label": "Using browse: private"},
+    {"tool": "mcp__execute", "label": "Using execute"},
+    {"tool": "mcp__browse__", "label": "Using browse"},
+    {"tool": "mcp__", "label": "Using an MCP tool"},
+    {"tool": "my_plugin_tool", "label": null},
+    {"tool": "", "label": null}
+  ]
+}

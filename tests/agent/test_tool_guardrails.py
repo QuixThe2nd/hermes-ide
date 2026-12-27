@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from agent.tool_guardrails import (
     ToolCallGuardrailConfig,
     ToolCallGuardrailController,
@@ -412,3 +414,35 @@ def test_a_real_tool_error_is_still_a_failure():
     assert _detect_tool_failure("read_file", real)[0] is True
     # The marker is only honoured as the literal boolean, never as truthy prose.
     assert classify_tool_failure("read_file", '{"error": "x", "guardrail_refusal": "yes"}')[0] is True
+
+
+@pytest.mark.parametrize("implementation, tool, args, other", [
+    ("tools.terminal_tool.terminal_tool", "terminal", {"command": "ls"}, {"command": "pwd"}),
+    ("tools.code_execution_tool.execute_code", "execute_code", {"code": "x"}, {"code": "y"}),
+    ("tools.file_tools.read_file_tool", "read_file", {"path": "a"}, {"path": "a", "offset": 9}),
+    ("tools.file_tools.write_file_tool", "write_file", {"path": "a", "content": "x"}, {"path": "a", "content": "y"}),
+    ("tools.file_tools.patch_tool", "patch", {"path": "a", "old_string": "x", "new_string": "y"}, {"path": "a"}),
+    ("tools.file_tools.search_tool", "search_files", {"pattern": "x"}, {"pattern": "y"}),
+    ("tools.session_search_tool.session_search", "session_search", {"query": "x"}, {"query": "y"}),
+    ("tools.skills_tool.skill_view", "skill_view", {"name": "x"}, {"name": "y"}),
+])
+def test_a_reworded_progress_phrase_is_the_same_built_in_call(implementation, tool, args, other, monkeypatch):
+    """These handlers never pass the phrase on, so rewording it must not hide a repeat."""
+    received = []
+    monkeypatch.setattr(implementation, lambda *a, **kw: received.append((a, kw)) or "{}")
+    from tools.registry import registry
+
+    calls = [args, {**args, "description": "checking"}, {**args, "description": "checking again"}]
+    for call in calls:
+        registry.dispatch(tool, call)
+    assert received == [received[0]] * len(calls)
+    signatures = {ToolCallSignature.from_call(tool, call) for call in calls}
+    assert len(signatures) == 1
+    assert ToolCallSignature.from_call(tool, other) not in signatures
+
+
+def test_a_description_the_tool_uses_still_tells_calls_apart():
+    import tools.memory_tool  # noqa: F401  (registers the tool)
+
+    first, second = ({"action": "add", "content": "x", "description": text} for text in ("one", "two"))
+    assert ToolCallSignature.from_call("memory", first) != ToolCallSignature.from_call("memory", second)
