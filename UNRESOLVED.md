@@ -12,9 +12,9 @@ Consolidation preserved live behavior verbatim; each deserves its own deliberate
    body routed the restart notice through `_adapters_for_profile(self._marker_profile(data))`
    (requester's profile adapter map) instead of `self.adapters`; the facade body (now placed,
    live) uses the launch-profile map. Multiplex profile-scoped delivery leak class.
-2. `GatewayRunner._start_secondary_profile_adapters` (run_adapters.py): the pre-restore sibling
-   body ended with `self._restore_secondary_completion_ledgers(profile_homes)`; the facade body
-   (now placed, live) does not restore secondary completion ledgers.
+2. Resolved: `GatewayRunner._start_secondary_profile_adapters` (run_adapters.py) did not restore
+   the completion ledgers of secondary profiles. `take_back_completions`
+   (completion_settlement.py) now reads them while the gateway runs.
 3. `GatewayRunner._redeliver_claimed_obligations` (run_startup.py): the pre-restore sibling body
    held adopted flood-refused rows for their deadline and called
    `_arm_flood_timers_for_waiting_rows()` at the end; the facade body (now placed, live) does

@@ -480,7 +480,9 @@ async def test_grace_followup_during_drain_is_refused_honestly():
     runner._draining = False
     runner._restart_requested = False
     agent.interrupt.reset_mock()
-    assert await runner._handle_message(_make_event("grace control")) is None
+    follow_up = _make_event("grace control")
+    follow_up.internal = False  # only a user interrupts; a background event waits for the turn to end
+    assert await runner._handle_message(follow_up) is None
     agent.interrupt.assert_called_once()
     assert not drain_queue_path().exists()
 

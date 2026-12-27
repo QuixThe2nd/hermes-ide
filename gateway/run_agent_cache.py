@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.interrupt_compat import _accepts_keyword, request_hard_interrupt
 from gateway.config import Platform
+from gateway.platforms.event import ProcessingOutcome, settle_replay_completion
 from gateway.session import SessionSource, build_session_context_prompt
 from gateway.run_shutdown import _log_suppressed
 from hermes_cli.config import cfg_get
@@ -583,7 +584,10 @@ class GatewayAgentCacheMixin:
         # call — no per-attribute pop-list to drift.
         state = self._peek_session_state(session_key)
         if state is not None:
+            dropped = state.conversation.queued_events
             state.conversation.clear()
+            for event in dropped:  # a background result among them goes back to its ledger row
+                settle_replay_completion(event, ProcessingOutcome.DEFERRED)
         # Legacy plain-dict stores still registered in
         # _CONVERSATION_SCOPED_STATE (not yet folded into SessionState),
         # e.g. _pending_model_notes.  SessionState-backed names resolve to

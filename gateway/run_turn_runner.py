@@ -28,6 +28,7 @@ from gateway.progress_live_line import (
     LiveLine, ServedLine, card_lines, freeze_card, open_row, place_live, rename_live, split_card_lines)
 from gateway.runtime_footer import turn_metrics
 from gateway.platforms.base import BasePlatformAdapter
+from gateway.platforms.event import ProcessingOutcome, settle_replay_completion
 from gateway.turn_context import TurnContext
 from hermes_cli.config import cfg_get
 from utils import is_truthy_value
@@ -2335,6 +2336,9 @@ class TurnRunner(_TurnRunnerCore):
                 metadata=ctx._status_thread_metadata,
             ):
                 with notification_turn(agent, muted=ctx.mute_notification_reply, session_id=ctx.session_id or ""):
+                    # The agent has the text from here on: this delivers a background result.
+                    if not settle_replay_completion(ctx.turn_event, ProcessingOutcome.SUCCESS):
+                        return {"final_response": None, "messages": [], "completed": False, "interrupted": True}
                     return agent.run_conversation(api_message, **kwargs)
         finally:
             # Cancel pending clarify entries so blocked agent threads don't hang past the end of the

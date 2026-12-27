@@ -44,8 +44,12 @@ from gateway.restart import (
     resolve_planned_restart_exit_code,
     restart_transport_plan,
 )
+from gateway.completion_settlement import settlement_operation
+from gateway.platforms.event import MessageEvent, ProcessingOutcome, settle_finished_event, settle_replay_completion
 from gateway.run_shutdown import GatewayShutdownMixin
 from gateway.systemd_notify import SystemdWatchdog, handover_main_pid
+from tools import async_delegation, async_delegation_restart
+from tools.async_delegation_restart import completion_hold_live, may_take_back, retry_pause, unit_blocks_restart
 
 _REPO = Path(__file__).resolve().parents[2]
 _TABLE = _REPO / "internal" / "restartplan" / "testdata" / "restart_cases.json"
@@ -127,6 +131,15 @@ def _hard_exit_code(case):
 def _stopping_notify(case):
     """The stop-notification gate reads the same hard-exit action."""
     return stopping_notify_on_action(_hard_exit_action(case))
+
+def _accepted_result(case):
+    """Drive the runtime settlement of an event: which ledger operation does it run?"""
+    event, operations = MessageEvent(text=""), []
+    event._gateway_replay_completion = completion = lambda outcome: operations.append(settlement_operation(outcome))
+    completion.needs_turn = True
+    settle = settle_finished_event if case.get("event_ended") else settle_replay_completion
+    settle(event, ProcessingOutcome(case["turn"]))
+    return {"complete": "delivered", "return": "returned"}[operations[0]]
 
 def _keep_pinging(case):
     """Drive the runtime stop head itself: does it leave the watchdog running?"""
@@ -210,6 +223,24 @@ def _planned_exit_pass(case):
         handover_systemd_overlap_successor(runner, 76)
     return sent
 
+def _hold_trace(case):
+    """Play one result's life through the runtime: does it hold a restart after each step?"""
+    clock, holds = [0.0], []
+    play = {"published": lambda: async_delegation_restart.enqueue_held({"delegation_id": "d"}),
+            "accepted": lambda: async_delegation_restart.hold_accepted_completion("d"),
+            "returned": lambda: async_delegation.return_completion_delivery("d", "claim"),
+            "delivered": lambda: async_delegation.claim_inline_takeover("d"),
+            "waiting": lambda: None}
+    with patch.dict(async_delegation._records, {"d": {}}), \
+            patch.dict(async_delegation_restart._completion_holds, clear=True), \
+            patch("tools.process_registry.process_registry.completion_queue"), \
+            patch.object(async_delegation_restart, "_hold_clock", lambda: clock[0]):
+        for step in case["steps"]:
+            clock[0] = step["at"]
+            play[step["event"]]()
+            holds.append(async_delegation_restart.completion_delivery_hold_count() > 0)
+    return holds
+
 
 class _Op(NamedTuple):
     python: Callable[[dict], Any]    # the runtime's answer to a row
@@ -227,6 +258,16 @@ _OPS = {
     "hard_exit_code": _Op(_hard_exit_code, lambda go: go["code"] if go["exited"] else None,
                           lambda case: case["expect_code"] if case["expect_exited"] else None),
     "stopping_notify": _Op(_stopping_notify, itemgetter("notify"), itemgetter("expect_notify")),
+    "delegation_block": _Op(lambda case: unit_blocks_restart(case["status"], case["external"], case.get("age_seconds", 0)),
+                            itemgetter("blocks"), itemgetter("expect_blocks")),
+    "completion_hold": _Op(lambda case: completion_hold_live(case["age_seconds"], case["max_seconds"]),
+                           itemgetter("live"), itemgetter("expect_live")),
+    "accepted_result": _Op(_accepted_result, itemgetter("settlement"), itemgetter("expect_settlement")),
+    "take_back": _Op(lambda case: may_take_back(case["returns"], case["owner_alive"], case.get("claim_age_seconds"),
+                                                case["idle_seconds"]), itemgetter("take"), itemgetter("expect_take")),
+    "retry_pause": _Op(lambda case: retry_pause(case["refusals"]), itemgetter("pause_seconds"),
+                       itemgetter("expect_pause_seconds")),
+    "hold_trace": _Op(_hold_trace, itemgetter("holds"), itemgetter("expect_holds")),
     "stopping_ping": _Op(_keep_pinging, itemgetter("keep_pinging"), itemgetter("expect_keep_pinging")),
     "held_adapter": _Op(_held_adapter, dict, itemgetter("expect_held")),
     "mainpid_datagram": _Op(_mainpid_datagram, itemgetter("datagram"), itemgetter("expect_datagram")),
