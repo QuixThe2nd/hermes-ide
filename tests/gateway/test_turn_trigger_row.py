@@ -91,6 +91,7 @@ class Gateway:
         self.configure()
         monkeypatch.setitem(sys.modules, "run_agent", SimpleNamespace(AIAgent=Model))
         monkeypatch.setattr(gateway_run, "_hermes_home", home)
+        monkeypatch.setenv("HERMES_HOME", str(home))
         monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "x"})
         monkeypatch.setattr("agent.model_metadata.get_model_context_length", lambda *a, **k: 100_000)
         monkeypatch.setenv("GATEWAY_ALLOW_ALL_USERS", "true")
@@ -314,6 +315,14 @@ async def test_no_row_but_the_turn_still_runs(gateway, monkeypatch, surface):
     await gateway.inject({**ended(), "type": "watch_disabled", "message": "m"} if surface is _muted else ended())
     assert Model.prompts == ["the prompt for the model"]
     assert not any(PREFIX in text for text in gateway.chat.shown.values())
+
+
+@pytest.mark.asyncio
+async def test_a_muted_diagnostic_turn_shows_nothing(gateway, monkeypatch):
+    await _muted(gateway, monkeypatch)
+    await gateway.inject({**ended(), "type": "watch_disabled", "message": "m"})
+    assert Model.prompts == ["the prompt for the model"]
+    assert gateway.chat.shown == {}
 
 
 def test_trigger_survives_the_restart_queue():

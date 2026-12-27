@@ -329,11 +329,10 @@ class TurnRunner(_TurnRunnerCore):
             from gateway.run import (
                 _adapter_can_edit_progress, _is_mission_chat, _redact_gateway_user_facing_secrets,
             )
-            from gateway.warning_notifications import diagnostic_wake_muted
             if text_queue_gate(
                 ctx.tool_progress_enabled, ctx.progress_queue is not None,
                 ctx._native_slack_task_cards, _adapter_can_edit_progress(ctx._status_adapter),
-            ) and not diagnostic_wake_muted(event, ctx.user_config) and not _is_mission_chat(ctx._status_chat_id):
+            ) and not ctx.mute_notification_reply and not _is_mission_chat(ctx._status_chat_id):
                 self._queue_non_tool_row(turn_trigger_row(event.turn_trigger, _redact_gateway_user_facing_secrets))
         except Exception:
             logger.debug("turn trigger row failed", exc_info=True)
