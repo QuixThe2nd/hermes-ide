@@ -522,13 +522,14 @@ def finalize_inline_delivery(delegation_id: str, status: str) -> bool:
     rail, so a claimed inline result strands a ``running``/``pending`` row.
     This flips it to terminal + delivered so it stops being recovery/replay
     bait and becomes prunable. An already-terminal row (a rail publish owns
-    it) is left untouched.
+    it) is left untouched. The claim, like ``claim_inline_takeover``'s, tells a goal
+    that adopted the unit that no completion event is coming.
     """
     now = time.time()
     with _DB_LOCK, _transaction() as conn:
         cur = conn.execute(
             """UPDATE async_delegations SET state=?, completed_at=COALESCE(completed_at, ?),
-                      updated_at=?, delivery_state='delivered', delivered_at=?
+                      updated_at=?, delivery_state='delivered', delivered_at=?, delivery_claim='inline'
                WHERE delegation_id=? AND state IN ('running','finalizing')""",
             (status, now, now, now, delegation_id),
         )

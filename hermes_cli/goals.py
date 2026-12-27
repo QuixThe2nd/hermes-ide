@@ -1135,8 +1135,9 @@ class GoalManager:
         return _decision("paused", False, None, verdict, reason, message)
 
     def _adopt_delegations(self) -> None:
-        """Take over what this conversation dispatched while no goal was running to be stamped on it:
-        an automatic goal is only created once the dispatching turn has ended."""
+        """Take over what this conversation dispatched without a goal to be stamped on it: before the
+        goal started, or as a foreground wait that was then given up. Work whose result came back
+        inside the turn instead sends no event, so it must stop holding the goal here."""
         state = self._state
         try:
             from tools.async_delegation_goals import adopt_for_goal
@@ -1147,13 +1148,15 @@ class GoalManager:
             sessions = db.get_compression_lineage(self.session_id) or [self.session_id]
             # Oldest first. A later session continues this one but is not this goal's conversation.
             sessions = sessions[:sessions.index(self.session_id) + 1]
-            adopted = adopt_for_goal(sessions, state.goal_id, time.time(), _MAX_BARRIER_WAIT_S)
+            adopted, settled = adopt_for_goal(sessions, state.goal_id, time.time(), _MAX_BARRIER_WAIT_S)
         except Exception:
             logger.warning("goal %s: cannot adopt earlier delegations", self.session_id, exc_info=True)
             return
-        if adopted:
+        settled = [unit for unit in settled if unit not in state.handled_delegations]
+        if adopted or settled:
             state.delegation_deadlines.update(adopted)
             state.adopted_delegations.extend(adopted)
+            state.handled_delegations.extend(settled)
             self._save()
 
     def set(self, goal: str, *, max_turns: Optional[int] = None, contract: Optional[GoalContract] = None) -> GoalState:
@@ -1524,6 +1527,7 @@ class GoalManager:
             if state and state.status == "paused" and delegation_events:
                 self._hold_for_delegations(state, 0, delegation_events, explicit=True)
             return _decision(state.status if state else None, False, None, "inactive", "no active goal", "")
+        self._adopt_delegations()
 
         # Only turn evaluation can release a delegation hold early: an idle poll
         # must not enqueue a continuation ahead of the worker's completion event.

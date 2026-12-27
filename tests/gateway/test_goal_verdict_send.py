@@ -549,6 +549,53 @@ async def test_new_goal_does_not_wait_for_work_that_is_not_its_own(workers, monk
     assert ad._records[unit]["goal_id"] == tag
 
 
+@pytest.mark.parametrize("resumed", ["before", "during", "after"])
+@pytest.mark.parametrize("wait", ["returned", "taken over", "abandoned", "abandoned once finished"])
+def test_foreground_wait_holds_its_goal_only_if_abandoned(workers, resumed, wait):
+    from hermes_cli import goals
+    from tools import async_delegation as ad
+    from tools.process_registry import process_registry
+    from tools.process_registry_notifications import delegation_receipt
+
+    def reached(moment):
+        if moment == resumed:
+            goals.GoalManager("s").resume()
+
+    def turn(text, *events):
+        goals.GoalManager("s").evaluate_after_turn(text, delegation_events=[delegation_receipt(e) for e in events])
+
+    goals.GoalManager("s").set("build it")
+    goals.GoalManager("s").pause()
+    reached("before")
+    ad.register_inline_wait("unit", parent_session_id="s")
+    reached("during")
+    event = {"type": "async_delegation", "delegation_id": "unit", "status": "completed"}
+    if wait == "taken over":
+        ad.drop_inline_wait("unit")
+        assert ad.claim_inline_takeover("unit")
+    elif wait == "abandoned":
+        ad.abandon_inline_wait("unit")
+    else:
+        ad.publish_terminal_event(event, {})
+        if wait == "returned":
+            assert ad.claim_inline_result("unit") and ad.finalize_inline_delivery("unit", "completed")
+            ad.finalize_external_delegation("unit", "completed")
+        else:
+            assert ad.publish_terminal_event(ad.abandon_inline_wait("unit"), {})
+    reached("after")
+    with patch.object(goals, "judge_goal", return_value=("continue", "more", False, None, False)) as judge:
+        turn("waited")
+        if "abandoned" in wait:
+            judge.assert_not_called()
+            if wait == "abandoned":
+                assert ad.publish_terminal_event(event, {})
+            result = process_registry.completion_queue.get_nowait()
+            turn("integrated", result)
+            turn("replayed", result)
+    judge.assert_called_once()
+    assert judge.call_args.args[1] == ("integrated" if "abandoned" in wait else "waited")
+
+
 @pytest.mark.parametrize("ending", ["finished", "abandoned"])
 def test_replayed_result_names_the_goal_that_took_the_work(workers, monkeypatch, ending):
     """The goal takes the work while its outcome is being stored."""

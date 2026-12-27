@@ -110,9 +110,11 @@ func TestGoalAdoptCommand(t *testing.T) {
 		// The caller iterates the answer, so nothing to adopt is not null.
 		{"foreign", `{"delegation_id":"early","session_id":"s","goal_id":"old","delivery":"pending"}`,
 			`{"deadlines":{}}`},
+		{"returned inline", `{"delegation_id":"early","session_id":"s","goal_id":"g","delivery":"inline"}`,
+			`{"deadlines":{},"settled":["early"]}`},
 	} {
 		var out bytes.Buffer
-		in := fmt.Sprintf(`{"sessions":["s"],"now":100,"limit":30,"delegations":[%s]}`, tc.unit)
+		in := fmt.Sprintf(`{"goal_id":"g","sessions":["s"],"now":100,"limit":30,"delegations":[%s]}`, tc.unit)
 		if err := runGoalAdopt(strings.NewReader(in), &out); err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}

@@ -156,13 +156,15 @@ def _invoke(command: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return out if isinstance(out, dict) else None
 
 
-def goal_adopt(delegations, sessions, now, limit) -> Dict[str, float]:
-    """Wait deadlines of the ledger rows a starting goal takes over, keyed by delegation id."""
-    plan = _invoke("goal_adopt", dict(delegations=delegations, sessions=sessions, now=now, limit=limit))
+def goal_adopt(delegations, sessions, now, limit, goal_id=""):
+    """Wait deadlines of the ledger rows a goal takes over, and which of its own need no more waiting."""
+    plan = _invoke("goal_adopt", dict(goal_id=goal_id, delegations=delegations, sessions=sessions, now=now, limit=limit))
     if plan and isinstance(plan.get("deadlines"), dict):
-        return plan["deadlines"]
-    return {d["delegation_id"]: now + limit for d in delegations
-            if d["session_id"] and d["session_id"] in sessions and d["delivery"] == "pending" and not d["goal_id"]}
+        return plan["deadlines"], plan.get("settled") or []
+    own = [d for d in delegations if d["session_id"] and d["session_id"] in sessions]
+    return ({d["delegation_id"]: now + limit for d in own if d["delivery"] == "pending" and not d["goal_id"]},
+            [d["delegation_id"] for d in own
+             if goal_id and d["goal_id"] == goal_id and d["delivery"] in ("inline", "dropped")])
 
 
 def goal_hold(live, deadlines, now, limit, *, goal_id, events, handled, adopted=()):
