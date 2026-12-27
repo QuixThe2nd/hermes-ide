@@ -439,6 +439,8 @@ def _entry_index(tokens: list[str], *, exact: bool = False) -> int | None:
     if python is not None:
         i = python + 1
         while i < len(paths) and paths[i].startswith("-"):
+            if paths[i] in ("-", "-c"):
+                return None  # The program comes from stdin or the next argument; the rest are its arguments.
             if paths[i] == "-m":
                 return i + 1 if paths[i + 1:i + 2] == ["hermes_cli.main"] else None
             i += 2 if tokens[i] in ("-X", "-W") else 1

@@ -46,6 +46,10 @@ class TestHolderSubcommand:
             (r"node /usr/bin/claude -p why does mesmer serve fail", None),
             (r"python /usr/bin/aider --message hermes serve crashes", None),
             (r"python -m aider --message python -m hermes_cli.main serve", None),
+            # a program read from stdin or given with -c: the words after it are its arguments
+            (r"python3 - hermes serve", None),
+            (r"/usr/bin/python3 -u - mesmer dashboard", None),
+            (r"python -c  hermes serve", None),
             # no hermes entry at all
             (r"python -c import time; time.sleep(3)", None),
             # entry but no subcommand
