@@ -115,6 +115,20 @@ def test_acceptance_notes_round_trip_through_owner():
     )
 
 
+@helper_required
+@pytest.mark.parametrize("helper", [True, False])
+def test_goal_adoption_does_not_depend_on_the_helper(helper, monkeypatch):
+    assert workstart_bridge._HELPER.get()
+    if not helper:
+        monkeypatch.setattr(workstart_bridge, "_invoke", lambda *args: None)
+    rows = [
+        {"delegation_id": f"{session}/{goal}/{delivery}", "session_id": session, "goal_id": goal, "delivery": delivery}
+        for session in ("own", "other", "") for goal in ("", "goal", "previous")
+        for delivery in ("pending", "delivered", "dropped")
+    ]
+    assert workstart_bridge.goal_adopt(rows, ["own", ""], 100.0, 30.0) == {"own//pending": 130.0}
+
+
 # ---------------------------------------------------------------------------
 # Absent-helper degraded postures
 # ---------------------------------------------------------------------------

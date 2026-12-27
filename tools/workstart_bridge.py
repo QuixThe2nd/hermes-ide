@@ -162,7 +162,7 @@ def goal_adopt(delegations, sessions, now, limit) -> Dict[str, float]:
     if plan and isinstance(plan.get("deadlines"), dict):
         return plan["deadlines"]
     return {d["delegation_id"]: now + limit for d in delegations
-            if d["session_id"] and d["delivery"] == "pending" and not d["goal_id"]}
+            if d["session_id"] and d["session_id"] in sessions and d["delivery"] == "pending" and not d["goal_id"]}
 
 
 def goal_hold(live, deadlines, now, limit, *, goal_id, events, handled, adopted=()):
