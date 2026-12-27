@@ -13843,17 +13843,19 @@ class SessionDB(
     def has_platform_message_id(
         self, session_id: str, platform_message_id: str
     ) -> bool:
-        """Check if a message with the given platform_message_id exists.
+        """Check if the conversation still holds a message with this platform_message_id.
 
         Uses the idx_messages_platform_msg_id partial index for efficient
         lookup. Used by the gateway's transient-failure dedupe guard (#47237)
         to skip re-persisting a user message that was already saved on a
-        prior retry of the same inbound platform message.
+        prior retry of the same inbound platform message. A rewound row
+        (active=0, compacted=0) is gone from the conversation, so it does not count.
         """
         with self._read_ctx() as conn:
             cursor = conn.execute(
                 "SELECT 1 FROM messages "
-                "WHERE session_id = ? AND platform_message_id = ? LIMIT 1",
+                "WHERE session_id = ? AND platform_message_id = ? "
+                "AND (active = 1 OR compacted = 1) LIMIT 1",
                 (session_id, platform_message_id),
             )
             return cursor.fetchone() is not None
