@@ -46,12 +46,13 @@ def _fast_overlap_park(monkeypatch):
 
 
 def _make_event(text: str):
+    """A person's message. Internal events are kept instead of refused, see
+    test_overlap_closed_successor.py."""
     return MessageEvent(
         text=text,
         message_type=MessageType.TEXT,
         source=make_restart_source(),
         message_id="m1",
-        internal=True,
     )
 
 
@@ -264,7 +265,6 @@ async def test_ready_successor_handoff_never_acks_or_writes_drain_queue():
     runner._restart_requested = True
     runner._busy_input_mode = "queue"
     event = _make_event("run in the successor now")
-    event.internal = False
 
     result = await runner._handle_message(event)
 
@@ -480,9 +480,7 @@ async def test_grace_followup_during_drain_is_refused_honestly():
     runner._draining = False
     runner._restart_requested = False
     agent.interrupt.reset_mock()
-    follow_up = _make_event("grace control")
-    follow_up.internal = False  # only a user interrupts; a background event waits for the turn to end
-    assert await runner._handle_message(follow_up) is None
+    assert await runner._handle_message(_make_event("grace control")) is None
     agent.interrupt.assert_called_once()
     assert not drain_queue_path().exists()
 
