@@ -39,6 +39,11 @@
 //	  → prints the rewritten ack as JSON, with pid naming the process that
 //	    will actually restart.
 //
+//	{"op": "note_eligibility", "home": "…" | null, "profiles_root": "…"}
+//	  → prints "stage" when a turn running in this home gets the serving
+//	    notes, "skip" when it gets none. Both paths are absolute and exactly
+//	    as the gateway was given them; a null home means the lookup failed.
+//
 //	{"op": "code_delta_decision", "stored": …, "code_sha": …}
 //	  → prints the delta verdict ("none" | "unprovable" | "delta") the
 //	    record's build-sha proof decides.
@@ -79,6 +84,8 @@ func main() {
 			snapshotFromIdentityRecord(request)))
 	case "record":
 		fmt.Println(recordVerdictFromRequest(request))
+	case "note_eligibility":
+		fmt.Println(eligibilityVerdictFromRequest(request))
 	case "code_delta_decision":
 		fmt.Println(servingidentity.CodeDeltaDecision(
 			stringValue(request["stored"]), stringValue(request["code_sha"])))
@@ -199,6 +206,18 @@ func recordVerdictFromRequest(request map[string]any) string {
 	stored := stringValue(request["stored"])
 	if servingidentity.RecordWriteNeeded(stored, current, stringValue(request["note"])) {
 		return "write"
+	}
+	return "skip"
+}
+
+// eligibilityVerdictFromRequest renders the profile gate's verdict ("stage" |
+// "skip"). A null home maps to the empty path, the failed-lookup form.
+func eligibilityVerdictFromRequest(request map[string]any) string {
+	if servingidentity.ProfileGetsServingNotes(servingidentity.TurnHome{
+		Path:         stringValue(request["home"]),
+		ProfilesRoot: stringValue(request["profiles_root"]),
+	}) {
+		return "stage"
 	}
 	return "skip"
 }

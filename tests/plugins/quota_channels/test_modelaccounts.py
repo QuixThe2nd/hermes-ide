@@ -16,11 +16,9 @@ import json
 import logging
 import shutil
 import struct
-import subprocess
 import time
 import urllib.parse
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
 import pytest
 
@@ -96,22 +94,6 @@ def _fp(secret: str) -> str:
 def _iso(in_seconds: float) -> str:
     dt = datetime.now(timezone.utc) + timedelta(seconds=in_seconds)
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-@pytest.fixture(scope="session")
-def go_binary(tmp_path_factory):
-    if shutil.which("go") is None:
-        pytest.skip("no Go toolchain available for the modelaccounts bridge")
-    module_dir = Path(__file__).resolve().parents[3] / "internal" / "modelaccounts"
-    dest = tmp_path_factory.mktemp("modelaccounts-bin") / "modelaccounts"
-    build = subprocess.run(
-        ["go", "build", "-o", str(dest), "./cmd/modelaccounts"],
-        cwd=module_dir,
-        capture_output=True,
-        text=True,
-    )
-    assert build.returncode == 0, build.stderr
-    return str(dest)
 
 
 @pytest.fixture
@@ -1070,37 +1052,131 @@ class TestWindowLengthRows:
         names = self._names(monkeypatch, tmp_path, stated=True)
         assert len(names) == 6 and all(name.endswith(" left") for name in names), names
 
-    @pytest.mark.parametrize(
-        ("env", "extra"),
-        [
-            pytest.param(f"KIMI_API_KEY={KIMI_LIVE_KEY}", {}, id="direct"),
-            pytest.param(f"LITELLM_ADMIN_KEY={LITELLM_ADMIN_KEY}", {}, id="litellm"),
-            # Proxies deployed with an earlier module still send this field.
-            pytest.param(f"LITELLM_ADMIN_KEY={LITELLM_ADMIN_KEY}", {"kimi_usage": _kimi_usage("r")}, id="old-proxy"),
-            pytest.param(f"LITELLM_ADMIN_KEY={LITELLM_ADMIN_KEY}", {"kimi_usage": "x"}, id="old-proxy-malformed"),
-        ],
-    )
-    def test_kimi_limits_resetting_together_stay_two_limits(self, monkeypatch, tmp_path, bridge, env, extra):
-        """An equal reset time says nothing about the displayed limit's length."""
-        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-        upstream = _kimi_usage(_iso(570))
-        _, reply = litellm_quota_proxy.handle_quota_request(
+    def test_long_label_stays_within_the_discord_limit(self, go_binary):
+        reset = core.WindowedReset(4 * DAY, "anthropic", "seven_day")
+        name = modelaccounts._format_account_name("a" * 88, 61, reset, binary=go_binary)
+        assert name == "a" * 88 + f": 61% {BULLET} 4d/7"
+
+
+# ---------------------------------------------------------------------------
+# Kimi: the reading is the tightest limit, on both paths
+# ---------------------------------------------------------------------------
+
+# Live reply while Kimi refused every request: the month is spent.
+KIMI_SPENT_MONTH = json.loads("""
+{"usage":{"limit":"100","remaining":"100","resetTime":"2027-01-02T05:31:14.278904Z"},"limits":[{"window":{"duration":300,"timeUnit":"TIME_UNIT_MINUTE"},"detail":{"limit":"100","remaining":"100","resetTime":"2026-12-27T16:31:14.278904Z"}}],"usages":{"limit_5h":{"used_ratio":0,"reset_time":"2026-12-27T16:31:14Z"},"limit_month_total":{"used_ratio":1,"reset_time":"2027-01-09T00:00:00Z"},"limit_month_code":{"used_ratio":0.8029,"reset_time":"2027-01-09T00:00:00Z"}}}
+""")
+BOTH_KIMI_PATHS = pytest.mark.parametrize("path", ["direct", "litellm"])
+
+
+def _kimi_tick(monkeypatch, tmp_path, path, upstream, *, now_fn=time.time, reply=None):
+    """One tick over a half-used Claude and a Kimi account whose ``upstream``
+    reply is read directly or through the LiteLLM endpoint (or its ``reply``)."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    world = FakeWorld(litellm_rows=[_litellm_kimi_masked_row()])
+    world.anthropic_usage = {ANTHROPIC_TOKEN_ONE: (200, {"seven_day": {"utilization": 50, "resets_at": _iso(6 * DAY)}})}
+    if path == "direct":
+        world.kimi_usage = {KIMI_LIVE_KEY: (200, upstream)}
+    elif reply is None:
+        world.route_quota["kimi-deploy-1"] = litellm_quota_proxy.handle_quota_request(
             "GET", "/quota/routes/kimi-deploy-1",
             routes={"kimi-deploy-1": {"provider": "kimi", "api_key": "k", "api_base": ""}},
             allowed_tokens=["admin"], authorization="Bearer admin",
             http_get=lambda req, timeout: (200, json.dumps(upstream).encode()),
         )
-        world = FakeWorld(litellm_rows=[_litellm_kimi_masked_row()])
-        world.kimi_usage = {KIMI_LIVE_KEY: (200, upstream)}
-        world.route_quota = {"kimi-deploy-1": (200, {**reply, **extra})}
-        section = _write_home(tmp_path, auth_doc={}, env_lines=[env], litellm=env.startswith("LITELLM"))
-        run_tick(_config(section), force=True, http_fn=world)
-        assert list(world.channel_names.values()) == [f"Kimi: 92% {BULLET} 10m left"]
+    else:
+        world.route_quota["kimi-deploy-1"] = (200, reply)
+    section = _write_home(
+        tmp_path,
+        auth_doc={"credential_pool": {"anthropic": [{"id": "claude-1", "access_token": ANTHROPIC_TOKEN_ONE}]}},
+        env_lines=[f"KIMI_API_KEY={KIMI_LIVE_KEY}" if path == "direct" else f"LITELLM_ADMIN_KEY={LITELLM_ADMIN_KEY}"],
+        litellm=path == "litellm",
+    )
+    result = run_tick(_config(section), force=True, now_fn=now_fn, http_fn=world)
+    wall = [world.channel_names[cid] for cid in sorted(world.positions, key=world.positions.get)]
+    stored = [r for r in core.load_state()["readings"].values() if r["label"] == "Kimi"]
+    return wall, stored, result["providers"]["Kimi"]
 
-    def test_long_label_stays_within_the_discord_limit(self, go_binary):
-        reset = core.WindowedReset(4 * DAY, "anthropic", "seven_day")
-        name = modelaccounts._format_account_name("a" * 88, 61, reset, binary=go_binary)
-        assert name == "a" * 88 + f": 61% {BULLET} 4d/7"
+
+class TestKimiReading:
+    @BOTH_KIMI_PATHS
+    def test_spent_month_is_shown_stored_and_sorted_last(self, monkeypatch, tmp_path, bridge, path):
+        now = datetime(2026, 12, 28, tzinfo=timezone.utc).timestamp()
+        wall, stored, result = _kimi_tick(monkeypatch, tmp_path, path, KIMI_SPENT_MONTH, now_fn=lambda: now)
+        assert wall[-1] == f"Kimi: 0% {BULLET} 12d left"
+        month_resets = datetime(2027, 1, 9, tzinfo=timezone.utc).timestamp()
+        [reading] = stored
+        assert (reading["pct"], now + reading["reset_seconds"]) == (0, month_resets)
+        assert (result["remaining"], now + result["reset_seconds"]) == (0, month_resets)
+
+    @BOTH_KIMI_PATHS
+    @pytest.mark.parametrize(
+        ("used", "usages", "row"),
+        [
+            pytest.param(60, {"month": (0.996, 9), "code": (1, 3)}, "0% {} 3d left", id="nearly-spent-loses-to-spent"),
+            pytest.param(60, {"week": (0.9, 3), "month": (0.5, 9)}, "10% {} 3d left", id="tighter-week"),
+            pytest.param(95, {"month": (0.5, 9)}, "5% {} 6d left", id="tighter-usage"),
+            pytest.param(60, {"month": (0.6, 9)}, "40% {} 9d left", id="tie-takes-the-later-reset"),
+            pytest.param(
+                60, {"bool": (True, 9), "nan": (float("nan"), 9), "null": None, "month": (0.7, 9)},
+                "30% {} 9d left", id="malformed-entries",
+            ),
+            pytest.param(60, None, "40% {} 6d left", id="no-usages"),
+        ],
+    )
+    def test_tightest_limit_is_the_row(self, monkeypatch, tmp_path, bridge, path, used, usages, row):
+        upstream = {"usage": {"limit": "100", "used": str(used), "resetTime": _iso(6 * DAY - 60)}}
+        if usages is not None:
+            upstream["usages"] = {
+                name: entry and {"used_ratio": entry[0], "reset_time": _iso(entry[1] * DAY - 60)}
+                for name, entry in usages.items()
+            }
+        wall, _, _ = _kimi_tick(monkeypatch, tmp_path, path, upstream)
+        assert f"Kimi: {row.format(BULLET)}" in wall
+
+    @BOTH_KIMI_PATHS
+    def test_limits_resetting_together_stay_two_limits(self, monkeypatch, tmp_path, bridge, path):
+        """An equal reset time says nothing about the displayed limit's length."""
+        wall, _, _ = _kimi_tick(monkeypatch, tmp_path, path, _kimi_usage(_iso(570)))
+        assert f"Kimi: 92% {BULLET} 10m left" in wall
+
+    @pytest.mark.parametrize(
+        "extra", [{}, {"kimi_usage": _kimi_usage("r")}, {"kimi_usage": "x"}], ids=["plain", "stray", "malformed-stray"]
+    )
+    def test_old_proxy_reply_still_reads(self, monkeypatch, tmp_path, bridge, extra):
+        """Hermes deploys before the proxy module, whose earlier versions
+        answer with their own reading and may add ``kimi_usage``."""
+        reply = {"remaining": 92, "reset_seconds": 570.0, "route_id": "kimi-deploy-1", **extra}
+        wall, _, _ = _kimi_tick(monkeypatch, tmp_path, "litellm", None, reply=reply)
+        assert f"Kimi: 92% {BULLET} 10m left" in wall
+
+    @BOTH_KIMI_PATHS
+    @pytest.mark.parametrize("fault", ["exit 2", "shift"], ids=["fails", "predates-the-mode"])
+    def test_failed_helper_is_a_read_error(self, monkeypatch, tmp_path, go_binary, path, fault):
+        """Discovery works but the Kimi mode does not: an error, never a guess.
+        A helper without the mode ignores the flag and answers with accounts."""
+        wrapper = tmp_path / "bridge.sh"
+        wrapper.write_text(f'#!/bin/sh\n[ "$1" = -kimi-quota ] && {fault}\nexec "{go_binary}" "$@"\n')
+        wrapper.chmod(0o755)
+        monkeypatch.setattr(modelaccounts, "_go_binary", lambda: str(wrapper))
+        wall, stored, result = _kimi_tick(monkeypatch, tmp_path, path, KIMI_SPENT_MONTH)
+        assert result == {"error": "kimi: quota helper unavailable"}
+        assert stored == [] and not any(name.startswith("Kimi") for name in wall)
+
+    def test_missing_helper_is_a_read_error(self, monkeypatch, tmp_path):
+        """Without Go the legacy tick runs, and its Kimi row stays as it was."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.setattr(modelaccounts, "_go_binary", lambda: None)
+        section = _write_home(tmp_path, auth_doc={}, env_lines=[f"KIMI_API_KEY={KIMI_LIVE_KEY}"], litellm=False)
+        world = FakeWorld()
+        world.kimi_usage = {KIMI_LIVE_KEY: (200, KIMI_SPENT_MONTH)}
+        world.channel_ids.add("c-kimi")
+        world.channel_names["c-kimi"] = f"Kimi: 40% {BULLET} 6d left"
+        config = _config(section, channel_ids={"kimi": "c-kimi"}, enabled_providers=["kimi"])
+        result = run_tick(config, force=True, http_fn=world)
+        assert result["providers"]["Kimi"] == {"error": "kimi: quota helper unavailable"}
+        assert world.channel_names["c-kimi"] == f"Kimi: 40% {BULLET} 6d left"
+        assert "readings" not in core.load_state()
 
 
 # ---------------------------------------------------------------------------

@@ -181,6 +181,27 @@ func TestDispatchQuotaLabel(t *testing.T) {
 	}
 }
 
+// The adapter's Kimi mode: the raw reply and the clock in, one reading or
+// Kimi's error out. Only a malformed request exits 2.
+func TestDispatchKimiQuota(t *testing.T) {
+	for _, tc := range []struct {
+		request string
+		code    int
+		want    string
+	}{
+		{`{"body": "{\"usage\": {\"remaining\": 42, \"resetTime\": \"2027-01-01T00:00:00Z\"}}", "now": 1798754400.5}`, 0,
+			`{"remaining":42,"reset_seconds":7199.5}` + "\n"},
+		{`{"body": "[]", "now": 1798754400.5}`, 0, `{"error":"kimi: invalid usage payload JSON"}` + "\n"},
+		{`{nope`, 2, ""},
+	} {
+		var stdout, stderr bytes.Buffer
+		code := dispatch([]string{"-kimi-quota"}, strings.NewReader(tc.request), &stdout, &stderr)
+		if code != tc.code || stdout.String() != tc.want {
+			t.Errorf("%s: exit = %d, stdout = %q, want %d and %q", tc.request, code, stdout.String(), tc.code, tc.want)
+		}
+	}
+}
+
 // Any other argv falls through to the bridge.
 func TestDispatchFallsThroughToBridge(t *testing.T) {
 	raw, _ := json.Marshal(modelaccounts.Inputs{Env: map[string]string{}})

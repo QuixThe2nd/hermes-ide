@@ -1098,7 +1098,7 @@ from plugins.platforms.discord.reaction_gate_reload import (
 )
 from gateway import auto_thread_errors
 from gateway import bot_allowlist
-from plugins.platforms.discord import mention_render
+from plugins.platforms.discord import mention_render, outbox_free, outbox_notice
 from gateway.jev_notice import (
     format_notice_async,
     reaction_gate_record,
@@ -1173,6 +1173,10 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         # hold another profile's first-writer-wins values, so the payload is
         # authoritative and os.environ is never consulted (#86905 class).
         self._hub_gate_env: Optional[Dict[str, str]] = None
+        # Home whose home server outbox needs no mention. None ⇒ not captured yet (connect()
+        # takes it from the live profile scope); the hub sets the attaching profile's home,
+        # or "" when the attach named none: no outbox, never the hub process's own.
+        self._profile_home: Optional[str] = None
         # Message ids this adapter's gate enforce-approved, waiting for _handle_message's own
         # mention check. One-shot entries, bounded: approval never outlives the dispatch.
         self._response_gate_admitted_ids: "OrderedDict[str, None]" = OrderedDict()
@@ -1236,6 +1240,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         # off the connect path so a slow Bot API call (e.g. a set_my_commands stall for certain tokens)
         # cannot blow the gateway's connect timeout (#46298).
         self._post_connect_task: Optional[asyncio.Task] = None
+        self._outbox_notice_tasks: set = set()
         # WS liveness probe: REST 200 can't prove Gateway events still arrive, so sample WS
         # ready/open/ACK + heartbeat latency; consecutive failures -> retryable-fatal. 0 disables.
         self._liveness_interval_seconds = self._finite_positive_config_float(
@@ -1417,6 +1422,9 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             # profile's runtime scope under multiplex, so the snapshot holds THIS adapter's values, immune
             # to the first-writer-wins process-global env bridge.
             self._snapshot_gate_env()
+            if self._profile_home is None:
+                from hermes_constants import get_hermes_home
+                self._profile_home = str(get_hermes_home())
             # Capture this profile's judge credential now, inside the owning profile's runtime
             # scope (same discipline as the gate-env snapshot): event callbacks later run outside
             # any scope we can trust, so they use the captured value and can never fall back to
@@ -1490,6 +1498,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                 )
                 if adapter_self._missed_message_backfill_enabled():
                     adapter_self._ensure_missed_message_backfill_task()
+                outbox_notice.start(adapter_self)
 
             @self._client.event
             async def on_socket_event_type(event_type: str):
@@ -2525,7 +2534,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                 parent_id = None
                 if hasattr(message.channel, "parent_id") and message.channel.parent_id:
                     parent_id = str(message.channel.parent_id)
-                free_channels = self._discord_free_response_channels()
+                free_channels = self._discord_free_response_channels(message)
                 channel_keys = self._discord_channel_keys(message, parent_id)
                 if "*" not in free_channels and not (channel_keys & free_channels):
                     # Ambient text that pings a human (not us) would be dropped here by the
@@ -2942,6 +2951,9 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         # Cancel the bot task before closing: after a connect() timeout client.start() may still run
         # and discord.py's reconnect loop can ignore the closed flag mid-handshake.
         await self._cancel_bot_task()
+        # Before the client closes: a notice claimed on a closed session would be lost.
+        for task in list(self._outbox_notice_tasks):
+            await cancel_task(task)
         if self._client:
             try:
                 await self._client.close()
@@ -3366,7 +3378,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         if not isinstance(message.channel, discord.DMChannel):
             parent_id = self._get_parent_channel_id(message.channel)
             channel_keys = self._discord_channel_keys(message, parent_id)
-            free_channels = self._discord_free_response_channels()
+            free_channels = self._discord_free_response_channels(message)
             if (
                 self._discord_require_mention()
                 and "*" not in free_channels
@@ -6265,23 +6277,52 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         )
         return True
 
-    def _discord_free_response_channels(self) -> set:
+    def _discord_free_response_channels(self, message: Any = None) -> set:
         """Channel IDs/names needing no mention; a lone "*" is preserved for wildcard short-circuit."""
+        return self._discord_free_channel_sets(message)[0]
+
+    def _discord_thread_free_response_channels(self, message: Any = None) -> set:
+        """Free-response channels that still auto-thread (``discord.thread_free_response_channels``)."""
+        return self._discord_free_channel_sets(message)[1]
+
+    def _discord_configured_free_channel_sets(self) -> tuple[set, set]:
+        """The owner's own (free, thread-free) channel lists.
+
+        Free reads config before env, thread-free env before config (``_gate_raw``).
+        ``_gate_csv_set`` str()s every scalar so YAML's bare-numeric int channel IDs compare
+        against the string channel keys.
+        """
         raw = self.config.extra.get("free_response_channels")
         if raw is None:
             raw = self._gate_env("DISCORD_FREE_RESPONSE_CHANNELS")
-        return self._gate_csv_set(raw)
-
-    def _discord_thread_free_response_channels(self) -> set:
-        """Free-response channels that still auto-thread (``discord.thread_free_response_channels``).
-
-        Parsed like ``_get_no_thread_channels`` (``_gate_raw`` env-first precedence, then
-        ``config.extra``); ``_gate_csv_set`` str()s every scalar so YAML's bare-numeric int
-        channel IDs compare against the string channel keys.
-        """
-        return self._gate_csv_set(
+        return self._gate_csv_set(raw), self._gate_csv_set(
             self._gate_raw("thread_free_response_channels", "DISCORD_THREAD_FREE_RESPONSE_CHANNELS")
         )
+
+    def _discord_free_channel_sets(self, message: Any) -> tuple[set, set]:
+        """Configured (free, thread-free) channels plus the home server outbox by default: for
+        *message* only when a person wrote it there, without one as part of the channel list.
+        """
+        free, thread_free = self._discord_configured_free_channel_sets()
+        # getattr: test fixtures build the adapter via object.__new__ and skip __init__.
+        home = getattr(self, "_profile_home", None)
+        if home is None:
+            from hermes_constants import get_hermes_home
+            home = str(get_hermes_home())
+        origin = None if message is None else (
+            str(message.channel.id), bool(getattr(message.author, "bot", False)))
+        return outbox_free.resolve(outbox_free.read_outbox(home), free, thread_free, origin)
+
+    def _discord_channel_auto_threads(self, channel_keys: set, free: set, thread_free: set) -> bool:
+        """Whether an ordinary message in a server channel opens its own thread.
+
+        *thread_free* channels need no mention but keep threading (dedicated relay channels
+        where every message is its own task), so only the rest of *free* replies inline.
+        """
+        if not self._discord_auto_thread_enabled() or channel_keys & self._get_no_thread_channels():
+            return False
+        inline = free - thread_free
+        return not ("*" in inline or channel_keys & inline) or self._discord_free_response_auto_thread()
 
     def _raw_mentioned_user_ids(self, message: Any) -> set:
         """Extract user-mention IDs (``<@ID>`` and legacy ``<@!ID>``) from raw content,
@@ -7762,7 +7803,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             if not self._discord_channel_policy_admits(channel_keys):
                 logger.debug("[%s] Ignoring message outside allowed/ignored channel policy: %s", self.name, channel_keys)
                 return False
-            free_channels = self._discord_free_response_channels()
+            free_channels = self._discord_free_response_channels(message)
             require_mention = self._discord_require_mention()
             is_free_channel = (
                 "*" in free_channels
@@ -7786,28 +7827,13 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         # Auto-thread: isolate each @mention in a text channel into its own thread (Slack-style).
         auto_threaded_channel = None
         if not is_thread and not isinstance(message.channel, discord.DMChannel):
-            no_thread_channels = self._get_no_thread_channels()
-            # thread_free_response_channels: free-response channels that still auto-thread
-            # (dedicated relay channels where every message is a mention-free task ping that
-            # must land in its own thread). Subtract them from the free-response set HERE only —
-            # the require_mention bypass above keeps the full free_channels set, so ingest
-            # stays mention-free.
-            thread_free = self._discord_thread_free_response_channels()
-            effective_free = free_channels - thread_free
-            auto_thread = self._discord_auto_thread_enabled()
-            # Reply exclusions live in the auto-thread gate below, not in skip_thread.
-            skip_thread = bool(channel_keys & no_thread_channels) or (
-                (
-                    "*" in effective_free
-                    or bool(channel_keys & effective_free)
-                )
-                and not self._discord_free_response_auto_thread()
-            )
+            auto_thread = self._discord_channel_auto_threads(
+                channel_keys, free_channels, self._discord_thread_free_response_channels(message))
             is_reply_message = getattr(message, "type", None) == discord.MessageType.reply
             # Quote-replies auto-thread by default; discord.auto_thread_replies: false
             # restores the historical inline reply.
             reply_skips_thread = is_reply_message and not self._discord_auto_thread_replies()
-            if auto_thread and not skip_thread and not reply_skips_thread:
+            if auto_thread and not reply_skips_thread:
                 thread = await self._auto_create_thread(message, mention_source=raw_content)
                 if thread:
                     parent_channel_id = str(message.channel.id)
