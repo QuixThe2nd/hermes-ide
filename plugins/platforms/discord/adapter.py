@@ -3846,6 +3846,12 @@ class DiscordAdapter(DiscordMessageEditsMixin, DiscordMediaMixin, BasePlatformAd
             if channel_id:
                 self._advance_discord_recovery_cursor(channel_id, reply_to)
 
+    async def settle_messages(self, message_ids: List[str]) -> None:
+        """Count messages as answered, so missed-message recovery never runs them again."""
+        for message_id in message_ids:
+            await asyncio.to_thread(self._record_discord_response, reply_to=message_id,
+                                    result=SendResult(success=True), content="", final=True)
+
     def _discord_message_is_persistently_complete(self, message_id: str) -> bool:
         if not message_id:
             return False

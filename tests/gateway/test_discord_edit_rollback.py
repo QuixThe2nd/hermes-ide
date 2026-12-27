@@ -424,3 +424,38 @@ async def test_an_edit_during_a_restart_is_applied_once(world, busy):
     await world.says("answer to changed")
     assert world.model.asked[-1] == world.history == ["first", "changed"]
     assert world.discord.texts.count(DONE) == world.discord.texts.count("answer to changed") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("removed_by", ["undo", "edit"])
+async def test_a_restart_does_not_run_a_removed_message_again(world, monkeypatch, removed_by):
+    """A stopped reply leaves its message unanswered, and recovery after a restart runs those."""
+    monkeypatch.setenv("DISCORD_MISSED_MESSAGE_BACKFILL", "true")
+    monkeypatch.setenv("DISCORD_MISSED_MESSAGE_BACKFILL_CHANNELS", "42")
+    now = discord.utils.time_snowflake(discord.utils.utcnow())
+    first, removed, stop, undo, missed = (str(now + step) for step in range(5))
+    await world.say((first, "first"))
+    finish = await world.hold({"content": "too late"}, removed)
+    if removed_by == "undo":
+        world.discord.send(stop, "/stop")
+        await until(lambda: not world.runner._is_session_running(KEY))
+        finish.set()
+        await until(lambda: all(w.finished() for w in world.runner._session_state(KEY).persistent.turn_workers))
+        world.runner.session_store.mark_resume_pending(KEY)
+        world.discord.send(undo, "/undo")
+        await until(lambda: any("Undid 1 turn" in text for text in world.discord.texts))
+        assert world.history == ["first"]
+    else:
+        world.discord.edit(first, "changed")
+        await until(lambda: world.discord.prompts)
+        world.discord.click("Approve Once")
+        finish.set()
+        await world.says("answer to changed")
+    await until(lambda: not world.runner._is_session_running(KEY))
+    assert not world.hub.router.undelivered  # the next hub process has nothing to replay
+    world.discord.missed = [(removed, "second"), (missed, "third")]
+    await world.restart()
+    assert world.runner._schedule_resume_pending_sessions() == 0
+    await world.says("answer to third")
+    assert world.model.asked[-1] == ["first" if removed_by == "undo" else "changed", "third"]
+    assert not any("second" in turns for turns in world.model.asked[2:])

@@ -24,6 +24,7 @@ class RewindOutcome:
     live_text: str  # lossless retry text when ``require_retryable``, else the display flattening (prefill)
     rewound_count: int
     turns_undone: int
+    message_ids: List[str]  # platform ids of the removed messages, oldest first
 
 
 def _user_indices(messages: List[Dict[str, Any]]) -> List[int]:
@@ -123,4 +124,7 @@ class SessionRewindMixin:
         return RewindOutcome(
             prefix=prefix, live_view=live_view,
             live_text=live_text if live_text is not None else flatten_message_text(live_view.get("content")),
-            rewound_count=int(result.get("rewound_count", 0)), turns_undone=len(durable_user) - user_ordinal)
+            rewound_count=int(result.get("rewound_count", 0)), turns_undone=len(durable_user) - user_ordinal,
+            message_ids=[str(message_id) for message in durable[target_index:] for message_id in
+                         (message.get("display_metadata") or {}).get("message_parts") or [message.get("message_id")]
+                         if message_id])

@@ -969,6 +969,9 @@ class DiscordHubClientAdapter(HubOverlapClientMixin, BasePlatformAdapter):
                     "message_id": event.message_id, "emoji": "👀",
                 })
 
+    async def settle_messages(self, message_ids: list[str]) -> None:
+        await self._rpc("settle_messages", message_ids)
+
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         from gateway.run_drain_queue import serialize_drain_event
 

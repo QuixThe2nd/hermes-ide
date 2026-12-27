@@ -435,12 +435,14 @@ class GatewaySessionCommandsMixin:
         if result is None:
             return t("gateway.undo.nothing")
         session_entry.last_prompt_tokens = 0  # transcript was truncated
+        key = self._session_key_for_source(source)
         try:
             # The cache is keyed by the profile-namespaced key; a bare build_session_key(source)
             # yields ``agent:main:…`` and misses for every secondary profile.
-            self._evict_cached_agent(self._session_key_for_source(source))
+            self._evict_cached_agent(key)
         except Exception as e:
             logger.debug("undo: cached-agent eviction skipped: %s", e)
+        await self._forget_removed_messages(source, key, result.get("message_ids"))
         target_text = result["target_text"]
         preview = target_text[:200] + "..." if len(target_text) > 200 else target_text
         return t("gateway.undo.removed", turns=result["turns_undone"],

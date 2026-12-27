@@ -85,6 +85,7 @@ class _EditedSession:
         self.state = runner._session_state(key)
         self.guard: Optional[asyncio.Event] = None
         self.turn = self.tip = ""
+        self.stopped: List[str] = []
 
     def running(self) -> Tuple[Optional[Running], str]:
         """The reply in progress and a name for its turn; None and "" when the session is idle."""
@@ -119,6 +120,7 @@ class _EditedSession:
         # The guard keeps new messages waiting until the edited one has started.
         task, self.guard = adapter._session_tasks.get(key), asyncio.Event()
         adapter._active_sessions[key] = self.guard
+        self.stopped = [*message_digests(self.state.turn.event), *self.state.turn.steered_messages]
         clear_session(key)
         runner._interrupt_running_turn(
             key, interrupt_reason=_INTERRUPT_REASON_STOP, invalidation_reason="message_edited")
@@ -143,6 +145,8 @@ class _EditedSession:
             raise RuntimeError(f"session {self.tip} was not rewound to row {row_id}")
         self.store.lookup_by_session_key(self.key).last_prompt_tokens = 0
         self.runner._evict_cached_agent(self.key)
+        await self.runner._forget_removed_messages(self.event.source, self.key, [
+            message_id for message_id in [*removed["message_ids"], *self.stopped] if message_id != self.event.message_id])
 
     async def say(self, text: str) -> None:
         source, runner = self.event.source, self.runner
@@ -250,3 +254,13 @@ class GatewayMessageEditMixin:
             persistent = self._session_state(session_key).persistent
             persistent.turn_workers = [w for w in persistent.turn_workers if not w.finished()] + [worker]
         return worker.task
+
+    async def _forget_removed_messages(self, source: Any, key: str, message_ids: Optional[List[str]]) -> None:
+        """Keep restart recovery from running messages a rewind took out of the conversation."""
+        try:
+            await self.async_session_store.clear_resume_pending(key)
+            settle = getattr(self._adapter_for_source(source), "settle_messages", None)
+            if settle and message_ids:
+                await settle(message_ids)
+        except Exception:
+            logger.warning("A restart may run messages removed from %s again", key, exc_info=True)
