@@ -1055,8 +1055,7 @@ Two shapes:
 
 - **Single:** pass `goal` (+ optional `context`, `toolsets`).
 - **Batch (parallel):** pass `tasks: [...]` — each gets its own subagent
-  running concurrently. Concurrency is capped by
-  `delegation.max_concurrent_children` (default 3).
+  running concurrently. The number of delegations is not capped.
 
 Roles:
 
@@ -1068,9 +1067,8 @@ Roles:
   and bounded by `delegation.max_spawn_depth` (default 2).
 
 Key config knobs (under `delegation:` in `config.yaml`):
-`max_concurrent_children`, `max_spawn_depth`, `child_timeout_seconds`,
-`orchestrator_enabled`, `subagent_auto_approve`, `inherit_mcp_toolsets`,
-`max_iterations`.
+`max_spawn_depth`, `child_timeout_seconds`, `orchestrator_enabled`,
+`subagent_auto_approve`, `inherit_mcp_toolsets`, `max_iterations`.
 
 Durability rule: background `delegate_agent` is detached from the current
 turn but still process-local. For work that must survive process restart, use

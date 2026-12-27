@@ -186,7 +186,7 @@ terminal(command="tmux new-session -d -s resumed 'hermes --resume 20260225_14305
 - **Use `hermes chat -q` for fire-and-forget** — no PTY needed
 - **Use tmux for interactive sessions** — raw PTY mode has `\r` vs `\n` issues with prompt_toolkit
 - **For scheduled tasks**, use the `cronjob` tool instead of spawning — handles delivery and retry
-- **"delegate_agent is capped at N" reports** — see `references/delegate-task-concurrency-diagnosis.md`. Three real cap paths in Hermes; if none fired, the model is self-limiting and rationalising it as "the runtime caps."
+- **"delegate_agent is capped at N" reports** — see `references/delegate-task-concurrency-diagnosis.md`. Hermes has no concurrency cap; usually the model is self-limiting and rationalising it as "the runtime caps."
 
 ## Surfaces (quick orientation)
 
