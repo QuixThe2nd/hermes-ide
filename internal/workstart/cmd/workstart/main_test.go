@@ -103,6 +103,29 @@ func TestFormatCommand(t *testing.T) {
 	}
 }
 
+func TestGoalAdoptCommand(t *testing.T) {
+	for _, tc := range []struct{ name, unit, want string }{
+		{"own", `{"delegation_id":"early","session_id":"s","goal_id":"","delivery":"pending"}`,
+			`{"deadlines":{"early":130}}`},
+		// The caller iterates the answer, so nothing to adopt is not null.
+		{"foreign", `{"delegation_id":"early","session_id":"s","goal_id":"old","delivery":"pending"}`,
+			`{"deadlines":{}}`},
+	} {
+		var out bytes.Buffer
+		in := fmt.Sprintf(`{"sessions":["s"],"now":100,"limit":30,"delegations":[%s]}`, tc.unit)
+		if err := runGoalAdopt(strings.NewReader(in), &out); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got := strings.TrimSpace(out.String()); got != tc.want {
+			t.Errorf("%s: got %s, want %s", tc.name, got, tc.want)
+		}
+	}
+	var out bytes.Buffer
+	if err := runGoalAdopt(strings.NewReader(`{"sessions":["s"],"now":100}`), &out); err == nil || out.Len() != 0 {
+		t.Errorf("unbounded adoption yielded %q, %v", out.String(), err)
+	}
+}
+
 func TestGoalHoldCommand(t *testing.T) {
 	in := `{"live":["lane","native"],"now":150,"limit":60,"deadlines":{"lane":140,"native":160}}`
 	var out bytes.Buffer
@@ -309,6 +332,7 @@ func TestProductionCommandsRejectMalformedInput(t *testing.T) {
 	runners := map[string]func(io.Reader, io.Writer) error{
 		"decide":       runDecide,
 		"lane_outcome": runLaneOutcome,
+		"goal_adopt":   runGoalAdopt,
 		"goal_hold":    runGoalHold,
 		"format":       runFormat,
 	}
@@ -333,6 +357,7 @@ func TestCommandDispatchTable(t *testing.T) {
 		{"replay default", "", `{"name":"c","kind":"work_start","session":{"context_available":true},"want":{}}`, false},
 		{"decide", "decide", `{"session":{"context_available":true}}`, false},
 		{"lane_outcome", "lane_outcome", `{"session":{"context_available":true},"dispatch":{"status":"rejected"}}`, false},
+		{"goal adopt", "goal_adopt", `{"sessions":["s"],"now":100,"limit":10}`, false},
 		{"goal hold", "goal_hold", `{"live":["a"],"now":100,"limit":10}`, false},
 		{"format", "format", `{"kind":"acceptance_note"}`, false},
 		{"unknown", "nonsense", `{}`, true},
@@ -350,6 +375,8 @@ func TestCommandDispatchTable(t *testing.T) {
 				err = runDecide(strings.NewReader(tc.input), &out)
 			case "lane_outcome":
 				err = runLaneOutcome(strings.NewReader(tc.input), &out)
+			case "goal_adopt":
+				err = runGoalAdopt(strings.NewReader(tc.input), &out)
 			case "goal_hold":
 				err = runGoalHold(strings.NewReader(tc.input), &out)
 			case "format":

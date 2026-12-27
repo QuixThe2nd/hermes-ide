@@ -412,3 +412,139 @@ async def test_goal_judge_sees_only_parent_processes(hermes_home):
         await runner._post_turn_goal_continuation(session_entry=entry, source=src, final_response="ready")
     assert judge.call_args.kwargs["background_processes"] == [parent]
 
+
+@pytest.fixture()
+def workers(hermes_home, monkeypatch):
+    """Dispatches are real; a test runs each worker body at the moment its work should finish."""
+    from concurrent.futures import Future
+    from queue import Queue
+
+    from tools import async_delegation as ad
+    from tools.process_registry import process_registry
+
+    futures, bodies = [], []
+
+    def submit(fn):
+        futures.append(Future())
+        bodies.append(lambda future=futures[-1]: future.set_result(fn()))
+        return futures[-1]
+
+    monkeypatch.setattr(ad, "_get_executor", lambda n: MagicMock(submit=submit))
+    monkeypatch.setattr(ad, "_records", {})
+    monkeypatch.setattr(process_registry, "completion_queue", Queue())
+    yield bodies
+    for future in futures:
+        future.cancel()
+
+
+def _dispatch_lane(session_id):
+    from tools import async_delegation as ad
+
+    handle = ad.dispatch_background_delegation(
+        tool="delegate_backend_dev", result_kind=ad.RESULT_KIND_LANE, goal="build",
+        runner=lambda: {"summary": "built"}, session_key="chat", parent_session_id=session_id)
+    assert handle["status"] == "dispatched"
+    return handle["delegation_id"]
+
+
+def _auto_goal(label, session_id):
+    return {"label": label, "confidence": 0.9, "message": "build it", "session_id": session_id,
+            "contract_draft": {"outcome": "it is built"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start, finish", [
+    ("task", "after"), ("task", "before"), ("task", "after restart"), ("task", "before restart"),
+    ("task", "never"), ("approval", "after"), ("/goal", "after"), ("/goal once compressed", "after"),
+])
+async def test_goal_waits_for_work_dispatched_before_it_started(workers, monkeypatch, start, finish):
+    """The dispatch happens first, so it cannot name the goal its own turn goes on to create."""
+    from queue import Queue
+
+    from hermes_cli import goals
+    from hermes_cli.goal_command import dispatch_goal_command
+    from tools import async_delegation as ad
+    from tools.process_registry import process_registry
+    from tools.process_registry_notifications import delegation_receipt
+
+    runner, adapter, entry, src = _make_runner_with_adapter()
+    sid = dispatcher = entry.session_id
+    if start == "approval":
+        goals.GoalManager(sid).set("build it")
+        goals.GoalManager(sid).pause()
+    if start == "/goal once compressed":
+        db, dispatcher = goals._get_session_db(), f"before-{sid}"
+        db.create_session(dispatcher, source="discord")
+        db.end_session(dispatcher, "compression")
+        db.create_session(sid, source="discord", parent_session_id=dispatcher)
+    unit = _dispatch_lane(dispatcher)
+    now = goals.time.time()
+    monkeypatch.setattr(goals, "time", MagicMock(time=lambda: now))
+
+    async def turn(text, *events, decision=None):
+        await runner._post_turn_goal_continuation(
+            session_entry=entry, source=src, final_response=text, auto_decision=decision,
+            delegation_events=[delegation_receipt(event) for event in events])
+
+    with patch.object(goals, "judge_goal", return_value=("continue", "more", False, None, False)) as judge:
+        if "before" in finish:
+            workers[0]()
+        if start.startswith("/goal"):
+            dispatch_goal_command(goals.GoalManager(sid), "build it", authorize_gate=lambda: None)
+            await turn("dispatched")
+        else:
+            await turn("dispatched", decision=_auto_goal(start, sid))
+        state = goals.load_goal(sid)
+        assert state.status == "active" and state.turns_used == 0
+        judge.assert_not_called()
+        assert not adapter._pending_messages
+        if finish == "never":
+            now += goals._MAX_BARRIER_WAIT_S
+            await turn("no result yet")
+            judge.assert_called_once()
+            return
+        queue = process_registry.completion_queue
+        if "restart" in finish:
+            ad._records.clear()
+            queue = Queue()
+            monkeypatch.setattr("gateway.status._pid_exists", lambda pid: False)
+            assert ad.restore_undelivered_completions(queue) == 1
+            assert queue.queue[0]["goal_id"] == state.goal_id
+        elif finish == "after":
+            workers[0]()
+        result = queue.get_nowait()
+        assert result["delegation_id"] == unit
+        await turn("integrated", result)
+        await turn("replayed", result)
+    judge.assert_called_once()
+    assert judge.call_args.args[1] == "integrated"
+    await _drain_until(lambda: adapter._pending_messages)
+    assert adapter._pending_messages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["another goal", "another session", "another home", "an earlier turn"])
+async def test_new_goal_does_not_wait_for_work_that_is_not_its_own(workers, monkeypatch, tmp_path, owner):
+    from hermes_cli import goals
+    from tools import async_delegation as ad
+
+    runner, _, entry, src = _make_runner_with_adapter()
+    previous = goals.GoalManager(entry.session_id)
+    if owner == "another goal":
+        previous.set("previous goal")
+    with monkeypatch.context() as patched:
+        if owner == "another home":
+            patched.setenv("HERMES_HOME", str(tmp_path / "other"))
+        unit = _dispatch_lane("other" if owner == "another session" else entry.session_id)
+    if owner == "an earlier turn":
+        workers[0]()
+        assert ad.mark_completion_delivered(unit)
+    previous.clear()
+    tag = ad._records[unit]["goal_id"]
+    with patch.object(goals, "judge_goal", return_value=("done", "ok", False, None, False)) as judge:
+        await runner._post_turn_goal_continuation(
+            session_entry=entry, source=src, final_response="answered",
+            auto_decision=_auto_goal("task", entry.session_id))
+    judge.assert_called_once()
+    assert ad._records[unit]["goal_id"] == tag
+
