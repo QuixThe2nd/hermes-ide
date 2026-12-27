@@ -395,6 +395,7 @@ class GatewaySessionCommandsMixin:
         except ValueError as exc:
             return f"Cannot retry that message safely: {exc}"
 
+        parts, author = await self._retried_messages(session_entry.session_id)
         if handoff is not None:
             # Composite carrier (one row = retained summary + live ask): the carrier-aware rewind
             # archives it and inserts the pure scaffold atomically, reselecting the latest carrier
@@ -409,14 +410,23 @@ class GatewaySessionCommandsMixin:
             if rewind_result is None:
                 return "Retry failed; transcript was not changed."
             last_user_msg = rewind_result["target_text"]
+            removed = rewind_result.get("message_ids") or ()
+            parts = {message_id: said for message_id, said in parts.items() if message_id in removed}
         # active_only preserves the active=0/compacted=1 archive left by in-place compaction.
         elif not await self.async_session_store.rewrite_transcript(
             session_entry.session_id, truncated, active_only=True, reject_active_turn_lease=True):
             return "Retry failed; transcript was not changed."
         session_entry.last_prompt_tokens = 0  # transcript was truncated
-        return await self._handle_message(MessageEvent(
+        # No message id: the platform message was already answered, so a turn under its id would be taken
+        # for a duplicate. ``message_parts`` alone lets a later edit of it find this turn.
+        retry = MessageEvent(
             text=last_user_msg, message_type=MessageType.TEXT, source=source,
-            raw_message=event.raw_message, channel_prompt=event.channel_prompt))
+            raw_message=event.raw_message, channel_prompt=event.channel_prompt, message_author=author,
+            message_parts=[[message_id, said, ""] for message_id, said in parts.items()])
+        adapter = self._adapter_for_source(source)
+        if guard := getattr(adapter, "_active_sessions", {}).get(self._session_key_for_source(source)):
+            guard.event = retry  # what the session is answering, until the turn itself says so
+        return await self._handle_message(retry)
 
     async def _handle_undo_command(self, event: MessageEvent) -> str:
         """Handle /undo [N] — back up N user turns (default 1), soft-deleting the truncated rows and

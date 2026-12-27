@@ -74,6 +74,13 @@
       "after": {"parts": [["10", "old", ""]], "text": "old text", "author": "8", "attachments": []}
     },
     {
+      "name": "a retried message whose author is not known",
+      "before": {"parts": [["10", "old", ""]], "text": "old text", "author": "", "attachments": []},
+      "edit": {"parts": [["10", "new", ""]], "text": "new text", "author": "7", "attachments": []},
+      "result": "settled",
+      "after": {"parts": [["10", "new", ""]], "text": "new text", "author": "", "attachments": []}
+    },
+    {
       "name": "a message that is not waiting",
       "before": {"parts": [["11", "x", ""]], "text": "more", "author": "7", "attachments": []},
       "edit": {"parts": [["10", "new", ""]], "text": "new text", "author": "7", "attachments": []},
@@ -303,6 +310,102 @@
       "name": "unchanged text of a steered message",
       "rows": [{"id": 1, "turn": true, "message_id": "9"}, {"id": 2, "turn": true, "steered": {"10": "new"}}],
       "decision": {"action": "ignore"}
+    },
+    {
+      "name": "a retried turn that includes a steered message",
+      "rows": [{"id": 1, "turn": true, "message_id": "9"}, {"id": 2}, {"id": 3, "parts": {"10": "old"}, "steered": {"10": "old"}}, {"id": 4}],
+      "decision": {"action": "rollback", "row_id": 3}
+    },
+    {
+      "name": "a retried turn is running and not saved",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}}, {"id": 2}],
+      "running": {"parts": {"11": "x"}, "author": "7"},
+      "decision": {"action": "confirm", "row_id": 1, "later": 1}
+    },
+    {
+      "name": "a retried turn is running and saved",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}}, {"id": 2}, {"id": 3, "turn": true, "parts": {"11": "x"}}],
+      "running": {"parts": {"11": "x"}, "author": "7"},
+      "decision": {"action": "confirm", "row_id": 1, "later": 1}
+    },
+    {
+      "name": "the first answer to a retried message was summarised",
+      "rows": [{"id": 1, "compacted": true, "turn": true, "message_id": "10", "parts": {"10": "old"}}, {"id": 2, "text": "summary"}],
+      "running": {"parts": {"10": "old"}, "author": "7"},
+      "decision": {"action": "rollback", "row_id": 0}
+    },
+    {
+      "name": "a retried turn summarised its own message",
+      "rows": [{"id": 1, "compacted": true, "turn": true, "parts": {"10": "old"}}, {"id": 2, "text": "summary"}],
+      "running": {"parts": {"10": "old"}, "author": "7"},
+      "decision": {"action": "explain", "reason": "compacted"}
+    }
+  ],
+  "retries": [
+    {
+      "name": "the latest message",
+      "rows": [{"id": 1, "turn": true, "message_id": "9", "parts": {"9": "x"}, "author": "8"}, {"id": 2}, {"id": 3, "turn": true, "message_id": "10", "parts": {"10": "old"}, "author": "7"}, {"id": 4, "tools": true}, {"id": 5}],
+      "parts": {"10": "old"}, "author": "7"
+    },
+    {
+      "name": "a message retried before",
+      "rows": [{"id": 1, "turn": true, "parts": {"10": "old"}, "author": "7"}, {"id": 2}],
+      "parts": {"10": "old"}, "author": "7"
+    },
+    {
+      "name": "a message saved before its text was tracked",
+      "rows": [{"id": 1, "turn": true, "message_id": "10"}, {"id": 2}],
+      "parts": {"10": ""}, "author": ""
+    },
+    {
+      "name": "a message without any identity",
+      "rows": [{"id": 1, "turn": true, "message_id": "9"}, {"id": 2}, {"id": 3, "turn": true}, {"id": 4}],
+      "parts": {}, "author": ""
+    },
+    {
+      "name": "messages next to each other are sent as one",
+      "rows": [{"id": 1, "turn": true, "message_id": "9"}, {"id": 2}, {"id": 3, "turn": true, "message_id": "10", "parts": {"10": "old"}, "author": "7"}, {"id": 4, "turn": true, "message_id": "11", "parts": {"11": "x"}, "author": "7"}],
+      "parts": {"10": "old", "11": "x"}, "author": "7"
+    },
+    {
+      "name": "messages of two people next to each other",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}, "author": "7"}, {"id": 2, "turn": true, "message_id": "11", "parts": {"11": "x"}, "author": "8"}],
+      "parts": {"10": "old", "11": "x"}, "author": ""
+    },
+    {
+      "name": "a message next to one without identity",
+      "rows": [{"id": 1, "turn": true, "author": "7"}, {"id": 2, "turn": true, "message_id": "10", "parts": {"10": "old"}, "author": "7"}],
+      "parts": {"": "", "10": "old"}, "author": "7"
+    },
+    {
+      "name": "messages the gateway had merged",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old", "11": "x"}, "author": "7"}, {"id": 2}],
+      "parts": {"10": "old", "11": "x"}, "author": "7"
+    },
+    {
+      "name": "a steered message saved by itself",
+      "rows": [{"id": 1, "turn": true, "message_id": "9"}, {"id": 2, "tools": true}, {"id": 3, "steered": {"10": "old"}, "author": "7"}, {"id": 4}],
+      "parts": {"10": "old"}, "author": "7"
+    },
+    {
+      "name": "a steered message inside a tool result",
+      "rows": [{"id": 1, "turn": true, "message_id": "9", "parts": {"9": "x"}, "author": "7"}, {"id": 2, "tools": true, "steered": {"10": "old"}, "author": "7"}, {"id": 3}],
+      "parts": {"9": "x"}, "author": "7"
+    },
+    {
+      "name": "a message carried by a summary",
+      "rows": [{"id": 1, "compacted": true, "turn": true, "message_id": "10", "parts": {"10": "old"}, "author": "7"}, {"id": 2, "compacted": true}, {"id": 3, "turn": true, "message_id": "10", "parts": {"10": "old"}, "author": "7", "text": "summary and old"}],
+      "parts": {"10": "old"}, "author": "7"
+    },
+    {
+      "name": "a notice after the answer",
+      "rows": [{"id": 1, "turn": true, "message_id": "10", "parts": {"10": "old"}, "author": "7"}, {"id": 2}, {"id": 3, "message_id": "10"}, {"id": 4}],
+      "parts": {"10": "old"}, "author": "7"
+    },
+    {
+      "name": "only summarised messages",
+      "rows": [{"id": 1, "compacted": true, "turn": true, "message_id": "10", "parts": {"10": "old"}, "author": "7"}, {"id": 2, "text": "summary"}],
+      "parts": {}, "author": ""
     }
   ],
   "sequences": [

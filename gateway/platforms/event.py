@@ -95,6 +95,8 @@ class MessageEvent:
     edit_applied: bool = False
     # The platform messages this event's text came from, as [message id, digest of what was typed, text].
     message_parts: List[List[str]] = field(default_factory=list)
+    # Who wrote those messages when the sender did not: /retry repeats someone else's. "" is unknown.
+    message_author: Optional[str] = None
 
     # Process-local admission receipt, never routing metadata or execution acknowledgement.
     _gateway_accepted: bool = field(default=False, init=False, repr=False, compare=False)

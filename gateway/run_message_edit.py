@@ -11,8 +11,8 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from gateway.edit_rollback import (
-    CONFIRM_TITLE, Edit, Row, Running, changed_text, confirm_text, decide, explain_text, failed_text,
-    newer, replace_waiting, rollback, stored_row, take,
+    CONFIRM_TITLE, Edit, Row, Running, author_of, changed_text, confirm_text, decide, explain_text, failed_text,
+    newer, replace_waiting, retried, rollback, stored_row, take,
 )
 from gateway.platforms.event import MessageEvent
 from gateway.run_shutdown import _log_suppressed
@@ -55,7 +55,7 @@ def message_digests(event: Any) -> Dict[str, str]:
 def message_metadata(event: Any) -> Dict[str, Any]:
     """What a stored turn keeps so a later edit can find it and be compared with it."""
     parts = message_digests(event)
-    return {"message_parts": parts, "message_author": event.source.user_id} if parts else {}
+    return {"message_parts": parts, "message_author": author_of(event)} if parts else {}
 
 
 def _row(message: Dict[str, Any], active: bool) -> Row:
@@ -100,7 +100,7 @@ class _EditedSession:
         if event is None or event.internal:
             return Running(steered=dict(turn.steered_messages), tools=tools), "internal"
         return Running(str(event.message_id or ""), message_digests(event), dict(turn.steered_messages),
-                       event.source.user_id or "", tools), str(event.edit_id or event.message_id)
+                       author_of(event), tools), str(event.edit_id or event.message_id or event.timestamp)
 
     def replace_queued(self) -> Optional[bool]:
         for waiting in (self.adapter._pending_messages.get(self.key), *self.state.conversation.queued_events):
@@ -278,6 +278,14 @@ class GatewayMessageEditMixin:
         if answering is session.adapter._session_tasks.get(session.key):
             await asyncio.wait({answering})  # a typed answer holds the session until it is dealt with
         await session.adapter._message_handler(event)
+
+    async def _retried_messages(self, session_id: str) -> Tuple[Dict[str, str], str]:
+        """The messages /retry is about to take out and send again, and their author."""
+        try:
+            return retried((await asyncio.to_thread(_read_rows, self.session_store, session_id))[1])
+        except Exception:  # the retry itself is worth more than a later edit of it
+            logger.warning("Edits of the message retried in %s will not be found", session_id, exc_info=True)
+            return {}, ""
 
     def _start_turn_worker(self, session_key: Optional[str], agent_holder: List[Any], run: Callable[[], Any]) -> Any:
         worker = TurnWorker(agent_holder, run)

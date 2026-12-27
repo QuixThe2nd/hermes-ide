@@ -92,6 +92,10 @@ def replace_part(parts: List[Part], text: str, edited: Part) -> Optional[Tuple[L
     return replaced, _joined(replaced)
 
 
+def author_of(event) -> str:
+    return (event.source.user_id if event.message_author is None else event.message_author) or ""
+
+
 def replace_waiting(waiting, event) -> Optional[bool]:
     """Swap an edited message's text where it waits for its turn. None when it is not there, False when
     its text can no longer be told apart from the others'."""
@@ -100,7 +104,7 @@ def replace_waiting(waiting, event) -> Optional[bool]:
     held = next((part for part in parts if part[0] == message_id), None)
     if held is None:
         return None
-    if held[1] == new_digest or (len(parts) == 1 and waiting.source.user_id != event.source.user_id):
+    if held[1] == new_digest or (len(parts) == 1 and author_of(waiting) not in ("", author_of(event))):
         return True
     replaced = replace_part(parts, waiting.text, [message_id, new_digest, event.text])
     if replaced is None:
@@ -135,7 +139,7 @@ class Row:
     tools: bool = False
 
     def holds(self, message_id: str) -> bool:
-        return self.turn and (message_id in self.parts or self.message_id == message_id)
+        return message_id in self.parts or (self.turn and self.message_id == message_id)
 
     def unchanged(self, edit: Edit) -> bool:
         stored = self.parts.get(edit.message_id)
@@ -172,6 +176,14 @@ class Running:
     author: str = ""
     tools: bool = False
 
+    def summarised(self, archived: Row, message_id: str) -> bool:
+        """An archived copy with another identity is from before /retry or an earlier edit."""
+        return archived.message_id == self.message_id and archived.parts.get(message_id) == self.parts[message_id]
+
+    def unsaved(self, saved: set) -> bool:
+        named = {*(self.parts or [self.message_id])} - {""}
+        return bool(named) and not named & saved
+
 
 @dataclass(frozen=True)
 class Decision:
@@ -201,9 +213,10 @@ def _held_turn(edit: Edit, parts: Dict[str, str], author: str, unchanged: bool, 
 def decide(edit: Edit, rows: List[Row], running: Optional[Running]) -> Decision:
     message_id = edit.message_id
     if running and message_id in running.parts:
-        copies = {rows[i].active: i for i in range(len(rows)) if rows[i].holds(message_id)}
+        copies = {row.active: i for i, row in enumerate(rows) if row.holds(message_id)}
+        summarised = True not in copies and False in copies and running.summarised(rows[copies[False]], message_id)
         return _held_turn(
-            edit, running.parts, running.author, running.parts[message_id] == edit.digest, True in copies or not copies,
+            edit, running.parts, running.author, running.parts[message_id] == edit.digest, not summarised,
         ) or _act(edit, rows, copies.get(True, -1), running)
     if running and message_id in running.steered:
         return _explain("steered", running.steered[message_id] == edit.digest)
@@ -212,10 +225,10 @@ def decide(edit: Edit, rows: List[Row], running: Optional[Running]) -> Decision:
             row = rows[i]
             if row.active != active:
                 continue
-            if message_id in row.steered:
-                return _explain("steered", row.steered[message_id] == edit.digest)
             if row.holds(message_id):
                 return _held_turn(edit, row.parts, row.author, row.unchanged(edit), active) or _act(edit, rows, i, running)
+            if message_id in row.steered:
+                return _explain("steered", row.steered[message_id] == edit.digest)
     return _IGNORE
 
 
@@ -224,14 +237,27 @@ def _act(edit: Edit, rows: List[Row], target: int, running: Optional[Running]) -
     for i, row in enumerate(rows):
         if not row.active:
             continue
-        saved |= {row.message_id, *row.steered}
+        saved |= {row.message_id, *row.parts, *row.steered}
         if 0 <= target <= i:
             tools = tools or row.tools
             later += i > target and (row.turn or bool(row.steered))
     if running:
         tools = tools or running.tools
-        later += len(({running.message_id} - {""} - saved)) + len(set(running.steered) - saved)
+        later += running.unsaved(saved) + len(set(running.steered) - saved)
     return Decision("confirm" if later else "rollback", "", rows[target].id if target >= 0 else 0, later, tools)
+
+
+def retried(rows: List[Row]) -> Tuple[Dict[str, str], str]:
+    """The messages /retry is about to run again, with their digests, and their author. It sends user rows
+    that follow each other as one text, so each of them is named; one without an id is named ""."""
+    parts, authors = {}, set()
+    for row in reversed([row for row in rows if row.active]):
+        if row.turn or (row.steered and not row.tools):
+            parts |= {**row.parts, **row.steered} or {row.message_id: ""}
+            authors.add(row.author)
+        elif parts:
+            break
+    return (parts, authors.pop() if len(authors) == 1 else "") if any(parts) else ({}, "")
 
 
 def _stamps(rows: List[Row]) -> List[Tuple[int, str]]:

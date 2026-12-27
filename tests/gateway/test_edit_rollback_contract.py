@@ -62,8 +62,9 @@ def test_replacement(case):
 
 def event_of(spec):
     files = spec["attachments"]
-    return SimpleNamespace(message_parts=spec["parts"], text=spec["text"], source=SimpleNamespace(user_id=spec["author"]),
-                           media_urls=files, media_types=files, media_text_inlined=files, message_type=bool(files))
+    return SimpleNamespace(message_parts=spec["parts"], text=spec["text"], source=SimpleNamespace(user_id="sender"),
+                           message_author=spec["author"], media_urls=files, media_types=files,
+                           media_text_inlined=files, message_type=bool(files))
 
 
 @cases("waiting")
@@ -82,6 +83,11 @@ def test_stored_message(case):
 @cases("decisions")
 def test_decision(case):
     assert er.decide(EDIT, rows_of(case["rows"]), running_of(case.get("running"))) == er.Decision(**case["decision"])
+
+
+@cases("retries")
+def test_retry(case):
+    assert er.retried(rows_of(case["rows"])) == (case["parts"], case["author"])
 
 
 class Session:

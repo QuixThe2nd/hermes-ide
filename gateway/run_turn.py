@@ -4476,6 +4476,7 @@ class GatewayTurnMixin:
                         if persist_user_timestamp is not None
                         else ts
                     ),
+                    "display_metadata": message_metadata(event) or None,
                 }
                 if persist_user_display_kind:
                     _user_entry["display_kind"] = persist_user_display_kind
@@ -4535,6 +4536,7 @@ class GatewayTurnMixin:
                             if persist_user_timestamp is not None
                             else ts
                         ),
+                        "display_metadata": message_metadata(event) or None,
                     }
                     if persist_user_display_kind:
                         _user_entry["display_kind"] = persist_user_display_kind

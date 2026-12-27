@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -62,6 +63,12 @@ type caseFile struct {
 		Running  *runningSpec `json:"running"`
 		Decision decisionSpec `json:"decision"`
 	} `json:"decisions"`
+	Retries []struct {
+		Name   string            `json:"name"`
+		Rows   []rowSpec         `json:"rows"`
+		Parts  map[string]string `json:"parts"`
+		Author string            `json:"author"`
+	} `json:"retries"`
 	Sequences []struct {
 		Name        string       `json:"name"`
 		Rows        []rowSpec    `json:"rows"`
@@ -231,6 +238,15 @@ func TestDecisionCases(t *testing.T) {
 	for _, c := range loadCases(t).Decisions {
 		if got := Decide(tableEdit, rowsOf(c.Rows), runningOf(c.Running)); got != Decision(c.Decision) {
 			t.Errorf("%s: Decide = %+v, want %+v", c.Name, got, c.Decision)
+		}
+	}
+}
+
+func TestRetryCases(t *testing.T) {
+	for _, c := range loadCases(t).Retries {
+		parts, author := Retried(rowsOf(c.Rows))
+		if !maps.Equal(parts, c.Parts) || author != c.Author {
+			t.Errorf("%s: Retried = %v by %q, want %v by %q", c.Name, parts, author, c.Parts, c.Author)
 		}
 	}
 }

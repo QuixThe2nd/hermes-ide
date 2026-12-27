@@ -33,7 +33,7 @@ func (w *Waiting) Replace(edit Edit, attachments []string) string {
 		return NotWaiting
 	}
 	alone := len(w.Parts) == 1
-	if w.Parts[held].Digest == edit.Digest || (alone && w.Author != edit.Author) {
+	if w.Parts[held].Digest == edit.Digest || (alone && !sameAuthor(w.Author, edit.Author)) {
 		return Settled
 	}
 	edited := Part{MessageID: edit.MessageID, Digest: edit.Digest, Text: edit.Text}

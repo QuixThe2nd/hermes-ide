@@ -253,6 +253,13 @@ type Running struct {
 	Tools     bool
 }
 
+// summarised reports whether an archived row is this reply's own message, which
+// means the reply was long enough to fold it into a summary. The archived copy
+// of a turn that /retry or an earlier edit ran again says nothing about it.
+func (r *Running) summarised(archived Row, messageID string) bool {
+	return archived.MessageID == r.MessageID && archived.Parts[messageID] == r.Parts[messageID]
+}
+
 // Decision is what to do about an edit. RowID is 0 when the message is running
 // but not saved, so there is nothing to rewind once the reply has stopped.
 type Decision struct {
@@ -271,8 +278,7 @@ func Decide(edit Edit, rows []Row, running *Running) Decision {
 				return Decision{Action: Ignore}
 			}
 			target := newestTurn(edit, rows, true)
-			if target < 0 && newestTurn(edit, rows, false) >= 0 {
-				// The reply was long enough to summarise its own message.
+			if old := newestTurn(edit, rows, false); target < 0 && old >= 0 && running.summarised(rows[old], edit.MessageID) {
 				return Decision{Action: Explain, Reason: Compacted}
 			}
 			if len(running.Parts) > 1 {
@@ -292,10 +298,11 @@ func Decide(edit Edit, rows []Row, running *Running) Decision {
 			if row.Active != active {
 				continue
 			}
-			if digest, held := row.Steered[edit.MessageID]; held {
-				return explain(Steered, digest == edit.Digest)
-			}
+			// A row /retry made out of a steered message holds it on its own.
 			if !row.holds(edit.MessageID) {
+				if digest, held := row.Steered[edit.MessageID]; held {
+					return explain(Steered, digest == edit.Digest)
+				}
 				continue
 			}
 			if !sameAuthor(row.Author, edit.Author) || row.unchanged(edit) {
@@ -326,12 +333,11 @@ func sameAuthor(stored, editor string) bool {
 	return stored == "" || stored == editor
 }
 
+// holds reports whether the row was saved for the message. A notice may borrow a
+// message id to reply to, but only a person's text names the messages in it.
 func (r Row) holds(messageID string) bool {
-	if !r.Turn {
-		return false // a notice may borrow a message id to reply to
-	}
 	_, part := r.Parts[messageID]
-	return part || r.MessageID == messageID
+	return part || r.Turn && r.MessageID == messageID
 }
 
 // unchanged compares digests, or stored text for a row saved without one.
@@ -352,6 +358,22 @@ func newestTurn(edit Edit, rows []Row, active bool) int {
 	return -1
 }
 
+// unsaved reports whether the reply answers a message that is not among the
+// saved ones yet. A message /retry sends again is known by its parts alone.
+func (r *Running) unsaved(saved map[string]bool) bool {
+	if len(r.Parts) == 0 {
+		return r.MessageID != "" && !saved[r.MessageID]
+	}
+	named := false
+	for id := range r.Parts {
+		if id != "" && saved[id] {
+			return false
+		}
+		named = named || id != ""
+	}
+	return named
+}
+
 func act(edit Edit, rows []Row, target int, running *Running) Decision {
 	decision := Decision{Action: RollBack}
 	saved := map[string]bool{edit.MessageID: true}
@@ -360,8 +382,10 @@ func act(edit Edit, rows []Row, target int, running *Running) Decision {
 			continue
 		}
 		saved[row.MessageID] = true
-		for id := range row.Steered {
-			saved[id] = true
+		for _, ids := range []map[string]string{row.Parts, row.Steered} {
+			for id := range ids {
+				saved[id] = true
+			}
 		}
 		if target < 0 || i < target {
 			continue
@@ -376,7 +400,7 @@ func act(edit Edit, rows []Row, target int, running *Running) Decision {
 	}
 	if running != nil {
 		decision.Tools = decision.Tools || running.Tools
-		if running.MessageID != "" && !saved[running.MessageID] {
+		if running.unsaved(saved) {
 			decision.Later++
 		}
 		for id := range running.Steered {

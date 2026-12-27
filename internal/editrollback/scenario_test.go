@@ -3,6 +3,7 @@ package editrollback
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"reflect"
 	"slices"
@@ -19,8 +20,9 @@ type chat struct {
 	reply   *Running
 	replyID string
 	replies int
-	text    string // what the running reply was asked
-	saved   bool   // whether the running reply has saved its message
+	text    string            // what the running reply was asked
+	echoed  map[string]string // messages named inside that text, after /retry
+	saved   bool              // whether the running reply has saved its message
 
 	said        []string
 	interrupted bool // whether the last edit cut a reply off
@@ -53,7 +55,7 @@ func (c *chat) start(id, text string) {
 	c.reply = &Running{
 		MessageID: id, Parts: map[string]string{id: Digest(text)}, Steered: map[string]string{}, Author: author,
 	}
-	c.text, c.saved = text, false
+	c.text, c.echoed, c.saved = text, nil, false
 }
 
 func (c *chat) save() {
@@ -62,7 +64,8 @@ func (c *chat) save() {
 	}
 	c.saved = true
 	c.add(Row{
-		Turn: true, MessageID: c.reply.MessageID, Parts: c.reply.Parts, Author: author, Text: c.text,
+		Turn: len(c.echoed) == 0, MessageID: c.reply.MessageID, Parts: c.reply.Parts, Steered: c.echoed,
+		Author: c.reply.Author, Text: c.text,
 	})
 }
 
@@ -80,6 +83,38 @@ func (c *chat) finish() {
 	c.save()
 	c.add(Row{Text: "answer to " + c.text})
 	c.reply, c.replyID = nil, ""
+}
+
+// asks reports whether a row is text /retry would send again.
+func asks(row Row) bool {
+	return row.Active && (row.Turn || len(row.Steered) > 0 && !row.Tools)
+}
+
+// retry removes the newest turn and sends its text again as a new message that
+// the platform knows nothing about. Messages next to each other go as one.
+func (c *chat) retry() bool {
+	last := len(c.rows) - 1
+	for last >= 0 && !asks(c.rows[last]) {
+		last--
+	}
+	if last < 0 {
+		return false
+	}
+	first := last
+	for first > 0 && asks(c.rows[first-1]) {
+		first--
+	}
+	parts, writer := Retried(c.rows)
+	var texts []string
+	echoed := map[string]string{}
+	for _, row := range c.rows[first : last+1] {
+		texts = append(texts, row.Text)
+		maps.Copy(echoed, row.Steered)
+	}
+	c.rows = append([]Row(nil), c.rows[:first]...)
+	c.start("", strings.Join(texts, "\n\n"))
+	c.reply.Parts, c.reply.Author, c.echoed = parts, writer, echoed
+	return true
 }
 
 // turn runs one message from start to end.
@@ -379,6 +414,55 @@ func TestMessagesThatCannotBeCutOut(t *testing.T) {
 	}
 }
 
+func TestEditingAMessageAfterRetry(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		build func(*chat)
+	}{
+		{"a plain message", func(c *chat) { c.turn("10", "old", true) }},
+		{"a message that ran again before", func(c *chat) { c.turn("10", "old", false); c.retry(); c.finish() }},
+		{"an edited message", func(c *chat) {
+			c.turn("10", "older", false)
+			c.current = newEdit("10", "old")
+			c.rows = c.rows[:2]
+			c.Run()
+			c.finish()
+		}},
+		{"a message carried by a summary", func(c *chat) {
+			c.turn("10", "old", false)
+			saved := c.rows[2]
+			c.rows[2].Active, c.rows[3].Active = false, false
+			saved.Text = "summary\n\nold"
+			c.add(saved)
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			for _, moment := range []string{"running", "saved", "answered"} {
+				s := &chat{}
+				s.turn("9", "first", false)
+				c.build(s)
+				if !s.retry() || s.reply.MessageID != "" || s.reply.Author != author {
+					t.Fatalf("retried as %+v", s.reply)
+				}
+				if moment != "running" {
+					s.save()
+				}
+				if moment == "answered" {
+					s.finish()
+				}
+				if older := s.decide(newEdit("9", "new")).decision; older.Action != Confirm || older.Later != 1 {
+					t.Errorf("%s: an older message is decided as %+v", moment, older)
+				}
+				s.editNow(t, "10", "new")
+				s.finish()
+				if got := s.active(); !slices.Equal(got, []string{"first", "answer to first", "new", "answer to new"}) {
+					t.Errorf("%s: conversation is %q", moment, got)
+				}
+			}
+		})
+	}
+}
+
 func TestFailuresNeverRunTheEditOnOldHistory(t *testing.T) {
 	for _, c := range []struct {
 		name    string
@@ -430,7 +514,7 @@ func TestRandomConversations(t *testing.T) {
 		for step := range 60 {
 			id := fmt.Sprintf("%d", 100+step)
 			text := "message " + id
-			switch random.IntN(9) {
+			switch random.IntN(10) {
 			case 0, 1:
 				if c.reply == nil {
 					texts[id] = text
@@ -480,11 +564,15 @@ func TestRandomConversations(t *testing.T) {
 				case Confirm:
 					asked = append(asked, p)
 				}
+			case 9:
+				if c.reply == nil && c.retry() {
+					outcomes["retried"]++
+				}
 			}
 			checkConversation(t, seed, step, c)
 		}
 	}
-	for _, outcome := range []string{Ignore, Explain, Confirm, RollBack, "applied", "refused", "failed"} {
+	for _, outcome := range []string{Ignore, Explain, Confirm, RollBack, "applied", "refused", "failed", "retried"} {
 		if outcomes[outcome] == 0 {
 			t.Errorf("no random conversation reached %q: %v", outcome, outcomes)
 		}
@@ -547,18 +635,27 @@ func checkApply(t *testing.T, seed uint64, step int, c *chat, p pending, texts m
 }
 
 // checkConversation holds at every moment: the model never sees two copies of
-// one message.
+// one message, and an edit of a message it does see is never met with silence.
 func checkConversation(t *testing.T, seed uint64, step int, c *chat) {
 	t.Helper()
 	copies := map[string]int{}
 	for _, row := range c.rows {
-		if row.Active && row.Turn && row.MessageID != "" {
-			copies[row.MessageID]++
+		if !row.Active {
+			continue
+		}
+		ids := map[string]string{}
+		maps.Copy(ids, row.Parts)
+		maps.Copy(ids, row.Steered)
+		for id := range ids {
+			copies[id]++
 		}
 	}
 	for id, count := range copies {
 		if count > 1 {
 			t.Fatalf("seed %d step %d: message %s is in the conversation %d times", seed, step, id, count)
+		}
+		if got := Decide(newEdit(id, "never said"), c.rows, c.reply); got.Action == Ignore {
+			t.Fatalf("seed %d step %d: an edit of message %s goes unanswered", seed, step, id)
 		}
 	}
 }

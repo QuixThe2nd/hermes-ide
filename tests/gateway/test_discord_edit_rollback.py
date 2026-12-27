@@ -22,6 +22,7 @@ if not hasattr(sys.modules.get("discord"), "__file__"):
 
 import discord
 
+from agent.context_compressor import _SUMMARY_END_MARKER, HISTORICAL_TASK_HEADING, SUMMARY_PREFIX
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from hermes_state import SessionDB
 from openai.types.chat import ChatCompletion
@@ -388,12 +389,23 @@ async def steered(world):
     await until(lambda: not world.runner._is_session_running(KEY))
 
 
+async def retried_together(world):
+    await world.say(("10", "first"))
+    for message_id, text in (("11", "second"), ("12", "third")):  # two turns that ended without an answer
+        world.db.append_message(world.session_id, "user", text, platform_message_id=message_id, display_metadata={
+            "message_parts": {message_id: ""}, "message_author": ALICE})
+    world.discord.send("13", "/retry")
+    await until(lambda: len(world.model.asked) == 2)
+    await world.idle()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("arrange, message_id, reason", [
     (compacted, "11", "is now part of a summary"),
     (merged, "12", "was handled together with others"),
     (steered, "12", "was added to a reply already in progress"),
-], ids=["compacted", "merged", "steered"])
+    (retried_together, "12", "was handled together with others"),
+], ids=["compacted", "merged", "steered", "retried-together"])
 async def test_a_message_that_cannot_be_cut_out_is_left_alone(world, arrange, message_id, reason):
     await arrange(world)
     before, asked = world.history, len(world.model.asked)
@@ -401,6 +413,34 @@ async def test_a_message_that_cannot_be_cut_out_is_left_alone(world, arrange, me
     await world.says(f"Your edit was not applied: that message {reason}, so the conversation cannot be rolled "
                      "back to it. Nothing was changed.")
     assert world.history == before and len(world.model.asked) == asked
+
+
+async def behind_summary(world):
+    """Both turns were folded into a summary that the last message now follows in one row."""
+    await world.say(("10", "first"), ("11", "second"))
+    turn = [row for row in world.db.get_messages(world.session_id) if row["role"] == "user"][-1]
+    summary = f"{SUMMARY_PREFIX}\n{HISTORICAL_TASK_HEADING}\nfirst\n\n{_SUMMARY_END_MARKER}"
+    world.db.archive_and_compact(world.session_id, [
+        {**turn, "content": f"{summary}\n\nsecond"}, {"role": "assistant", "content": "answer to second"}])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arrange", ["plain", "behind-summary", "failed"])
+async def test_a_retried_message_can_still_be_edited(world, monkeypatch, arrange):
+    await (world.say(("10", "first"), ("11", "second")) if arrange == "plain" else behind_summary(world))
+    posted = len(world.discord.posts)
+    with monkeypatch.context() as patched:
+        if arrange == "failed":
+            patched.setattr(world.runner, "_run_agent", AsyncMock(side_effect=RuntimeError("broken")))
+        world.discord.send("12", "/retry", author=BOB)
+        await until(lambda: len(world.discord.posts) > posted)
+        await world.idle()
+    assert world.history[-1] == "second" and len(world.history) == 2
+    world.discord.edit("11", "changed")
+    await until(lambda: len(world.model.asked) == (3 if arrange == "failed" else 4))
+    await world.idle()
+    assert world.discord.texts.count(DONE) == 1 and world.history[-1] == "changed" and len(world.history) == 2
+    assert world.model.asked[-1][-1].endswith("changed") and "second" not in " ".join(world.model.asked[-1])
 
 
 @pytest.mark.asyncio
