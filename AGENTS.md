@@ -1,14 +1,16 @@
-# Hermes Agent - Development Guide
+# Mesmer - Development Guide
 
-Instructions for AI coding assistants and developers working on the hermes-agent codebase.
+Instructions for AI coding assistants and developers working on the Mesmer (hermes-agent) codebase.
 This root file holds only what applies everywhere. Each area has its own `AGENTS.md` (aim for
 ~8k chars; `agent/subdirectory_hints.py` delivers up to 32k and truncates head/tail with a warning
 past that); see the **routing table** at the end and read the area file before editing in that area.
 
 **Never give up on the right solution.**
 
-## What Hermes Is
+## What Mesmer Is
 
+Mesmer is a fork of [Hermes Agent](https://github.com/NousResearch/hermes-agent) by Nous Research; its
+commands, paths, config and Python names are still `hermes`, and this guide calls it Hermes.
 Hermes is a personal AI agent that runs the same agent core across a CLI, a
 messaging gateway (Discord, Slack, and ~20 other platforms), a TUI,
 and an Electron desktop app. It learns across sessions (memory + skills),
@@ -26,8 +28,8 @@ browser.
 >
 > **Independent fork:** NousResearch/hermes-agent is historical ancestry, not an update source.
 > Scheduled automation and `hermes update` must not import, merge, or push Nous changes, nor offer
-> to add that upstream remote. Updates follow the configured origin; Hermes IDE's default is
-> `QuixThe2nd/hermes-ide`. Modules may be independently replaced while substantial overlap and all
+> to add that upstream remote. Updates follow the configured origin; Mesmer's default is
+> `QuixThe2nd/mesmer`. Modules may be independently replaced while substantial overlap and all
 > existing licensing, copyright, and attribution notices remain.
 
 Two invariants shape almost every design decision and are the lens for reviewing any change:
@@ -57,7 +59,7 @@ coding lane and delegated agent receives automatically; read it before your firs
 
 ## Go-only feature implementation
 
-Every coding agent and subagent implementing a new hermes-ide feature writes
+Every coding agent and subagent implementing a new Mesmer feature writes
 the new functionality in Go — never production Python. Existing Python may be
 migrated or deleted while moving toward a 100% Go codebase; do not grow it.
 `.github/workflows/go-line-balance.yml` enforces this mechanically: every PR

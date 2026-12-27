@@ -239,6 +239,7 @@ stdenv.mkDerivation (finalAttrs: {
       [
         "hermes"
         "hermes-agent"
+        "mesmer"
       ]
     }
 

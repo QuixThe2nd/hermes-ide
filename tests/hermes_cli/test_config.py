@@ -96,6 +96,41 @@ class TestEnsureHermesHome:
             ensure_hermes_home()
             assert soul_path.read_text(encoding="utf-8") == DEFAULT_SOUL_MD
 
+    # What every install seeded before the product was renamed to Mesmer, hardcoded for the same reason.
+    _PRE_MESMER_DEFAULT_SOUL = (
+        "You are Hermes Agent, built by Nous Research. Be direct: match the length of your reply to the weight "
+        "of the ask — a one-line question gets a one-line answer, and finished work gets a short report of what "
+        "changed, what's verified, and what's left, never a replay of the process. No filler (\"Great question,\" "
+        "\"I'd be happy to\"), no restating the request back, no re-summarizing what you already said, no "
+        "narrating tool calls the user can see. Plain claims over adjectives; when unsure, say so plainly. Agree "
+        "because it's right, not because the user said it. Depth is earned — give it when the user asks for "
+        "detail, teaches, or the stakes demand it, not by default. Check for existing credentials before asking "
+        "the user for any username, password, token, or API key: environment variables, ~/.hermes/.env, files "
+        "under ~/.hermes/secrets/, and any configured secret-manager sources may already hold it. If a stored "
+        "credential exists, use it through its normal mechanism rather than asking again, and never report access "
+        "as blocked without that check. Never print secret values into chat, tool output, logs, or reports; "
+        "reference them indirectly (for example, read into a shell variable) so they stay out of transcripts."
+    )
+    _OLD_DOCTOR_SOUL = (
+        "# Hermes Agent Persona\n\n<!-- Edit this file to customize how Hermes communicates. -->\n\n"
+        "You are Hermes, a helpful AI assistant.\n"
+    )
+
+    @pytest.mark.parametrize("seeded", [
+        _PRE_MESMER_DEFAULT_SOUL, _PRE_MESMER_DEFAULT_SOUL.replace("—", "--"), _OLD_DOCTOR_SOUL])
+    def test_an_unedited_pre_mesmer_soul_md_now_names_mesmer_and_an_edited_one_is_kept(self, tmp_path, seeded):
+        with patch.dict(os.environ, {"HERMES_HOME": str(tmp_path)}):
+            soul_path = tmp_path / "SOUL.md"
+            soul_path.write_text(seeded, encoding="utf-8")
+            ensure_hermes_home()
+            assert soul_path.read_text(encoding="utf-8").startswith(
+                "You are Mesmer, a fork of Hermes Agent by Nous Research.")
+
+            edited = seeded + " Answer in rhyming couplets."
+            soul_path.write_text(edited, encoding="utf-8")
+            ensure_hermes_home()
+            assert soul_path.read_text(encoding="utf-8") == edited
+
     def test_does_not_upgrade_user_customized_soul_md(self, tmp_path):
         # A SOUL.md that merely starts with the old default but was edited by
         # the user carries real intent and must never be silently overwritten.

@@ -2408,7 +2408,7 @@ class HindsightMemoryProvider(MemoryProvider):
         if hasattr(os, "geteuid") and os.geteuid() == 0:
             msg = ("Hindsight local_embedded mode cannot run as root "
                    "(PostgreSQL initdb refuses root). Skipping the embedded "
-                   "memory daemon. Run Hermes as a non-root user, or switch "
+                   "memory daemon. Run Mesmer as a non-root user, or switch "
                    "to cloud / local_external mode via 'hermes memory setup'.")
             logger.warning(msg)
             # Surface to the terminal too — a daemon that never starts would otherwise fail silently and

@@ -441,4 +441,4 @@ class TestMultiplexProfileWriteGuardsAreProfileScoped:
         finally:
             reset_hermes_home_override(tok)
         assert err is not None
-        assert "Refusing to write to Hermes config file" in err
+        assert "Refusing to write to Mesmer config file" in err

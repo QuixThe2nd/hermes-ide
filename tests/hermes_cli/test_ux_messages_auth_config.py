@@ -61,7 +61,7 @@ class TestConfigGuardCopy:
             config_mod.require_parseable_user_config()
 
         msg = str(excinfo.value)
-        assert msg.startswith("Hermes stopped because your settings file")
+        assert msg.startswith("Mesmer stopped because your settings file")
         assert "`hermes config edit`" in msg and "--ignore-user-config" in msg
         assert "non-interactive" not in msg and "built-in defaults" not in msg
         assert "Details:" in msg

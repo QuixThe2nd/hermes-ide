@@ -67,7 +67,7 @@ def generate_bash(parser: argparse.ArgumentParser) -> str:
                 f"            return\n"
                 f"            ;;")
     cases_str = "\n".join(cases)
-    return f"""# Hermes Agent bash completion
+    return f"""# Mesmer bash completion
 # Add to ~/.bashrc:
 #   eval "$(hermes completion bash)"
 
@@ -105,7 +105,7 @@ _hermes_completion() {{
     fi
 }}
 
-complete -F _hermes_completion hermes
+complete -F _hermes_completion hermes mesmer
 """
 
 
@@ -152,8 +152,8 @@ def generate_zsh(parser: argparse.ArgumentParser) -> str:
                 f"                    _describe '{cmd} command' {safe}_cmds\n"
                 f"                    ;;")
     sub_cases_str = "\n".join(sub_cases)
-    return f"""#compdef hermes
-# Hermes Agent zsh completion
+    return f"""#compdef hermes mesmer
+# Mesmer zsh completion
 # Add to ~/.zshrc:
 #   eval "$(hermes completion zsh)"
 
@@ -193,7 +193,7 @@ _hermes() {{
     esac
 }}
 
-compdef _hermes hermes
+compdef _hermes hermes mesmer
 """
 
 
@@ -201,7 +201,7 @@ def generate_fish(parser: argparse.ArgumentParser) -> str:
     subcommands = _sorted_subcommands(parser)
     top_cmds_str = " ".join(cmd for cmd, _ in subcommands)
     lines: list[str] = [
-        "# Hermes Agent fish completion",
+        "# Mesmer fish completion",
         "# Add to your config:",
         "#   hermes completion fish | source",
         "",
@@ -217,6 +217,7 @@ def generate_fish(parser: argparse.ArgumentParser) -> str:
         "",
         "# Disable file completion by default",
         "complete -c hermes -f",
+        "complete -c mesmer -w hermes",
         "",
         "# Complete profile names after -p / --profile",
         "complete -c hermes -f -s p -l profile"

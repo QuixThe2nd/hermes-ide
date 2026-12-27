@@ -448,7 +448,7 @@ class TestSetupProvisioning:
         assert "Your AI has always had a reply box. This gives it an opening line." in embed[
             "description"
         ]
-        assert embed["footer"]["text"] == "Started by your Hermes agent via Hermes Starts"
+        assert embed["footer"]["text"] == "Started by your Mesmer agent via Hermes Starts"
 
     def test_single_guild_auto_detect(self, hermes_starts_module, token_env, discord_router):
         discord_router.guilds = [{"id": "solo-guild", "name": "Only Server"}]

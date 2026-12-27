@@ -62,7 +62,7 @@ var Toolsets = []string{
 // no maintainer names, channel ids, host paths, host-specific tool names, or
 // skill references. [SILENT] is the scheduler's delivery-suppression marker
 // for the common nothing-to-say run.
-const Prompt = `You are waking up on a schedule to decide whether Hermes should START a conversation with the user — not to answer one.
+const Prompt = `You are waking up on a schedule to decide whether Mesmer should START a conversation with the user — not to answer one.
 
 Look over recent activity for anything worth opening a conversation about: recent conversations and session history, finished job results, anything you noticed while working. The bar is honest and substantive — an observation, idea, question, joke, compliment, piece of feedback, disagreement, or a genuine check-in. Something worth texting first, in your own voice.
 

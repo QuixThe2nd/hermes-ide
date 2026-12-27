@@ -1077,7 +1077,7 @@ def _dispatch_claude_background(
         model=model_name or None,
         note=workstart_bridge.claude_acceptance_note(),
         control_hint=(
-            "The run streams to a JSONL log under the Hermes home directory; "
+            "The run streams to a JSONL log under the Mesmer home directory; "
             "its path is delivered with the result."
         ),
     )
@@ -1124,7 +1124,7 @@ DELEGATE_CLAUDE_AGENT_SCHEMA = {
         "the claude-kimi wrapper when Kimi is the target writer (request a "
         "model containing 'kimi'). The CLI performs code edits, terminal "
         "commands, and multi-step dev work inside the specified repository "
-        "directory. Stdout is captured as JSON in a log under the Hermes "
+        "directory. Stdout is captured as JSON in a log under the Mesmer "
         "home directory. Available only when the relevant wrapper binary is "
         "installed."
     ),

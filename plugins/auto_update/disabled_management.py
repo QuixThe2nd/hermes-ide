@@ -12,11 +12,11 @@ def register_disabled(ctx) -> None:
 
     ctx.register_cli_command(
         name="auto_update",
-        help="Unattended Hermes update scheduler (Linux/systemd)",
+        help="Unattended Mesmer update scheduler (Linux/systemd)",
         setup_fn=register_management_cli,
         handler_fn=management_auto_update_command,
         description=(
-            "Manage the Hermes auto-update scheduler while the plugin is disabled "
+            "Manage the Mesmer auto-update scheduler while the plugin is disabled "
             "in config (status, enable, disable, reconcile)."
         ),
     )

@@ -23,7 +23,7 @@ from tools.binary_extensions import (
 from tools.file_tools_paths import _expand_tilde, _resolve_path_for_task
 from tools.file_tools_read_tracking import _has_full_write_baseline, _read_mtime_drifted
 
-# Fork (hermes-ide): NO sensitive-system-path write refusal. write_file/patch do
+# Fork (Mesmer): NO sensitive-system-path write refusal. write_file/patch do
 # not refuse /etc, /boot, /usr/lib/systemd, or docker.sock paths — this is a
 # root-owned single-operator distribution and the refusal just forced a
 # /tmp + cp detour (fork commit 8b974bb3aa). Kept: the Hermes config-file write
@@ -188,7 +188,7 @@ def _check_sensitive_path(filepath: str, task_id: str = "default") -> str | None
         if _agent_config_writes_permitted():
             return None
         return (
-            f"Refusing to write to Hermes config file: {filepath}\n"
+            f"Refusing to write to Mesmer config file: {filepath}\n"
             "Agent cannot modify security-sensitive configuration. "
             "Edit ~/.hermes/config.yaml directly or use 'hermes config' instead.")
     return None

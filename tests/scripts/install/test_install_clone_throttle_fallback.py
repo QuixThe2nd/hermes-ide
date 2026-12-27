@@ -70,3 +70,21 @@ clone_repo
         assert result.returncode == 0, result.stdout + result.stderr
         assert (dest / "README").read_text() == "complete checkout\n"
     assert not list(tmp_path.glob(".hermes-clone-*"))
+
+
+def test_a_new_install_clones_mesmer_over_ssh_then_https(tmp_path):
+    attempts = tmp_path / "attempts"
+    env = dict(
+        os.environ, HOME=tmp_path.as_posix(), HERMES_HOME=(tmp_path / "home").as_posix(),
+        HERMES_INSTALL_DIR=(tmp_path / "install").as_posix())
+    script = f'''source {shlex.quote((ROOT / 'scripts/install.sh').as_posix())} --manifest
+sleep() {{ :; }}
+git() {{ printf '%s\\n' "$@" | grep github.com >> {shlex.quote(attempts.as_posix())}; return 1; }}
+clone_repo
+'''
+    result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=30)
+
+    assert result.returncode != 0  # every clone was refused
+    ssh, *https = attempts.read_text().splitlines()
+    assert ssh == "git@github.com:QuixThe2nd/mesmer.git"
+    assert set(https) == {"https://github.com/QuixThe2nd/mesmer.git"}

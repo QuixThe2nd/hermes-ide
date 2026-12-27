@@ -96,7 +96,7 @@ def _short(sha: str) -> str:
 def render_code_delta_note(old_sha: str, new_sha: str, commits: str, stat: str) -> str:
     """The delta framing: both builds, the commits, the stat, the terminal pointer."""
     return (
-        f"[System note: The Hermes gateway build changed since the previous turns of "
+        f"[System note: The Mesmer gateway build changed since the previous turns of "
         f"this conversation: they ran build {_short(old_sha)}, this process runs build "
         f"{_short(new_sha)}. Commits between the two builds:\n{commits}\n"
         f"Changed files:\n{stat}\n"
@@ -113,7 +113,7 @@ def unavailable_note(old_sha: str, new_sha: str, reason: str) -> str:
     """
     if reason == REASON_GIT_FAILED:
         return (
-            f"[System note: The Hermes gateway build changed since the previous turns of "
+            f"[System note: The Mesmer gateway build changed since the previous turns of "
             f"this conversation: they ran build {_short(old_sha)}, this process runs build "
             f"{_short(new_sha)}. The code delta between the two builds could not be "
             f"computed: {reason}. The full diff is available via terminal "

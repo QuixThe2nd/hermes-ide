@@ -427,7 +427,7 @@ def format_status(result: ReconcileResult, *, cfg: Optional[Mapping[str, object]
     bind = str(cfg.get("bind") or "0.0.0.0")
     port = int(cfg.get("port") or 8787)
     lines = [
-        f"Hermes Claude Code run viewer ({home})",
+        f"Mesmer Claude Code run viewer ({home})",
         f"  Unit: {SERVICE_NAME}",
         f"  Scope: {'system' if result.scope and result.scope.system else 'user'}",
         f"  Bind: {bind}:{port}",

@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Sequence
 
+from hermes_constants import CLI_COMMAND_NAMES
+
 log = logging.getLogger(__name__)
 
 # Only this desired state auto-restarts; everything else (startup_failed, starting, stopped,
@@ -187,7 +189,7 @@ def _strip_container_argv_prefix(argv: Sequence[str]) -> list[str]:
         args = args[1:]
     if args and args[0].endswith("entrypoint-dispatch.sh"):  # non-PID-1 dispatch shim
         args = args[1:]
-    if args and Path(args[0]).name == "hermes":  # the wrapper re-execs `hermes <subcommand>`
+    if args and Path(args[0]).name in CLI_COMMAND_NAMES:  # the wrapper re-execs `hermes <subcommand>`
         args = args[1:]
     return args
 

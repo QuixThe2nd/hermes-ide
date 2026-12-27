@@ -15,6 +15,8 @@ import sys
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Set, Tuple
 
+from hermes_constants import CLI_COMMAND_NAMES
+
 try:  # Hard dependency, but tolerate scaffold-phase imports before pip install.
     import psutil
 except ImportError:  # pragma: no cover - stripped/scaffold installs only
@@ -29,7 +31,7 @@ def read_only_db_uri(db_path) -> str:
 
 logger = logging.getLogger(__name__)
 
-_HERMES_EXECUTABLES = frozenset({"hermes", "hermes-agent"})
+_HERMES_EXECUTABLES = CLI_COMMAND_NAMES | {"hermes-agent"}
 _HERMES_PYTHON_MODULES = frozenset({"hermes_cli.main"})
 _HERMES_PYTHON_SCRIPTS = frozenset({"hermes_cli/main.py", "run_agent.py"})
 _PYTHON_SHORT_OPTIONS_WITH_OPERANDS = frozenset({"Q", "W", "X"})

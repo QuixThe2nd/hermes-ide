@@ -129,7 +129,7 @@ def _print_setup_summary(config: dict, hermes_home):
         resolve_provider()
     except Exception:
         print()
-        _setup.print_warning("No inference provider is configured — Hermes cannot chat yet.")
+        _setup.print_warning("No inference provider is configured — Mesmer cannot chat yet.")
         _setup._info("  Finish setup with `hermes model` to pick a provider and model.")
 
     print()

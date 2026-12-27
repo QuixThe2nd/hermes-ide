@@ -1,6 +1,6 @@
 # Fork coding conventions (lane edition)
 
-Applies when working in a hermes-agent / hermes-ide tree. The publishing agent
+Applies when working in a Mesmer or hermes-agent tree. The publishing agent
 owns merging and PR mechanics; you own the code and its tests.
 
 ## Ownership

@@ -6,7 +6,7 @@
 
 discord_home_server:
   # Empty string = feature disabled. Set by /sethomeserver (or by hand) to the
-  # Discord guild (server) ID that Hermes should treat as the home server.
+  # Discord guild (server) ID that Mesmer should treat as the home server.
   # Moving to a different guild requires an explicit `/sethomeserver confirm`.
   guild_id: ""
 

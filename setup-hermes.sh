@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================================================
-# Hermes Agent Setup Script — THE dev-environment entry point.
+# Mesmer Setup Script — THE dev-environment entry point.
 # ============================================================================
 # Sets up the pm-managed development environment from a fresh clone:
 #   1. Stage the pinned uv from pm/lock.json (sha256-verified, into the pm
@@ -31,7 +31,7 @@ cd "$SCRIPT_DIR"
 export UV_NO_CONFIG=1
 
 echo ""
-echo -e "${CYAN}☤ Hermes Agent Setup${NC}"
+echo -e "${CYAN}☤ Mesmer Setup${NC}"
 echo ""
 
 # ============================================================================
@@ -181,6 +181,13 @@ if [ -n "$HERMES_BIN" ] && [ "$os" != win32 ]; then
     mkdir -p "$HOME/.local/bin"
     ln -sf "$HERMES_BIN" "$HOME/.local/bin/hermes"
     echo -e "${GREEN}✓${NC} Symlinked hermes → ~/.local/bin/hermes"
+    mesmer_link="$HOME/.local/bin/mesmer"
+    if [ ! -e "$mesmer_link" ] && [ ! -L "$mesmer_link" ]; then
+        ln -s hermes "$mesmer_link"
+        echo -e "${GREEN}✓${NC} Symlinked mesmer → ~/.local/bin/mesmer"
+    elif [ "$(readlink "$mesmer_link")" != "hermes" ]; then
+        echo -e "${YELLOW}⚠${NC} ~/.local/bin/mesmer already exists and is not this program's command; left it unchanged (use 'hermes')"
+    fi
 fi
 
 if [ "$os" != win32 ]; then

@@ -295,17 +295,17 @@ func FailureCauseGloss(reason, subject, possessive string) (string, bool) {
 // SiteFailureCodes that a loop site renders itself (empty_response is worded
 // by turn_explainers.py, session_busy by the lease).
 var failureCodeCopy = map[string]string{
-	"context_overflow": "This conversation has grown too long for {model} to read, and Hermes couldn't shrink " +
+	"context_overflow": "This conversation has grown too long for {model} to read, and Mesmer couldn't shrink " +
 		"it enough automatically. Start a new session with /new (your history is kept), or try " +
 		"/compress once more. Switching to a model with a bigger context window also works.",
 	"truncated": "The model's reply was cut off before it finished (it hit its output length limit), so " +
-		"Hermes didn't run the incomplete action. Nothing was changed. Send `continue`, ask for " +
+		"Mesmer didn't run the incomplete action. Nothing was changed. Send `continue`, ask for " +
 		"the work in smaller steps, or raise max_tokens for this model.",
 	"invalid_response": "{label} sent back an empty or broken reply {attempts} times — it is probably overloaded " +
 		"or rate-limiting you. " + nextStepsRetry + "\n\nDetails: {detail}",
-	"loop_error": "Hermes hit repeated errors and stopped this turn so it wouldn't keep retrying. " +
+	"loop_error": "Mesmer hit repeated errors and stopped this turn so it wouldn't keep retrying. " +
 		nextStepsLoop + "\n\nDetails: {detail}",
-	"interpreter_shutdown": "Hermes was shutting down and stopped this turn. Your conversation is saved — reopen " +
+	"interpreter_shutdown": "Mesmer was shutting down and stopped this turn. Your conversation is saved — reopen " +
 		"it{resume} and send your message again.",
 }
 
@@ -317,21 +317,21 @@ var failureCodeCopy = map[string]string{
 // session must not be auto-reset.
 var oneOffCopy = map[string]string{
 	"payload_too_large": "This conversation (including attachments) has grown too large to send to {model}, and " +
-		"Hermes couldn't shrink it enough automatically. Start a new session with /new (your " +
+		"Mesmer couldn't shrink it enough automatically. Start a new session with /new (your " +
 		"history is kept), or try /compress once more.",
 	"compression_disabled": "This conversation is too long for {model} and automatic shrinking is turned off in " +
 		"your settings (compression.enabled). Run /compress to shrink it now, /new to start " +
 		"fresh, or pick a model with a bigger context window.",
 	"server_context_rejection": "The model server rejected this request as too large, but this conversation is only " +
-		"about {tokens:,} tokens — well under the {window:,}-token window Hermes knows for " +
+		"about {tokens:,} tokens — well under the {window:,}-token window Mesmer knows for " +
 		"{model} — so shrinking it would not help. Another request on the same server (for " +
 		"example a background memory review from an earlier session) was probably holding its " +
-		"capacity, or the server runs {model} with a smaller window than Hermes assumes. Wait a " +
+		"capacity, or the server runs {model} with a smaller window than Mesmer assumes. Wait a " +
 		"moment and send /retry; if it keeps happening, check the server's context setting.",
 	"stream_dropped_tool_call": "The connection to {label} kept dropping while the model was writing a large action, " +
 		"so nothing was run. Check your network and send /retry; asking for the file in smaller " +
 		"pieces also helps.",
-	"local_processing_error": "Hermes hit an internal error while handling the model's reply and stopped this turn. " +
+	"local_processing_error": "Mesmer hit an internal error while handling the model's reply and stopped this turn. " +
 		nextStepsLoop + "\n\nDetails: {detail}",
 	"reasoning_only": "⚠️ {model} spent all of its output budget thinking and never wrote an answer. Lower " +
 		"its reasoning effort with `/reasoning low`, or switch to a different model with /model. " +

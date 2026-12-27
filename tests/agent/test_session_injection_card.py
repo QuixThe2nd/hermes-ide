@@ -214,7 +214,9 @@ def base_system_prompt():
 
     Vendored verbatim from ``git show 6ac6f2c9:agent/system_prompt.py`` (blob
     99929f40c226e0de57942990aeded6b24526dcb7) because hosted CI checks out
-    depth 1 and the historical commit is not fetchable at test time.
+    depth 1 and the historical commit is not fetchable at test time. The file
+    stays verbatim; the product's later rename to Mesmer is applied to its
+    profile line here, so every other byte is still compared.
     """
     import importlib.util
     from pathlib import Path
@@ -226,6 +228,9 @@ def base_system_prompt():
     spec = importlib.util.spec_from_file_location("system_prompt_base", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    vendored_profile_line = module._active_profile_line
+    module._active_profile_line = lambda agent: vendored_profile_line(agent).replace(
+        "Active Hermes profile:", "Active Mesmer profile:", 1)
     return module
 
 

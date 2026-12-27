@@ -154,9 +154,9 @@ TEMPLATE: Dict[str, ModuleSpec] = {
         legacy_categories=("Chat",),
         embed_title="💬 Lounges",
         embed_description=(
-            "This inbox is where Hermes starts conversations when it has "
+            "This inbox is where Mesmer starts conversations when it has "
             "something to tell you. The outbox is for messages you hand off "
-            "to Hermes. Cron deliveries, cross-platform messages, and gateway "
+            "to Mesmer. Cron deliveries, cross-platform messages, and gateway "
             "lifecycle pings land in the Notifications category instead."
         ),
     ),
@@ -172,7 +172,7 @@ TEMPLATE: Dict[str, ModuleSpec] = {
         legacy_categories=("Honcho Memory", "Honcho Memories"),
         embed_title="🧠 Memories",
         embed_description=(
-            "What Hermes remembers about you, out in the open: facts you "
+            "What Mesmer remembers about you, out in the open: facts you "
             "stated outright, deductions it inferred, patterns it noticed "
             "across sessions, and contradictions it flagged. The memory "
             "system appends here as it learns — nothing needs a reply."
@@ -193,7 +193,7 @@ TEMPLATE: Dict[str, ModuleSpec] = {
         embed_description=(
             "Each voice channel is named after how much of that subscription's "
             "quota is left and when it resets, and the category orders them by "
-            "spendability — the same score the fallback router uses. Hermes "
+            "spendability — the same score the fallback router uses. Mesmer "
             "keeps the names up to date automatically."
         ),
     ),
