@@ -557,11 +557,14 @@ class GatewayGoalsMixin:
                 text=wakeup, message_type=MessageType.TEXT,
                 source=source, internal=True, message_id=_anchor,
             )
-            await adapter.handle_message(synth_event)
-            # Slash-command loops dispatch through the command path and never hit the post-turn
-            # completion hook — complete the tick immediately (caps + scheduling).
             if wakeup.lstrip().startswith("/"):
+                # A command may run inline without an admission receipt, and it never hits the
+                # post-turn completion hook: complete the tick immediately (caps + scheduling).
+                await adapter.handle_message(synth_event)
                 await self._run_in_executor_with_context(mgr.complete_tick, "")
+            else:
+                from gateway.wake import admit_internal_event
+                await admit_internal_event(adapter, synth_event)
         except Exception as exc:
             logger.warning("loop wakeup injection failed for %s: %s", sid, exc)
             with suppress(Exception):

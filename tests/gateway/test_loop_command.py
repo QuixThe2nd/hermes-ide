@@ -405,6 +405,24 @@ async def test_loop_wakeup_watcher_runs_every_sessiondb_call_off_loop_thread(loo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prompt, counted", [("check the build", 0), ("/status", 1)])
+async def test_a_loop_wakeup_without_a_receipt_never_blocks_the_loop(loop_env, prompt, counted):
+    """No turn will complete the tick of a refused prompt, so it is rolled back. A command may
+    run inline without a receipt and counts."""
+    runner = _make_runner()
+    runner._running_agents = {}
+    runner.adapters = {Platform.DISCORD: SimpleNamespace(handle_message=AsyncMock())}
+    runner._build_process_event_source = lambda evt: SimpleNamespace(chat_id="chat-loop", thread_id=None)
+    await GatewayRunner._handle_loop_command(runner, _make_event(f"/loop 5m {prompt}"))
+    state = loops.load_loop("sid-gateway-loop")
+    await runner._loop_wakeup_fire_one("sid-gateway-loop", state, state.next_due_at + 1, set())
+
+    runner.adapters[Platform.DISCORD].handle_message.assert_awaited_once()
+    state = loops.load_loop("sid-gateway-loop")
+    assert (state.ticks_fired, state.awaiting_response) == (counted, False)
+
+
+@pytest.mark.asyncio
 async def test_loop_wakeup_watcher_gates_profile_scope_on_active_loops(loop_env, monkeypatch, tmp_path):
     """A secondary profile with no ACTIVE loop must not get its runtime scope entered on
     every tick (each entry re-parses the profile's config/secrets — the dominant idle-CPU
