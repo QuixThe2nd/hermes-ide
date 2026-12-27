@@ -7155,6 +7155,8 @@ class GatewayTurnMixin:
         )
         from gateway.run_turn_runner import TurnRunner
         turn_runner = TurnRunner(self, turn_ctx)
+        turn_ctx.mute_notification_reply = diagnostic_turn_muted(
+            persist_user_display_metadata, source.platform, user_config)
         # Callback invoked by agent on tool lifecycle events — extracted to
         # TurnRunner.progress_callback (bound method, same signature).
         turn_ctx.progress_callback = turn_runner.progress_callback
@@ -7420,6 +7422,7 @@ class GatewayTurnMixin:
         # no task ever drained — so they silently never appeared.
         progress_task = None
         if needs_progress_queue:
+            turn_runner.queue_trigger_row()  # before run_sync starts, so it is the first row
             progress_task = asyncio.create_task(send_progress_messages())
             # The ordering gate (TurnContext.wait_context_cards_delivered)
             # releases when this drain ends — bind the owning task so the gate
@@ -8076,9 +8079,7 @@ class GatewayTurnMixin:
                 # (base.py's ``diagnostic_wake_muted`` final gate); the queued lane below sends
                 # the same response before the follow-up runs and must honor the same policy, or
                 # the suppressed reply leaks whenever a second message is pending (#818-class).
-                _muted_diagnostic_wake = diagnostic_turn_muted(
-                    persist_user_display_metadata, source.platform, user_config)
-                if not was_interrupted and not _muted_diagnostic_wake:
+                if not was_interrupted and not turn_ctx.mute_notification_reply:
                     # Queued message after normal completion — deliver the first
                     # response before processing the queued follow-up.
                     # Skip if streaming already delivered it.

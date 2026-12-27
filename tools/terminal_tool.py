@@ -1997,6 +1997,7 @@ def terminal_tool(
     notify_on_complete: bool = False,
     watch_patterns: Optional[List[str]] = None,
     _host_local: bool = False,
+    description: str = "",
 ) -> str:
     """
     Execute a command in the configured terminal environment.
@@ -2011,6 +2012,7 @@ def terminal_tool(
         pty: If True, use pseudo-terminal for interactive CLI tools (local backend only)
         notify_on_complete: If True and background=True, you'll be notified exactly once when the process exits. The right choice for almost every long task. MUTUALLY EXCLUSIVE with watch_patterns.
         watch_patterns: List of strings to watch for in background output. HARD rate limit: 1 notification per 15s per process. After 3 strike windows in a row — or after a small lifetime cap of delivered matches, however cleanly spaced — watch_patterns is disabled and the session is auto-promoted to notify_on_complete. Use ONLY for rare, one-shot mid-process signals on long-lived processes (server readiness, migration-done markers). NEVER use in loops/batch jobs — error patterns there will hit the strike limit and get disabled. MUTUALLY EXCLUSIVE with notify_on_complete — set one, not both.
+        description: What the command does, in the caller's words. Shown to the user when a background result starts a turn; never executed.
 
     Returns:
         str: JSON string with output, exit_code, and error fields
@@ -2299,6 +2301,7 @@ def terminal_tool(
                         session_key=session_key,
                     )
 
+                proc_session.description = description
                 result_data = {
                     "output": "Background process started",
                     "session_id": proc_session.id,
@@ -2505,6 +2508,8 @@ def terminal_tool(
                     proc_session.watch_patterns = list(watch_patterns)
                     result_data["watch_patterns"] = proc_session.watch_patterns
 
+                # The spawn wrote its checkpoint before any of the above was known.
+                process_registry._write_checkpoint()
                 return json.dumps(result_data, ensure_ascii=False)
             except Exception as e:
                 return json.dumps({
@@ -2543,7 +2548,7 @@ def terminal_tool(
                     _yield_handler = yield_to_background_handler(
                         command=command, env_type=env_type, cwd=command_cwd,
                         effective_task_id=effective_task_id, task_id=task_id,
-                        session_key=session_key,
+                        session_key=session_key, description=description,
                     )
                     if _yield_handler is not None:
                         execute_kwargs["yield_handler"] = _yield_handler
@@ -3002,7 +3007,7 @@ TERMINAL_SCHEMA = {
             # them in the dispatch wrapper; explicit notify wins on conflict.
         },
         # "description" is execution metadata: advertised as required so models
-        # supply it, but dispatch never reads it — legacy/internal callers that
+        # supply it, but it never changes the call — legacy/internal callers that
         # omit it (old transcripts, direct terminal_tool() calls) run unchanged.
         "required": ["command", "description"]
     }
@@ -3065,6 +3070,7 @@ def _handle_terminal(args, **kw):
         pty=args.get("pty", False),
         notify_on_complete=notify_on_complete,
         watch_patterns=watch_patterns,
+        description=str(args.get("description") or ""),
     )
 
 

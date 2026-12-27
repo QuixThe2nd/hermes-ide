@@ -54,6 +54,16 @@
 //	 "content": "…"}], "after": […]}
 //	 → prints {"summary": "…", "changed": true} (summary "" when the
 //	   flagged row carried no content).
+//
+//	{"op": "turn_trigger", "events": [{"type": "completion",
+//	 "exit_code": 2, "description": "run tests"}]}
+//	 → prints the TurnTrigger JSON: what started a turn that delivers
+//	   these events.
+//
+//	{"op": "turn_trigger_row", "trigger": {"kind": "loop"},
+//	 "secrets": ["hunter2"]}
+//	 → prints the progress card's first row as a JSON string, with each
+//	   secret scrubbed to "***" the way the caller's redactor would.
 package main
 
 import (
@@ -62,6 +72,7 @@ import (
 	"github.com/QuixThe2nd/hermes-ide/internal/injectionlabels"
 	"io"
 	"os"
+	"strings"
 )
 
 func main() {
@@ -132,8 +143,50 @@ func run(request map[string]any, stdout io.Writer) error {
 			messagesFromRequest(request["after"]),
 		)
 		return encode(map[string]any{"summary": summary, "changed": changed})
+	case "turn_trigger":
+		return encode(injectionlabels.NewTurnTrigger(eventsFromRequest(request["events"])))
+	case "turn_trigger_row":
+		trigger, err := triggerFromRequest(request["trigger"])
+		if err != nil {
+			return err
+		}
+		return encode(trigger.Row(scrubber(stringValues(request["secrets"]))))
 	default:
 		return fmt.Errorf("unknown op %q", op)
+	}
+}
+
+// eventsFromRequest keeps a row that is not an object as a nil event, which
+// the contract must also survive.
+func eventsFromRequest(v any) []map[string]any {
+	rows, _ := v.([]any)
+	events := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		event, _ := row.(map[string]any)
+		events = append(events, event)
+	}
+	return events
+}
+
+func triggerFromRequest(v any) (injectionlabels.TurnTrigger, error) {
+	var trigger injectionlabels.TurnTrigger
+	raw, err := json.Marshal(v)
+	if err == nil {
+		err = json.Unmarshal(raw, &trigger)
+	}
+	if err != nil {
+		return trigger, fmt.Errorf("unreadable trigger: %w", err)
+	}
+	return trigger, nil
+}
+
+// scrubber stands in for the caller's secret redaction.
+func scrubber(secrets []string) func(string) string {
+	return func(text string) string {
+		for _, secret := range secrets {
+			text = strings.ReplaceAll(text, secret, "***")
+		}
+		return text
 	}
 }
 

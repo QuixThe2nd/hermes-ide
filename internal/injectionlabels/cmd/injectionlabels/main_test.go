@@ -115,6 +115,26 @@ func TestRunDecodesEveryOpShape(t *testing.T) {
 			`false`,
 		},
 		{
+			"turn_trigger",
+			`{"op":"turn_trigger","events":[{"type":"completion","exit_code":2,"description":"run tests"}]}`,
+			`{"kind":"completion","outcomes":["failed"],"description":"run tests","exit_code":2}`,
+		},
+		{
+			"turn_trigger_unreadable_events",
+			`{"op":"turn_trigger","events":["x",null]}`,
+			`{"kind":"unknown"}`,
+		},
+		{
+			"turn_trigger_row",
+			`{"op":"turn_trigger_row","trigger":{"kind":"plugin","name":"say hunter2"},"secrets":["hunter2"]}`,
+			`"⏰ Started by: plugin say ***"`,
+		},
+		{
+			"turn_trigger_row_missing_trigger",
+			`{"op":"turn_trigger_row"}`,
+			`"⏰ Started by: an automatic event, not a message"`,
+		},
+		{
 			"classify",
 			`{"op":"classify","text":"[Continuing toward your standing goal]\nGoal: x"}`,
 			`{"kind":"goal","detail":""}`,
@@ -230,6 +250,16 @@ func TestUnknownOpFailsClosed(t *testing.T) {
 	}
 	if stdout.Len() != 0 {
 		t.Errorf("unknown op wrote %q before failing", stdout.String())
+	}
+}
+
+// TestUnreadableTriggerFailsClosed proves a trigger of the wrong shape is an
+// error too, so a contract case with a typo cannot pass as the generic row.
+func TestUnreadableTriggerFailsClosed(t *testing.T) {
+	var stdout bytes.Buffer
+	err := run(map[string]any{"op": "turn_trigger_row", "trigger": map[string]any{"kind": 7.0}}, &stdout)
+	if err == nil || stdout.Len() != 0 {
+		t.Errorf("err = %v, output = %q; want an error and no output", err, stdout.String())
 	}
 }
 

@@ -87,13 +87,14 @@ class GatewayGoalCommandsMixin:
         try:
             adapter, quick_key = self._adapter_and_key_for(event)
             if text and adapter and quick_key:
+                resumed = not kickoff and self._is_goal_continuation_event(text)
                 turn = MessageEvent(
                     text=text,
                     message_type=MessageType.TEXT,
                     source=event.source,
                     message_id=event.message_id if kickoff else None,
                     channel_prompt=event.channel_prompt if kickoff else None,
-                    internal=not kickoff and self._is_goal_continuation_event(text),
+                    internal=resumed, turn_trigger={"kind": "goal"} if resumed else None,
                 )
                 self._enqueue_fifo(quick_key, turn, adapter)
         except Exception as exc:

@@ -453,7 +453,19 @@ def _python_twin(section, case):
         llm_call_gate,
         llm_call_heading,
         text_queue_gate,
+        turn_trigger_from_events,
+        turn_trigger_row,
     )
+
+    if section == "turn_trigger_event_cases":
+        return turn_trigger_from_events(case["events"])
+
+    if section == "turn_trigger_row_cases":
+        def scrub(text):
+            for secret in case.get("secrets", ()):
+                text = text.replace(secret, "***")
+            return text
+        return turn_trigger_row(case["trigger"], scrub)
 
     if section == "llm_call_cases":
         return llm_call_heading(case["model"], case["attempt"])
@@ -530,6 +542,13 @@ _CONTRACT_SECTIONS = {
     ),
     "text_queue_gate_cases": (
         lambda c: {"op": "text_queue_gate", **c}, lambda c: c["expect_queue"],
+    ),
+    "turn_trigger_event_cases": (
+        lambda c: {"op": "turn_trigger", "events": c["events"]}, lambda c: c["expect"],
+    ),
+    "turn_trigger_row_cases": (
+        lambda c: {"op": "turn_trigger_row", "trigger": c["trigger"], "secrets": c.get("secrets")},
+        lambda c: c["expect"],
     ),
     "llm_call_retry_cases": (
         lambda c: {"op": "llm_call_retry", "base_request_id": c["base_request_id"],

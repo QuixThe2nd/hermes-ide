@@ -89,6 +89,9 @@ class MessageEvent:
     # so the model can tell a re-delivery from a fresh user message and answer it
     # once instead of per copy. Serialized in hub records (_EVENT_FIELDS).
     redelivered: bool = False
+    # What started this turn when no user did (``turn_trigger_from_events``), shown as the first
+    # progress row. Display-only: never model text. Serialized in hub records (_EVENT_FIELDS).
+    turn_trigger: Optional[Dict[str, Any]] = None
 
     # Process-local admission receipt, never routing metadata or execution acknowledgement.
     _gateway_accepted: bool = field(default=False, init=False, repr=False, compare=False)

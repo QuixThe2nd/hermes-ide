@@ -705,6 +705,7 @@ def _spawn_delivery(
             task_id=task_id,
             workdir=str(Path(__file__).resolve().parent.parent),
             _host_local=True,
+            description=f"message to {label.partition(' on ')[0]}",
         )
         try:
             parsed = json.loads(raw)

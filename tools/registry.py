@@ -199,7 +199,7 @@ class ToolEntry:
     # aliases: a replayed or hand-written call with the old name keeps working without
     # paying the schema cost of a second advertised tool.
     advertise: bool = True
-    # Arguments shown to the user as progress that never reach the tool: rewording one repeats the same call.
+    # Arguments shown to the user that do not change what the call does: rewording one repeats the same call.
     display_args: frozenset[str] = frozenset()
 
 

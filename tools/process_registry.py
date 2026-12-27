@@ -539,6 +539,7 @@ class ProcessSession:
     launcher_start_time: Optional[int] = None   # its kernel start ticks, as host_start_time
     receipt_path: str = ""                      # file that exists once the launcher has the run's result
     handoff_note: str = ""                      # why a subagent handed this process to its parent (rides the notice)
+    description: str = ""                       # the caller's words for it, safe to show the user
     # Watcher/notification routing (persisted for crash recovery)
     # systemd_unit: str = ""                      # transient scope unit name when spawned under systemd-run
     # (#70716)
@@ -588,9 +589,9 @@ class ProcessSession:
 # Watcher routing fields, in event-dict key order (``watcher_<key>`` on the session).
 _WATCHER_ROUTE_KEYS = ("platform", "chat_id", "user_id", "user_name", "thread_id", "message_id")
 # Session fields persisted verbatim in the crash-recovery checkpoint (plus
-# ``session_id``; ``command`` is redacted and ``owner_task_id`` defaulted on write).
+# ``session_id``; ``command`` and ``description`` are redacted, ``owner_task_id`` defaulted on write).
 _CHECKPOINT_FIELDS = (
-    "command", "pid", "pid_scope", "host_start_time", "systemd_unit", "output_path",
+    "command", "description", "pid", "pid_scope", "host_start_time", "systemd_unit", "output_path",
     "launcher_pid", "launcher_start_time", "receipt_path", "cwd",
     "started_at", "task_id", "owner_task_id", "session_key",
     *(f"watcher_{k}" for k in _WATCHER_ROUTE_KEYS), "watcher_interval",
@@ -760,6 +761,7 @@ class ProcessRegistry(ProcessCheckpointMixin):
             "task_id": session.task_id,
             "owner_task_id": session.owner_task_id or session.task_id,
             "command": session.command,
+            "description": session.description,
             **{key: getattr(session, f"watcher_{key}") for key in _WATCHER_ROUTE_KEYS},
         }
 
@@ -1486,6 +1488,7 @@ class ProcessRegistry(ProcessCheckpointMixin):
                 "task_id": session.task_id,
                 "owner_task_id": session.owner_task_id or session.task_id,
                 "command": session.command,
+                "description": session.description,
                 **({"handoff_note": session.handoff_note} if session.handoff_note else {}),
                 **self._exit_fields(session),
                 "output": _output_tail(session, 2000),

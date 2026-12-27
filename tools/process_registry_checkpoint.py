@@ -74,6 +74,7 @@ class ProcessCheckpointMixin:
         # PID, never re-runs it), so masking is lossless.
         # See #77484.
         entry["command"] = redact_sensitive_text(session.command, code_file=True)
+        entry["description"] = redact_sensitive_text(session.description)
         entry["owner_task_id"] = session.owner_task_id or session.task_id
         return entry
 

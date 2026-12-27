@@ -104,7 +104,7 @@ def _take_over(row: Dict[str, Any]) -> None:
         runner=partial(resume, task["detached_run"], task["goal"], evidence),
         max_async_children=_get_max_async_children(), capacity_error=str,
         adopted={"dispatched_at": row["dispatched_at"], "_outlives_gateway": task["detached_run"]["unit"],
-                 **{key: task[key] for key in ("goal_id", *_ad._ROUTING_KEYS) if key in task}})
+                 **{key: task[key] for key in ("goal_id", "description", *_ad._ROUTING_KEYS) if key in task}})
     if dispatch["status"] == "dispatched":
         logger.info("Took over async delegation %s; waiting for its run %s", delegation_id, task["detached_run"]["unit"])
     else:

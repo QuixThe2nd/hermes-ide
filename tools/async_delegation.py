@@ -252,7 +252,7 @@ def _persist_dispatch(record: Dict[str, Any], *, replace: bool = True) -> None:
     task_payload = {
         key: record.get(key)
         for key in (
-            "goal", "goals", "context", "toolsets", "role", "model", "is_batch", "task_indexes",
+            "goal", "goals", "description", "context", "toolsets", "role", "model", "is_batch", "task_indexes",
             "tool", "result_kind", "external", "goal_id",
             # Routing origin (scope_id/user_id/user_name): persisted so a
             # restart-recovered completion can reconstruct a full
@@ -909,6 +909,7 @@ def _dispatch_admitted(
     progress_fn: Optional[Callable[[], tuple]], capacity_error: Callable[[], str], slot_key: Optional[str] = None,
     task_indexes: Optional[List[int]] = None, tool: str = "", result_kind: str = "",
     startup_evidence: Optional[Dict[str, Any]] = None, adopted: Optional[Dict[str, Any]] = None,
+    description: str = "",
 ) -> Dict[str, Any]:
     """Shared dispatch core for single (``goals is None``) and batch units. Capacity check +
     record insert happen under ONE lock hold so concurrent dispatches can't both pass the check
@@ -925,6 +926,8 @@ def _dispatch_admitted(
     dispatched_at = time.time()
     record: Dict[str, Any] = {
         "delegation_id": delegation_id, "goal": goal, **({"goals": list(goals)} if is_batch else {}),
+        # The caller's short words for the user; names the finished work on the turn it starts.
+        "description": description,
         "context": context, "toolsets": list(toolsets) if toolsets else None, "role": role, "model": model,
         "session_key": session_key, "origin_ui_session_id": origin_ui_session_id,
         "origin_session_id": origin_session_id, "parent_session_id": parent_session_id,
@@ -1062,7 +1065,7 @@ def dispatch_async_delegation(
     origin_ui_session_id: str = "", origin_session_id: str = "", interrupt_fn: Optional[Callable[[], None]] = None,
     max_async_children: int = _DEFAULT_MAX_ASYNC_CHILDREN, delegation_id: Optional[str] = None,
     tool: str = "", result_kind: str = "", progress_fn: Optional[Callable[[], tuple]] = None,
-    startup_evidence: Optional[Dict[str, Any]] = None,
+    startup_evidence: Optional[Dict[str, Any]] = None, description: str = "",
 ) -> Dict[str, Any]:
     """Spawn ``runner`` on the daemon executor and return a handle immediately.
     ``session_key``/``parent_session_id`` are captured on the parent thread (the worker carries
@@ -1079,7 +1082,7 @@ def dispatch_async_delegation(
         origin_ui_session_id=origin_ui_session_id, origin_session_id=origin_session_id,
         interrupt_fn=interrupt_fn, max_async_children=max_async_children,
         tool=tool, result_kind=result_kind, progress_fn=progress_fn,
-        startup_evidence=startup_evidence,
+        startup_evidence=startup_evidence, description=description,
         capacity_error=lambda: _capacity_error_text(max_async_children))
     if handle["status"] == "dispatched":
         logger.info("Dispatched async delegation %s (session_key=%s): %s",
@@ -1094,7 +1097,7 @@ def dispatch_async_delegation_batch(
     max_async_children: int = _DEFAULT_MAX_ASYNC_CHILDREN, delegation_id: Optional[str] = None,
     tool: str = "", result_kind: str = "", progress_fn: Optional[Callable[[], tuple]] = None,
     slot_key: Optional[str] = None, task_indexes: Optional[List[int]] = None,
-    startup_evidence: Optional[Dict[str, Any]] = None,
+    startup_evidence: Optional[Dict[str, Any]] = None, description: str = "",
 ) -> Dict[str, Any]:
     """Dispatch a fan-out unit (a whole batch, or one ``group`` of a delegate_task call) as ONE
     background unit: ``runner`` runs its tasks and returns the combined ``{"results": [...],
@@ -1113,7 +1116,7 @@ def dispatch_async_delegation_batch(
         origin_ui_session_id=origin_ui_session_id, origin_session_id=origin_session_id,
         interrupt_fn=interrupt_fn, max_async_children=max_async_children,
         tool=tool, result_kind=result_kind, progress_fn=progress_fn, slot_key=slot_key,
-        task_indexes=task_indexes, startup_evidence=startup_evidence,
+        task_indexes=task_indexes, startup_evidence=startup_evidence, description=description,
         capacity_error=lambda: _batch_capacity_error_text(max_async_children))
     if handle["status"] == "dispatched":
         logger.info("Dispatched async delegation batch %s (%d task(s), session_key=%s)",
@@ -1294,7 +1297,7 @@ def _stamp_event_provenance(evt: Dict[str, Any], record: Dict[str, Any]) -> None
     # Routing origin captured at dispatch (see _capture_routing_origin):
     # additive, lets the gateway reconstruct a full SessionSource (incl.
     # scope_id for relay tenant egress) when its own caches are cold.
-    for _k in (*_ROUTING_KEYS, "goal_id"):
+    for _k in (*_ROUTING_KEYS, "goal_id", "description"):
         if record.get(_k):
             evt[_k] = record[_k]
     # Uniform delegation lifecycle: which tool commissioned this work and what
@@ -2158,6 +2161,7 @@ def dispatch_background_delegation(
     control_hint: str = "",
     progress_fn: Optional[Callable[[], tuple]] = None,
     startup_evidence: Optional[Dict[str, Any]] = None,
+    description: str = "",
 ) -> Dict[str, Any]:
     """Thin single chokepoint for a background dispatch + acceptance envelope.
 
@@ -2186,6 +2190,7 @@ def dispatch_background_delegation(
             result_kind=result_kind,
             progress_fn=progress_fn,
             startup_evidence=startup_evidence,
+            description=description,
         )
     else:
         dispatch = dispatch_async_delegation(
@@ -2206,6 +2211,7 @@ def dispatch_background_delegation(
             result_kind=result_kind,
             progress_fn=progress_fn,
             startup_evidence=startup_evidence,
+            description=description,
         )
     if dispatch.get("status") != "dispatched":
         return dispatch

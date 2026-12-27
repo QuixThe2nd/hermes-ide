@@ -1287,10 +1287,12 @@ class GatewayNotificationsMixin:
                         "last-user-message-id lookup failed for %s",
                         evt.get("session_key"), exc_info=True,
                     )
+            from gateway.context_injection_labels import turn_trigger_from_events
             synth_event = MessageEvent(
                 text=synth_text, message_type=MessageType.TEXT, source=source, internal=True,
                 message_id=_anchor, metadata=metadata,
                 ledger_message_id=ledger_message_id,
+                turn_trigger=turn_trigger_from_events([evt, *evt.get("_sibling_events", ())]),
             )
             synth_event._gateway_replay_completion = evt.pop("_settlement", None)
             if evt.get("type") == "async_delegation":
@@ -1567,7 +1569,8 @@ class GatewayNotificationsMixin:
                 settlement.own_identity(sibling)
             if sibling_claims:
                 from tools.process_registry_notifications import delegation_receipt
-                evt = dict(evt, _sibling_receipts=[delegation_receipt(e) for e, _ in sibling_claims])
+                evt = dict(evt, _sibling_receipts=[delegation_receipt(e) for e, _ in sibling_claims],
+                           _sibling_events=[e for e, _ in sibling_claims])
             if settlement.claims:
                 settlement.hold_restart()
                 evt = dict(evt, _settlement=settlement)
@@ -1643,6 +1646,8 @@ class GatewayNotificationsMixin:
             # sibling is never discarded with it.
             delivered = None
             for _text, candidate_evt, _future in entries:
+                if siblings := [evt for _t, evt, _f in entries if evt is not candidate_evt]:
+                    candidate_evt = dict(candidate_evt, _sibling_events=siblings)
                 delivered = await self._deliver_completion_notification(synth_text, candidate_evt)
                 if delivered is not None:
                     break
@@ -1979,6 +1984,7 @@ class GatewayNotificationsMixin:
             "message_id": str(watcher.get("message_id") or "").strip() or None,
             "started_at": getattr(session, "started_at", None),
             "command": _redact_gateway_user_facing_secrets(_command),
+            "description": getattr(session, "description", ""),
             "exit_code": session.exit_code,
             "completion_reason": getattr(session, "completion_reason", "exited"),
             "termination_source": getattr(session, "termination_source", ""),
