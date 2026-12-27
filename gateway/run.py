@@ -11506,18 +11506,19 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     # The one marked overlap successor may attach to the Discord hub before it wins this claim.
     from gateway.overlap_restart import (
         GATEWAY_CLAIM_SUCCESSOR_PENDING, OVERLAP_PREDECESSOR_PID_ENV, OVERLAP_SUCCESSOR_ENV,
-        feed_watchdog_during_successor_boot, overlap_predecessor_pid,
+        feed_watchdog_during_successor_boot, overlap_predecessor_pid, remember_pending_predecessor,
+        start_deferred_adapters,
     )
     runner._launched_as_overlap_successor = os.environ.get(OVERLAP_SUCCESSOR_ENV) == "1"
+    # Read before the claim, which removes the launch markers. Hub attach (adapter connect, below) has to
+    # prove successor identity even when the predecessor freed the lock before this boot.
+    runner._overlap_predecessor_pid = overlap_predecessor_pid()
+    remember_pending_predecessor(runner._overlap_predecessor_pid)
     _claim_state = _start_gateway_claim_pid_file()
     if not _claim_state:
         return False
     runner._overlap_successor_pending = _claim_state == GATEWAY_CLAIM_SUCCESSOR_PENDING
     if runner._overlap_successor_pending:
-        runner._overlap_predecessor_pid = overlap_predecessor_pid()
-        # Hub attach (adapter connect, below) still has to prove successor identity.
-        from gateway.overlap_restart import remember_pending_predecessor
-        remember_pending_predecessor(runner._overlap_predecessor_pid)
         # The runner and claim task now own this one-shot launch state; do not leak it into tool children.
         os.environ.pop(OVERLAP_SUCCESSOR_ENV, None)
         os.environ.pop(OVERLAP_PREDECESSOR_PID_ENV, None)
@@ -11590,9 +11591,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         cron_stop, cron_provider, cron_thread, housekeeping_thread = (
             _start_gateway_start_cron_and_housekeeping(
                 runner, in_process_only=True, with_housekeeping=False))
-        from gateway.overlap_restart import (
-            claim_authority_when_lock_frees, publish_claimed_status, start_deferred_adapters,
-        )
+        from gateway.overlap_restart import claim_authority_when_lock_frees, publish_claimed_status
 
         async def _on_overlap_authoritative() -> None:
             nonlocal _control_server, cron_stop, cron_provider, cron_thread, housekeeping_thread
@@ -11637,6 +11636,8 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
             name="overlap-successor-claim",
         )
     else:
+        # A successor that owned the lock from boot held its shared adapters back like a pending one.
+        await start_deferred_adapters(runner)
         cron_stop, cron_provider, cron_thread, housekeeping_thread = (
             _start_gateway_start_cron_and_housekeeping(runner))
         # READY only once adapters, cron and housekeeping run; missing systemd state just disables watchdog.

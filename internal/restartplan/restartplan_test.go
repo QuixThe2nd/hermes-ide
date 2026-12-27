@@ -81,6 +81,7 @@ type sharedCase struct {
 	takeBackCase
 	holdTraceCase
 	handOverCase
+	firstConnectCase
 }
 
 // heldExpectation is the held_adapter wire answer.
@@ -201,6 +202,8 @@ func TestSharedTable(t *testing.T) {
 				}
 			case "held_adapter":
 				checkHeldAdapterCase(t, tc)
+			case "adapter_start", "failed_connect":
+				checkFirstConnectCase(t, tc)
 			case "stopping_ping":
 				checkStoppingPingCase(t, tc)
 			case "mainpid_datagram", "feed_start", "watchdog_tick":
@@ -604,7 +607,8 @@ func TestSharedTableNamesEveryOp(t *testing.T) {
 		"decide": false, "exit_code": false,
 		"hard_exit": false, "hard_exit_runner": false, "hard_exit_code": false,
 		"stopping_notify": false, "stopping_ping": false,
-		"held_adapter":     false,
+		"held_adapter":  false,
+		"adapter_start": false, "failed_connect": false,
 		"mainpid_datagram": false, "feed_start": false, "watchdog_tick": false,
 		"planned_exit_pass": false,
 		"delegation_block":  false, "completion_hold": false, "accepted_result": false,

@@ -116,6 +116,16 @@
 //	  now (ResolveHeldAdapterAction), and what becomes of one whose connect
 //	  got as far as connect_state (SettleHeldAdapter)?
 //
+//	{"op": "adapter_start", "hub_capable": bool, "claim_pending": bool,
+//	 "launched_as_successor": bool, "running": bool}
+//	  → prints {"hold": bool}: does an adapter wait for the handover instead
+//	  of connecting now (HoldAdapterAtStart)?
+//
+//	{"op": "failed_connect", "adapter_retryable": bool, "lock_conflict": bool,
+//	 "after_handover": bool}
+//	  → prints {"retry": bool}: is an adapter whose first connect failed
+//	  queued for reconnect, or parked (RetryFailedConnect)?
+//
 //	{"op": "mainpid_datagram", "successor_pid": int, "watchdog_enabled": bool}
 //	  → prints {"datagram": string}: the notification that hands MAINPID to
 //	  the successor (HandoverDatagram).
@@ -169,6 +179,13 @@ func main() {
 		Draining                bool   `json:"draining"`
 		ShuttingDown            bool   `json:"shutting_down"`
 		ConnectState            string `json:"connect_state"`
+
+		HubCapable       bool `json:"hub_capable"`
+		ClaimPending     bool `json:"claim_pending"`
+		Running          bool `json:"running"`
+		AdapterRetryable bool `json:"adapter_retryable"`
+		LockConflict     bool `json:"lock_conflict"`
+		AfterHandover    bool `json:"after_handover"`
 
 		SuccessorPID        int     `json:"successor_pid"`
 		WatchdogEnabled     bool    `json:"watchdog_enabled"`
@@ -317,6 +334,17 @@ func main() {
 			restartplan.HeldAdapterSettlement
 		}{action, restartplan.SettleHeldAdapter(
 			action, restartplan.HeldConnectState(request.ConnectState))})
+	case "adapter_start":
+		emit(struct {
+			Hold bool `json:"hold"`
+		}{restartplan.HoldAdapterAtStart(
+			request.HubCapable, request.ClaimPending,
+			request.LaunchedAsSuccessor, request.Running)})
+	case "failed_connect":
+		emit(struct {
+			Retry bool `json:"retry"`
+		}{restartplan.RetryFailedConnect(
+			request.AdapterRetryable, request.LockConflict, request.AfterHandover)})
 	case "mainpid_datagram":
 		emit(struct {
 			Datagram string `json:"datagram"`

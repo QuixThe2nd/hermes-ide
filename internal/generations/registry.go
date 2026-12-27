@@ -7,7 +7,7 @@ import "sort"
 //
 // The hub registry records ONLY spawned successors, in spawn order, each
 // verified live by PID + start-time fingerprint before it reaches this
-// layer (unverifiable rows are pruned upstream). Two kinds of generation
+// layer (unverifiable rows are pruned upstream). Three kinds of generation
 // therefore never appear in it:
 //
 //   - the ORIGINAL gateway, which was nobody's successor — it exists in the
@@ -15,13 +15,21 @@ import "sort"
 //   - a successor that never registered (hub-less deployment, records
 //     lost) — it knows its own predecessor and must be ordered between
 //     that predecessor and any recorded generation that names IT as
-//     predecessor.
+//     predecessor;
+//   - an original gateway whose own successor has exited. The row that
+//     named it is pruned with that successor, so only the lineage that a
+//     later successor's row carries (RegistryRow.Ancestors) still shows it.
 //
-// ArrayFromRegistry closes both gaps so the Array satisfies the input
+// ArrayFromRegistry closes these gaps so the Array satisfies the input
 // contract of MayStartSharedAdapters: every record-less predecessor is
 // resolved into a synthetic record (spawn sequence 0, liveness supplied by
 // the caller's OS probe). The caller — not this package — performs the
 // probe: liveness is a host syscall, decisions are not.
+//
+// One hub serves every Hermes home of the installation, so the snapshot can
+// also hold generations of other homes. They are left out: a restart
+// replaces the gateway of one home, and the gateways of the others are
+// neither its ancestors nor its successors.
 
 // RegistryRow is one live successor-registry record. Rows arrive in spawn
 // order; spawn sequence is derived from that order (first row = 1).
@@ -34,6 +42,12 @@ type RegistryRow struct {
 	Predecessor int `json:"predecessor_pid"`
 	// Attached: currently attached to the transport hub.
 	Attached bool `json:"attached"`
+	// Home is the Hermes home the successor was spawned for; "" = unknown.
+	Home string `json:"gateway_home,omitempty"`
+	// Ancestors are the PIDs of the older generations of this row's line
+	// that still ran, by PID and start time, when the hub answered. A hub
+	// from before this field sends none.
+	Ancestors []int `json:"ancestors,omitempty"`
 }
 
 // Me is the asking process's own record. Liveness is trivially true (the
@@ -49,6 +63,8 @@ type Me struct {
 	Draining bool `json:"draining"`
 	// Attached: the asking process is attached to the transport hub.
 	Attached bool `json:"attached"`
+	// Home is the Hermes home of the asking process; "" = unknown.
+	Home string `json:"gateway_home,omitempty"`
 }
 
 // Probe is the caller's OS-liveness answer for a record-less predecessor.
@@ -63,7 +79,10 @@ type Probe struct {
 //
 // Construction rules, in order:
 //
-//  1. rows become records, spawn sequence = row order (1-based);
+//  1. rows become records, spawn sequence = row order (1-based). A row of
+//     another home is left out but keeps its place in that order. A row
+//     whose home is unknown counts as mine: that can only delay a claim or
+//     a connect;
 //  2. every record named as somebody's predecessor is draining;
 //  3. the asking Me is merged (or added: after its predecessor when known,
 //     before the earliest record naming it as predecessor — sequence 0
@@ -71,7 +90,9 @@ type Probe struct {
 //     never duplicate one: lock + PID-file takeover fail closed);
 //  4. every remaining record-less predecessor gets a synthetic record with
 //     spawn sequence 0 and the caller's probed liveness — unprobed PIDs
-//     read as LIVE (a reused PID must never look like a free slot).
+//     read as LIVE (a reused PID must never look like a free slot);
+//  5. every ancestor a row carries that still has no record gets a live one
+//     with spawn sequence 0.
 func ArrayFromRegistry(rows []RegistryRow, me Me, probes []Probe) Array {
 	liveness := make(map[int]bool, len(probes))
 	for _, p := range probes {
@@ -80,10 +101,12 @@ func ArrayFromRegistry(rows []RegistryRow, me Me, probes []Probe) Array {
 		}
 	}
 	records := make(map[int]Generation, len(rows)+2)
+	var ancestors []int
 	for seq, row := range rows {
-		if row.PID <= 0 {
+		if row.PID <= 0 || otherHome(row.Home, me.Home) {
 			continue
 		}
+		ancestors = append(ancestors, row.Ancestors...)
 		records[row.PID] = Generation{
 			PID:         row.PID,
 			StartTime:   row.StartTime,
@@ -143,7 +166,17 @@ func ArrayFromRegistry(rows []RegistryRow, me Me, probes []Probe) Array {
 			}
 		}
 	}
+	for _, pid := range ancestors {
+		if _, ok := records[pid]; !ok && pid > 0 {
+			records[pid] = Generation{PID: pid, SpawnSeq: 0, Draining: true, Live: true}
+		}
+	}
 	return toArray(records)
+}
+
+// otherHome: both homes are known and they differ.
+func otherHome(row, mine string) bool {
+	return row != "" && mine != "" && row != mine
 }
 
 // unrecordedSeq places a successor that never registered inside the

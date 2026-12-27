@@ -190,6 +190,10 @@ verify a fleet.
   `acquire_scoped_lock()` from `gateway.status` in `connect()`/`start()` and `release_scoped_lock()`
   in `disconnect()`/`stop()`, so two profiles cannot share one credential. Canonical:
   `plugins/platforms/irc/adapter.py`.
+  In an overlap successor, an adapter without a shared hub waits until no older live gateway of the
+  same home is left (`overlap_restart.py::hold_adapter_at_start`, `generations.py`); the hub's
+  registry also holds rows of other homes. A `*_lock` conflict it still meets is queued for
+  reconnect. At a cold start the same conflict is parked fatal (`retry_failed_connect`).
 - **Multiplex profile-scoped env reads MUST fail closed — never borrow from `os.environ`**
   (`agent/secret_scope.py`; #72348, #86905). Under `gateway.multiplex_profiles`, `os.environ` holds
   the DEFAULT profile's values; a secondary profile's `.env` exists only in its secret scope,

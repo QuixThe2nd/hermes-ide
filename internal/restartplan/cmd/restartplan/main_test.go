@@ -631,6 +631,23 @@ func TestBinaryHandOverWireContract(t *testing.T) {
 	}
 }
 
+// TestBinaryFirstConnectWireContract pins the adapter_start and failed_connect
+// ops. A request without inputs is a cold start: nothing waits, and an adapter
+// that did not call its failure retryable stays parked.
+func TestBinaryFirstConnectWireContract(t *testing.T) {
+	bin := buildBinary(t)
+	for stdin, want := range map[string]string{
+		`{"op": "adapter_start", "launched_as_successor": true}`:                  `{"hold": true}`,
+		`{"op": "adapter_start", "launched_as_successor": true, "running": true}`: `{"hold": false}`,
+		`{"op": "adapter_start"}`: `{"hold": false}`,
+		`{"op": "failed_connect", "adapter_retryable": true, "lock_conflict": true, "after_handover": true}`: `{"retry": true}`,
+		`{"op": "failed_connect", "adapter_retryable": true, "lock_conflict": true}`:                         `{"retry": false}`,
+		`{"op": "failed_connect"}`: `{"retry": false}`,
+	} {
+		assertJSONOutput(t, bin, stdin, want)
+	}
+}
+
 // TestBinaryHoldTraceWireContract pins the hold_trace op. A trace nobody can
 // play must fail loudly: an answer for part of it would read as agreement
 // between the twins about steps neither of them took.

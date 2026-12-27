@@ -71,12 +71,53 @@ def overlap_attachment() -> dict[str, Any]:
     return payload
 
 
+# Go twin: internal/restartplan/held_adapters.go (contract rows in its testdata).
+def hold_adapter_at_start(
+    *, hub_capable: bool, claim_pending: bool, launched_as_successor: bool, running: bool,
+) -> bool:
+    """Must an adapter wait for the handover instead of connecting now?
+
+    A predecessor frees the gateway lock when its drain starts and keeps its platform
+    locks until it exits. So a successor that owns the lock from boot still waits, until
+    it is running and the generation array can answer.
+    """
+    return not hub_capable and (claim_pending or (launched_as_successor and not running))
+
+
+def retry_failed_connect(
+    *, adapter_retryable: bool, lock_conflict: bool, after_handover: bool,
+) -> bool:
+    """Queue a failed first connect for reconnect? False parks it until someone acts.
+
+    At a cold start the lock holder is another gateway with the same credential, and
+    retrying would leave this one alive and deaf (#83183). After a handover it is most
+    likely an older generation that has not finished exiting.
+    """
+    return adapter_retryable and (after_handover or not lock_conflict)
+
+
 def defer_adapter_until_authoritative(runner: Any, adapter: Any) -> bool:
     """Only transports with a shared, multi-generation hub may connect early."""
-    return bool(
-        getattr(runner, "_overlap_successor_pending", False)
-        and getattr(adapter, "supports_overlap_restart", False) is not True
+    return hold_adapter_at_start(
+        hub_capable=getattr(adapter, "supports_overlap_restart", False) is True,
+        claim_pending=bool(getattr(runner, "_overlap_successor_pending", False)),
+        launched_as_successor=_after_handover(runner),
+        running=getattr(runner, "_running", False) is True,
     )
+
+
+def failed_connect_is_retryable(runner: Any, adapter: Any) -> bool:
+    from gateway.restart import is_global_startup_conflict
+
+    return retry_failed_connect(
+        adapter_retryable=bool(getattr(adapter, "fatal_error_retryable", True)),
+        lock_conflict=is_global_startup_conflict(getattr(adapter, "fatal_error_code", None)),
+        after_handover=_after_handover(runner),
+    )
+
+
+def _after_handover(runner: Any) -> bool:
+    return getattr(runner, "_launched_as_overlap_successor", False) is True
 
 
 def _overlap_holder_pid(session_id: str) -> Optional[int]:
@@ -167,8 +208,8 @@ def defer_primary_adapter(runner: Any, pending: tuple) -> None:
 def defer_secondary_adapter(runner: Any, profile_name: str, platform: Any) -> None:
     runner._overlap_deferred_secondary_adapters = True
     logger.info(
-        "%s deferred for profile '%s' until no live ancestor holds its "
-        "shared credential lock",
+        "%s deferred for profile '%s' until no older gateway may still hold "
+        "its shared credential lock",
         platform.value, profile_name,
     )
 
@@ -332,13 +373,13 @@ async def feed_watchdog_during_successor_boot(runner: Any) -> None:
 async def start_deferred_adapters(runner: Any) -> None:
     """Start adapters held back during the non-authoritative overlap window.
 
-    Called at claim. Singleton listeners (api_server, webhook, whatsapp —
+    Called at claim. Singleton listeners (api_server, webhook, whatsapp_cloud —
     ``owns_singleton_listener``) start immediately: every draining
     predecessor stopped its listener at authority release, so the ports are
     ours. Shared-credential transports (Telegram, Feishu, … — no hub) start
-    only once no live ancestor still holds their platform locks. Whatever may
-    not start yet, or not while this gateway is itself draining, stays held
-    and ``watch_deferred_shared_adapters`` finishes it.
+    only once no older live gateway of this home may still hold their platform
+    locks. Whatever may not start yet, or not while this gateway is itself
+    draining, stays held and ``watch_deferred_shared_adapters`` finishes it.
     """
     await _connect_held_adapters(runner)
     if _holds_adapters(runner):
@@ -348,7 +389,7 @@ async def start_deferred_adapters(runner: Any) -> None:
 async def watch_deferred_shared_adapters(
     runner: Any, *, poll_seconds: float = 2.0,
 ) -> None:
-    """Connect held adapters once every ancestor exited and no drain is in progress."""
+    """Connect held adapters once every older gateway exited and no drain is in progress."""
     runner._overlap_shared_adapter_watch_task = asyncio.current_task()
     try:
         while _holds_adapters(runner) and held_adapter_action(runner) != HELD_ADAPTER_DROP:
@@ -374,18 +415,28 @@ def _hub_client_adapter(runner: Any) -> Optional[Any]:
 
 
 async def _generation_snapshot_rows(runner: Any) -> list:
-    """Live successor-registry rows from the transport hub; [] when unreachable."""
+    """Live successor-registry rows from the transport hub.
+
+    An unreachable hub is not an empty registry: older gateways may still run,
+    and shared adapters must keep waiting for them. The hub's mirror file
+    answers then, under the same fingerprint rule.
+    """
     adapter = _hub_client_adapter(runner)
-    if adapter is None:
-        return []
-    try:
-        result = await adapter._call("overlap_successors", {})
-        rows = (result or {}).get("successors")
-        return list(rows) if isinstance(rows, list) else []
-    except Exception:
-        # Hub unreachable/degraded: the claim falls back to the env-predecessor
-        # single-slot rules, which only ever delays a claim.
-        return []
+    if adapter is not None:
+        try:
+            result = await adapter._call("overlap_successors", {})
+            rows = (result or {}).get("successors")
+            return list(rows) if isinstance(rows, list) else []
+        except Exception:
+            logger.debug("Hub generation snapshot failed; reading its mirror file", exc_info=True)
+    from gateway.overlap_registry import read_live_rows
+    return read_live_rows()
+
+
+def _own_home() -> str:
+    from gateway.overlap_registry import _home_key
+    from hermes_constants import get_process_hermes_home
+    return _home_key(get_process_hermes_home())
 
 
 async def generation_array_for_runner(runner: Any):
@@ -394,7 +445,7 @@ async def generation_array_for_runner(runner: Any):
     from gateway.generations import array_from_registry
     # ``_runner_predecessor_pid`` keeps the env fallback for successors whose
     # launch markers were popped after boot; the runner attr anchors ancestry
-    # even when the hub registry is unreachable (rows == []).
+    # even when neither the hub nor its mirror file has a row for us.
     predecessor = _runner_predecessor_pid(runner)
     rows = await _generation_snapshot_rows(runner)
     return array_from_registry(
@@ -402,6 +453,7 @@ async def generation_array_for_runner(runner: Any):
         me_start_time=get_process_start_time(os.getpid()) or 0,
         me_predecessor=int(predecessor or 0),
         me_draining=bool(getattr(runner, "_draining", False)),
+        me_home=_own_home(),
     )
 
 async def forward_restart_to_newest(
@@ -471,7 +523,7 @@ def newest_live_other_pid(me: Optional[int] = None) -> Optional[int]:
     rows = read_live_rows()
     if not rows:
         return None
-    array = array_from_registry(rows, me_pid=me_pid)
+    array = array_from_registry(rows, me_pid=me_pid, me_home=_own_home())
     target = array.newest_live_other(me_pid)
     return target.pid if target is not None else None
 

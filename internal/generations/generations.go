@@ -34,9 +34,10 @@
 //     runtime lock / PID file. A generation superseded while it was still
 //     waiting to claim never claims — its own successor owns the authority.
 //   - MayStartSharedAdapters: shared-credential transports (everything
-//     without a transport hub) may start only once no live ancestor
-//     remains; listener adapters are NOT gated on this (the predecessor
-//     stops its listener at handover, so the newest may bind at claim).
+//     without a transport hub) may start only once no older live
+//     generation remains; listener adapters are NOT gated on this (the
+//     predecessor stops its listener at handover, so the newest may bind
+//     at claim).
 //   - TakeoverAllowed: a successor rewriting the PID file may displace
 //     only its own ancestors and provably dead holders — never an
 //     unrelated live gateway.
@@ -151,10 +152,17 @@ func (a Array) MayClaimAuthority(me int) bool {
 }
 
 // MayStartSharedAdapters: shared-credential transports (no hub: Telegram,
-// Feishu, socket Slack…) may connect only once no live ancestor keeps
-// holding their platform locks. Listener adapters are not gated here: the
-// predecessor closes its listening socket at handover, so the newest
-// generation binds at claim time.
+// Feishu, socket Slack, WhatsApp…) may connect only once no older live
+// generation keeps holding their platform locks. Listener adapters are not
+// gated here: the predecessor closes its listening socket at handover, so
+// the newest generation binds at claim time.
+//
+// Older means spawned earlier, not only reachable through predecessor
+// links. The registry forgets an exited generation together with its link,
+// so after A → B → C → D and the exit of C, nothing connects D to A and B
+// although both still run and one of them holds the lock. An equal spawn
+// sequence means that the order is unknown, and then waiting is the safe
+// answer. A newer generation never blocks: it waits for this one.
 //
 // INPUT CONTRACT: the array must be complete. The hub registry records
 // only spawned successors; the original gateway appears solely as
@@ -162,7 +170,9 @@ func (a Array) MayClaimAuthority(me int) bool {
 // predecessor into a synthetic record (spawn sequence 0, OS-verified
 // liveness) BEFORE asking this question. A record-less ancestor inside the
 // array still fails closed: liveness of an unknown process cannot be
-// proven from geometry alone.
+// proven from geometry alone. The array holds only generations of the
+// asking process's own Hermes home (see ArrayFromRegistry): a gateway of
+// another home holds other credentials.
 func (a Array) MayStartSharedAdapters(me int) bool {
 	g := a.ByPID(me)
 	if g == nil || !g.Live {
@@ -175,6 +185,11 @@ func (a Array) MayStartSharedAdapters(me int) bool {
 		// cannot know it exited, and the shared-credential platform locks
 		// it held are invisible from here. Fail closed.
 		if ancestor == nil || ancestor.Live {
+			return false
+		}
+	}
+	for i := range a {
+		if a[i].Live && a[i].PID != me && a[i].SpawnSeq <= g.SpawnSeq {
 			return false
 		}
 	}

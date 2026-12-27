@@ -30,10 +30,15 @@ package restartplan
 //     drain only postpones: whatever it kept from connecting stays held and
 //     connects after the rollback. Only a shutdown, which cannot be rolled
 //     back, releases held adapters for good.
+//   - Owning the gateway lock is no proof that a predecessor is gone. It
+//     frees the lock when its drain starts and keeps its platform locks until
+//     it exits, so a successor holds these adapters through its whole boot.
+//   - A lock conflict met after a handover ends by itself, when the older
+//     gateway exits, so it is retried.
 //
-// Startup itself is outside this contract: a restart requested while start()
-// is still running aborts the startup and stops, because nothing is being
-// served yet.
+// Startup itself is outside the drain rules: a restart requested while
+// start() is still running aborts the startup and stops, because nothing is
+// being served yet.
 
 // HeldAdapterAction is what the gateway may do with its held-back adapters
 // right now.
@@ -47,6 +52,32 @@ const (
 	// HeldAdapterDrop: the gateway is stopping; nothing will connect them.
 	HeldAdapterDrop HeldAdapterAction = "drop"
 )
+
+// HoldAdapterAtStart decides whether an adapter waits for the handover
+// instead of connecting now. hubCapable adapters share one connection between
+// generations and never wait.
+//
+// claimPending means an older generation still owns the gateway lock. A
+// successor that already owns it may still have a draining predecessor, so
+// launchedAsSuccessor holds the adapter as well. That ends when the gateway
+// is running: from then on the generation array answers, and holding on would
+// keep the adapter back for good.
+func HoldAdapterAtStart(hubCapable, claimPending, launchedAsSuccessor, running bool) bool {
+	return !hubCapable && (claimPending || launchedAsSuccessor && !running)
+}
+
+// RetryFailedConnect decides whether an adapter whose first connect reported
+// an error is queued for reconnect or parked until someone acts.
+//
+// adapterRetryable is the adapter's own verdict and is never overruled. It
+// calls a lock conflict retryable because the holder may exit. At a cold
+// start that holder is another gateway configured with the same credential,
+// and retrying would leave this one alive and deaf, so the conflict is
+// parked. After a handover it is most likely an older generation that has
+// not finished exiting.
+func RetryFailedConnect(adapterRetryable, lockConflict, afterHandover bool) bool {
+	return adapterRetryable && (afterHandover || !lockConflict)
+}
 
 // ResolveHeldAdapterAction decides whether held-back adapters may connect.
 //

@@ -851,6 +851,83 @@
       "expect_route": "hub"
     },
     {
+      "name": "adapter_start_waits_while_an_older_gateway_owns_the_lock",
+      "op": "adapter_start",
+      "hub_capable": false,
+      "claim_pending": true,
+      "launched_as_successor": true,
+      "running": true,
+      "expect_hold": true
+    },
+    {
+      "name": "adapter_start_waits_in_a_successor_that_owned_the_lock_from_boot",
+      "op": "adapter_start",
+      "hub_capable": false,
+      "claim_pending": false,
+      "launched_as_successor": true,
+      "running": false,
+      "expect_hold": true
+    },
+    {
+      "name": "adapter_start_connects_in_a_running_successor_with_authority",
+      "op": "adapter_start",
+      "hub_capable": false,
+      "claim_pending": false,
+      "launched_as_successor": true,
+      "running": true,
+      "expect_hold": false
+    },
+    {
+      "name": "adapter_start_connects_a_hub_adapter_beside_its_predecessor",
+      "op": "adapter_start",
+      "hub_capable": true,
+      "claim_pending": true,
+      "launched_as_successor": true,
+      "running": false,
+      "expect_hold": false
+    },
+    {
+      "name": "adapter_start_connects_at_a_cold_start",
+      "op": "adapter_start",
+      "hub_capable": false,
+      "claim_pending": false,
+      "launched_as_successor": false,
+      "running": false,
+      "expect_hold": false
+    },
+    {
+      "name": "failed_connect_retries_a_lock_conflict_after_a_handover",
+      "op": "failed_connect",
+      "adapter_retryable": true,
+      "lock_conflict": true,
+      "after_handover": true,
+      "expect_retry": true
+    },
+    {
+      "name": "failed_connect_parks_a_lock_conflict_at_a_cold_start",
+      "op": "failed_connect",
+      "adapter_retryable": true,
+      "lock_conflict": true,
+      "after_handover": false,
+      "expect_retry": false
+    },
+    {
+      "name": "failed_connect_retries_an_ordinary_failure",
+      "op": "failed_connect",
+      "adapter_retryable": true,
+      "lock_conflict": false,
+      "after_handover": false,
+      "expect_retry": true
+    },
+    {
+      "name": "failed_connect_keeps_the_adapters_refusal_after_a_handover",
+      "op": "failed_connect",
+      "adapter_retryable": false,
+      "lock_conflict": false,
+      "after_handover": true,
+      "expect_retry": false
+    },
+    {
       "name": "stopping_ping_live_managed_successor_keeps_pinging",
       "op": "stopping_ping",
       "successor_identity": "live",

@@ -21,7 +21,6 @@ from contextvars import Context
 from datetime import datetime, timedelta, timezone
 from gateway.config import SHARED_LISTENER_MIRROR_PLATFORMS, Platform, platform_binds_port as _platform_binds_port
 from gateway.platforms.base import BasePlatformAdapter
-from gateway.restart import is_global_startup_conflict
 from gateway.run_shutdown import _log_suppressed
 from gateway.session import SessionSource
 from pathlib import Path
@@ -1467,8 +1466,9 @@ class GatewayAdapterLifecycleMixin:
         regular scheduler would drop them), so park a task and hand off once live."""
         if not getattr(adapter, "fatal_error_retryable", True):
             return
-        if is_global_startup_conflict(getattr(adapter, "fatal_error_code", None)):
-            # A live foreign token holder is an ownership conflict, not a blip: park it fatal.
+        from gateway.overlap_restart import failed_connect_is_retryable
+        if not failed_connect_is_retryable(self, adapter):
+            # At a cold start a live foreign token holder is an ownership conflict, not a blip: park it fatal.
             logger.error(
                 # Park it fatal (like ``duplicate_credential``) instead of retry-storming the token every
                 # backoff (#83183).

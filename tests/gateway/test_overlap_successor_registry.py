@@ -1,11 +1,16 @@
 """Behavior tests for hub-owned overlap successor attestation."""
 
+import json
 import os
+from types import SimpleNamespace
 
 import pytest
 
 import gateway.overlap_registry as registry_module
 from gateway.overlap_registry import OverlapSuccessorRegistry
+from gateway.overlap_restart import generation_array_for_runner
+from gateway.status import get_process_start_time
+from hermes_constants import get_process_hermes_home
 
 
 def test_unknown_spawn_fingerprint_does_not_prune_before_live_attach(monkeypatch, tmp_path):
@@ -72,3 +77,99 @@ def test_sync_reader_returns_live_row_the_hub_mirrored(tmp_path):
 
     assert [(row["pid"], row["state"]) for row in rows] == [(me, "attached")]
     assert rows[0]["predecessor_pid"] == 4242
+
+
+class _Line:
+    """Gateways A -> B -> C -> D of one home; D is this process. A was not spawned by the hub."""
+
+    a, b, c, d = 910_001, 910_002, 910_003, os.getpid()
+
+    def __init__(self, monkeypatch, state_path):
+        self.live = {self.a: 10, self.b: 20, self.c: 30, self.d: get_process_start_time(self.d)}
+        monkeypatch.setattr(registry_module, "get_process_start_time", self.live.get)
+        monkeypatch.setattr("gateway.generations._pid_alive", self.live.__contains__)
+        monkeypatch.setattr("plugins.platforms.discord.hub.default_socket_path",
+                            lambda: state_path.with_name("hub.sock"))
+        self.state_path = state_path
+        self.registry = OverlapSuccessorRegistry(state_path=state_path)
+        for predecessor, pid in ((self.a, self.b), (self.b, self.c), (self.c, self.d)):
+            self.spawn(pid, predecessor, get_process_hermes_home())
+
+    def spawn(self, pid, predecessor, home):
+        self.registry.record_spawn(pid, str(home), predecessor_pid=predecessor)
+        self.registry.attach(pid=pid, start_time=self.live[pid], gateway_home=str(home),
+                             generation_id=f"generation-{pid}")
+
+    def exits(self, *pids):
+        for pid in pids:
+            del self.live[pid]
+            self.registry.snapshot()  # the hub prunes an exited gateway when it is next asked
+
+    def restart_hub(self):
+        self.registry = OverlapSuccessorRegistry(state_path=self.state_path)
+
+    async def d_may_start(self, *, hub_answers=True):
+        """D's own answer, from the hub or, without one, from the hub's mirror file."""
+        async def call(_method, _params):
+            if not hub_answers:
+                raise ConnectionError("the hub is gone")
+            return {"successors": self.registry.snapshot()}
+
+        hub_client = SimpleNamespace(supports_overlap_restart=True, _running=True, _call=call)
+        runner = SimpleNamespace(adapters={"discord": hub_client}, _profile_adapters={},
+                                 _overlap_predecessor_pid=self.c, _draining=False)
+        return (await generation_array_for_runner(runner)).may_start_shared_adapters(self.d)
+
+
+@pytest.fixture
+def line(monkeypatch, tmp_path):
+    return _Line(monkeypatch, tmp_path / "hub-overlap-successors.json")
+
+
+@pytest.mark.parametrize("hub_answers", [True, False], ids=["hub", "hub_unreachable"])
+@pytest.mark.parametrize("hub_restarts", [False, True], ids=["same_hub", "restarted_hub"])
+@pytest.mark.parametrize("exits", ["c", "bc", "cb"])
+@pytest.mark.asyncio
+async def test_newest_waits_for_the_oldest_gateway_whatever_exited_between(
+    line, exits, hub_restarts, hub_answers,
+):
+    """C's exit took the link to B and A with it, and D connected WhatsApp while A held it."""
+    line.exits(*(getattr(line, name) for name in exits))
+    if hub_restarts:
+        line.restart_hub()
+    assert not await line.d_may_start(hub_answers=hub_answers)
+
+    line.exits(*(pid for pid in (line.a, line.b) if pid in line.live))
+    assert await line.d_may_start(hub_answers=hub_answers)
+
+
+@pytest.mark.asyncio
+async def test_records_of_an_older_hub_get_their_lineage_on_reload(line):
+    """The hub that wrote the file before the upgrade stored no lineage."""
+    rows = json.loads(line.state_path.read_text())
+    for row in rows:
+        row.pop("ancestors", None)
+    line.state_path.write_text(json.dumps(rows))
+    line.restart_hub()
+
+    line.exits(line.b, line.c)
+    assert not await line.d_may_start()
+    line.exits(line.a)
+    assert await line.d_may_start()
+
+
+@pytest.mark.asyncio
+async def test_a_reused_pid_is_not_an_older_gateway(line):
+    line.exits(line.b, line.c)
+    line.live[line.a] += 1  # A exited, and an unrelated process got its PID
+    assert await line.d_may_start()
+
+
+@pytest.mark.asyncio
+async def test_gateways_of_another_home_do_not_block(line, tmp_path):
+    """One hub serves every home, so the rows of all of them reach D."""
+    other_original, other_successor = 920_001, 920_002
+    line.live |= {other_original: 5, other_successor: 6}
+    line.spawn(other_successor, other_original, tmp_path / "another-home")
+    line.exits(line.a, line.b, line.c)
+    assert await line.d_may_start()
