@@ -118,7 +118,8 @@ persisted messaging origins and defer quietly when unavailable; malformed routes
 
 That watcher also looks every ten seconds for delegations whose gateway is gone while their detached
 run is not (`_settle_abandoned_delegations`, `tools/async_delegation_handover.py`), in every served
-profile. It is not a startup step: the gateway this one overlaps with keeps its runs until it exits. A
+profile. It takes over unfinished runs only; a stored result goes through `take_back_completions` like any
+other. It is not a startup step: the gateway this one overlaps with keeps its runs until it exits. A
 draining gateway takes nothing over. Such a run does not hold a restart (`unit_blocks_restart`): it has
 no time limit, and the wait has none either. A delegation whose run ended does, for at most 300 s until
 its result is stored.

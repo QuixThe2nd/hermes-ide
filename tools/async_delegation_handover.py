@@ -4,6 +4,7 @@ A coding lane can run in a system service of its own. The run then survives a ga
 thread that waits for it does not. So the delegation's ledger row names the run, and once the row's owner
 is gone the gateway that now serves the profile takes the row over. It waits for the run inside the normal
 lane code: parsing, resuming, review, receipt and delivery are those of a run nothing interrupted.
+A result that was stored but not delivered needs none of this: ``completion_settlement.take_back_completions``.
 """
 
 from __future__ import annotations
@@ -22,8 +23,8 @@ from tools import async_delegation as _ad
 logger = logging.getLogger(__name__)
 
 _COLUMNS = (
-    "delegation_id", "state", "origin_session", "origin_ui_session_id", "origin_session_id", "parent_session_id",
-    "dispatched_at", "completed_at", "delivery_claimed_at", "owner_pid", "owner_started_at", "task_json", "event_json")
+    "delegation_id", "origin_session", "origin_ui_session_id", "origin_session_id", "parent_session_id",
+    "dispatched_at", "owner_pid", "owner_started_at", "task_json")
 
 
 def record_detached_run(delegation_id: str, **run: Any) -> bool:
@@ -52,42 +53,25 @@ def record_detached_run(delegation_id: str, **run: Any) -> bool:
 
 
 def abandoned_runs() -> List[Dict[str, Any]]:
-    """Rows of the active profile that name a detached run, still have a result to deliver and lost their owner."""
+    """Unfinished rows of the active profile that name a detached run and lost their owner."""
     if not _ad._db_path().exists():
         return []
     with _ad._DB_LOCK, _ad._transaction() as conn:
         rows = conn.execute(
             f"SELECT {', '.join(_COLUMNS)} FROM async_delegations WHERE delivery_state='pending' "
             f"AND {_sql_json_extract('task_json', '$.detached_run')} IS NOT NULL "
-            "AND (state IN ('running','finalizing') OR event_json IS NOT NULL)").fetchall()
+            "AND state IN ('running','finalizing')").fetchall()
     found = [dict(zip(_COLUMNS, row)) for row in rows]
     return [row for row in found if not _ad._owner_alive(row["owner_pid"], row["owner_started_at"])]
 
 
 def settle_abandoned_runs(rows: List[Dict[str, Any]]) -> None:
-    """Get the result of each of *rows* delivered by this gateway, unless another one is faster."""
+    """Take each of *rows* over, unless another gateway is faster."""
     for row in rows:
         try:
-            if row["state"] in ("running", "finalizing"):
-                _take_over(row)
-            else:
-                _requeue(row)
+            _take_over(row)
         except Exception:
             logger.warning("Async delegation %s: could not settle its abandoned run", row["delegation_id"], exc_info=True)
-
-
-def _requeue(row: Dict[str, Any]) -> None:
-    """Deliver a result its gateway recorded and then did not live to deliver."""
-    from tools.process_registry import process_registry
-
-    now, queue = time.time(), process_registry.completion_queue
-    if now - (row["completed_at"] or row["dispatched_at"]) > _ad._MAX_COMPLETION_REPLAY_AGE_S:
-        return  # the next process start drops it
-    if row["delivery_claimed_at"] and now - row["delivery_claimed_at"] < _ad._DELIVERY_CLAIM_SECONDS:
-        return
-    if any(event.get("delegation_id") == row["delegation_id"] for event in list(queue.queue)):
-        return
-    queue.put({**json.loads(row["event_json"]), "restored": True})
 
 
 def _take_over(row: Dict[str, Any]) -> None:

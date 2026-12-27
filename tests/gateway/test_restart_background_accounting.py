@@ -510,6 +510,29 @@ async def test_result_refused_by_the_session_cap_is_retried_at_a_growing_distanc
 
 
 @pytest.mark.asyncio
+async def test_refused_result_of_a_detached_run_keeps_its_pause_when_its_gateway_dies(
+        _delegation_state, monkeypatch, tmp_path):
+    """The gateway after it offers the result like any other one: when the pause is over, and once."""
+    runner, adapter = _turn_runner(monkeypatch, tmp_path)
+    _GatedAgent.gate.set()
+    monkeypatch.setattr(process_registry, "_is_gateway", True)
+    now = [time.time()]
+    monkeypatch.setattr("time.time", lambda: now[0])
+    release = _dispatch_controlled("deleg_a")
+    assert record_detached_run("deleg_a", unit="hermes-harness-a.service")
+    release.set()
+    await asyncio.to_thread(_drain_event_for, "deleg_a")
+    with ad._transaction() as conn:  # refused three times by a process that is gone
+        conn.execute("UPDATE async_delegations SET delivery_returns=3, owner_started_at=1")
+    await _watch(runner)
+    assert ad.get_durable_delegation("deleg_a")["delivery_attempts"] == 0
+    now[0] += 4
+    await _watch(runner, until=lambda: _delivery_state() == "delivered")
+    assert await _turns_when_idle(runner, adapter) == ["result"]
+    assert ad.get_durable_delegation("deleg_a")["delivery_attempts"] == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("state, notice", [
     ("session_cap", "active session limit"), ("idle_drain", "not accepting new work"),
     ("busy_drain", "not accepting another turn")])
