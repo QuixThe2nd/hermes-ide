@@ -1,7 +1,8 @@
 """Editing a Discord message rolls the conversation back to it and runs the new text.
 
 Everything between Discord's servers and the model is real: discord.py, the hub process's adapter,
-the hub socket, the gateway's adapter and runner, the agent and its SessionDB.
+the hub socket, the gateway's adapter and runner, the agent and its SessionDB. In the "direct" world
+there is no hub and the gateway connects to Discord itself.
 """
 
 import asyncio
@@ -162,24 +163,27 @@ async def until(condition, seconds=60):
 
 
 class World:
-    def __init__(self, home, socket_path, monkeypatch):
+    def __init__(self, home, socket_path, monkeypatch, direct=False):
         self.home, self.monkeypatch, self.gateways, self.held = home, monkeypatch, [], []
         self.discord, self.model = Discord(monkeypatch), Model(monkeypatch)
-        self.hub = DiscordHubServer(socket_path)
+        self.hub = None if direct else DiscordHubServer(socket_path)
         # The hub is another process in production, and gateways block while they ask it things.
         self.hub_loop = asyncio.new_event_loop()
         threading.Thread(target=self.hub_loop.run_forever, daemon=True).start()
 
     async def in_hub(self, call):
-        await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(call, self.hub_loop))
+        if self.hub:
+            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(call(self.hub), self.hub_loop))
 
     async def add_gateway(self, starting=False):
         runner = GatewayRunner(GatewayConfig(sessions_dir=self.home / "sessions"))
         runner._startup_restore_in_progress = starting
         self.monkeypatch.setattr(runner, "_run_post_turn_hooks", AsyncMock())
         runner._running = True
-        adapter = DiscordHubClientAdapter(PlatformConfig(enabled=True, token="fake-token", typing_indicator=False))
-        adapter._socket_path = self.hub.socket_path
+        config = PlatformConfig(enabled=True, token="fake-token", typing_indicator=False)
+        adapter = DiscordHubClientAdapter(config) if self.hub else DiscordAdapter(config)
+        if self.hub:
+            adapter._socket_path = self.hub.socket_path
         adapter.gateway_runner = runner
         runner.adapters = {Platform.DISCORD: adapter}
         runner._wire_adapter_handlers(adapter)
@@ -188,7 +192,7 @@ class World:
         return self.gateways[-1]
 
     async def start(self):
-        await self.in_hub(self.hub.start())
+        await self.in_hub(DiscordHubServer.start)
         self.runner = (await self.add_gateway()).runner
         self.db = self.runner.session_store._db
         for name in ("earlier", "another"):  # not the user's first contact, which adds an introduction
@@ -204,7 +208,7 @@ class World:
                 await gateway.adapter.disconnect()
                 await until(lambda: not gateway.runner._is_session_running(KEY))
         finally:
-            await self.in_hub(self.hub.stop())
+            await self.in_hub(DiscordHubServer.stop)
             self.hub_loop.call_soon_threadsafe(self.hub_loop.stop)
 
     async def says(self, text):
@@ -222,9 +226,9 @@ class World:
 
     async def restart(self, starting=False):
         await self.gateways[-1].adapter.disconnect()
-        await self.in_hub(self.hub.stop())
-        self.hub = DiscordHubServer(self.hub.socket_path)
-        await self.in_hub(self.hub.start())
+        await self.in_hub(DiscordHubServer.stop)
+        self.hub = self.hub and DiscordHubServer(self.hub.socket_path)
+        await self.in_hub(DiscordHubServer.start)
         self.runner = (await self.add_gateway(starting)).runner
 
     async def hold(self, reply, message_id="11"):
@@ -247,8 +251,9 @@ class World:
 
 
 @pytest_asyncio.fixture
-async def world(tmp_path, short_af_unix_path, monkeypatch):
+async def world(request, tmp_path, short_af_unix_path, monkeypatch):
     monkeypatch.setenv("GOFLAGS", "-buildvcs=false")  # building the Go helpers must not lock the checkout's index
+    monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(tmp_path / "locks"))  # shared by the whole machine otherwise
     home = tmp_path / ".hermes"
     home.mkdir()
     (home / "config.yaml").write_text(
@@ -258,7 +263,7 @@ async def world(tmp_path, short_af_unix_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("DISCORD_ALLOWED_USERS", f"{ALICE},{BOB}")
     monkeypatch.setattr("gateway.run._hermes_home", home)
-    world = World(home, short_af_unix_path, monkeypatch)
+    world = World(home, short_af_unix_path, monkeypatch, direct=getattr(request, "param", "") == "direct")
     await world.start()
     yield world
     await world.stop()
@@ -283,6 +288,20 @@ async def test_editing_the_latest_message_runs_it_again_each_time(world, monkeyp
     world.discord.send("11", "changed again")
     await world.say(("12", "third"))
     assert world.model.asked[-1] == ["first", "changed again", "third"] and len(world.model.asked) == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("world", ["direct"], indirect=True)
+@pytest.mark.parametrize("forgotten", [False, True], ids=["cached", "not-cached"])
+async def test_a_gateway_without_the_hub_applies_an_edit(world, forgotten):
+    assert type(world.runner.adapters[Platform.DISCORD]) is DiscordAdapter
+    await world.say(("10", "first"), ("11", "second"))
+    world.discord.edit("11", "changed", forget=forgotten)
+    await world.says("answer to changed")
+    assert world.model.asked == [["first"], ["first", "second"], ["first", "changed"]]
+    assert world.history == ["first", "changed"] and world.discord.texts.count(DONE) == 1
+    await world.say(("12", "third"))
+    assert world.model.asked[-1] == world.history == ["first", "changed", "third"]
 
 
 @pytest.mark.asyncio
@@ -341,10 +360,10 @@ async def test_a_running_reply_is_stopped_before_the_history_changes(world):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ending", ["approved", "cancelled", "expired", "stale", "superseded"])
+@pytest.mark.parametrize("ending", ["approved", "not-cached", "cancelled", "expired", "stale", "superseded"])
 async def test_an_older_message_waits_for_its_author(world, ending):
     await world.say(("10", "first"), ("11", "second"), ("12", "third"))
-    world.discord.edit("10", "changed")
+    world.discord.edit("10", "changed", forget=ending == "not-cached")
     await until(lambda: world.discord.prompts)
     assert "removes 2 later messages" in json.dumps(world.discord.prompts[0][1])
     world.discord.click("Approve Once", user=BOB)
@@ -370,7 +389,7 @@ async def test_an_older_message_waits_for_its_author(world, ending):
         assert world.model.asked[-1] == [*unchanged, "fifth"]
         return
     world.discord.click("Approve Once")
-    text = "changed" if ending == "approved" else "changed again"
+    text = "changed again" if ending == "superseded" else "changed"
     await world.says(f"answer to {text}")
     assert world.model.asked[-1] == world.history == [text]
 
