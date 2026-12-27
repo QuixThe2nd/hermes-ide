@@ -118,6 +118,9 @@ class ModuleSpec:
     # suffix, so a prefix rule there would claim an unrelated user-made
     # category ("Chat Archive") and rename it out from under the user.
     legacy_dynamic_categories: Tuple[str, ...] = ()
+    # The quota tick orders these channels by score, so _apply_positions
+    # leaves them where they are.
+    score_ordered: bool = False
 
 
 TEMPLATE: Dict[str, ModuleSpec] = {
@@ -196,6 +199,7 @@ TEMPLATE: Dict[str, ModuleSpec] = {
             "spendability — the same score the fallback router uses. Mesmer "
             "keeps the names up to date automatically."
         ),
+        score_ordered=True,
     ),
     "speeds": ModuleSpec(
         key="speeds",
@@ -1114,7 +1118,8 @@ def _apply_positions(
     state: Mapping[str, Any],
     report: Dict[str, Any],
 ) -> None:
-    """Seat the managed categories and their channels in template order.
+    """Seat the managed categories and their channels in template order, except
+    channels whose order another module owns (``ModuleSpec.score_ordered``).
 
     Runs after every module is resolved, so an existing guild whose layout
     drifted (e.g. a Notifications category created at the bottom by an older
@@ -1149,6 +1154,8 @@ def _apply_positions(
             category_position,
             f"category:{spec.category}",
         )
+        if spec.score_ordered:
+            continue
         module_channels = state["channels"].get(key) or {}
         for index, channel_spec in enumerate(spec.channels):
             seat(

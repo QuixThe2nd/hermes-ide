@@ -214,11 +214,10 @@ type Outputs struct {
 	// adapter persists it verbatim and creates channels only for rendered
 	// accounts missing from it.
 	Channels map[string]string `json:"channels,omitempty"`
-	// DisplayOrder lists the rendered rows' account keys in within-group
-	// wall order: provider groups contiguous (accounts are provider-sorted),
-	// rows within a group in label-number order (the ordinal order
-	// assignLabels numbers in). The adapter orders the GROUPS by quota
-	// rank; the order inside a group is final here.
+	// DisplayOrder lists the rendered rows' account keys in provider order,
+	// one provider's rows in label-number order (the ordinal order
+	// assignLabels numbers in). The adapter sorts the rows by quota rank;
+	// this order settles equal ranks.
 	DisplayOrder []string `json:"display_order,omitempty"`
 	// LiteLLM echoes the source status (ModelInfo stripped) so the adapter
 	// can record degraded sources without re-deriving them.

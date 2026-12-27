@@ -16,7 +16,6 @@ from plugins.quota_channels.core import (
     category_name,
     fmt_time,
     fmt_ts,
-    plan_position_moves,
     quota_display_ranks,
     run_tick,
     state_path,
@@ -204,7 +203,7 @@ class _FakeDiscord:
         path = urllib.parse.urlsplit(req.full_url).path
         body = json.loads(req.data.decode()) if req.data else None
         if method == "GET" and path.endswith("/channels"):
-            return 200, json.dumps(self.guild_channels).encode()
+            return 200, json.dumps([{"parent_id": "cat", **c} for c in self.guild_channels]).encode()
         if method == "GET":
             return 200, json.dumps({"name": "old-name"}).encode()
         if method == "PATCH" and path.endswith("/channels"):
@@ -291,6 +290,26 @@ class TestRunTickModelsIntegration:
         assert result["sorted"] is False
         assert discord.position_patch is None
 
+    def test_shared_positions_end_up_in_score_order(self, wired):
+        discord = _FakeDiscord([{"id": cid, "position": 0} for cid in ("c1", "c2", "c3", "c5")])
+        run_tick(wired, force=True, now_fn=lambda: 1e9, http_fn=discord, sleep_fn=lambda _: None)
+        placed = {**{c["id"]: 0 for c in discord.guild_channels}, **{m["id"]: m["position"] for m in discord.position_patch or []}}
+        assert sorted(placed, key=lambda cid: (placed[cid], cid)) == ["c5", "c1", "c3", "c2"]
+
+    @pytest.mark.parametrize("broken", ["discord", "helper"])
+    def test_failed_reorder_keeps_the_readings(self, wired, monkeypatch, broken):
+        discord = _FakeDiscord([{"id": cid, "position": i} for i, cid in enumerate(("c1", "c2", "c3", "c5"))])
+        if broken == "helper":
+            monkeypatch.setattr("plugins.quota_channels.modelaccounts._go_binary", lambda: None)
+
+        def http(req, timeout=25.0):
+            reorder = req.get_method() == "PATCH" and req.full_url.endswith("/channels")
+            return (500, b"boom") if reorder else discord(req, timeout)
+
+        result = run_tick(wired, force=True, now_fn=lambda: 1e9, http_fn=http, sleep_fn=lambda _: None)
+        assert (result["success"], result["sorted"]) == (True, False)
+        assert set(core.load_state()["readings"]) == {"codex", "kimi", "zai", "grok"}
+
     def test_current_shape_kimi_response_scores_into_position(
         self, monkeypatch, tmp_path
     ):
@@ -367,23 +386,4 @@ class TestRunTickModelsIntegration:
         assert discord.position_patch == [
             {"id": "c2", "position": 10},
             {"id": "c5", "position": 11},
-        ]
-
-
-class TestPlanPositionMovesByRank:
-    def test_ascending_rank_takes_the_lowest_slot(self):
-        entries = [
-            ("Kimi", "c2", 1e9 - 0.01),  # low-quota bucket
-            ("Grok", "c5", -1.13),
-            ("z.ai", "c3", -1.0),
-        ]
-        guild_channels = [
-            {"id": "c2", "position": 2},
-            {"id": "c5", "position": 3},
-            {"id": "c3", "position": 1},
-        ]
-        assert plan_position_moves(entries, guild_channels) == [
-            {"id": "c5", "position": 1},
-            {"id": "c3", "position": 2},
-            {"id": "c2", "position": 3},
         ]

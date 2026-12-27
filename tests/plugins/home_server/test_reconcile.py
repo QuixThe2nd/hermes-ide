@@ -176,6 +176,19 @@ def test_existing_guild_is_reordered_notifications_first(
     assert len(discord.mutations) == mutations
 
 
+def test_reconcile_keeps_the_quota_rows_in_score_order(hermes, make_discord, state):
+    """The quota tick orders its rows by score; reconcile must not undo that."""
+    discord = make_discord()
+    reconcile(http_fn=discord)
+    quota_rows = state()["channels"]["quotas"].values()
+    for position, cid in enumerate(reversed(quota_rows)):
+        discord.channels[cid]["position"] = position
+    mutations = len(discord.mutations)
+
+    assert reconcile(http_fn=discord)["positioned"] == []
+    assert len(discord.mutations) == mutations
+
+
 def test_state_persists_the_template_fingerprint(hermes, make_discord, state):
     reconcile(http_fn=make_discord())
     stored = state()["template_fingerprint"]

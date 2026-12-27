@@ -66,7 +66,7 @@ class _WalletDiscord:
         path = urllib.parse.urlsplit(req.full_url).path
         body = json.loads(req.data.decode()) if req.data else None
         if method == "GET" and path.endswith("/channels"):
-            return 200, json.dumps(self.guild_channels).encode()
+            return 200, json.dumps([{"parent_id": "cat", **c} for c in self.guild_channels]).encode()
         if method == "GET":
             cid = path.rsplit("/", 1)[-1]
             if cid in self.get_status:

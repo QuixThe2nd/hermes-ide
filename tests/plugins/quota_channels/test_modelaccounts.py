@@ -138,7 +138,7 @@ class FakeWorld:
                     cid: i for i, cid in enumerate(sorted(self.channel_ids))
                 }
             return 200, json.dumps(
-                [{"id": cid, "position": pos} for cid, pos in self.positions.items()]
+                [{"id": cid, "parent_id": "cat", "position": pos} for cid, pos in self.positions.items()]
             ).encode()
         if method == "POST" and "/guilds/" in path and path.endswith("/channels"):
             self._next_id += 1
@@ -1565,16 +1565,13 @@ class TestAuthDeadSupersede:
 
 
 # ---------------------------------------------------------------------------
-# Deterministic row order: provider groups by best rank, rows by label number
+# Row order: every row by its own score, whichever provider it belongs to
 # ---------------------------------------------------------------------------
 
 
 class TestRowOrdering:
-    """Live symptom: Grok, Claude 1, Claude 3, Codex, Kimi, Claude 2 — the
-    per-row quota rank interleaved providers and sank the low-quota Claude 2
-    to the bottom. The wall must keep one provider's rows contiguous in
-    label-number order and order the GROUPS by the best rank any row in the
-    group earns."""
+    """Live symptom: one provider's rows were kept together, so a Claude at
+    34% resetting in 45 hours sat below one at 40% resetting in 4 days."""
 
     LABELS = ("Claude 1", "Claude 2", "Claude 3", "Codex", "Grok", "Kimi")
 
@@ -1611,7 +1608,7 @@ class TestRowOrdering:
     def _order_world(self, now):
         """Quota outcomes with clear group separation: Grok 95% resetting
         in 2h > Claude (50% of the binding 5h window) > Codex 50% in 24h
-        > Kimi 30% in 48h — while Claude 2 sits at 1% (the low-quota
+        > Kimi 30% in 48h — while one Claude sits at 1% (the low-quota
         sink)."""
         world = FakeWorld(litellm_rows=[_litellm_kimi_masked_row()])
         world.anthropic_usage = {
@@ -1655,17 +1652,60 @@ class TestRowOrdering:
             (tmp_path / "quota_channels_state.json").read_text(encoding="utf-8")
         )
 
-    def _labels_by_cid(self, world):
-        labeled = {}
-        for cid, name in world.channel_names.items():
-            for label in self.LABELS:
-                if name.startswith(label + ":"):
-                    labeled[cid] = label
-        return labeled
+    def _shown(self, world):
+        """Rows ("Codex: 99%") as Discord shows them: by position, then id."""
+        cids = sorted(world.positions, key=lambda cid: (world.positions[cid], int(cid)))
+        return [world.channel_names[cid].split(f" {BULLET}")[0] for cid in cids]
 
-    def test_provider_groups_by_best_rank_rows_by_label_number(
-        self, monkeypatch, tmp_path, bridge
-    ):
+    def test_live_wall_is_sorted_row_by_row(self, monkeypatch, tmp_path, bridge):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        now = time.time()
+        world = FakeWorld()
+        world.codex_usage = {"rate_limit": {"primary_window": {"used_percent": 1.0, "reset_after_seconds": 7 * DAY}}}
+        world.kimi_usage = {KIMI_LIVE_KEY: (200, (0, 5 * DAY))}
+        pool = []
+        for token, used, hours in (
+            (ANTHROPIC_TOKEN_ONE, 60, 76), (ANTHROPIC_TOKEN_TWO, 66, 70), (ANTHROPIC_TOKEN_THREE, 66, 45),
+        ):
+            world.anthropic_usage[token] = (200, {"seven_day": {"utilization": used, "resets_at": _iso(hours * 3600)}})
+            pool.append({"id": f"claude-{len(pool) + 1}", "access_token": token})
+        # Link in order so the ordinals and channel IDs reflect the live wall.
+        for linked in (1, 2, 3):
+            auth = {
+                "credential_pool": {"anthropic": pool[:linked]},
+                "providers": {"openai-codex": {"tokens": {"access_token": CODEX_TOKEN}}},
+            }
+            config = _config(_write_home(tmp_path, auth_doc=auth, env_lines=[f"KIMI_API_KEY={KIMI_LIVE_KEY}"], litellm=False))
+            self._run_tick(config, core.load_state(), world, now)
+
+        before = ["Claude 1: 40%", "Claude 2: 34%", "Codex: 99%", "Claude 3: 34%", "Kimi: 0%"]
+        cid_of = {name.split(f" {BULLET}")[0]: cid for cid, name in world.channel_names.items()}
+        world.positions = dict(zip((cid_of[row] for row in before), (0, 0, 1, 1, 2)))
+        assert self._shown(world) == before
+        world.reorders.clear()
+
+        assert self._run_tick(config, core.load_state(), world, now)["sorted"] is True
+        assert self._shown(world) == ["Claude 3: 34%", "Codex: 99%", "Claude 1: 40%", "Claude 2: 34%", "Kimi: 0%"]
+        assert self._run_tick(config, core.load_state(), world, now)["sorted"] is False
+        assert len(world.reorders) == 1
+
+    def test_equal_scores_keep_label_number_order(self, monkeypatch, tmp_path, bridge):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        now = time.time()
+        config = _config(self._order_home(tmp_path))
+        world = self._order_world(now)
+        world.anthropic_usage = dict.fromkeys(world.anthropic_usage, world.anthropic_usage[ANTHROPIC_TOKEN_ONE])
+        self._run_tick(config, {}, world, now)
+        # Number them against the account-key order the bridge lists them in.
+        state = core.load_state()
+        ordinals = state["modelaccount_ordinals"]
+        keys = sorted(key for key in ordinals if key.startswith("anthropic:"))
+        ordinals.update(zip(keys, (3, 2, 1)))
+        world.positions = dict.fromkeys(world.channel_ids, 0)
+        self._run_tick(config, state, world, now)
+        assert [row for row in self._shown(world) if "Claude" in row] == [f"Claude {n}: 50%" for n in (1, 2, 3)]
+
+    def test_rows_follow_their_own_rank_across_providers(self, monkeypatch, tmp_path, bridge):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         now = time.time()
         section = self._order_home(tmp_path)
@@ -1678,40 +1718,28 @@ class TestRowOrdering:
         created = [body["name"] for body in world.creates]
         assert len(created) == 6, created
         assert not any(name.startswith("z.ai") for name in created), created
-        labels_by_cid = self._labels_by_cid(world)
-        assert sorted(labels_by_cid.values()) == sorted(self.LABELS), labels_by_cid
+        assert sorted(row.split(":")[0] for row in self._shown(world)) == sorted(self.LABELS)
 
-        # Recreate the live symptom layout: Claude 2's channel was created
-        # last, so it sits at the bottom, providers interleaved.
-        symptom = ["Grok", "Claude 1", "Claude 3", "Codex", "Kimi", "Claude 2"]
-        cid_of = {label: cid for cid, label in labels_by_cid.items()}
-        world.positions = {
-            cid_of[label]: slot for slot, label in enumerate(symptom)
-        }
+        # Start from the grouped wall, two rows to every position.
+        world.positions = {cid: slot // 2 for slot, cid in enumerate(sorted(world.channel_ids))}
         world.reorders.clear()
 
         state = self._saved_state(tmp_path)
         second = self._run_tick(config, state, world, now)
 
-        # Exactly one reorder PATCH; it touches only these channels and
-        # only reuses their existing slots (never other channels, never a
-        # category, never a create/delete).
+        # Exactly one reorder PATCH; it touches only these channels (never
+        # other channels, never a category, never a create/delete).
         assert second["sorted"] is True
         assert len(world.reorders) == 1, world.reorders
         moves = world.reorders[0]
-        assert all(move["id"] in cid_of.values() for move in moves), moves
-        assert all(move["position"] in range(len(symptom)) for move in moves), moves
+        assert all(move["id"] in world.channel_ids for move in moves), moves
         assert len(world.creates) == 6
         assert world.deletes == []
 
-        # Claude rows contiguous and in label-number order; groups ordered
-        # by the best rank any row in the group earns (Claude 2's 1% must
-        # NOT sink the group — it rides between Claude 1 and Claude 3).
-        final = [
-            labels_by_cid[cid]
-            for cid, _ in sorted(world.positions.items(), key=lambda item: item[1])
+        # The 1% Claude is low quota: it goes last, away from its siblings.
+        assert self._shown(world) == [
+            "Grok: 95%", "Claude 2: 50%", "Claude 3: 50%", "Codex: 50%", "Kimi: 30%", "Claude 1: 1%",
         ]
-        assert final == ["Grok", "Claude 1", "Claude 2", "Claude 3", "Codex", "Kimi"]
 
         # Hidden/superseded rows without channels stay without channels.
         native_kimi_key = "kimi:" + hashlib.sha256(

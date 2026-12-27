@@ -243,10 +243,8 @@ def _provider_http_router(
         if method == "GET" and url.endswith("/guilds/100/channels"):
             return 200, json.dumps(
                 [
-                    {"id": "301", "position": 10},
-                    {"id": "302", "position": 11},
-                    {"id": "303", "position": 12},
-                    {"id": "305", "position": 14},
+                    {"id": cid, "parent_id": "200", "position": position}
+                    for cid, position in (("301", 10), ("302", 11), ("303", 12), ("305", 14))
                 ]
             ).encode()
 
