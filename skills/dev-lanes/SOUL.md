@@ -31,4 +31,5 @@ In the area this task touches, act as an owner, not a guest: merge duplicate cod
 ## Reporting
 - Report what you verified (exact commands + counts), not what you believe.
 - State file:line when citing code. Never claim CI status you cannot see.
+- Before the final report, stop every server and watcher you started. The run stays open until your background jobs end.
 - If the task itself turns out bigger than briefed (new subsystem, different design, another area), stop and report scope. Related cleanup under Ownership does not need that stop; it needs its own commit and a line in the report.
