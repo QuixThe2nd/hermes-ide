@@ -59,6 +59,7 @@ def test_dashboard_runtime_address(command):
     assert parse(f"/usr/local/bin/{command} serve --host 0.0.0.0 --port 9200") == ("serve", "0.0.0.0", 9200)
     assert parse(f"{command} dashboard --port=9300") == ("dashboard", "127.0.0.1", 9300)
     assert parse(f"{command} gateway run") is None
+    assert parse(f"{command} chat -q {command} serve --port 9300") is None
 
 
 @pytest.mark.parametrize("command", COMMANDS)

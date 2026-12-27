@@ -23,10 +23,29 @@ class TestHolderSubcommand:
             (r"python -m hermes_cli.main -m dashboard serve", "serve"),
             (r"python -m hermes_cli.main -t browser,files gateway run", "gateway"),
             (r"python -m hermes_cli.main --model=dashboard serve", "serve"),
-            # -c consumes ONE value token; later bare tokens are (harmless,
-            # unhinted) subcommand candidates — pin that shape honestly
-            (r"python -m hermes_cli.main -c mysession serve", "serve"),
+            # A one-shot prompt or session name is free text, and the CLI itself joins the words after
+            # -c/-r into one name: this resumes the chat "mysession serve", it starts no server.
+            (r"python -m hermes_cli.main -c mysession serve", None),
+            (r"hermes -c Fix dashboard layout", None),
+            (r"hermes --resume=Fix dashboard layout", None),
+            (r"mesmer -z hermes serve", None),
+            (r"hermes --profile p --oneshot mesmer dashboard", None),
             (r"/usr/local/bin/hermes serve", "serve"),
+            # the entry module run by its path
+            (r"/usr/bin/python3 /opt/x/hermes_cli/main.py serve", "serve"),
+            (r"python hermes_cli/main.py --profile p dashboard", "dashboard"),
+            # ps splits a path containing spaces
+            (r"/home/a b/venv/bin/hermes serve", "serve"),
+            (r"/home/a b/venv/bin/python /home/a b/venv/bin/hermes serve", "serve"),
+            # programs that only carry the command
+            (r"/bin/sh -c cd /opt/x && exec hermes serve --port 9119", "serve"),
+            (r"sudo -u bob python -m hermes_cli.main dashboard", "dashboard"),
+            # another program whose text names the command
+            (r"vim notes about hermes serve", None),
+            (r"/usr/bin/vim notes about hermes serve", None),
+            (r"node /usr/bin/claude -p why does mesmer serve fail", None),
+            (r"python /usr/bin/aider --message hermes serve crashes", None),
+            (r"python -m aider --message python -m hermes_cli.main serve", None),
             # no hermes entry at all
             (r"python -c import time; time.sleep(3)", None),
             # entry but no subcommand

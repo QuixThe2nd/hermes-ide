@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shlex
 import threading
 import time
@@ -404,11 +405,55 @@ def _holder_value_flags() -> frozenset:
     return _holder_value_flags_cache
 
 
+# A one-shot prompt or session name. The CLI joins the words after -c/-r into one name and ``ps`` drops the
+# quotes around any of them, so where the text ends is unknown; what runs is a chat.
+_FREE_TEXT_FLAGS = ("-z", "--oneshot", "-c", "--continue", "-r", "--resume")
+_PYTHON_NAME = re.compile(r"(?:python|pypy)[\d.]*w?(?:\.exe)?")
+
+
+def _entry_index(tokens: list[str]) -> int | None:
+    """Index of the token that starts this CLI, or None when another program only mentions it.
+
+    ``claude -p why does hermes serve fail`` holds an entry-shaped token too. The entry is the program itself,
+    the script or ``-m`` module of a Python interpreter, or the command inside a wrapper (``sh -c``, ``sudo``).
+    """
+    from hermes_cli.dashboard_procs import _WRAPPER_HEAD_COMMANDS  # noqa: PLC0415
+
+    paths = [token.strip("\"'").replace("\\", "/").lower() for token in tokens]
+
+    def _is_cli(path: str) -> bool:
+        return path.rsplit("/", 1)[-1] in CLI_COMMAND_NAMES or path.endswith("hermes_cli/main.py")
+
+    def _path_end(start: int, matches) -> int | None:
+        """Last token of the matching path at *start*: ``ps`` splits an absolute path containing spaces."""
+        for i in range(start, len(paths)):
+            if i > start and (not paths[start].startswith("/") or paths[i].startswith(("-", "/"))):
+                return None
+            if matches(paths[i]) and (i == start or "/" in paths[i]):
+                return i
+        return None
+
+    if (program := _path_end(0, _is_cli)) is not None:
+        return program
+    python = _path_end(0, lambda path: _PYTHON_NAME.fullmatch(path.rsplit("/", 1)[-1]))
+    if python is not None:
+        i = python + 1
+        while i < len(paths) and paths[i].startswith("-"):
+            if paths[i] == "-m":
+                return i + 1 if paths[i + 1:i + 2] == ["hermes_cli.main"] else None
+            i += 2 if tokens[i] in ("-X", "-W") else 1
+        return _path_end(i, _is_cli)
+    if _path_end(0, lambda path: path.rsplit("/", 1)[-1] in _WRAPPER_HEAD_COMMANDS) is None:
+        return None
+    return next((i for i, path in enumerate(paths)
+                 if _is_cli(path) or (path == "hermes_cli.main" and paths[i - 1] == "-m")), None)
+
+
 def _hermes_holder_subcommand(cmdline: str) -> str | None:
     """The actual Hermes SUBCOMMAND a venv-holder argv runs, or None (callers must NOT guess a label).
 
-    Token-based, never substring (``chat --preserve-cache`` contains "serve"): find the ``hermes_cli.main`` /
-    ``hermes`` / ``mesmer`` entry token, return the first following token that isn't a flag or a flag's value.
+    Token-based, never substring (``chat --preserve-cache`` contains "serve"): find the token that starts this
+    CLI (``_entry_index``), return the first following token that isn't a flag or a flag's value.
 
     Profile selectors (``--profile X``, ``-p X``) are skipped like the canonical gateway matcher does. See
     #90778.
@@ -418,18 +463,15 @@ def _hermes_holder_subcommand(cmdline: str) -> str | None:
     except Exception:
         tokens = cmdline.split()
 
-    def _is_entry(i: int, token: str) -> bool:
-        low = token.lower().strip('"')
-        return (low.endswith("hermes_cli.main") and i > 0 and tokens[i - 1] == "-m") or (
-            low.rsplit("/", 1)[-1] in CLI_COMMAND_NAMES)
-
-    entry_idx = next((i for i, token in enumerate(tokens) if _is_entry(i, token)), None)
+    entry_idx = _entry_index(tokens)
     if entry_idx is None:
         return None
     value_flags = _holder_value_flags()
     i = entry_idx + 1
     while i < len(tokens):
         token = tokens[i]
+        if token.startswith(_FREE_TEXT_FLAGS):
+            return None
         if token in value_flags or token.split("=", 1)[0] in value_flags:
             i += 1 if "=" in token else 2  # --flag value consumes two tokens; --flag=value one.
         elif token.startswith("-"):

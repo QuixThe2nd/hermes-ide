@@ -183,6 +183,79 @@ class TestFindStaleDashboardPids:
 
 
 
+@pytest.mark.parametrize("command", ["hermes", "mesmer"])
+class TestScanClassifiesByRealSubcommand:
+    """A backend is a process that RUNS serve/dashboard, never one whose text mentions them.
+
+    Rows are the text ``ps`` prints: argv joined by spaces with the quoting gone, so a chat prompt
+    looks like more command line."""
+
+    @pytest.fixture(autouse=True)
+    def _empty_ledger(self):
+        with patch("hermes_cli.process_identity.ledger_entries", return_value=[]) as ledger:
+            yield ledger
+
+    def test_processes_that_only_mention_a_backend_are_never_killed(self, command):
+        server = 900_001
+        rows = [(server, f"/opt/app/.venv/bin/python /opt/app/.venv/bin/{command} serve --port 9119")]
+        rows += enumerate([
+            f"{command} chat -q {command} serve",
+            f"/opt/app/.venv/bin/python /opt/app/.venv/bin/{command} chat -q why does {command} dashboard fail",
+            "python -m hermes_cli.main --profile p chat -q run python -m hermes_cli.main serve",
+            f"{command} -z restart {command} serve",
+            f"{command} -c Fix {command} dashboard",
+            f"{command} --resume {command} serve notes",
+            f"vim notes about {command} serve",
+            f"claude -p why does {command} serve fail",
+            f"python /usr/local/bin/aider --message {command} dashboard crashes",
+        ], start=server + 1)
+        signalled = []
+
+        def fake_kill(pid, sig):
+            signalled.append(pid)
+            if sig == 0:
+                raise ProcessLookupError
+
+        with patch("subprocess.run", side_effect=_ps_runner("\n".join(_ps_line(*row) for row in rows))), \
+             patch("os.kill", side_effect=fake_kill), \
+             patch("time.sleep"):
+            result = _kill_stale_dashboard_processes()
+
+        assert set(signalled) == {server}
+        assert result["matched"] == result["killed"] == [server]
+
+    def test_every_way_of_launching_a_backend_is_found(self, command):
+        rows = list(enumerate((
+            launch.format(command) + f" {flags}{subcommand} --port 9119"
+            for launch in (
+                "{}",
+                "/usr/local/bin/{}",
+                "/opt/app/.venv/bin/python3.12 /opt/app/.venv/bin/{}",
+                "/home/a b/.venv/bin/{}",
+                "python -m hermes_cli.main",
+                "/opt/app/.venv/bin/python -u -X utf8 -m hermes_cli.main",
+                "/Users/me/Library/Application Support/app/.venv/bin/python -m hermes_cli.main",
+                "python hermes_cli/main.py",
+                "/usr/bin/python3 /opt/app/hermes_cli/main.py",
+            )
+            for flags in ("", "--profile p ", "-p serve --reasoning high ")
+            for subcommand in ("serve", "dashboard")
+        ), start=900_001))
+        with patch.object(dashboard_procs, "_iter_process_table", return_value=rows):
+            assert dashboard_procs._scan_dashboard_processes() == rows
+
+    def test_excluded_pids_and_ledger_rows_are_still_honoured(self, command, _empty_ledger):
+        """The ledger is positive identity: it adds a backend whose process title hides its argv."""
+        _empty_ledger.return_value = [
+            {"pid": 900_003, "purpose": "serve", "argv": f"{command} serve"},
+            {"pid": 900_002, "purpose": "serve", "argv": f"{command} serve"},
+            {"pid": 900_004, "purpose": "gateway", "argv": f"{command} gateway run"},
+        ]
+        rows = [(900_001, f"{command} serve"), (900_002, f"{command} serve"), (900_003, command)]
+        with patch.object(dashboard_procs, "_iter_process_table", return_value=rows):
+            found = dashboard_procs._scan_dashboard_processes(exclude_pids={900_002})
+        assert found == [(900_001, f"{command} serve"), (900_003, f"{command} serve")]
+
 
 class TestKillStaleDashboardPosix:
     """Kill path on Linux / macOS: SIGTERM then SIGKILL any survivors."""
@@ -911,3 +984,17 @@ class TestLaunchdSupervisedBackends:
         assert owning(9999, serve_argv[:-1] + ["8643"], jobs) is None
         assert owning(9999, None, jobs) is None
         assert owning(4242, None, []) is None
+
+    @pytest.mark.macos_only
+    def test_shell_wrapped_plist_is_a_backend_job(self, tmp_path, _no_real_launchd_jobs):
+        """``/bin/sh -c "exec hermes serve"`` keeps the backend in ONE argument. Missing it respawns
+        the backend detached, holding the port its job needs."""
+        import plistlib
+
+        wrapped = ["/bin/sh", "-c", "exec hermes serve --port 9119"]
+        mention = ["/usr/local/bin/hermes", "chat", "-q", "hermes serve"]
+        for label, argv in (("ai.hermes.wrapped", wrapped), ("ai.hermes.chat", mention)):
+            (tmp_path / f"{label}.plist").write_bytes(plistlib.dumps({"Label": label, "ProgramArguments": argv}))
+        with patch("hermes_cli.gateway._launchd_print_service_pid", return_value=(True, 4242)):
+            jobs = _no_real_launchd_jobs([("daemon", tmp_path)])
+        assert jobs == [("system", "ai.hermes.wrapped", wrapped, 4242)]
