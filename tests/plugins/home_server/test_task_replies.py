@@ -125,6 +125,16 @@ class _Gateway:
         await self.say(message, **where, wait=False)
         assert await asyncio.to_thread(self.model.held[message].wait, 20)
 
+    def replies_wait_for_the_turn(self, entry):
+        """From now on a chat gets nothing before the running turn is over, as when sending is slow."""
+        bot = self.bots["default"]
+        running, send = bot._session_tasks[entry.session_key], bot.send
+
+        async def send_late(*args, **kwargs):
+            await asyncio.wait([running], timeout=20)
+            return await send(*args, **kwargs)
+        bot.send = send_late
+
     async def free(self):
         self.model.release.set()
         await self.settle()
@@ -480,12 +490,15 @@ async def test_a_message_waiting_for_a_resumed_turn_does_not_join_a_waiting_repl
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command", ["/stop", "/new"])
-async def test_a_command_in_the_creating_chat_keeps_a_waiting_reply(gateway, command):
+@pytest.mark.parametrize("turn_ends_first", [False, True])
+async def test_a_command_in_the_creating_chat_keeps_a_waiting_reply(gateway, command, turn_ends_first):
     task, origin = await gateway.task()
     session = origin.session_id
     await gateway.busy("msg-running")
     await gateway.say("msg-one", chat=task["thread_id"], wait=False)
     await gateway.say("msg-two", chat=task["thread_id"], wait=False)
+    if turn_ends_first:
+        gateway.replies_wait_for_the_turn(origin)
     await gateway.say(command, wait=False)
     await gateway.free()
 
