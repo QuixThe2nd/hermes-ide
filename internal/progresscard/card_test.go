@@ -113,6 +113,8 @@ func (tn *turn) play(t *testing.T, step string) {
 		card.Deliver()
 	case "reset", "hold":
 		card.Close()
+	case "refuse":
+		card.Refuse()
 	default:
 		t.Fatalf("unknown step %q", step)
 	}
@@ -173,14 +175,20 @@ func (tn *turn) randomStep(rng *rand.Rand, i int) string {
 
 // Any mix of rows, calls, corrections, flushes and closes, at limits tight
 // enough to split everywhere, keeps every bubble well formed (checked in
-// play), loses no row and keeps rows in order.
+// play), shows every row exactly once and keeps rows in order. The same holds
+// when the platform starts to refuse edits at any point, as in half the turns.
 func TestRandomTurnsKeepEveryRowInOrder(t *testing.T) {
 	tbl := loadTable(t)
-	for seed := range uint64(400) {
+	for seed := range uint64(800) {
 		rng := rand.New(rand.NewPCG(seed, 0))
 		tn := tbl.newTurn(50 + rng.IntN(90))
+		refuseAt := rng.IntN(120)
 		var want, steps []string
 		for i := range 60 {
+			if i == refuseAt {
+				steps = append(steps, "refuse")
+				tn.play(t, "refuse")
+			}
 			step := tn.randomStep(rng, i)
 			if row, ok := strings.CutPrefix(step, "row "); ok {
 				want = append(want, row)

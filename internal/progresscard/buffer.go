@@ -22,9 +22,10 @@ const Gap = ""
 // the row that follows it. The last entry of Rows is therefore always a real
 // row, which is what lets a repeat counter rewrite it blindly.
 type Buffer struct {
-	Rows []string
-	Live string
-	call int // the provider call Live announces, 0 = unknown
+	Rows  []string
+	Live  string
+	call  int // the provider call Live announces, 0 = unknown
+	shown int // leading Rows whose present text the platform shows
 
 	// newBatch is set by a live line and consumed by the next row. It outlives
 	// Live: dropping the line does not merge two responses into one batch.
@@ -57,7 +58,9 @@ func (b *Buffer) CountRepeat(row string, count int) {
 		b.PlaceRow(counted)
 		return
 	}
-	b.Rows[len(b.Rows)-1] = counted
+	last := len(b.Rows) - 1
+	b.Rows[last] = counted
+	b.shown = min(b.shown, last)
 }
 
 // DropLive removes the live line because the bubble is closing.

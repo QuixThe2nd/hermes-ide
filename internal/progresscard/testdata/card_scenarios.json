@@ -4,7 +4,8 @@
     "Asserted by internal/progresscard (Go) and by the real pump in tests/gateway/test_progress_live_line.py.",
     "steps: 'row X' = tool row X from the producer; 'llm N' = provider call, attempt N;",
     "'served K' = the response to the K-th provider call of the scenario names another model;",
-    "'flush' = deliver now, not a close; 'reset' / 'hold' = close markers; 'fold' = a raw repeat-counter update of row X.",
+    "'flush' = deliver now, not a close; 'reset' / 'hold' = close markers; 'fold' = a raw repeat-counter update of row X;",
+    "'refuse' = from here on the platform refuses every edit for good.",
     "Expected bubbles are lists of lines; '' is a batch gap; '<llm>' / '<retry>' are the live line, '<served>' / '<served retry>' the corrected one.",
     "open = bubbles before the turn's cancel drain, closed = after it.",
     "max_calls = sends + edits the pump made for the same steps before the live line existed (ceiling, never a target).",
@@ -250,6 +251,42 @@
       "open": [["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "<llm>"]],
       "closed": [["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]],
       "max_calls": 3
+    },
+    {
+      "name": "rows of a refused edit go out together, once",
+      "steps": ["row T1", "llm 1", "flush", "refuse", "row T2", "row T3", "row T4", "flush"],
+      "open": [["T1", "<llm>"], ["T2", "T3", "T4"]],
+      "closed": [["T1", "<llm>"], ["T2", "T3", "T4"]],
+      "max_calls": 5
+    },
+    {
+      "name": "after a refused edit every line is a message of its own",
+      "steps": ["row T1", "flush", "refuse", "row T2", "flush", "row T3", "row T4", "flush", "llm 1", "flush"],
+      "open": [["T1"], ["T2"], ["T3"], ["T4"], ["<llm>"]],
+      "closed": [["T1"], ["T2"], ["T3"], ["T4"], ["<llm>"]],
+      "max_calls": 7
+    },
+    {
+      "name": "a repeat whose edit is refused is shown with its count",
+      "steps": ["row T1", "flush", "refuse", "row T1", "flush"],
+      "open": [["T1"], ["T1 (×2)"]],
+      "closed": [["T1"], ["T1 (×2)"]],
+      "max_calls": 4
+    },
+    {
+      "name": "a refused closing edit loses and repeats no row",
+      "steps": ["row T1", "flush", "refuse", "row T2", "row T3", "reset", "row T4", "flush"],
+      "open": [["T1"], ["T2", "T3"], ["T4"]],
+      "closed": [["T1"], ["T2", "T3"], ["T4"]],
+      "max_calls": 5
+    },
+    {
+      "name": "a refused edit of a full bubble leaves its rows in place",
+      "limit": 136,
+      "steps": ["row aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "flush", "refuse", "row T2", "llm 1", "row bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "flush"],
+      "open": [["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], ["T2", "", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]],
+      "closed": [["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], ["T2", "", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]],
+      "max_calls": 5
     }
   ]
 }

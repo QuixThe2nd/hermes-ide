@@ -87,6 +87,8 @@ async def play(steps, limit=1936, grouping="accumulate", edit_error=None, failed
             await asyncio.sleep(2.2)
         elif verb == "reset":
             put(("__reset__",))
+        elif verb == "refuse":
+            adapter.edit_error = "forbidden"
         elif verb == "hold":
             release = asyncio.Event()
             put(("__hold__", release))
@@ -137,13 +139,26 @@ async def test_fenced_rows_never_produce_a_blank_box():
 
 @pytest.mark.parametrize("steps, failed_send, later", [
     (["flush", "row T3", "flush", "llm 1", "flush"], None, [box(LLM), box("T3"), box(LLM)]),
-    # The fallback send fails too: the next flush re-delivers row by row, never a blank.
-    (["flush", "flush"], 2, [box("T1"), box("T2"), box(LLM)]),
+    # The fallback send fails too: the next flush delivers it, and no row the card already shows.
+    (["flush", "flush"], 2, [box(LLM)]),
 ])
 @pytest.mark.asyncio
 async def test_rows_still_deliver_after_a_permanent_edit_failure(steps, failed_send, later):
     adapter, _ = await play(["row T1", "llm 1", "row T2", "llm 1", *steps], edit_error="forbidden", failed_send=failed_send)
     assert list(adapter.bubbles.values()) == [box("T1", "", "T2", LLM), *later]
+
+
+@pytest.mark.parametrize("steps, options, rows", [
+    # A failed send is tried again with the next write, like the first send of a card.
+    ([f"row {BIG[:70]}", "flush", f"row {BIG[-70:]}", "flush", "row T3", "flush"], {"limit": 136, "failed_send": 2},
+     [[BIG[:70]], [BIG[-70:], "T3"]]),
+    (["row T1", "row T2", "idle"], {"grouping": "separate"}, [["T1"], ["T2"]]),
+    (["row T1", "row T2", "hold", "row T3", "flush"], {"grouping": "separate"}, [["T1"], ["T2"], ["T3"]]),
+], ids=["failed overflow send", "throttled separate row", "separate row before a hold"])
+@pytest.mark.asyncio
+async def test_every_row_is_shown_once(steps, options, rows):
+    adapter, _ = await play(steps, **options)
+    assert list(adapter.bubbles.values()) == [box(*bubble) for bubble in rows]
 
 
 @pytest.mark.asyncio

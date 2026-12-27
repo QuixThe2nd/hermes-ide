@@ -52,8 +52,10 @@ type Card struct {
 	Bubbles [][]string
 	Writes  int // sends and edits so far; platforms rate-limit both
 
-	limit int
-	open  bool // the last bubble is ours to edit
+	limit   int
+	open    bool // the last bubble is ours to edit
+	refused bool // the platform turns every edit down
+	frozen  bool // one was turned down: each new line is a message of its own
 }
 
 // NewCard returns a card whose bubbles hold at most limit characters each.
@@ -66,6 +68,10 @@ func NewCard(limit int) *Card {
 // the buffer keeps just that bubble's rows. A flush is a Deliver, not a close:
 // the live line stays.
 func (c *Card) Deliver() {
+	if c.refused && c.open || c.frozen {
+		c.deliverOwed()
+		return
+	}
 	groups := Split(c.Lines(), c.limit)
 	if len(groups) == 0 {
 		return
@@ -86,6 +92,32 @@ func (c *Card) Deliver() {
 			c.Rows = c.Rows[:len(c.Rows)-1]
 		}
 	}
+	c.shown = len(c.Rows)
+}
+
+// Refuse makes the platform turn down every edit from here on. The bubble keeps
+// what it shows, so only the lines it lacks still have to go out, each once:
+// together below it when its edit is turned down, later ones each in a message
+// of their own. The live line says what happens now, so it always goes out.
+func (c *Card) Refuse() {
+	c.refused = true
+}
+
+func (c *Card) deliverOwed() {
+	var owed [][]string
+	if c.open {
+		c.Writes++ // the edit that was turned down
+		owed = Split(c.Lines()[c.shown:], c.limit)
+	} else {
+		for _, line := range c.Lines() {
+			if line != Gap {
+				owed = append(owed, []string{line})
+			}
+		}
+	}
+	c.Writes += len(owed)
+	c.Bubbles = append(c.Bubbles, owed...)
+	c.Buffer, c.open, c.frozen = Buffer{}, false, true
 }
 
 // RenameLive puts line, naming the model that really served call, in place of

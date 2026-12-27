@@ -76,8 +76,9 @@ def split_card_lines(lines: list, fits) -> list[list]:
 
 def freeze_card(st) -> None:
     """Editing failed for good: from here each buffered line is its own message."""
-    st._delivered_rows -= st.progress_lines[: st._delivered_rows].count(GAP)
-    st.progress_lines = [line for line in card_lines(st) if line != GAP]
-    if st.live_line:
+    lines = card_lines(st)
+    if st.live_line and st.live_line.correction:
+        lines.pop()
+    elif st.live_line:
         st._row_tail, st._row_slices = False, 0
-    st.can_edit, st.live_line, st.new_batch = False, None, False
+    st.progress_lines, st.can_edit, st.live_line, st.new_batch = lines, False, None, False
