@@ -41,7 +41,7 @@ from .whatsapp_identity import (
     canonical_whatsapp_identifier,
     normalize_whatsapp_identifier,  # noqa: F401 - re-exported for gateway.session callers
 )
-from gateway.session_identity import transport_profile_of
+from gateway.session_identity import transport_profile_of, transport_to_learn
 from gateway.session_route import SessionRoute, home_source, runs_elsewhere
 from utils import atomic_replace
 
@@ -2958,6 +2958,7 @@ class SessionStore(SessionTranscriptMixin):
         # ---- Phase 1b: no-lock I/O -- stale check + reset policy ----
         _is_stale = False
         _reset_reason = None
+        _learned_transport = None
         if _entry_for_checks is not None and _stale_session_id is not None:
             _is_stale = self._is_session_ended_in_db(_stale_session_id)
             # Only explicit suspension replaces a routed conversation; time
@@ -2968,6 +2969,10 @@ class SessionStore(SessionTranscriptMixin):
             # (``gateway/run.py``), not routing.
             if _entry_for_checks.suspended:
                 _reset_reason = "suspended"
+            # An entry that names its receiving bot costs no read here.
+            if not _entry_for_checks.transport_profile:
+                _learned_transport = transport_to_learn(
+                    source, self._db_for_key(session_key), canonical_existing_session_id)
 
         # ---- Phase 2: lock write -- apply decisions to _entries ----
         _needs_save = False
@@ -3046,6 +3051,12 @@ class SessionStore(SessionTranscriptMixin):
                             entry.updated_at = now
                         _needs_save = touch_activity or _healed
                         _metadata_only_save = touch_activity and not _healed
+
+                if (_learned_transport and entry is not None and not entry.transport_profile
+                        and entry.session_id == canonical_existing_session_id):
+                    entry.transport_profile = _learned_transport
+                    if not _needs_save:
+                        _needs_save = _metadata_only_save = True
             else:
                 if not force_new:
                     _needs_recover = True

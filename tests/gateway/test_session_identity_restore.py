@@ -17,7 +17,7 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.pairing import PairingStore
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.profile_routing import parse_profile_routes
-from gateway.session import SessionEntry, SessionStore
+from gateway.session import SessionEntry, SessionSource, SessionStore
 from gateway.session_identity import identity_of, resolve_identity
 
 
@@ -131,6 +131,54 @@ def test_restored_lane_delivers_through_the_bot_that_received_it_never_the_defau
     legacy_source = fresh3.runner._restored_source(SessionEntry.from_dict(legacy))
     assert identity_of(legacy_source) is None
     assert fresh3.runner._delivery_adapter_for(legacy_source) is fresh3.primary  # the heuristic, as before
+
+
+@pytest.mark.parametrize("in_entry, in_row, learned", [
+    (None, "team_b", "team_b"), (None, None, "team_b"), (None, "default", None), ("default", "team_b", "default")])
+def test_an_entry_without_a_transport_learns_it_from_the_next_message(mux, monkeypatch, in_entry, in_row, learned):
+    """An entry an older gateway left without its receiving bot gains it when a message says which one
+    that is: durably, once, and never against what the entry or the session's row already names."""
+    from hermes_state import SessionDB
+
+    def opened():
+        return SessionStore(sessions_dir=mux.home / "sessions", config=mux.runner.config)
+
+    def arrives(store, touch_activity):
+        source = mux.team_b.build_source(chat_id="555", chat_type="dm", user_id="555")
+        resolve_identity(source, runner=mux.runner, transport_profile="team_b")
+        return store.get_or_create_session(source, touch_activity=touch_activity)
+
+    older = opened()
+    entry = arrives(older, True)
+    entry.transport_profile = in_entry
+    older._save()
+    older._db_for_key(entry.session_key)._execute_write(
+        lambda db: db.execute("UPDATE sessions SET transport_profile = ?", (in_row,)))
+
+    store = opened()
+    # Nothing says which bot received this one: the primary is only assumed.
+    guessed = SessionSource(platform=Platform.DISCORD, chat_id="555", chat_type="dm", user_id="555", profile="ops")
+    assert resolve_identity(guessed, runner=mux.runner).transport_profile == "default"
+    found = store.get_or_create_session(guessed)
+    assert (found.session_id, found.transport_profile) == (entry.session_id, in_entry)
+
+    writes = []
+    for name in ("save_gateway_routing_entry", "replace_gateway_routing_entries"):
+        def counted(self, *args, _name=name, _write=getattr(SessionDB, name), **kwargs):
+            writes.append(_name)
+            return _write(self, *args, **kwargs)
+        monkeypatch.setattr(SessionDB, name, counted)
+    # Only a user's message is saved anyway; learning costs any other event one write, once.
+    arrives(store, False)
+    learning = ["save_gateway_routing_entry"] * (learned != in_entry)
+    assert writes == learning
+    arrives(store, False)
+    arrives(store, True)
+    assert writes == learning + ["save_gateway_routing_entry"]
+
+    stored = opened().lookup_by_session_key(entry.session_key)
+    assert (stored.session_id, stored.transport_profile) == (entry.session_id, learned)
+    assert store._db_for_key(entry.session_key).get_session(entry.session_id)["transport_profile"] == in_row
 
 
 def test_standalone_gateway_persists_nothing_and_keys_stay_agent_main(tmp_path, monkeypatch):
