@@ -549,6 +549,37 @@ async def test_new_goal_does_not_wait_for_work_that_is_not_its_own(workers, monk
     assert ad._records[unit]["goal_id"] == tag
 
 
+@pytest.mark.parametrize("ending", ["finished", "abandoned"])
+def test_replayed_result_names_the_goal_that_took_the_work(workers, monkeypatch, ending):
+    """The goal takes the work while its outcome is being stored."""
+    import threading
+    from contextlib import nullcontext
+    from queue import Queue
+
+    from hermes_cli import goals
+    from tools import async_delegation as ad, workstart_bridge
+
+    unit, manager = _dispatch_lane("s"), goals.GoalManager("s")
+    monkeypatch.setattr(workstart_bridge, "_invoke", lambda *args: None)
+    if ending == "finished":
+        store = ad._persist_completion
+        monkeypatch.setattr(ad, "_persist_completion", lambda *args: (manager.set("x"), store(*args)))
+        workers[0]()
+    else:
+        # The goal is in another process, which only the database lock can hold back.
+        monkeypatch.setattr(ad, "_DB_LOCK", nullcontext())
+        other = threading.Thread(target=manager.set, args=("x",))
+        with patch.object(ad, "_owner_alive", lambda *args: other.start() or other.join(1)):
+            assert ad.recover_abandoned_delegations() == 1
+        other.join()
+    assert manager.state.adopted_delegations == [unit]
+    ad._records.clear()
+    replayed = Queue()
+    monkeypatch.setattr("gateway.status._pid_exists", lambda pid: False)
+    assert ad.restore_undelivered_completions(replayed) == 1
+    assert replayed.get_nowait()["goal_id"] == manager.state.goal_id
+
+
 def test_goal_does_not_adopt_work_of_a_session_continuing_its_own(workers):
     from hermes_cli import goals
 
