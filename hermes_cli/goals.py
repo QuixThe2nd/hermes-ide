@@ -278,6 +278,25 @@ def _render_extra_criteria(subgoals: List[str]) -> str:
     return "\n".join(f"- Extra criterion {i}: {text}" for i, text in enumerate(subgoals, start=1))
 
 
+def drop_drafted_contract(text: str) -> str:
+    """``text`` with contract continuations cut down to what the user wrote: the goal and extra criteria.
+
+    Contract fields can be model-drafted, so compaction must not quote them as the user's words.
+    """
+    head, tail = CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE.split("{contract_block}")
+    opening, contract_heading = head.split("{goal}")
+    *continuations, rest = text.split(tail)
+    kept: List[str] = []
+    for part in continuations:
+        goal_end = part.find(contract_heading, part.rfind(opening))
+        if goal_end < 0:
+            kept += (part, tail)
+            continue
+        _, criteria_heading, criteria = part[goal_end:].partition("\n" + _render_extra_criteria([""]))
+        kept += (part[:goal_end], criteria_heading, criteria)
+    return "".join([*kept, rest])
+
+
 # ── Quality gates ─────────────────────────────────────────────────────
 
 @dataclass

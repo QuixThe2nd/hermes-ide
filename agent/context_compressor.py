@@ -33,6 +33,7 @@ from agent.model_metadata import (
 )
 from agent.redact import redact_sensitive_text
 from agent.turn_context import drop_stale_api_content
+from hermes_cli.goals import drop_drafted_contract
 from tools.todo_tool import TODO_INJECTION_HEADER
 
 logger = logging.getLogger(__name__)
@@ -905,7 +906,7 @@ def _build_verbatim_user_section(turns: List[Dict[str, Any]]) -> str:
     for msg in reversed(turns):
         if msg.get("role") != "user":
             continue
-        content = _content_text_for_contains(msg.get("content"))
+        content = drop_drafted_contract(_content_text_for_contains(msg.get("content")))
         if _synthetic_user_row(content):
             continue
         remaining = _LEAN_USER_MESSAGES_BUDGET_CHARS - used
@@ -1909,7 +1910,13 @@ If no outstanding task exists, write "None."]""",
         "constraints": (
             "[User preferences, coding style, constraints, important decisions. Any security or safety constraint "
             "the user stated (files/data to avoid, operations that must not be performed, credential-handling rules) "
-            "MUST be quoted VERBATIM here so it continues to apply after compaction — never paraphrase those.]"
+            "MUST be quoted VERBATIM here so it continues to apply after compaction — never paraphrase those. "
+            "Quote as a user constraint only what the user wrote themselves, including the goal and extra criteria "
+            "shown in a goal continuation. Completion contract fields (Outcome, Verification, Constraints, "
+            "Boundaries, Stop when blocked) and limits the assistant proposed or repeated are not the user's: leave "
+            "them out even if an earlier summary listed them, unless the user also wrote them. If the user later "
+            "relaxed a limit or said to stop asking, record that as the current instruction and drop only the limit "
+            "it lifts; keep every other user-stated limit.]"
         ),
         "resolved_questions": (
             "[Questions the user asked that were ALREADY answered — include the answer so it is not repeated]"
@@ -3295,6 +3302,8 @@ class ContextCompressor(SummaryDispatchMixin, MicroCompactionMixin, ContextEngin
             # Strip inline <think>-style blocks: scratch work wastes summarizer context and risks being kept as fact.
             if role == "assistant" and content:
                 content = strip_think_blocks(None, content)
+            elif role == "user":
+                content = drop_drafted_contract(content)
             if len(content) > self._CONTENT_MAX:
                 content = content[:self._CONTENT_HEAD] + "\n...[truncated]...\n" + content[-self._CONTENT_TAIL:]
             if role == "tool":
@@ -3331,7 +3340,10 @@ class ContextCompressor(SummaryDispatchMixin, MicroCompactionMixin, ContextEngin
                     _collect_paths_from_jsonish(parsed, relevant_files)
         for msg in turns_to_summarize:
             role = msg.get("role", "unknown")
-            text = _compact_fallback_turn(msg.get("content"))
+            content = msg.get("content")
+            text = _compact_fallback_turn(
+                drop_drafted_contract(_content_text_for_contains(content)) if role == "user" else content
+            )
             _collect_path_mentions(text, relevant_files)
             synthetic_user = role == "user" and self._is_synthetic_compression_user_turn(msg)
             tool_names = [_extract_tool_call_name_and_args(tc)[0] for tc in (msg.get("tool_calls") or [])] if role == "assistant" else []
@@ -4052,7 +4064,7 @@ Write only the summary body. Do not include any preamble or prefix."""
             # display_kind notices are operational traffic, not user intent.
             if msg.get("role") != "user" or cls._is_synthetic_compression_user_turn(msg) or msg.get("display_kind"):
                 continue
-            text = _redact_compaction_text(_content_text_for_contains(msg.get("content")).strip())
+            text = _redact_compaction_text(drop_drafted_contract(_content_text_for_contains(msg.get("content"))).strip())
             if not text:
                 continue
             text = " ".join(text.split())
@@ -4079,7 +4091,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         for msg in reversed(messages):
             if msg.get("role") != "user" or not _is_real_user_message(msg):
                 continue
-            text = _redact_compaction_text(_content_text_for_contains(msg.get("content")).strip())
+            text = _redact_compaction_text(drop_drafted_contract(_content_text_for_contains(msg.get("content"))).strip())
             if not text:
                 continue
             text = re.sub(r"\s+", " ", text)
