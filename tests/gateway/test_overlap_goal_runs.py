@@ -7,7 +7,6 @@ of ``test_overlap_lane_result``.
 from __future__ import annotations
 
 import json
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -85,11 +84,6 @@ class GoalHost(LaneHost):
         _wait_until(lambda: any(
             b"Checked the widget." in path.read_bytes() for path in self.workdir.glob(".hermes-lane/goal-*/*")))
 
-    def stop_unit(self) -> None:
-        entry, = self.host.entries()
-        systemctl = self.host.home.parent / "bin" / "systemctl"  # the stand-in, by its full path
-        subprocess.run([systemctl, "stop", entry["systemd_unit"]], check=True)
-
     def pid(self, name: str) -> int:
         return self._launched(name)[-1][0]
 
@@ -156,7 +150,7 @@ def test_completed_goal_is_no_failure_when_its_run_is_stopped_before_the_report(
     if by == "stop-command":
         assert gateway.call("interrupt_chat", chat="123") == 1
     else:
-        lane.stop_unit()
+        lane.stop_unit(delegation)
 
     text = lane.only_delivery()["text"]
     assert "verdict: completed" in text and "Checked the widget." in text
@@ -260,7 +254,7 @@ def test_run_somebody_stopped_is_neither_a_success_nor_started_again(lane):
     delegation = lane.dispatch(old, "Build the widget")
     _hand_over(lane, old, delegation)
     pid = lane.pid("widget")
-    lane.stop_unit()
+    lane.stop_unit(delegation)
 
     text = lane.only_delivery()["text"]
     assert "verdict: failed" in text and "Half of it is built." in text
