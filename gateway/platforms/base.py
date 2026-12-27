@@ -3723,14 +3723,15 @@ class BasePlatformAdapter(ABC):
 
     def _finish_session_task(self, session_key: str, interrupt_event: asyncio.Event) -> None:
         """End-of-task guard/ownership reconciliation. A late ``_pending_messages`` arrival must not
-        drop: re-queue it if another task already owns the session (drain handoff), else spawn the
-        drain task and leave it the guard. Nothing pending: release the guard only if we still own
-        it."""
+        drop: re-queue it if somebody else already owns the session, else spawn the drain task and
+        leave it the guard. Nothing pending: release the guard only if we still own it."""
         late_pending = self._pending_messages.pop(session_key, None)
         current_task = asyncio.current_task()
         if late_pending is not None:
-            existing_task = self._session_tasks.get(session_key)
-            if existing_task is not None and existing_task is not current_task:
+            existing_task, guard = self._session_tasks.get(session_key), self._active_sessions.get(session_key)
+            # No owner, but another guard: what cancelled this task (/stop, an edit) drains when it is done.
+            taken_over = guard not in (None, interrupt_event) if existing_task is None else existing_task is not current_task
+            if taken_over:
                 # The in-band drain (or an earlier late-arrival drain) already spawned a follow-up task that
                 # owns this session. Re-queue the late-arrival event so that task picks it up — avoids
                 # spawning two concurrent _process_message_background tasks for the same key (#17758
