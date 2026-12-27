@@ -7,6 +7,8 @@ held the session, failed on the session lock, and parked WhatsApp for good.
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import subprocess
 import sys
 import threading
@@ -14,7 +16,7 @@ import threading
 import pytest
 
 import gateway.run as gateway_run
-from gateway import status
+from gateway import overlap_restart, status
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.overlap_restart import (
     OVERLAP_PREDECESSOR_PID_ENV, OVERLAP_SUCCESSOR_ENV, forget_pending_predecessor, overlap_attachment,
@@ -78,10 +80,12 @@ async def test_lock_conflict_after_a_handover_is_retried(gateway, lock_holder, m
     assert gateway.published.live
 
 
+@pytest.mark.parametrize("older", [False, True], ids=["predecessor", "predecessor_and_an_older_gateway"])
 @pytest.mark.asyncio
-async def test_successor_that_owns_the_lock_from_boot_waits_for_its_predecessor(monkeypatch, tmp_path):
+async def test_successor_that_owns_the_lock_from_boot_waits_for_its_predecessor(monkeypatch, tmp_path, older):
     """A predecessor frees the gateway lock when its drain starts, which may be
-    before its successor boots, and holds its platforms until it exits."""
+    before its successor boots, and holds its platforms until it exits. No hub
+    here has a record of the older gateway: only the spawner named it."""
     monkeypatch.delenv("NOTIFY_SOCKET", raising=False)
     monkeypatch.setattr(gateway_run, "_hermes_home", get_hermes_home())
     monkeypatch.setattr(gateway_run, "_start_gateway_configure_logging", lambda _verbosity: None)
@@ -110,9 +114,16 @@ async def test_successor_that_owns_the_lock_from_boot_waits_for_its_predecessor(
     monkeypatch.setattr(
         gateway_run.GatewayRunner, "_create_adapter", lambda _self, platform, _config: built[platform])
 
-    predecessor = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    looks, answer = [], overlap_restart.generation_array_for_runner
+    monkeypatch.setattr(overlap_restart, "generation_array_for_runner",
+                        lambda runner: looks.append(runner) or answer(runner))
+    predecessor, oldest = (
+        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"]) for _ in range(2))
     monkeypatch.setenv(OVERLAP_SUCCESSOR_ENV, "1")
     monkeypatch.setenv(OVERLAP_PREDECESSOR_PID_ENV, str(predecessor.pid))
+    if older:
+        monkeypatch.setenv("HERMES_OVERLAP_ANCESTORS", json.dumps(
+            [[process.pid, status.get_process_start_time(process.pid)] for process in (predecessor, oldest)]))
     boot = asyncio.create_task(gateway_run.start_gateway(config=config, verbosity=None))
     try:
         await _until(lambda: runners or boot.done(), timeout=120)
@@ -122,11 +133,19 @@ async def test_successor_that_owns_the_lock_from_boot_waits_for_its_predecessor(
 
         predecessor.kill()
         predecessor.wait(timeout=20)
+        if older:
+            seen = len(looks)
+            await _until(lambda: len(looks) > seen + 2 or whatsapp.connects, timeout=60)
+            assert whatsapp.connects == 0, "connected beside the oldest gateway"
+            assert "HERMES_OVERLAP_ANCESTORS" not in os.environ, "tool children would inherit it"
+            oldest.kill()
+            oldest.wait(timeout=20)
         await _until(lambda: Platform.WHATSAPP in runners[0].adapters, timeout=60)
         assert whatsapp.live
     finally:
-        predecessor.kill()
-        predecessor.wait(timeout=20)
+        for process in (predecessor, oldest):
+            process.kill()
+            process.wait(timeout=20)
         for runner in runners:
             await runner.stop()
         await asyncio.wait_for(boot, timeout=60)

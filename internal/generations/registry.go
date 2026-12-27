@@ -1,6 +1,9 @@
 package generations
 
-import "sort"
+import (
+	"slices"
+	"sort"
+)
 
 // Registry glue: build the complete decision Array from a transport hub's
 // successor-registry snapshot plus the asking process's own record.
@@ -66,6 +69,10 @@ type Me struct {
 	Attached bool `json:"attached"`
 	// Home is the Hermes home of the asking process; "" = unknown.
 	Home string `json:"gateway_home,omitempty"`
+	// Ancestors are the PIDs of the older generations of its line that
+	// still run, as each spawner handed them to its successor. They are
+	// known even when no generation of the line has a record.
+	Ancestors []int `json:"ancestors,omitempty"`
 }
 
 // Probe is the caller's OS-liveness answer for a record-less predecessor.
@@ -92,8 +99,8 @@ type Probe struct {
 //  4. every remaining record-less predecessor gets a synthetic record with
 //     spawn sequence 0 and the caller's probed liveness — unprobed PIDs
 //     read as LIVE (a reused PID must never look like a free slot);
-//  5. every ancestor a row carries that still has no record gets a live one
-//     with spawn sequence 0.
+//  5. every ancestor that a row or Me carries and that still has no record
+//     gets a live one with spawn sequence 0.
 func ArrayFromRegistry(rows []RegistryRow, me Me, probes []Probe) Array {
 	liveness := make(map[int]bool, len(probes))
 	for _, p := range probes {
@@ -102,7 +109,7 @@ func ArrayFromRegistry(rows []RegistryRow, me Me, probes []Probe) Array {
 		}
 	}
 	records := make(map[int]Generation, len(rows)+2)
-	var ancestors []int
+	ancestors := slices.Clone(me.Ancestors)
 	for seq, row := range rows {
 		if row.PID <= 0 || otherHome(row.Home, me.Home) {
 			continue
@@ -181,10 +188,10 @@ func otherHome(row, mine string) bool {
 }
 
 // unrecordedSeq places a successor that never registered inside the
-// recorded chain: strictly after its predecessor, strictly before the
-// earliest record naming it as predecessor. No consistent window (a
-// degenerate history) keeps sequence 0 — an ordering error in a lost
-// history can only delay a claim, never duplicate one.
+// recorded chain: strictly after its predecessor and every other recorded
+// ancestor, strictly before the earliest record naming it as predecessor.
+// No consistent window (a degenerate history) keeps sequence 0 — an ordering
+// error in a lost history can only delay a claim, never duplicate one.
 func unrecordedSeq(records map[int]Generation, me Me) int {
 	if me.Predecessor <= 0 {
 		// The original gateway: older than every spawned successor.
@@ -192,9 +199,9 @@ func unrecordedSeq(records map[int]Generation, me Me) int {
 		// itself for the newest.
 		return 0
 	}
-	lo := 0
-	if pred, ok := records[me.Predecessor]; ok {
-		lo = pred.SpawnSeq
+	lo := records[me.Predecessor].SpawnSeq // 0 when it has no record
+	for _, pid := range me.Ancestors {
+		lo = max(lo, records[pid].SpawnSeq)
 	}
 	hi := -1
 	for _, g := range records {

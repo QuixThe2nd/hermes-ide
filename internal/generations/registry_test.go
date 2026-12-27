@@ -263,6 +263,100 @@ func TestNewestWaitsForEveryOlderGenerationWhicheverExits(t *testing.T) {
 	}
 }
 
+// lostRecords is a restart line in which hubs were replaced before they wrote
+// the records of some generations. Behind such a gap a row's lineage ends, as
+// it does in the hub: the hub knows the predecessor it was told about, and
+// what that one descends from only if it has a record.
+type lostRecords struct {
+	restartLine
+	recorded []bool // by index; the original gateway never has a record
+}
+
+func (l lostRecords) rows() []RegistryRow {
+	// Another home's gateway comes first, so sequence and index differ.
+	rows := []RegistryRow{{PID: 900, Predecessor: 899, Attached: true, Home: "/srv/other"}}
+	for index := 1; index < len(l.alive); index++ {
+		if !l.alive[index] || !l.recorded[index] {
+			continue
+		}
+		row := RegistryRow{
+			PID: l.pid(index), Predecessor: l.pid(index - 1), Attached: true, Home: l.home,
+		}
+		for older := index - 1; older >= 0; older-- {
+			if l.alive[older] {
+				row.Ancestors = append(row.Ancestors, l.pid(older))
+			}
+			if !l.recorded[older] {
+				break
+			}
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+// array is the view of one generation: the hub's rows, and what its spawner
+// handed down about the older ones that still run.
+func (l lostRecords) array(index int) Array {
+	me := Me{PID: l.pid(index), Attached: true, Home: l.home}
+	if index > 0 {
+		me.Predecessor = l.pid(index - 1)
+	}
+	var probes []Probe
+	for older := index - 1; older >= 0; older-- {
+		if l.alive[older] {
+			me.Ancestors = append(me.Ancestors, l.pid(older))
+		}
+		probes = append(probes, Probe{PID: l.pid(older), Live: l.alive[older]})
+	}
+	return ArrayFromRegistry(l.rows(), me, probes)
+}
+
+// TestLostRecordsNeitherDuplicateNorStrandTheLine walks every combination of
+// lost records and exited generations in a line of four. The newest one
+// claims, and connects a shared credential exactly when it is the last one
+// running. No older survivor starts a replacement beside it once it holds the
+// PID file, and it takes no older holder for a newer generation.
+func TestLostRecordsNeitherDuplicateNorStrandTheLine(t *testing.T) {
+	const newest = 3
+	for lost := range 1 << newest {
+		for exited := range 1 << newest {
+			line := lostRecords{
+				restartLine: restartLine{home: "/srv/main", alive: make([]bool, newest+1)},
+				recorded:    make([]bool, newest+1),
+			}
+			line.alive[newest] = true
+			for index := range newest {
+				line.alive[index] = exited&(1<<index) == 0
+				line.recorded[index+1] = lost&(1<<index) == 0
+			}
+			me, a := line.pid(newest), line.array(newest)
+			if !a.MayClaimAuthority(me) {
+				t.Errorf("alive %v, recorded %v: the newest may not claim", line.alive, line.recorded)
+			}
+			alone := exited == 1<<newest-1
+			if got := a.MayStartSharedAdapters(me); got != alone {
+				t.Errorf("alive %v, recorded %v: the newest may start shared adapters = %v, want %v",
+					line.alive, line.recorded, got, alone)
+			}
+			for index := range newest {
+				if !line.alive[index] {
+					continue
+				}
+				older := line.pid(index)
+				if a.LineContinues(me, older) {
+					t.Errorf("alive %v, recorded %v: the newest takes %d for a newer generation",
+						line.alive, line.recorded, older)
+				}
+				if !line.array(index).LineContinues(older, me) {
+					t.Errorf("alive %v, recorded %v: %d would start a replacement beside the newest",
+						line.alive, line.recorded, older)
+				}
+			}
+		}
+	}
+}
+
 // TestHomesOfOneHubDecideApart puts the restart lines of two homes into one
 // snapshot, in both spawn orders. Each home must get the answers it would get
 // with a hub of its own.

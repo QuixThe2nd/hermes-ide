@@ -465,11 +465,14 @@ class MatrixHubClientAdapter(HubControlClientMixin, MatrixAdapter):
         # runner uses whichever overlap adapter it iterates first, so a Matrix
         # hub spawn would put the successor in the hub's cgroup, where systemd
         # cannot take MAINPID and the tripwire later kills it.
+        from gateway.overlap_restart import lineage_for_successor
+
         self._last_overlap_successor_pid = None
         self._last_overlap_successor_start_time = None
         self._last_overlap_successor_service_managed = False
         predecessor = predecessor_pid or os.getpid()
         home = str(get_hermes_home())
+        ancestors = lineage_for_successor()
         systemd_managed = bool(os.environ.get("INVOCATION_ID"))
         if systemd_managed:
             from plugins.platforms.discord.overlap_spawn import spawn_gateway_successor
@@ -477,6 +480,7 @@ class MatrixHubClientAdapter(HubControlClientMixin, MatrixAdapter):
             process = await asyncio.to_thread(
                 spawn_gateway_successor,
                 home=home, predecessor_pid=predecessor, preserve_supervisor=True,
+                ancestors=ancestors,
             )
             pid = int(process.pid)
         elif via_service:
@@ -485,6 +489,7 @@ class MatrixHubClientAdapter(HubControlClientMixin, MatrixAdapter):
             result = await self._call("spawn_gateway", {
                 "hermes_home": home,
                 "predecessor_pid": predecessor,
+                "ancestors": ancestors,
             })
             pid = int(result["pid"])
 

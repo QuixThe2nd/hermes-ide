@@ -143,23 +143,39 @@ class OverlapSuccessorRegistry:
         )
         self._save()
 
-    def attach(self, *, pid: int, start_time: Optional[int], gateway_home: str,
-               generation_id: str, peer_pid: Optional[int] = None) -> None:
+    def attach(self, *, pid: int, start_time: Optional[int], gateway_home: str, generation_id: str,
+               peer_pid: Optional[int] = None, predecessor_pid: Optional[int] = None) -> bool:
+        """Attest a gateway that connects as an overlap successor (Go twin: DecideAttach).
+
+        False: this hub has no record to hold against the claim, because it was replaced between
+        the spawn and the record. The gateway is then an ordinary client and is attested nothing.
+        """
+        home = _home_key(gateway_home)
         record = self._records.get(pid)
         if record is None:
-            raise RuntimeError("overlap successor was not spawned by this transport hub")
+            if predecessor_pid is None or self._has_live_successor(predecessor_pid, home):
+                raise RuntimeError("overlap successor was not spawned by this transport hub")
+            return False
         if peer_pid is not None and peer_pid != pid:
             raise RuntimeError("overlap successor socket peer does not match its spawned PID")
         if not self._live_start(pid, start_time):
             raise RuntimeError("overlap successor PID/start identity is stale or unverifiable")
         if record.start_time is not None and record.start_time != start_time:
             raise RuntimeError("overlap successor PID was reused")
-        if record.gateway_home != _home_key(gateway_home):
+        if record.gateway_home != home:
             raise RuntimeError("overlap successor profile home does not match its spawn")
         record.start_time = start_time
         record.generations.add(generation_id)
         record.attached = True
         self._save()
+        return True
+
+    def _has_live_successor(self, predecessor_pid: int, home: str) -> bool:
+        return any(
+            record.predecessor_pid == predecessor_pid and record.gateway_home == home
+            and (record.start_time is None or self._live_start(record.pid, record.start_time))
+            for record in self._records.values()
+        )
 
     def snapshot(self) -> list[Dict[str, Any]]:
         """Return only live, boot-grace or attached records; prune everything else."""

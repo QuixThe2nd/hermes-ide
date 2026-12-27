@@ -93,6 +93,14 @@ class GenerationArray:
             return None
         return best
 
+    def line_continues(self, me: int, holder: int) -> bool:
+        """Does the restart line go on beyond me, so that a replacement for my
+        own dead successor would run beside a newer generation? Either the
+        array holds that generation, or a live gateway outside it holds the
+        PID file (*holder*, 0 = none): the array knows me and every older
+        generation, so that one is newer and the hub has no record of it."""
+        return self.newest_live_other(me) is not None or (holder > 0 and self.by_pid(holder) is None)
+
     def ancestors_of(self, me: int) -> List[int]:
         """Transitive predecessor PIDs of me, nearest first.
 
@@ -196,6 +204,7 @@ def _pid_alive(pid: int) -> bool:
 
 def array_from_registry(rows: Iterable[dict], *, me_pid: int,
                         me_start_time: int = 0, me_predecessor: int = 0,
+                        me_ancestors: Iterable[int] = (),
                         me_draining: bool = False,
                         me_attached: bool = True,
                         me_home: str = "") -> GenerationArray:
@@ -216,13 +225,16 @@ def array_from_registry(rows: Iterable[dict], *, me_pid: int,
 
     A row's ``ancestors`` are older generations of its line that still ran
     when the hub answered. They keep the original gateway visible after the
-    successor that named it has exited.
+    successor that named it has exited. ``me_ancestors`` are the asking
+    process's own, as its spawner handed them down: they are known even when
+    no generation of its line has a row.
 
     The asking process's own generation id/attach state is self-reported;
     its liveness is trivially true (we are it).
     """
     records: Dict[int, Generation] = {}
-    ancestors: List[int] = []
+    me_ancestors = list(me_ancestors)
+    ancestors: List[int] = list(me_ancestors)
     for seq, row in enumerate(rows, start=1):
         pid = int(row.get("pid") or 0)
         home = str(row.get("gateway_home") or "")
@@ -254,15 +266,14 @@ def array_from_registry(rows: Iterable[dict], *, me_pid: int,
         # original asking with a live successor never mistakes itself for
         # the newest) or a successor that never registered (hub-less
         # deployment, records lost). A successor knows its predecessor:
-        # place it strictly after that predecessor, and strictly before
-        # the earliest row that names IT as predecessor (its own
-        # successor), so ordering stays consistent with every recorded
-        # chain. No consistent window (degenerate history) keeps sequence
-        # 0 — a lost-history ordering error can only delay a claim (lock
-        # + PID-file takeover fail closed), never duplicate one.
-        lo = 0
-        if me_predecessor > 0 and me_predecessor in records:
-            lo = records[me_predecessor].spawn_seq
+        # place it strictly after that predecessor and every other recorded
+        # ancestor, and strictly before the earliest row that names IT as
+        # predecessor (its own successor), so ordering stays consistent with
+        # every recorded chain. No consistent window (degenerate history)
+        # keeps sequence 0 — a lost-history ordering error can only delay a
+        # claim (lock + PID-file takeover fail closed), never duplicate one.
+        lo = max((records[pid].spawn_seq for pid in (me_predecessor, *me_ancestors)
+                  if pid in records), default=0)
         hi = None
         for gen in records.values():
             if gen.predecessor == me_pid:

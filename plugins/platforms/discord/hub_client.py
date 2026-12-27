@@ -346,11 +346,14 @@ class HubOverlapClientMixin(HubControlClientMixin):
     async def spawn_overlap_successor(
         self, *, via_service: bool = False, predecessor_pid: Optional[int] = None
     ) -> Optional[int]:
+        from gateway.overlap_restart import lineage_for_successor
+
         self._last_overlap_successor_pid = None
         self._last_overlap_successor_start_time = None
         self._last_overlap_successor_service_managed = False
         predecessor = predecessor_pid or os.getpid()
         home = str(get_hermes_home())
+        ancestors = lineage_for_successor()
         systemd_managed = bool(os.environ.get("INVOCATION_ID"))
         if systemd_managed:
             # The predecessor must spawn inside the gateway unit so MAINPID can
@@ -360,6 +363,7 @@ class HubOverlapClientMixin(HubControlClientMixin):
             process = await asyncio.to_thread(
                 spawn_gateway_successor,
                 home=home, predecessor_pid=predecessor, preserve_supervisor=True,
+                ancestors=ancestors,
             )
             pid = int(process.pid)
         elif via_service:
@@ -370,6 +374,7 @@ class HubOverlapClientMixin(HubControlClientMixin):
             result = await self._call("spawn_gateway", {
                 "hermes_home": home,
                 "predecessor_pid": predecessor,
+                "ancestors": ancestors,
             })
             pid = int(result["pid"])
 

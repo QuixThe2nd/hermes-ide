@@ -120,6 +120,16 @@ func (a Array) NewestLiveOther(me int) *Generation {
 	return best
 }
 
+// LineContinues reports whether the restart line goes on beyond me, so that a
+// replacement for my own dead successor would run beside a newer generation.
+// Either the Array holds that generation, or a live gateway outside the Array
+// holds the PID file: the Array knows me and every older generation, so the
+// holder is a newer one that the hub has no record of. holder is 0 when no
+// live gateway holds the file.
+func (a Array) LineContinues(me, holder int) bool {
+	return a.NewestLiveOther(me) != nil || (holder > 0 && a.ByPID(holder) == nil)
+}
+
 // AncestorsOf returns the transitive predecessor PIDs of me, nearest
 // first. A predecessor with no record of its own (the original gateway)
 // still appears — it exists as somebody's Predecessor.

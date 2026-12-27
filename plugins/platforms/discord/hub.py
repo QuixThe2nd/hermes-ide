@@ -696,6 +696,7 @@ class _Client:
     processing_reactions: "OrderedDict[str, None]" = field(default_factory=OrderedDict)
     gateway_pid: int = 0
     peer_pid: Optional[int] = None
+    overlap_claim: Optional[Dict[str, Any]] = None  # what it said when it attached as a successor
 
     async def deliver(self, session_key: str, record: Dict[str, Any]) -> None:
         await self.send({"type": "event", "session_key": session_key, "record": record})
@@ -1087,13 +1088,20 @@ class DiscordHubServer:
                         else:
                             raise ValueError(f"unknown hub platform: {platform_name}")
                         if params.get("overlap_predecessor_pid"):
-                            self._successors.attach(
-                                pid=gateway_pid,
-                                start_time=int(params.get("gateway_start_time") or 0),
-                                gateway_home=str(params.get("gateway_home") or ""),
-                                generation_id=generation,
-                                peer_pid=peer_pid,
-                            )
+                            client.overlap_claim = {
+                                "pid": gateway_pid,
+                                "start_time": int(params.get("gateway_start_time") or 0),
+                                "gateway_home": str(params.get("gateway_home") or ""),
+                                "generation_id": generation,
+                                "peer_pid": peer_pid,
+                                "predecessor_pid": int(params["overlap_predecessor_pid"]),
+                            }
+                            if not self._successors.attach(**client.overlap_claim):
+                                logger.warning(
+                                    "Gateway PID %d attached as the successor of PID %d without a spawn "
+                                    "record in this hub; it is served as an ordinary client",
+                                    gateway_pid, client.overlap_claim["predecessor_pid"],
+                                )
                         client.token_key = token_key
                         client.router = router
                         self._clients[generation] = client
@@ -1242,7 +1250,7 @@ class DiscordHubServer:
             home = str(params.get("hermes_home") or "")
             if not home:
                 raise ValueError("hermes_home is required")
-            self._successors.record_spawn(pid, home, predecessor_pid)
+            self._record_successor(pid, home, predecessor_pid)
             return {"pid": pid}
         if method == "rpc":
             if client is not None and client.platform == "matrix":
@@ -1395,7 +1403,18 @@ class DiscordHubServer:
         finally:
             client.controls.pop(control_id, None)
 
+    def _record_successor(self, pid: int, home: str, predecessor_pid: int) -> None:
+        """Record a spawned successor, and attest it now if it attached before its record existed."""
+        self._successors.record_spawn(pid, home, predecessor_pid)
+        for client in self._clients.values():
+            if client.overlap_claim is not None and client.gateway_pid == pid:
+                try:
+                    self._successors.attach(**client.overlap_claim)
+                except RuntimeError as exc:
+                    logger.warning("Attached gateway PID %d is not the recorded successor: %s", pid, exc)
+
     async def _spawn_gateway(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        from gateway.overlap_registry import _parse_ancestors
         from plugins.platforms.discord.overlap_spawn import spawn_gateway_successor
 
         home = str(params.get("hermes_home") or "")
@@ -1410,8 +1429,9 @@ class DiscordHubServer:
 
         process = await asyncio.to_thread(
             spawn_gateway_successor, home=home, predecessor_pid=predecessor_pid,
+            ancestors=_parse_ancestors(params.get("ancestors")),
         )
-        self._successors.record_spawn(process.pid, home, predecessor_pid)
+        self._record_successor(process.pid, home, predecessor_pid)
         return {"pid": process.pid}
 
     async def serve_forever(self) -> None:

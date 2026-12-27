@@ -1,0 +1,92 @@
+{
+  "comment": "A gateway that names its predecessor connects to the hub. Replayed by internal/generations/attach_test.go and tests/gateway/test_overlap_successor_registry.py. running maps the pid of every live process to its start time.",
+  "cases": [
+    {
+      "name": "the recorded successor",
+      "records": [{"pid": 102, "start_time": 7, "predecessor_pid": 101, "gateway_home": "/srv/main"}],
+      "running": {"101": 5, "102": 7},
+      "claim": {"pid": 102, "start_time": 7, "predecessor_pid": 101, "gateway_home": "/srv/main", "peer_pid": 102},
+      "verdict": "attested"
+    },
+    {
+      "name": "the recorded successor whose predecessor has exited",
+      "records": [{"pid": 102, "start_time": 7, "predecessor_pid": 101, "gateway_home": "/srv/main"}],
+      "running": {"102": 7},
+      "claim": {"pid": 102, "start_time": 7, "predecessor_pid": 101, "gateway_home": "/srv/main", "peer_pid": 0},
+      "verdict": "attested"
+    },
+    {
+      "name": "a hub that never recorded the spawn",
+      "records": [],
+      "running": {"101": 5, "102": 7},
+      "claim": {"pid": 102, "start_time": 7, "predecessor_pid": 101, "gateway_home": "/srv/main", "peer_pid": 102},
+      "verdict": "ordinary"
+    },
+    {
+      "name": "no record of it, only of older generations and of another home",
+      "records": [
+        {"pid": 101, "start_time": 5, "predecessor_pid": 100, "gateway_home": "/srv/main"},
+        {"pid": 202, "start_time": 6, "predecessor_pid": 101, "gateway_home": "/srv/other"}
+      ],
+      "running": {"100": 4, "101": 5, "102": 7, "202": 6},
+      "claim": {"pid": 102, "start_time": 7, "predecessor_pid": 101, "gateway_home": "/srv/main", "peer_pid": 102},
+      "verdict": "ordinary"
+    },
+    {
+      "name": "it replaces a recorded successor that died",
+      "records": [{"pid": 102, "start_time": 7, "predecessor_pid": 101, "gateway_home": "/srv/main"}],
+      "running": {"101": 5, "103": 8},
+      "claim": {"pid": 103, "start_time": 8, "predecessor_pid": 101, "gateway_home": "/srv/main", "peer_pid": 103},
+      "verdict": "ordinary"
+    },
+    {
+      "name": "another pid than the recorded successor",
+      "records": [{"pid": 102, "start_time": 7, "predecessor_pid": 101, "gateway_home": "/srv/main"}],
+      "running": {"101": 5, "102": 7, "103": 8},
+      "claim": {"pid": 103, "start_time": 8, "predecessor_pid": 101, "gateway_home": "/srv/main", "peer_pid": 103},
+      "verdict": "not_spawned"
+    },
+    {
+      "name": "another pid than a recorded successor whose start time is not known yet",
+      "records": [{"pid": 102, "start_time": 0, "predecessor_pid": 101, "gateway_home": "/srv/main"}],
+      "running": {"101": 5, "103": 8},
+      "claim": {"pid": 103, "start_time": 8, "predecessor_pid": 101, "gateway_home": "/srv/main", "peer_pid": 103},
+      "verdict": "not_spawned"
+    },
+    {
+      "name": "no record and no predecessor",
+      "records": [],
+      "running": {"102": 7},
+      "claim": {"pid": 102, "start_time": 7, "predecessor_pid": 0, "gateway_home": "/srv/main", "peer_pid": 102},
+      "verdict": "not_spawned"
+    },
+    {
+      "name": "another process at the socket",
+      "records": [{"pid": 102, "start_time": 7, "predecessor_pid": 101, "gateway_home": "/srv/main"}],
+      "running": {"101": 5, "102": 7, "103": 8},
+      "claim": {"pid": 102, "start_time": 7, "predecessor_pid": 101, "gateway_home": "/srv/main", "peer_pid": 103},
+      "verdict": "peer_mismatch"
+    },
+    {
+      "name": "a start time that is not the running process's",
+      "records": [{"pid": 102, "start_time": 7, "predecessor_pid": 101, "gateway_home": "/srv/main"}],
+      "running": {"101": 5, "102": 7},
+      "claim": {"pid": 102, "start_time": 6, "predecessor_pid": 101, "gateway_home": "/srv/main", "peer_pid": 102},
+      "verdict": "stale"
+    },
+    {
+      "name": "a later process under the recorded pid",
+      "records": [{"pid": 102, "start_time": 7, "predecessor_pid": 101, "gateway_home": "/srv/main"}],
+      "running": {"101": 5, "102": 9},
+      "claim": {"pid": 102, "start_time": 9, "predecessor_pid": 101, "gateway_home": "/srv/main", "peer_pid": 102},
+      "verdict": "reused"
+    },
+    {
+      "name": "another home than it was spawned for",
+      "records": [{"pid": 102, "start_time": 7, "predecessor_pid": 101, "gateway_home": "/srv/main"}],
+      "running": {"101": 5, "102": 7},
+      "claim": {"pid": 102, "start_time": 7, "predecessor_pid": 101, "gateway_home": "/srv/other", "peer_pid": 102},
+      "verdict": "other_home"
+    }
+  ]
+}

@@ -21,18 +21,21 @@
 //
 //	{"registry": {"rows": [{"pid": 102, "predecessor_pid": 101,
 //	   "attached": true, "gateway_home": "/srv/main", "ancestors": [101]}, …],
-//	  "me": {"pid": 102, "predecessor": 101, "gateway_home": "/srv/main"},
+//	  "me": {"pid": 102, "predecessor": 101, "gateway_home": "/srv/main",
+//	   "ancestors": [101]},
 //	  "probes": [{"pid": 101, "live": false}]}}
 //
 // Response shape:
 //
 //	{"newest_live": 103, "restart_target": 103,
 //	 "may_claim": false, "may_start_shared": true,
-//	 "ancestors": [102, 101], "takeover": true,
+//	 "ancestors": [102, 101], "takeover": true, "line_continues": true,
 //	 "describe": ["103: serving", "102: draining", "101: draining"]}
 //
 // "takeover" answers whether me may rewrite the PID file described by the
-// "pid_file" field (absent field → no opinion, null).
+// "pid_file" field (absent field → no opinion, null). "line_continues"
+// answers whether a newer generation than me runs; a live gateway in
+// "pid_file" that the array does not know counts as one.
 package main
 
 import (
@@ -81,6 +84,10 @@ func answer(in io.Reader, out io.Writer) error {
 		array = generations.ArrayFromRegistry(registry.Rows, registry.Me, registry.Probes)
 	}
 	ancestors := array.AncestorsOf(me)
+	holder := 0
+	if req.PIDFile != nil && req.PIDFile.Live {
+		holder = req.PIDFile.PID
+	}
 
 	response := map[string]any{
 		"newest_live":      pidOf(array.NewestLive()),
@@ -89,6 +96,7 @@ func answer(in io.Reader, out io.Writer) error {
 		"may_start_shared": array.MayStartSharedAdapters(me),
 		"ancestors":        ancestors,
 		"describe":         array.Describe(),
+		"line_continues":   array.LineContinues(me, holder),
 		"takeover":         nil,
 	}
 	if req.PIDFile != nil {

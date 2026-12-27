@@ -181,7 +181,7 @@ class ArrayHarness:
         harness = self
 
         def _fake_spawn_gateway(*, home: str, predecessor_pid: int,
-                                preserve_supervisor: bool = False):
+                                preserve_supervisor: bool = False, ancestors=()):
             from gateway.overlap_restart import (
                 OVERLAP_PREDECESSOR_PID_ENV, OVERLAP_SUCCESSOR_ENV)
             from tools.environments.local import served_profile_child_env

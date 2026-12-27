@@ -97,6 +97,30 @@
       "me": {"pid": 104, "predecessor": 103, "attached": true, "gateway_home": "/srv/main"},
       "probes": [{"pid": 101, "live": false}, {"pid": 103, "live": false}],
       "expect": {"newest_live": 104, "may_claim": true, "may_start_shared": false, "ancestors": [103]}
+    },
+    {
+      "name": "no record of the line at all, and only the older ancestor still runs",
+      "rows": [],
+      "me": {"pid": 103, "predecessor": 102, "attached": true, "gateway_home": "/srv/main", "ancestors": [101]},
+      "probes": [{"pid": 102, "live": false}],
+      "expect": {"newest_live": 103, "may_claim": true, "may_start_shared": false, "ancestors": [102]}
+    },
+    {
+      "name": "no record of the line at all, and every older generation has exited",
+      "rows": [],
+      "me": {"pid": 103, "predecessor": 102, "attached": true, "gateway_home": "/srv/main", "ancestors": []},
+      "probes": [{"pid": 102, "live": false}],
+      "expect": {"newest_live": 103, "may_claim": true, "may_start_shared": true, "ancestors": [102]}
+    },
+    {
+      "name": "an unregistered successor goes after its recorded ancestor, behind a row of another home",
+      "rows": [
+        {"pid": 202, "predecessor_pid": 201, "attached": true, "gateway_home": "/srv/other", "ancestors": [201]},
+        {"pid": 102, "predecessor_pid": 101, "attached": true, "gateway_home": "/srv/main", "ancestors": []}
+      ],
+      "me": {"pid": 104, "predecessor": 103, "attached": true, "gateway_home": "/srv/main", "ancestors": [102]},
+      "probes": [{"pid": 101, "live": false}, {"pid": 103, "live": false}],
+      "expect": {"newest_live": 104, "may_claim": true, "may_start_shared": false, "ancestors": [103]}
     }
   ]
 }

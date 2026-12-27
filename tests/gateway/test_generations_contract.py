@@ -60,10 +60,11 @@ def _python_answers(case):
     newest = array.newest_live()
     target = array.newest_live_other(me)
     pid_file = case.get("pid_file")
-    takeover = None
+    takeover, holder = None, 0
     if pid_file is not None:
         takeover = takeover_allowed(
             int(pid_file["pid"]), bool(pid_file["live"]), array.ancestors_of(me))
+        holder = int(pid_file["pid"]) if pid_file["live"] else 0
     return {
         "newest_live": newest.pid if newest else 0,
         "restart_target": target.pid if target else 0,
@@ -72,6 +73,7 @@ def _python_answers(case):
         "ancestors": array.ancestors_of(me),
         "describe": array.describe(),
         "takeover": takeover,
+        "line_continues": array.line_continues(me, holder),
     }
 
 
@@ -87,6 +89,8 @@ def test_twin_matches_shared_table(case):
     assert answers["describe"] == expect["describe"], "describe"
     if "takeover" in expect and expect["takeover"] is not None:
         assert answers["takeover"] == expect["takeover"], "takeover"
+    if "line_continues" in expect:
+        assert answers["line_continues"] == expect["line_continues"], "line_continues"
 
 
 @pytest.mark.skipif(shutil.which("go") is None, reason="no Go toolchain")
@@ -203,7 +207,7 @@ def test_registry_glue_replays_shared_table(case, monkeypatch):
     array = array_from_registry(
         [{**row, "state": "attached" if row["attached"] else "starting"} for row in case["rows"]],
         me_pid=me["pid"], me_predecessor=me["predecessor"], me_attached=me["attached"],
-        me_home=me.get("gateway_home", ""),
+        me_ancestors=me.get("ancestors", ()), me_home=me.get("gateway_home", ""),
     )
     newest = array.newest_live()
     assert {

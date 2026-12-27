@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import os
 import time
@@ -18,6 +19,8 @@ logger = logging.getLogger(__name__)
 
 OVERLAP_SUCCESSOR_ENV = "HERMES_OVERLAP_SUCCESSOR"
 OVERLAP_PREDECESSOR_PID_ENV = "HERMES_OVERLAP_PREDECESSOR_PID"
+# What a spawner passes on about the older generations: JSON [[pid, start time], ...], nearest first.
+OVERLAP_ANCESTORS_ENV = "HERMES_OVERLAP_ANCESTORS"
 GATEWAY_CLAIM_SUCCESSOR_PENDING = "successor-pending"
 SUCCESSOR_WATCH_POLL_SECONDS = 2.0
 SUCCESSOR_RESPAWN_BACKOFF_SECONDS = (1.0, 2.0, 5.0, 10.0, 30.0)
@@ -32,6 +35,9 @@ DEFAULT_OVERLAP_SUCCESSOR_ATTACH_TIMEOUT_SECONDS = 300.0
 # Ancestry anchor for this process's spawn; outlives the claim (attach may
 # happen after it) and never leaves the process.
 _pending_predecessor_pid: Optional[int] = None
+# The older generations of this process's line as its spawner passed them on. A hub that is replaced
+# before it records the spawn has no row to answer from, so this is what holds shared adapters back then.
+_launch_ancestors: tuple[tuple[int, int], ...] = ()
 
 
 def remember_pending_predecessor(pid: Optional[int]) -> None:
@@ -39,8 +45,29 @@ def remember_pending_predecessor(pid: Optional[int]) -> None:
     _pending_predecessor_pid = pid if pid and pid > 0 else None
 
 
+def remember_launch_ancestors() -> None:
+    """Take the lineage marker over from the environment, so that no tool child inherits it."""
+    from gateway.overlap_registry import _parse_ancestors
+
+    global _launch_ancestors
+    _launch_ancestors = _parse_ancestors(json.loads(os.environ.pop(OVERLAP_ANCESTORS_ENV, "[]")))
+
+
+def lineage_for_successor() -> list[tuple[int, int]]:
+    """This process and the older generations of its line that still run, nearest first."""
+    from gateway.overlap_registry import _live_ancestors
+    from gateway.status import get_process_start_time
+
+    running = set(_live_ancestors(_launch_ancestors))
+    start = get_process_start_time(os.getpid())
+    return [*([(os.getpid(), start)] if start else []),
+            *(entry for entry in _launch_ancestors if entry[0] in running)]
+
+
 def forget_pending_predecessor() -> None:
     """Reset the anchor (test isolation; production keeps ancestry forever)."""
+    global _launch_ancestors
+    _launch_ancestors = ()
     remember_pending_predecessor(None)
 
 
@@ -439,21 +466,30 @@ def _own_home() -> str:
     return _home_key(get_process_hermes_home())
 
 
-async def generation_array_for_runner(runner: Any):
-    """Generation-array snapshot for this process (see gateway/generations.py)."""
-    from gateway.status import get_process_start_time
+def _own_generation_array(rows: list, *, predecessor: int, draining: bool = False):
+    """The generation array of this process over the hub's *rows*."""
     from gateway.generations import array_from_registry
-    # ``_runner_predecessor_pid`` keeps the env fallback for successors whose
-    # launch markers were popped after boot; the runner attr anchors ancestry
-    # even when neither the hub nor its mirror file has a row for us.
-    predecessor = _runner_predecessor_pid(runner)
-    rows = await _generation_snapshot_rows(runner)
+    from gateway.overlap_registry import _live_ancestors
+    from gateway.status import get_process_start_time
     return array_from_registry(
         rows, me_pid=os.getpid(),
         me_start_time=get_process_start_time(os.getpid()) or 0,
-        me_predecessor=int(predecessor or 0),
-        me_draining=bool(getattr(runner, "_draining", False)),
+        me_predecessor=predecessor,
+        me_ancestors=_live_ancestors(_launch_ancestors),
+        me_draining=draining,
         me_home=_own_home(),
+    )
+
+
+async def generation_array_for_runner(runner: Any):
+    """Generation-array snapshot for this process (see gateway/generations.py)."""
+    # ``_runner_predecessor_pid`` keeps the env fallback for successors whose
+    # launch markers were popped after boot; the runner attr anchors ancestry
+    # even when neither the hub nor its mirror file has a row for us.
+    return _own_generation_array(
+        await _generation_snapshot_rows(runner),
+        predecessor=_runner_predecessor_pid(runner),
+        draining=bool(getattr(runner, "_draining", False)),
     )
 
 async def forward_restart_to_newest(
@@ -507,8 +543,8 @@ async def forward_restart_to_newest(
     return None
 
 
-def newest_live_other_pid(me: Optional[int] = None) -> Optional[int]:
-    """Newest live generation other than *me* (sync; hub mirror file read).
+def newest_live_other_pid() -> Optional[int]:
+    """Newest live generation other than this process (sync; hub mirror file read).
 
     Teardown paths (planned-exit resolution, systemd handover) run after the
     event loop's RPC surface is gone; the mirror file keeps the same
@@ -516,15 +552,13 @@ def newest_live_other_pid(me: Optional[int] = None) -> Optional[int]:
     newer generation provably lives" — callers fall back to their own
     successor evidence.
     """
-    from gateway.generations import array_from_registry
     from gateway.overlap_registry import read_live_rows
 
-    me_pid = os.getpid() if me is None else int(me)
     rows = read_live_rows()
     if not rows:
         return None
-    array = array_from_registry(rows, me_pid=me_pid, me_home=_own_home())
-    target = array.newest_live_other(me_pid)
+    array = _own_generation_array(rows, predecessor=overlap_predecessor_pid() or 0)
+    target = array.newest_live_other(os.getpid())
     return target.pid if target is not None else None
 
 async def claim_authority_when_lock_frees(
@@ -1319,7 +1353,7 @@ async def watch_successor(
 
 async def _newer_generation_continues_line(runner: Any) -> bool:
     """True when a live generation NEWER than this process already carries the
-    restart line (per the hub's successor attestations).
+    restart line (per the hub's successor attestations, or by holding authority).
 
     Used by ``watch_successor`` to decide whether a dead successor needs a
     replacement: when the line already continues past it, respawning would
@@ -1327,8 +1361,10 @@ async def _newer_generation_continues_line(runner: Any) -> bool:
     the watcher then keeps its old respawn behavior, and the spawn itself
     needs the hub anyway.
     """
+    from gateway.status import get_running_pid
+
     try:
         array = await generation_array_for_runner(runner)
     except Exception:
         return False
-    return array.newest_live_other(os.getpid()) is not None
+    return array.line_continues(os.getpid(), get_running_pid(cleanup_stale=False) or 0)

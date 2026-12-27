@@ -71,6 +71,29 @@ async def test_failed_respawn_leaves_legacy_restart_state_and_retries(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_no_replacement_beside_a_newer_gateway_the_hub_has_no_record_of(monkeypatch):
+    """The dead successor had spawned its own, and only the PID file names that one."""
+    runner, adapter = _runner_and_adapter([100, 300])
+    monkeypatch.setattr("gateway.status._pid_exists", lambda pid: pid == 300)
+    holder, looks = [200], []
+    monkeypatch.setattr("gateway.status.get_running_pid", lambda **_: looks.append(1) or holder[0])
+    await overlap_restart.spawn_successor(runner, via_service=True)
+    task = asyncio.create_task(overlap_restart.watch_successor(
+        runner, via_service=True, poll_seconds=0.01, backoff=(0.01,)))
+
+    async def until(condition):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(until(lambda: len(looks) > 2 or adapter.spawn_overlap_successor.await_count > 1), 20)
+    assert adapter.spawn_overlap_successor.await_count == 1
+    holder[0] = None
+    await asyncio.wait_for(until(lambda: runner._overlap_restart_successor_pid == 300), 20)
+    runner._draining = False
+    await asyncio.wait_for(task, 20)
+
+
+@pytest.mark.asyncio
 async def test_lost_successor_clears_started_flag(monkeypatch):
     runner, adapter = _runner_and_adapter([100])
     await overlap_restart.spawn_successor(runner, via_service=True)

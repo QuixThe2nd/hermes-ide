@@ -198,6 +198,14 @@ verify a fleet.
   has not reaped it (`overlap_registry.py::_live_start`), and whoever spawns a successor reaps it
   (`overlap_spawn.py`). A `*_lock` conflict it still meets is queued for
   reconnect. At a cold start the same conflict is parked fatal (`retry_failed_connect`).
+  A hub that was replaced between the spawn and `record_spawn` has no record of the successor. It
+  serves it as an ordinary client, attested nothing, unless another live successor of the same
+  predecessor is recorded; a record that exists must match in every field, and a registration that
+  arrives late attests the client (`overlap_registry.py::attach`, Go twin `DecideAttach`). What the hub
+  then cannot say about older gateways the successor knows from its spawner: `HERMES_OVERLAP_ANCESTORS`
+  holds their pids and start times and leaves the environment at boot. It can only hold adapters
+  back; it never grants a takeover. An older gateway whose own successor died starts no replacement
+  while a live gateway it does not know holds the PID file (`GenerationArray.line_continues`).
 - **Multiplex profile-scoped env reads MUST fail closed — never borrow from `os.environ`**
   (`agent/secret_scope.py`; #72348, #86905). Under `gateway.multiplex_profiles`, `os.environ` holds
   the DEFAULT profile's values; a secondary profile's `.env` exists only in its secret scope,
