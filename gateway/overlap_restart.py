@@ -674,6 +674,13 @@ def admits_local_drain_turn(runner: Any, source: Any) -> bool:
     return adapter is not None and getattr(adapter, "supports_overlap_restart", False) is not True
 
 
+def expects_successor(runner: Any) -> bool:
+    """Whether the hub will have a gateway to deliver this one's messages to. A restart can fail to start one."""
+    return not getattr(runner, "_restart_task_started", False) or bool(
+        getattr(runner, "_overlap_restart_successor_started", False)
+        or getattr(runner, "_overlap_successor_spawning", False))
+
+
 async def handoff_overlap_event(
     runner: Any, event: Any, session_key: str, *,
     target_pid: Optional[int] = None,
@@ -702,9 +709,7 @@ async def handoff_overlap_event(
         require_successor_ready
         and target_pid is None
         and getattr(runner, "_draining", False)
-        and getattr(runner, "_restart_task_started", False)
-        and not getattr(runner, "_overlap_restart_successor_started", False)
-        and not getattr(runner, "_overlap_successor_spawning", False)
+        and not expects_successor(runner)
     ):
         # Successor-less drain: the hub would exclude this generation and
         # retain the event with no one left to deliver it to. Keep it local.

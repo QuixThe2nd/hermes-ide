@@ -758,6 +758,23 @@ async def test_an_edit_during_a_restart_stops_the_old_reply(world, monkeypatch, 
     assert "too late" not in texts and texts.count(DONE) == (not command) and texts.count(TAKEN) == bool(command)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy", [False, True], ids=["idle", "replying"])
+async def test_an_edit_that_a_restart_leaves_nobody_to_run_removes_nothing(world, busy):
+    await world.say(("10", "first"))
+    finish = await world.hold({"content": "answer to second"})
+    if not busy:
+        finish.set()
+        await world.idle()
+    world.runner._draining = world.runner._restart_requested = world.runner._restart_task_started = True
+    world.discord.edit("11", "changed")
+    await world.says("⏳ Gateway is restarting and is not accepting new work right now.")
+    finish.set()
+    await world.idle()
+    assert world.history == ["first", "second"] and len(world.model.asked) == 2
+    assert world.discord.texts.count("answer to second") == 1 and DONE not in world.discord.texts
+
+
 @pytest.fixture
 def ids(monkeypatch):
     """Turns on the recovery of messages a restart left unanswered. It looks at recent ones only."""

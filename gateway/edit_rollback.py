@@ -62,6 +62,10 @@ def hands_over(draining: bool, replying: bool, confirmed: bool) -> bool:
     return draining and not replying and not confirmed
 
 
+def refuses(draining: bool, successor: bool) -> bool:
+    return draining and not successor
+
+
 def event_identity(edit_id: Optional[str], message_id: Optional[str], text: str) -> Tuple[str, str]:
     if edit_id:
         return "edit_id", str(edit_id)

@@ -708,6 +708,11 @@
     {"name": "a restart during a reply", "draining": true, "replying": true, "confirmed": false, "hands_over": false},
     {"name": "a restart after the author agreed", "draining": true, "replying": false, "confirmed": true, "hands_over": false}
   ],
+  "refusals": [
+    {"name": "an ordinary gateway", "draining": false, "successor": false, "refuses": false},
+    {"name": "a restart with a successor", "draining": true, "successor": true, "refuses": false},
+    {"name": "a restart that could not start one", "draining": true, "successor": false, "refuses": true}
+  ],
   "confirm_texts": [
     {"later": 1, "tools": false, "text": "This removes 1 later message and the replies from the conversation, then runs your edited message."},
     {"later": 3, "tools": true, "text": "This removes 3 later messages and the replies from the conversation, then runs your edited message. Actions already taken are not undone."}

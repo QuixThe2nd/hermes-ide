@@ -106,6 +106,12 @@ type caseFile struct {
 		Confirmed bool   `json:"confirmed"`
 		HandsOver bool   `json:"hands_over"`
 	} `json:"handovers"`
+	Refusals []struct {
+		Name      string `json:"name"`
+		Draining  bool   `json:"draining"`
+		Successor bool   `json:"successor"`
+		Refuses   bool   `json:"refuses"`
+	} `json:"refusals"`
 	ConfirmTexts []struct {
 		Later int    `json:"later"`
 		Tools bool   `json:"tools"`

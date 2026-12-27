@@ -187,6 +187,11 @@ def test_handover(case):
     assert er.hands_over(case["draining"], case["replying"], case["confirmed"]) is case["hands_over"]
 
 
+@cases("refusals")
+def test_refusal(case):
+    assert er.refuses(case["draining"], case["successor"]) is case["refuses"]
+
+
 def test_texts():
     assert [er.confirm_text(c["later"], c["tools"]) for c in CASES["confirm_texts"]] == [
         c["text"] for c in CASES["confirm_texts"]]

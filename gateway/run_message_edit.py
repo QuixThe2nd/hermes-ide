@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from gateway.edit_rollback import (
     CONFIRM_TITLE, Edit, Row, Running, author_of, changed_text, confirm_text, decide, explain_text, failed_text,
-    hands_over, newer, removed, replace_waiting, retried, rollback, stored_row, take, undone,
+    hands_over, newer, refuses, removed, replace_waiting, retried, rollback, stored_row, take, undone,
 )
 from gateway.platforms.event import MessageEvent
 from gateway.run_shutdown import _log_suppressed
@@ -291,6 +291,7 @@ class GatewayMessageEditMixin:
 
     async def _apply_message_edit(self, event: MessageEvent, session: _EditedSession, confirmed: Any) -> None:
         from agent.estop import paused_reply
+        from gateway.overlap_restart import expects_successor
         key = session.key
         replaced = session.replace_queued()
         if replaced is not None:
@@ -315,7 +316,9 @@ class GatewayMessageEditMixin:
         if decision.action == "explain":
             return await session.say(explain_text(decision.reason))
         blocked = (paused_reply() or self._active_session_limit_message(key)
-                   or (self._external_drain_active and failed_text(False)))
+                   or (self._external_drain_active and failed_text(False))
+                   or (refuses(self._draining, expects_successor(self))
+                       and self._slash_drain_gate_notice(None, event.source)))
         if blocked:
             return await session.say(blocked)
         seen = confirmed or take(rows, decision, session.turn)
