@@ -2505,6 +2505,8 @@ def terminal_tool(
                     proc_session.watch_patterns = list(watch_patterns)
                     result_data["watch_patterns"] = proc_session.watch_patterns
 
+                # The spawn wrote its checkpoint before any of the above was known.
+                process_registry._write_checkpoint()
                 return json.dumps(result_data, ensure_ascii=False)
             except Exception as e:
                 return json.dumps({
