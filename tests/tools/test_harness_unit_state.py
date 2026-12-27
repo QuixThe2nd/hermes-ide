@@ -4,6 +4,7 @@
 managers that can be told to time out, fail to start, or exit nonzero.
 """
 
+import errno
 import json
 import os
 import subprocess
@@ -43,6 +44,9 @@ def _exited(status):
             "ExecMainStatus": str(status)}
 
 
+QUEUED = {**_running(0), "ActiveState": "inactive"}
+
+
 class Clock:
     """Time that only passes when the code under test sleeps or waits for an answer."""
 
@@ -76,6 +80,8 @@ class Systemd:
         self.then = None  # runs once, after the queued failures were used up and answered past
         self.stopped = []
         self.outputs = {}  # stdout file of each launched unit
+        self.wrappers = {}  # what each launched unit executes
+        self.busy = False  # systemd-run times out, with the start of its unit only queued
         self.clock = None
         self._lock = threading.Lock()
 
@@ -86,11 +92,21 @@ class Systemd:
             self.units["system"][unit] = _running()
             self.outputs[unit] = Path(next(
                 arg.split("=file:", 1)[1] for arg in cmd if arg.startswith("--property=StandardOutput=")))
+            self.wrappers[unit] = cmd[cmd.index("--") + 1:]
+            if self.busy:
+                self.units["system"][unit] = QUEUED
+                self.clock.sleep(kwargs["timeout"])
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
             return subprocess.CompletedProcess(cmd, 0, "", "")
         assert name == "systemctl", cmd
         manager = "user" if "--user" in cmd else "system"
         with self._lock:
             return (self._stop if "stop" in cmd else self._show)(manager, cmd, kwargs)
+
+    def start(self, unit, state=None):
+        """Really execute the wrapper of *unit*, to its end. Returns its exit status."""
+        self.units["system"][unit] = state or _running()
+        return subprocess.Popen(self.wrappers[unit], stdin=subprocess.DEVNULL).wait(timeout=30)
 
     def _stop(self, manager, cmd, kwargs):
         if self.units[manager].pop(cmd[-1], None) is None:
@@ -228,9 +244,9 @@ def test_wait_timeout_stops_a_unit_whose_state_is_unknown(systemd, clock, timeou
 # --- launch ----------------------------------------------------------------
 
 
-def _launch(tmp_path):
+def _launch(tmp_path, argv=("agent",), unit=LAUNCHED):
     return hp.launch_detached_service(
-        ["agent"], cwd=str(tmp_path), env={}, unit=LAUNCHED,
+        list(argv), cwd=str(tmp_path), env={}, unit=unit,
         stdout_path=tmp_path / "out", stderr_path=tmp_path / "err",
     )
 
@@ -259,6 +275,176 @@ def test_wait_for_a_launched_unit_does_not_depend_on_the_user_manager(systemd, c
 
     assert hp.wait_service(LAUNCHED) == 0
     assert clock.now - started < 1
+
+
+def _agent(tmp_path):
+    """An agent command that leaves a line for each time it was executed, and exits with 3."""
+    return ["/bin/sh", "-c", 'echo ran >> "$0"; exit 3', str(tmp_path / "runs")]
+
+
+def _runs(tmp_path):
+    runs = tmp_path / "runs"
+    return len(runs.read_text().splitlines()) if runs.exists() else 0
+
+
+def _launch_on_a_busy_host(systemd, tmp_path):
+    """What a launch whose systemd-run timed out came to: its result, or the text of its error."""
+    systemd.busy = True
+    try:
+        return _launch(tmp_path, _agent(tmp_path)), None
+    except RuntimeError as exc:
+        return None, str(exc)
+
+
+def test_launch_does_not_wait_for_the_command_to_begin(systemd, clock, tmp_path):
+    started = clock.now
+
+    launched = _launch(tmp_path, _agent(tmp_path))
+
+    assert (launched["unit"], launched["pid"], clock.now) == (LAUNCHED, NO_SUCH_PID, started)
+    assert systemd.start(LAUNCHED) == 3
+    assert (_runs(tmp_path), hp.recorded_exit_code(tmp_path / "out.code")) == (1, 3)
+
+
+def test_run_that_starts_after_systemd_run_timed_out_is_tracked(systemd, clock, tmp_path):
+    started = clock.now
+    clock.at(59, lambda: systemd.start(LAUNCHED))
+
+    launched, error = _launch_on_a_busy_host(systemd, tmp_path)
+
+    assert error is None
+    assert (launched["unit"], launched["pid"]) == (LAUNCHED, NO_SUCH_PID)
+    assert (_runs(tmp_path), hp.recorded_exit_code(Path(launched["code_path"]))) == (1, 3)
+    assert clock.now - started < 65
+    assert systemd.stopped == []
+
+
+@pytest.mark.parametrize("seconds", [10, 59])  # while systemd-run still waits, and after it timed out
+def test_run_that_already_ended_when_its_start_is_noticed_is_no_failure(systemd, clock, tmp_path, seconds):
+    def run_to_the_end():
+        systemd.start(LAUNCHED)
+        del systemd.units["system"][LAUNCHED]
+
+    clock.at(seconds, run_to_the_end)
+
+    launched, error = _launch_on_a_busy_host(systemd, tmp_path)
+
+    assert error is None
+    assert (launched["unit"], launched["pid"]) == (LAUNCHED, None)
+    assert hp.wait_service(LAUNCHED, code_path=Path(launched["code_path"])) == 3
+    assert _runs(tmp_path) == 1
+
+
+def test_late_run_whose_unit_takes_long_to_end_is_no_failure(systemd, clock, tmp_path):
+    """The command ended, but systemd still waits for something it left behind: there is no main pid."""
+    ending = {**_exited(3), "ActiveState": "deactivating"}
+    clock.at(59, lambda: systemd.start(LAUNCHED, ending))
+
+    launched, error = _launch_on_a_busy_host(systemd, tmp_path)
+
+    assert error is None
+    assert launched["unit"] == LAUNCHED
+    assert hp.wait_service(LAUNCHED, code_path=Path(launched["code_path"])) == 3
+
+
+@pytest.mark.parametrize("stop_fails", [False, True])
+def test_launch_that_was_given_up_can_never_run(systemd, clock, tmp_path, monkeypatch, stop_fails):
+    def failing_stop(unit):
+        systemd.stopped.append(unit)
+        raise OSError("Resource temporarily unavailable")
+
+    if stop_fails:
+        monkeypatch.setattr("tools.process_registry._stop_systemd_unit", failing_stop)
+    started = clock.now
+
+    launched, error = _launch_on_a_busy_host(systemd, tmp_path)
+    gave_up_after = clock.now - started
+    status = systemd.start(LAUNCHED)  # systemd gets to it after all
+
+    assert launched is None
+    assert _runs(tmp_path) == 0
+    assert status != 0
+    assert not (tmp_path / "out.code").exists()
+    assert systemd.stopped == [LAUNCHED]
+    assert LAUNCHED in error and "120 seconds" in error
+    assert "may still start" not in error
+    assert 120 <= gave_up_after < 125
+
+
+def _launch_without_a_claim(systemd, tmp_path, monkeypatch):
+    """The error of a launch that cannot create its claim file. The wrapper, another process, still can."""
+    touch = Path.touch
+
+    def on_a_full_disk(path, *args, **kwargs):
+        if path.suffix == ".claim":
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(path))
+        return touch(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "touch", on_a_full_disk)
+    try:
+        return _launch_on_a_busy_host(systemd, tmp_path)[1]
+    except OSError as exc:
+        return repr(exc)  # unlike its text, this leaves out the path, which names the unit
+
+
+def test_launch_that_was_given_up_without_a_claim_stops_its_unit(systemd, clock, tmp_path, monkeypatch):
+    error = _launch_without_a_claim(systemd, tmp_path, monkeypatch)
+
+    assert systemd.stopped == [LAUNCHED]
+    assert LAUNCHED in error and "120 seconds" in error
+    assert "may still start" not in error
+
+
+@pytest.mark.parametrize("stop_raises", [False, True])
+def test_launch_that_was_neither_claimed_nor_stopped_may_still_start(
+        systemd, clock, tmp_path, monkeypatch, stop_raises):
+    def failing_stop(unit):
+        systemd.stopped.append(unit)
+        if stop_raises:
+            raise OSError("Resource temporarily unavailable")
+        return False
+
+    monkeypatch.setattr("tools.process_registry._stop_systemd_unit", failing_stop)
+
+    error = _launch_without_a_claim(systemd, tmp_path, monkeypatch)
+    systemd.start(LAUNCHED)
+
+    assert _runs(tmp_path) == 1
+    assert "may still start" in error
+    assert LAUNCHED in error and "120 seconds" in error
+    assert systemd.stopped == [LAUNCHED]
+
+
+def test_unit_that_was_given_up_does_not_take_the_place_of_the_next_launch(systemd, clock, tmp_path):
+    """A retry in the same directory writes the wrapper anew, at the path the old unit executes."""
+    _launch_on_a_busy_host(systemd, tmp_path)
+    systemd.busy = False
+    retry = "hermes-harness-launched-again-by-test.service"
+    _launch(tmp_path, _agent(tmp_path), unit=retry)
+
+    systemd.start(LAUNCHED)
+    assert _runs(tmp_path) == 0
+    assert systemd.start(retry) == 3
+    assert _runs(tmp_path) == 1
+
+
+def test_run_that_starts_just_as_the_launcher_gives_up_is_tracked(systemd, clock, tmp_path, monkeypatch):
+    """The launcher sees that time is up, and the run starts before the launcher can act on it."""
+    limit = clock.now + 120
+
+    def reading():
+        now = clock.now
+        if now >= limit and not _runs(tmp_path):
+            systemd.start(LAUNCHED)
+        return now
+
+    monkeypatch.setattr(clock, "monotonic", reading)
+
+    launched, error = _launch_on_a_busy_host(systemd, tmp_path)
+
+    assert error is None
+    assert (launched["unit"], launched["pid"]) == (LAUNCHED, NO_SUCH_PID)
+    assert (_runs(tmp_path), systemd.stopped) == (1, [])
 
 
 # --- the omp lane ----------------------------------------------------------

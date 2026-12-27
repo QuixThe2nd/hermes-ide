@@ -8,6 +8,7 @@ pid from the process checkpoint instead of losing the tool call.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
 import re
@@ -40,6 +41,7 @@ class UnitStateUnknown(RuntimeError):
 _QUERY_TIMEOUT_SECONDS = 10.0
 _ENDED_STATES = ("inactive", "failed")
 _UNIT_PROPERTIES = "LoadState,ActiveState,MainPID,ExecMainPID,ExecMainStatus"
+_START_LIMIT_SECONDS = 120.0  # from launch to running command; systemd itself gives up on a start after 90
 
 # Units this process started on the system manager. No other manager can own them, so an
 # unreachable user manager must not keep a finished one looking undecided forever.
@@ -131,6 +133,23 @@ def new_harness_unit() -> str:
     return f"hermes-harness-{uuid.uuid4().hex[:12]}.service"
 
 
+def _start_claimed(claim: Path, deadline: float) -> Optional[bool]:
+    """Wait for the wrapper to claim its start. False once *deadline* passed: it cannot claim it any more.
+
+    None if it still can then, because the claim file could not be created here (a full disk)."""
+    while not claim.exists():
+        if time.monotonic() >= deadline:
+            try:
+                claim.touch(exist_ok=False)
+            except FileExistsError:
+                break
+            except OSError:
+                return None
+            return False
+        time.sleep(0.1)
+    return True
+
+
 def launch_detached_service(
     argv: list[str],
     *,
@@ -148,6 +167,9 @@ def launch_detached_service(
     code_path = stdout_path.with_name(stdout_path.name + ".code")
     if code_path.exists():
         code_path.unlink()
+    # Whoever creates this file decides whether the command runs: the wrapper, or a launcher that gives up.
+    # Never removed: an abandoned unit may still start, and the launcher may not have seen a finished run's yet.
+    claim = stdout_path.with_name(f"{stdout_path.name}.{unit_name}.claim")
     # No ".py" suffix: the wrapper lands next to the stdout log, which can be a
     # checkout root (an omp run without a directory of its own); a "*.py" file
     # there is scanned as a root module by setup.py. It runs as
@@ -156,12 +178,16 @@ def launch_detached_service(
     runner.write_text(
         "import subprocess, sys\n"
         "from pathlib import Path\n"
-        "proc = subprocess.run(sys.argv[2:], stdin=subprocess.DEVNULL)\n"
+        "try:\n"
+        "    Path(sys.argv[2]).touch(exist_ok=False)\n"
+        "except FileExistsError:\n"
+        "    raise SystemExit(1)\n"
+        "proc = subprocess.run(sys.argv[3:], stdin=subprocess.DEVNULL)\n"
         "Path(sys.argv[1]).write_text(str(proc.returncode))\n"
         "raise SystemExit(proc.returncode)\n",
         encoding="utf-8",
     )
-    argv = [sys.executable, str(runner), str(code_path), *argv]
+    argv = [sys.executable, str(runner), str(code_path), str(claim), *argv]
     cmd = [
         "systemd-run", "--collect", f"--unit={unit_name}", "--property=Type=exec",
         f"--working-directory={cwd}",
@@ -177,12 +203,26 @@ def launch_detached_service(
     cmd.extend(str(part) for part in argv)
     # Callers log and store the error of a failed launch, and subprocess's own one quotes the whole
     # command: every environment value is in there.
+    launched_at = time.monotonic()
     try:
         launch = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
                                 errors="replace", timeout=30)
     except subprocess.TimeoutExpired:
-        raise RuntimeError(f"systemd-run did not start {unit_name} within 30 seconds") from None
-    if launch.returncode:
+        launch = None
+    if launch is None:
+        # A busy systemd has queued the start all the same, and gets to it any time later.
+        started = _start_claimed(claim, launched_at + _START_LIMIT_SECONDS)
+        if not started:
+            from tools.process_registry import _stop_systemd_unit
+
+            cannot_run = started is False  # the claim sees to that, and the stop only tidies up
+            with contextlib.suppress(Exception):
+                cannot_run |= _stop_systemd_unit(unit_name)
+            error = f"systemd did not start {unit_name} within {_START_LIMIT_SECONDS:g} seconds"
+            if not cannot_run:
+                error += "; the run may still start, as it could be neither claimed nor stopped"
+            raise RuntimeError(error)
+    elif launch.returncode:
         reason = launch.stderr.strip()
         for key, value in env.items():
             reason = reason.replace(f"{key}={value}", key)  # it quotes an assignment it rejects
@@ -207,7 +247,8 @@ def launch_detached_service(
                 pid = int(raw) if raw.isdigit() and int(raw) else None
                 break
         time.sleep(0.1)
-    if pid is None and not settled:
+    # Whatever systemd says about its unit, a claimed run did start: its result must not be lost.
+    if pid is None and not settled and not claim.exists():
         raise RuntimeError(f"harness unit {unit_name} did not report a main pid")
     try:
         cgroup = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8-sig").strip()

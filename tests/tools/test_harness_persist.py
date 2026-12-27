@@ -9,6 +9,7 @@ import time
 import traceback
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -151,6 +152,9 @@ def test_failed_launch_does_not_name_the_environment(tmp_path, monkeypatch, fail
         return result
 
     monkeypatch.setattr(subprocess, "run", systemd_run)
+    now = [0.0]  # a launch that hangs waits for its start: only sleeping passes this time
+    monkeypatch.setattr(hp, "time", SimpleNamespace(
+        time=lambda: now[0], monotonic=lambda: now[0], sleep=lambda seconds: now.append(now.pop() + seconds)))
     with pytest.raises(Exception) as failed:
         hp.launch_detached_service(
             ["agent"], cwd=str(tmp_path), env={"API_KEY": "sk-secret"}, unit="hermes-harness-x.service",
