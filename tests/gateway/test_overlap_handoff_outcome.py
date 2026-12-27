@@ -438,3 +438,22 @@ async def test_message_queued_behind_an_auto_resume_is_classified_once(world):
     assert [turn.text for turn in world.turns] == ["", "ship the release"]
     assert world.hub.classified == ["ship the release"]
     assert decisions[-1] == "ship the release"
+
+
+@pytest.mark.asyncio
+async def test_messages_keep_their_order_behind_an_auto_resume(world):
+    new = world.generation("new").attach().resume_interrupted_session_during_next_admission()
+    complete, later = new.adapter.on_processing_complete, MessageEvent(text="and the notes", source=SOURCE)
+    waiting = new.runner._session_state(KEY).conversation.queued_events
+
+    async def on_complete(event, outcome):
+        await complete(event, outcome)
+        if [queued.text for queued in waiting] == [""]:  # the resume waits, and so does the first message
+            new.runner._enqueue_fifo(KEY, later, new.adapter)
+
+    new.adapter.on_processing_complete = on_complete
+    await world.hub.receive("ship the release")
+    await new.settle()
+
+    assert [turn.text for turn in world.turns] == ["", "ship the release"]
+    assert waiting == [later]

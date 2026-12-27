@@ -384,6 +384,12 @@ class GatewayBusySessionMixin:
             logger.debug("FIFO overflow rescue failed for %s", session_key, exc_info=True)
             return None
 
+    def _internal_event_is_next(self, session_key: str) -> bool:
+        """Whether the oldest overflow event is internal. It runs before a message from the slot: internal
+        events always wait in the overflow, so one that came first, like an auto-resume, is there too."""
+        overflow = self._overflow_queue(session_key)
+        return bool(overflow) and bool(getattr(overflow[0], "internal", False))
+
     def _rescue_park_incoming_event(
         self,
         session_key: str,
@@ -409,6 +415,10 @@ class GatewayBusySessionMixin:
                 "it is already running as this turn (idle FIFO rescue)",
                 message_id, session_key,
             )
+            return
+        if getattr(incoming, "_gateway_queue_head", False):  # back to the front, where it was taken from
+            self._requeue_next(session_key, adapter, incoming)
+            incoming._gateway_processing_deferred = True
             return
         self._enqueue_fifo(session_key, incoming, adapter)
 

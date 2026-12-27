@@ -2559,7 +2559,8 @@ class GatewayInboundMixin:
                 _orphan_adapter is not None
                 and not bool(getattr(event, "internal", False))
                 and not event.get_command()
-                and not getattr(event, "_gateway_queue_head", False)
+                and (not getattr(event, "_gateway_queue_head", False)
+                     or self._internal_event_is_next(_quick_key))
             ):
                 _rescued = self._rescue_orphaned_overflow(
                     _quick_key, _orphan_adapter
