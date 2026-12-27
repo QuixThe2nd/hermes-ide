@@ -2,6 +2,7 @@ package hubrefresh
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 )
@@ -13,6 +14,7 @@ type process struct {
 	state   HubState
 	started float64
 	owner   Scope
+	hidden  bool // the kernel does not say which process listens
 }
 
 // service is the hub unit as one service manager knows it.
@@ -70,6 +72,9 @@ func (m *machine) Probe() Hub {
 		return Hub{State: Absent}
 	}
 	seen := Hub{State: m.hub.state, PID: m.hub.pid, Started: m.hub.started}
+	if m.hub.hidden {
+		seen.PID, seen.Started = 0, 0
+	}
 	if seen.State == Answered {
 		seen.SHA = m.hub.sha
 	}
@@ -173,6 +178,7 @@ func everyMachine(visit func(name string, build func() *machine)) {
 		"legacy hub":  {pid: 50, state: Legacy, started: 10},
 		"silent hub":  {pid: 50, sha: "old", state: Unreachable, started: 10},
 		"unnamed hub": {pid: 50, state: Answered, started: 10},
+		"hidden hub":  {pid: 50, sha: "old", state: Answered, started: 10, hidden: true},
 		"current hub": {pid: 50, sha: "new", state: Answered, started: 10},
 	}
 	for hubName, hub := range hubs {
@@ -303,6 +309,44 @@ func TestGatewaysSharingAHubReplaceItOnce(t *testing.T) {
 				}
 				gateways.Wait()
 				if m.ended != 1 || m.hub == nil || m.hub.sha != "new" {
+					t.Errorf("ended %d hubs, now running %+v", m.ended, m.hub)
+				}
+			})
+		}
+	}
+}
+
+// Without a service manager, as on macOS, an outdated hub is replaced once
+// however many gateways start, provided the kernel names its process. When it
+// does not, every start says so and none guesses which process to end.
+func TestHubWithoutAServiceManager(t *testing.T) {
+	unknown := Outcome{Warning: "could not tell which code the Discord hub runs; it was left running"}
+	for _, state := range []HubState{Answered, Legacy} {
+		for _, hidden := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/hidden=%t", state, hidden), func(t *testing.T) {
+				m := newMachine(&process{pid: 50, sha: "old", state: state, started: 10, hidden: hidden}, nil)
+				m.spawns = true
+				var reports []Outcome
+				for range 3 {
+					outcomes := make(chan *Outcome, 4)
+					for range cap(outcomes) {
+						go func() { outcomes <- Refresh(m, "new", 0) }()
+					}
+					for range cap(outcomes) {
+						if outcome := <-outcomes; outcome != nil {
+							reports = append(reports, *outcome)
+						}
+					}
+					m.adapterConnects()
+				}
+				want, ended, runs := []Outcome{{OldPID: 50}}, 1, "new"
+				if hidden {
+					want, ended, runs = slices.Repeat([]Outcome{unknown}, 12), 0, "old"
+				}
+				if !slices.Equal(reports, want) {
+					t.Errorf("reports = %+v, want %+v", reports, want)
+				}
+				if m.ended != ended || m.hub.sha != runs {
 					t.Errorf("ended %d hubs, now running %+v", m.ended, m.hub)
 				}
 			})

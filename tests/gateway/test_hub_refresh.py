@@ -3,12 +3,14 @@
 import json
 import os
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -17,7 +19,7 @@ from gateway.config import GatewayConfig
 from gateway.hub_refresh import Hub, Outcome, SystemHost
 from gateway.run import GatewayRunner
 from hermes_cli.build_info import get_code_identity
-from plugins.platforms.discord.hub import default_socket_path
+from plugins.platforms.discord.hub import default_socket_path, peer_pid
 
 ROOT = Path(__file__).resolve().parents[2]
 TABLE = json.loads((ROOT / "internal/hubrefresh/testdata/refresh_cases.json").read_text(encoding="utf-8"))
@@ -39,6 +41,15 @@ sys.argv[2] == "hang" or threading.Thread(target=serve, daemon=True).start()
 print(flush=True)
 sys.stdin.read()
 """
+PEERCRED = getattr(socket, "SO_PEERCRED", None)
+
+
+class MacSocket(socket.socket):
+    """On Linux, a socket that names its peer only when asked the way macOS wants."""
+
+    def getsockopt(self, *asked):
+        assert asked == (0, 0x002, 4)
+        return super().getsockopt(socket.SOL_SOCKET, PEERCRED, 12)[:4]
 
 
 def _table_host(case, actions):
@@ -146,8 +157,27 @@ def test_probe_tells_old_hubs_from_silent_ones(hubs, monkeypatch, reply, state):
     assert host.stop(pid) is False and hubs.kills == [], "it owns the socket but is no Discord hub"
 
 
-def test_detached_hub_is_stopped_and_the_next_left_to_the_first_adapter(hubs, monkeypatch):
+@pytest.mark.parametrize("platform, answer, pid", [
+    ("darwin", struct.pack("i", 70000), 70000), ("darwin", b"\x01", None), ("darwin", b"", None),
+    ("darwin", OSError(57, "not connected"), None), ("freebsd14", struct.pack("i", 70000), None)])
+def test_peer_pid_where_linux_credentials_are_missing(monkeypatch, platform, answer, pid):
+    monkeypatch.delattr(socket, "SO_PEERCRED", raising=False)
+    monkeypatch.setattr(sys, "platform", platform)  # os-marker: ok — pins the request; the posix test below makes it
+    connection = Mock(**{"getsockopt.side_effect": [answer]})
+    assert peer_pid(connection) == pid
+    assert connection.getsockopt.mock_calls == ([call(0, 0x002, 4)] if platform == "darwin" else [])
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("macos", [False, True])
+def test_detached_hub_is_stopped_and_the_next_left_to_the_first_adapter(hubs, monkeypatch, macos):
+    systemctl = Mock(side_effect=FileNotFoundError("systemctl") if macos else None,
+                     return_value=SimpleNamespace(returncode=1, stdout="", stderr="no unit"))
     hub = subprocess.Popen([sys.executable, "-m", "plugins.platforms.discord.hub", "--socket", str(hubs.path)], cwd=ROOT)
+    if macos and PEERCRED:
+        monkeypatch.setattr(socket, "socket", MacSocket)
+        monkeypatch.delattr(socket, "SO_PEERCRED")
+        monkeypatch.setattr(sys, "platform", "darwin")  # os-marker: ok — a real Mac skips this and runs the test as is
     try:
         while (seen := SystemHost(hubs.path).probe()).state == "absent":
             assert hub.poll() is None
@@ -159,7 +189,7 @@ def test_detached_hub_is_stopped_and_the_next_left_to_the_first_adapter(hubs, mo
         monkeypatch.setattr(hub_refresh, "get_code_identity", lambda: {"sha": "updated"})
         # The faked signal ends nothing, so the endpoint goes away in its place.
         monkeypatch.setattr(os, "kill", lambda *call: (hubs.kills.append(call), hubs.path.unlink()))
-        assert hubs.consume(lambda *_a, **_k: SimpleNamespace(returncode=1, stdout="", stderr="no unit")) is True
+        assert hubs.consume(systemctl) is True
     finally:
         hubs.real_kill(hub.pid, signal.SIGTERM)
         hub.wait()

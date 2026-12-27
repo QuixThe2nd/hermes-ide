@@ -17,6 +17,7 @@ import logging
 import os
 import socket
 import struct
+import sys
 import tempfile
 import uuid
 from collections import OrderedDict
@@ -670,15 +671,20 @@ def _socket_peer_pid(writer: asyncio.StreamWriter) -> Optional[int]:
     return None if raw_socket is None else peer_pid(raw_socket)
 
 
+# macOS <sys/un.h>, which the socket module does not export.
+_SOL_LOCAL, _LOCAL_PEERPID = 0, 0x002
+
+
 def peer_pid(connection: Any) -> Optional[int]:
     """The process at the other end of a unix socket, or None where that is not reported."""
-    if not hasattr(socket, "SO_PEERCRED"):
+    if sys.platform == "darwin":
+        level, option, layout = _SOL_LOCAL, _LOCAL_PEERPID, "i"
+    elif hasattr(socket, "SO_PEERCRED"):
+        level, option, layout = socket.SOL_SOCKET, socket.SO_PEERCRED, "3i"
+    else:
         return None
     try:
-        credentials = connection.getsockopt(
-            socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"),
-        )
-        return struct.unpack("3i", credentials)[0]
+        return struct.unpack(layout, connection.getsockopt(level, option, struct.calcsize(layout)))[0]
     except (OSError, struct.error):
         return None
 
