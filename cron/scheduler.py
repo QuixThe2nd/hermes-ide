@@ -3946,7 +3946,7 @@ from cron.scheduler_tick import tick  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
-# Fork-only ``thread:`` deliver-token helpers (hermes-ide). Upstream's Sep 2026
+# Fork-only ``thread:`` deliver-token helpers (Mesmer). Upstream's Sep 2026
 # decomposition of this module did not carry them; restored here so
 # ``from cron.scheduler import _parse_thread_deliver_token`` (and friends, see
 # tests/cron/test_cron_deliver_thread_autocreate.py) keeps resolving. The

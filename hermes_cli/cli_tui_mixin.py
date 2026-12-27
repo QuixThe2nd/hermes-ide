@@ -884,7 +884,7 @@ class CLITuiMixin:
         import signal as _sig
         from prompt_toolkit.application import run_in_terminal
         from hermes_cli.skin_engine import get_active_skin
-        agent_name = get_active_skin().get_branding("agent_name", "Hermes Agent")
+        agent_name = get_active_skin().get_branding("agent_name", "Mesmer")
         msg = f"\n{agent_name} has been suspended. Run `fg` to bring {agent_name} back."
 
         def _suspend():

@@ -2028,7 +2028,7 @@ def _update_preflight_handled(args) -> bool:
     from hermes_cli.config import is_managed, managed_error
 
     if is_managed():
-        managed_error("update Hermes Agent")
+        managed_error("update Mesmer")
         return True
 
     # Informational flags never enter the updater: --install-id prints the

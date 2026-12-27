@@ -13,16 +13,30 @@ Covers:
 
 from pathlib import Path
 
+import pytest
+
+from agent.prompt_builder import (
+    DEFAULT_AGENT_IDENTITY, HERMES_AGENT_HELP_GUIDANCE, HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS)
+
 
 class TestHermesAgentHelpGuidance:
     def test_skill_variant_used_when_skill_view_present(self):
-        from agent.prompt_builder import HERMES_AGENT_HELP_GUIDANCE
         assert "skill_view(name='hermes-agent')" in HERMES_AGENT_HELP_GUIDANCE
 
     def test_no_skills_variant_has_no_skill_view_reference(self):
-        from agent.prompt_builder import HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS
         assert "skill_view" not in HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS
-        assert "hermes-agent.nousresearch.com/docs" in HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS
+
+    @pytest.mark.parametrize("guidance", [HERMES_AGENT_HELP_GUIDANCE, HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS])
+    def test_both_variants_name_mesmer_its_upstream_and_the_docs(self, guidance):
+        assert guidance.startswith("You run on Mesmer, a fork of Hermes Agent (by Nous Research).")
+        assert "https://hermes-agent.nousresearch.com/docs" in guidance
+        assert "Hermes IDE" not in guidance and "hermes-ide" not in guidance
+
+    def test_skill_variant_points_at_the_product_repo(self):
+        assert "https://github.com/QuixThe2nd/mesmer" in HERMES_AGENT_HELP_GUIDANCE
+
+    def test_default_identity_names_mesmer_and_its_upstream(self):
+        assert DEFAULT_AGENT_IDENTITY.startswith("You are Mesmer, a fork of Hermes Agent by Nous Research.")
 
 
 class TestExecutionGuidanceText:

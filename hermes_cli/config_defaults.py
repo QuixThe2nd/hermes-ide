@@ -108,7 +108,7 @@ DEFAULT_CONFIG = {
         # active work has drained. 0 = interrupt immediately (upstream
         # default).
         #
-        # NOTE(hermes-ide): fork default is a 24h drain. The drain loop
+        # NOTE(fork): fork default is a 24h drain. The drain loop
         # refuses new sessions and waits for running turns/cron/api work —
         # restarts must never interrupt live sessions (Parsa directive
         # 2026-08-23). systemd unit generation derives
@@ -123,7 +123,7 @@ DEFAULT_CONFIG = {
         # as a permanent failure that nobody is waiting on, so it must not
         # inherit restart_drain_timeout's 0 (#82161). Clamped at runtime to
         # the shutdown-watchdog leash minus teardown headroom.
-        # NOTE(hermes-ide): matches restart_drain_timeout's 24h for the same
+        # NOTE(fork): matches restart_drain_timeout's 24h for the same
         # reason — in-flight cron runs drain instead of dying mid-flight.
         "cron_drain_timeout": 86400,
         # LEGACY, non-authoritative. The in-band restart wait (/restart,
@@ -1256,7 +1256,7 @@ DEFAULT_CONFIG = {
     },
 
     "whatsapp": {
-        # reply_prefix: None = built-in "☤ *Hermes Agent*" header; "" disables; \n allowed.
+        # reply_prefix: None = built-in "☤ *Mesmer*" header; "" disables; \n allowed.
     },
 
 

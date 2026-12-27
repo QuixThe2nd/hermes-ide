@@ -10,6 +10,7 @@ from hermes_cli.doctor_report import (
     Finding, _fail_and_issue, _section, check_bool, check_info, check_ok, check_warn, doctor_check, ensure_dir,
     warn_on_error,
 )
+from hermes_cli.default_soul import DEFAULT_SOUL_MD
 from hermes_cli.sizefmt import format_bytes as _human_bytes
 from hermes_state_common import FTS_STORAGE_VERSION
 from hermes_state_holders import read_only_db_uri
@@ -119,12 +120,11 @@ def _check_directory_structure(should_fix: bool, f: Finding) -> None:
         else:  # template comments only (no real content)
             check_info(f"{_DHH}/SOUL.md exists but is empty — edit it to customize personality")
     else:
-        check_warn(f"{_DHH}/SOUL.md not found", "(create it to give Hermes a custom personality)")
+        check_warn(f"{_DHH}/SOUL.md not found", "(create it to give Mesmer a custom personality)")
         if should_fix:
             soul_path.parent.mkdir(parents=True, exist_ok=True)
-            soul_path.write_text("# Hermes Agent Persona\n\n<!-- Edit this file to customize how Hermes communicates. -->\n\n"
-                                 "You are Hermes, a helpful AI assistant.\n", encoding="utf-8")
-            check_ok(f"Created {_DHH}/SOUL.md with basic template")
+            soul_path.write_text(DEFAULT_SOUL_MD, encoding="utf-8")
+            check_ok(f"Created {_DHH}/SOUL.md with the default persona")
             f.fixed += 1
     # Only enabled built-in stores: users can disable either legacy file target, and stale migration files
     # must not read as active memory usage.

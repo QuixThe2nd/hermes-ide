@@ -1,11 +1,13 @@
 """Unit tests for scripts/divergence_badges.py — formatting and marker replacement.
 
-No network: only the pure helpers are exercised. These intentionally do NOT
-freeze the live repo's current percentages (no change-detector assertions).
+No network: the pure helpers, and the address the compare API is asked for. These intentionally
+do NOT freeze the live repo's current percentages (no change-detector assertions).
 """
 
 import importlib.util
+import io
 import sys
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -94,9 +96,23 @@ def test_render_block_is_idempotent():
     block = db.render_block(ours, theirs)
     once = db.replace_block(db.replace_block("x\n" + "\n".join(db.README_MARKERS) + "\ny", block), block)
     assert once.count("<!-- divergence-badges:start -->") == 1
-    assert "**hermes-ide**" in block and "**upstream hermes**" in block
+    assert "**mesmer**" in block and "**upstream hermes**" in block
     assert "img.shields.io/badge" in block
     assert block.startswith(db.README_MARKERS[0]) and block.endswith(db.README_MARKERS[1])
+
+
+def test_merge_base_compares_upstream_with_the_mesmer_repository(monkeypatch):
+    asked = []
+
+    def urlopen(request, **_kwargs):
+        asked.append(request.full_url)
+        return io.BytesIO(b'{"merge_base_commit": {"sha": "abc123"}}')
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    assert db._merge_base_from_github() == "abc123"
+    assert asked == [
+        "https://api.github.com/repos/NousResearch/hermes-agent/compare/main...QuixThe2nd:mesmer:main"]
+
 
 def test_badge_percent_is_encoded_once():
     # A raw "%" is an invalid percent-escape and shields.io returns 400.
@@ -105,7 +121,7 @@ def test_badge_percent_is_encoded_once():
     assert "44%_smaller" not in url
     assert "%2525" not in url
     side = db.render_side(
-        "hermes-ide",
+        "mesmer",
         {"pct_gone": 57, "pct_new": 23, "ratio_line": "4.4 deleted per 1 added, 44% smaller"},
         "blue",
     )

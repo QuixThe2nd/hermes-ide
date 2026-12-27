@@ -289,10 +289,10 @@ _NATIVE_SLASH_COMMANDS: tuple = (
      "/insights {days}", None),
     ("reload-mcp", "Reload MCP servers from config", (), "/reload-mcp", None),
     ("reload-skills", "Re-scan ~/.hermes/skills/ for new or removed skills", (), "/reload-skills", None),
-    ("update", "Update Hermes Agent to the latest version", (), "/update", "Update initiated~"),
-    ("restart", "Gracefully restart the Hermes gateway", (), "/restart", "Restart requested~"),
+    ("update", "Update Mesmer to the latest version", (), "/update", "Update initiated~"),
+    ("restart", "Gracefully restart the Mesmer gateway", (), "/restart", "Restart requested~"),
     # /thread: template None -> registered by _register_thread_slash (auth-gated defer).
-    ("thread", "Create a new thread and start a Hermes session in it", (), None, None),
+    ("thread", "Create a new thread and start a Mesmer session in it", (), None, None),
     ("queue", "Queue a prompt for the next turn (doesn't interrupt)",
      (("prompt", str, _REQUIRED, "The prompt to queue", None),),
      "/queue {prompt}", "Queued for the next turn."),

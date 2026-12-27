@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Divergence badges for hermes-ide vs upstream hermes-agent.
+"""Divergence badges for mesmer vs upstream hermes-agent.
 
 Compares this repo's `main` and upstream `NousResearch/hermes-agent` `main`
 against their last shared commit (merge-base) and renders shields.io badges
@@ -69,11 +69,11 @@ def _git(repo: Path, *args: str) -> str:
 
 def _merge_base_from_github() -> str | None:
     """Last shared commit per the GitHub compare API ( NousResearch/hermes-agent
-    main ... QuixThe2nd:hermes-ide main ). Read-only, no credentials needed."""
+    main ... QuixThe2nd:mesmer main ). Read-only, no credentials needed."""
     import json
     import urllib.request
 
-    url = f"https://api.github.com/repos/{UPSTREAM_REPO}/compare/main...QuixThe2nd:hermes-ide:main"
+    url = f"https://api.github.com/repos/{UPSTREAM_REPO}/compare/main...QuixThe2nd:mesmer:main"
     req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json"})
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
@@ -181,7 +181,7 @@ def render_block(ours: dict, theirs: dict) -> str:
     return "\n".join(
         [
             "<!-- divergence-badges:start -->",
-            render_side("hermes-ide", ours, "blue"),
+            render_side("mesmer", ours, "blue"),
             "",
             render_side("upstream hermes", theirs, "orange"),
             "",
@@ -211,7 +211,7 @@ def main() -> int:
     block = render_block(ours, theirs)
 
     print(f"merge-base: {base}")
-    for name, s in (("hermes-ide", ours), ("upstream hermes", theirs)):
+    for name, s in (("mesmer", ours), ("upstream hermes", theirs)):
         print(f"{name}: gone {s['pct_gone']}%, new {s['pct_new']}%, {s['ratio_line']}")
     print(block)
 
