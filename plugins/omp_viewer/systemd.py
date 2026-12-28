@@ -27,6 +27,7 @@ from plugins.auto_update.systemd import (
     default_systemctl_runner,
     format_exec_start,
     format_environment,
+    keeps_foreign_unit,
 )
 from plugins.omp_viewer.config import (
     load_omp_viewer_config,
@@ -206,7 +207,7 @@ StandardError=journal
 def write_unit_if_changed(scope: InstallScope, *, body: str) -> bool:
     path = service_unit_path(scope)
     existing = path.read_text(encoding="utf-8-sig") if path.is_file() else ""
-    if existing == body:
+    if existing == body or keeps_foreign_unit(path, body):
         return False
     atomic_write(path, body)
     return True

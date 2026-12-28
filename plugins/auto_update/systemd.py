@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
 from hermes_constants import display_hermes_home, get_hermes_home
+from hermes_cli.service_checkout import foreign_checkout, refreshing_automatically
 
 from plugins.auto_update.config import (
     DEFAULT_ACCURACY_SEC,
@@ -364,6 +365,19 @@ def atomic_write(path: Path, content: str) -> bool:
     return True
 
 
+def keeps_foreign_unit(path: Path, body: str) -> bool:
+    """Whether an automatic reconcile must leave the unit at *path* alone: it runs another working checkout."""
+    if not (refreshing_automatically.get() and path.is_file()):
+        return False
+    owner = foreign_checkout(path.read_text(encoding="utf-8-sig"), body)
+    if owner is None:
+        return False
+    logger.warning(
+        "keeping %s: it runs another working Mesmer install (%s). To move it to this install, run the "
+        "plugin's `reconcile` command from here.", path.name, owner)
+    return True
+
+
 def write_units_if_changed(
     scope: InstallScope,
     *,
@@ -371,7 +385,10 @@ def write_units_if_changed(
     timer_body: str,
     service_name: str = SERVICE_NAME,
     timer_name: str = TIMER_NAME,
+    takeover: bool = False,
 ) -> bool:
+    if not takeover and keeps_foreign_unit(service_unit_path(scope, service_name), service_body):
+        return False
     changed = False
     for path, body in (
         (service_unit_path(scope, service_name), service_body),
@@ -745,6 +762,7 @@ def reconcile_units(
         selected,
         service_body=service_body,
         timer_body=timer_body,
+        takeover=cfg.get("systemd_takeover") is True,
     )
     warnings: list[str] = []
     if changed:
