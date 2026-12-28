@@ -1,4 +1,4 @@
-"""Discovery-driven Models wall — Python adapter over the Go modelaccounts
+"""Discovery-driven Providers wall — Python adapter over the Go modelaccounts
 bridge (``internal/modelaccounts``).
 
 The Go module owns discovery: it unions native Hermes linking (auth.json
@@ -656,15 +656,36 @@ def read_kimi_quota(text: str, now_fn: NowFn) -> Tuple[int, float]:
     """(remaining, reset_secs) of the limit Kimi's usage reply has the least
     left of. The Go helper is the only reader: without it there is no reading,
     because a guess can show quota that Kimi already refuses to serve."""
+    request = {"body": text, "now": now_fn()}
+    reply = _ask("-kimi-quota", request, "remaining", "kimi: quota helper unavailable")
+    return reply["remaining"], float(reply["reset_seconds"])
+
+
+def _ask(mode: str, request: Mapping[str, Any], field: str, unavailable: str) -> Dict[str, Any]:
+    """The Go helper's reply in one of its modes, or the error it stands for."""
     from plugins.quota_channels.core import QuotaChannelsError
 
     binary = _go_binary()
-    reply = binary and _run_binary(binary, {"body": text, "now": now_fn()}, "-kimi-quota")
+    reply = binary and _run_binary(binary, request, mode)
     if reply and "error" in reply:
         raise QuotaChannelsError(reply["error"])
-    if not reply or "remaining" not in reply:  # a helper without the mode sends accounts
-        raise QuotaChannelsError("kimi: quota helper unavailable")
-    return reply["remaining"], float(reply["reset_seconds"])
+    if not reply or field not in reply:  # a helper without the mode sends accounts
+        raise QuotaChannelsError(unavailable)
+    return reply
+
+
+def plan_row_moves(
+    category_id: str,
+    entries: Sequence[Tuple[str, str, float]],
+    guild_channels: Sequence[Mapping[str, Any]],
+) -> List[dict]:
+    """The position PATCH that shows the rows by rank, from the Go helper."""
+    request = {
+        "category_id": category_id,
+        "rows": [{"id": cid, "rank": rank} for _, cid, rank in entries],
+        "channels": guild_channels,
+    }
+    return _ask("-wall-moves", request, "moves", "row order helper unavailable")["moves"]
 
 
 def _route_quota_metrics(
@@ -820,39 +841,21 @@ def _header_secrets(headers: Mapping[str, Any]) -> Tuple[str, ...]:
     return tuple(secrets)
 
 
-def _grouped_entries(
-    participants: Sequence[Tuple[str, str, str]],
-    ranks: Mapping[str, float],
-    display_order: Sequence[str],
-    providers: Mapping[str, str],
-) -> List[Tuple[str, str, float]]:
-    """Sort entries for plan_position_moves into wall order.
+def reorder_rows(
+    config: dict, entries: Sequence[Tuple[str, str, float]], headers: dict, http_fn: HttpFn
+) -> bool:
+    """Sort the wall. A failed reorder must not fail the tick, which has
+    readings to save."""
+    from plugins.quota_channels import core
 
-    One provider's rows stay contiguous in the bridge's display order
-    (label-number order); provider groups are ordered by the best quota
-    rank any row in the group earns, so one low-quota row never sinks its
-    group — and ties keep the bridge's stable provider order. The
-    synthetic ranks are consecutive so plan_position_moves reproduces this
-    order exactly.
-    """
-    order_index = {str(key): index for index, key in enumerate(display_order)}
-    best: Dict[str, float] = {}
-    for _, _, key in participants:
-        provider = providers.get(key, "")
-        rank = ranks.get(key, 2 * 1e9)
-        if rank < best.get(provider, 2 * 1e9):
-            best[provider] = rank
-    ordered = sorted(
-        participants,
-        key=lambda item: (
-            best.get(providers.get(item[2], ""), 2 * 1e9),
-            order_index.get(item[2], len(order_index)),
-        ),
-    )
-    return [
-        (label, channel_id, float(index))
-        for index, (label, channel_id, _) in enumerate(ordered)
-    ]
+    try:
+        return core.sort_voice_channels(config, entries, headers, http_fn=http_fn)
+    except Exception as exc:
+        logger.warning(
+            "quota_channels: row reorder skipped: %s",
+            core.redact_secrets(core._error_text(exc), _header_secrets(headers)),
+        )
+        return False
 
 
 def _bridge_inputs(
@@ -1157,22 +1160,12 @@ def run_accounts_quota(
     sorted_channels = False
     if participants:
         ranks = core.quota_display_ranks(readings, reliability)
-        providers = {
-            str(account.get("key") or ""): str(account.get("provider") or "")
-            for account in visible
-        }
-        entries = _grouped_entries(
-            participants, ranks, verdict.get("display_order") or [], providers
-        )
-        try:
-            sorted_channels = core.sort_voice_channels(
-                config, entries, headers, http_fn=http_fn
-            )
-        except Exception as exc:  # a failed reorder must not fail the tick
-            logger.warning(
-                "quota_channels: row reorder skipped: %s",
-                core.redact_secrets(core._error_text(exc), _header_secrets(headers)),
-            )
+        rows = {key: (label, channel_id) for label, channel_id, key in participants}
+        # display_order settles equal ranks.
+        entries = [
+            (*rows[key], ranks[key]) for key in verdict.get("display_order") or [] if key in rows
+        ]
+        sorted_channels = reorder_rows(config, entries, headers, http_fn)
 
     last = float(state.get("last_quota_success") or 0)
     if readings:

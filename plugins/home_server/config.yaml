@@ -19,5 +19,5 @@ discord_home_server:
     notifications: true # Category "Notifications": text channels model-fallback, gateway-restarts, other
     chat: true          # Category "Lounges": text channels inbox, outbox
     memory: true        # Category "Memories": text channels explicit-facts, deductions, patterns, contradictions (renames legacy "Honcho Memory"/"Honcho Memories" in place)
-    quotas: true        # Category "Models": voice channels Codex, Kimi, z.ai, Grok
+    quotas: true        # Category "Providers": voice channels Codex, Kimi, z.ai, Grok (renames legacy "Models"/"Quotas" in place)
     speeds: true        # Category "Speeds": voice channels qBittorrent, SABnzbd, slskd
