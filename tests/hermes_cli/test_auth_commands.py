@@ -6,6 +6,7 @@ import base64
 import json
 import time
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -506,6 +507,95 @@ def test_auth_list_shows_entry_id_and_priority(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "id=ab12cd priority=0" in out
     assert "id=ef56gh priority=1" in out
+
+
+# Part of every fake secret in the rows below (error messages echo it too), so one check covers all output.
+_FAKE_SECRET = "FAKE-SECRET"
+
+
+def _anthropic_row(status=None, **fields) -> dict:
+    name, now = status or "healthy", time.time()
+    return {
+        "id": f"id-{name}", "label": f"{name}@example.com", "auth_type": "oauth",
+        "source": "manual:hermes_pkce", "access_token": f"sk-ant-oat01-{_FAKE_SECRET}-{name}",
+        "refresh_token": f"sk-ant-ort01-{_FAKE_SECRET}-{name}", "expires_at_ms": int((now + 3600) * 1000),
+        # Recent on purpose: a manual dead row older than 24h is pruned on read.
+        "last_status": status, "last_status_at": now - 600 if status else None,
+        "last_error_message": f"rejected sk-ant-oat01-{_FAKE_SECRET}" if status else None, **fields}
+
+
+def _dead_row(**fields) -> dict:
+    return _anthropic_row("dead", **{"last_error_reason": "invalid_grant", **fields})
+
+
+def _cooling_row() -> dict:
+    return _anthropic_row("exhausted", last_error_code=429, last_error_reason="rate_limit",
+                          last_error_reset_at=time.time() + 3600)
+
+
+@pytest.fixture
+def anthropic_auth(tmp_path, monkeypatch, capsys):
+    """Run ``hermes auth <action> anthropic`` over a throwaway home holding exactly the given pool rows."""
+    from hermes_cli.auth_commands import auth_command
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    # A Claude Code login on the host must not join the pool.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+
+    def _run(action: str, *rows: dict) -> str:
+        _write_auth_store(tmp_path, {"version": 1, "providers": {}, "credential_pool": {
+            "anthropic": [{**row, "priority": i} for i, row in enumerate(rows)]}})
+        auth_command(SimpleNamespace(auth_action=action, provider="anthropic"))
+        captured = capsys.readouterr()
+        assert _FAKE_SECRET not in captured.out + captured.err
+        return captured.out
+
+    return _run
+
+
+def test_auth_status_dead_login_is_logged_out_with_reason_and_sign_in_command(anthropic_auth):
+    out = anthropic_auth("status", _dead_row())
+    assert "anthropic: logged out" in out
+    assert "no longer valid" in out and "invalid_grant" in out
+    assert "`hermes auth add anthropic`" in out
+
+
+def test_auth_status_dead_login_without_a_recorded_reason(anthropic_auth):
+    out = anthropic_auth("status", _dead_row(last_error_reason=None))
+    assert "anthropic: logged out" in out
+    assert "`hermes auth add anthropic`" in out
+    assert "None" not in out
+
+
+@pytest.mark.parametrize("rows", [
+    pytest.param([_dead_row(), _anthropic_row()], id="dead-then-healthy"),
+    pytest.param([_dead_row(), _cooling_row()], id="dead-then-cooling-down"),
+    pytest.param([_cooling_row()], id="cooling-down-only"),
+])
+def test_auth_status_usable_pool_row_is_logged_in(anthropic_auth, rows):
+    assert "anthropic: logged in" in anthropic_auth("status", *rows)
+
+
+def test_auth_status_env_key_beside_a_dead_login_is_logged_in(anthropic_auth, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", f"sk-ant-api03-{_FAKE_SECRET}-env")
+    assert "anthropic: logged in" in anthropic_auth("status", _dead_row())
+
+
+def test_auth_list_marks_only_the_dead_row_with_its_reason(anthropic_auth):
+    out = anthropic_auth("list", _dead_row(), _anthropic_row(), _cooling_row())
+    rows = {name: next(line for line in out.splitlines() if f"id=id-{name} " in line)
+            for name in ("dead", "healthy", "exhausted")}
+    status = {name: line.split("hermes_pkce", 1)[1] for name, line in rows.items()}
+    assert "dead invalid_grant" in status["dead"] and "sign-in needed" in status["dead"]
+    assert "sign-in needed" not in status["healthy"] + status["exhausted"]
+    assert "rate-limited rate_limit (429)" in status["exhausted"]
+
+
+def test_auth_list_dead_row_without_a_recorded_reason(anthropic_auth):
+    status = anthropic_auth("list", _dead_row(last_error_reason=None)).split("hermes_pkce", 1)[1]
+    assert "dead" in status and "sign-in needed" in status
+    assert "None" not in status
 
 
 def test_interactive_auth_add_accepts_non_registry_configured_provider(
