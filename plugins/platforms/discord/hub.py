@@ -27,6 +27,7 @@ from typing import Any, Awaitable, Callable, Dict, Optional
 import psutil
 
 from agent.async_utils import consume_detached_task_result
+from gateway.edit_rollback import event_identity, frame_type
 from gateway.generations import (
     AttachedGeneration,
     RoutingState,
@@ -298,10 +299,7 @@ class DiscordSessionRouter:
         """
         event = record.get("event")
         event = event if isinstance(event, dict) else {}
-        message_id = event.get("message_id")
-        if message_id not in (None, ""):
-            return ("message_id", str(message_id))
-        return ("text", str(event.get("text") or ""))
+        return event_identity(event.get("edit_id"), event.get("message_id"), str(event.get("text") or ""))
 
     def _issued_matches(self, session_key: str, event_version: int,
                         generation_id: str, record: Dict[str, Any]) -> bool:
@@ -655,7 +653,9 @@ class _Client:
     peer_pid: Optional[int] = None
 
     async def deliver(self, session_key: str, record: Dict[str, Any]) -> None:
-        await self.send({"type": "event", "session_key": session_key, "record": record})
+        event = record.get("event") or {}
+        kind = frame_type(event.get("edit_id"), event.get("edit_applied") is True)
+        await self.send({"type": kind, "session_key": session_key, "record": record})
 
     async def send(self, payload: Dict[str, Any]) -> None:
         async with self.write_lock:
@@ -1351,6 +1351,15 @@ class DiscordHubServer:
                     {"picker_id": picker_id, "args": list(callback_args)}, timeout=120)
 
             kwargs[callback_keyword] = invoke_picker
+        elif method == "send_slash_confirm":
+            async def resolve_confirm(*answer: Any) -> Any:
+                if client.generation_id not in self._clients:
+                    from tools.slash_confirm import INACTIVE_PROMPT
+                    return INACTIVE_PROMPT
+                return await self._request_generation_control(
+                    client.generation_id, "resolve_slash_confirm", {"args": list(answer)}, timeout=120)
+
+            kwargs["resolver"] = resolve_confirm
         result = fn(*args, **kwargs)
         if inspect.isawaitable(result):
             result = await result

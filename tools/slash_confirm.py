@@ -13,23 +13,26 @@ from typing import Any, Awaitable, Callable, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
-# session_key -> {"confirm_id", "command", "handler", "created_at", "allowed_choices"}
+# session_key -> {"confirm_id", "command", "handler", "created_at", "allowed_choices", "user_id"}
 _pending: Dict[str, Dict[str, Any]] = {}
 _lock = threading.RLock()
 
 # Older pending confirms are discarded when the session's next message arrives (buttons live
 # as long as the adapter keeps callback_data).
 DEFAULT_TIMEOUT_SECONDS = 300
+INACTIVE_PROMPT = "This prompt is no longer active. Nothing was changed."
 
 
 def register(session_key: str, confirm_id: str, command: str,
              handler: Callable[[str], Awaitable[Optional[str]]],
-             allowed_choices: tuple[str, ...] = ("once", "always", "cancel")) -> None:
-    """Register a pending confirm, superseding any prior one for the session."""
+             allowed_choices: tuple[str, ...] = ("once", "always", "cancel"),
+             user_id: Optional[str] = None) -> None:
+    """Register a pending confirm, superseding any prior one for the session. ``user_id``: the only
+    person whose typed answer counts."""
     with _lock:
         _pending[session_key] = {
             "confirm_id": confirm_id, "command": command, "handler": handler,
-            "created_at": time.time(), "allowed_choices": allowed_choices,
+            "created_at": time.time(), "allowed_choices": allowed_choices, "user_id": user_id,
         }
 
 
@@ -84,6 +87,14 @@ async def resolve(session_key: str, confirm_id: str, choice: str,
         logger.error("Slash-confirm handler for /%s raised: %s", command, exc, exc_info=True)
         return f"❌ Error handling confirmation: {exc}"
     return result if isinstance(result, str) else None
+
+
+async def resolve_click(session_key: str, confirm_id: str, choice: str) -> Optional[str]:
+    """``resolve`` for a button: a prompt that expired or was replaced says so instead of going quiet."""
+    clear_if_stale(session_key)
+    if (get_pending(session_key) or {}).get("confirm_id") != confirm_id:
+        return INACTIVE_PROMPT
+    return await resolve(session_key, confirm_id, choice)
 
 
 # ---- BEGIN PLUGIN-COMPAT (revert-scheduled; see COMPAT_MANIFEST.md) ----

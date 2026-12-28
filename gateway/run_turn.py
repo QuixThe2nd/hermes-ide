@@ -26,6 +26,7 @@ from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome
 from gateway.platforms.event import MessageEvent, awaits_turn, settle_finished_event, settle_replay_completion
 from gateway.response_filters import display_kind_for_event, is_machinery_display_kind
+from gateway.run_message_edit import message_metadata
 from gateway.warning_notifications import diagnostic_metadata, diagnostic_turn_muted, diagnostic_wake_muted
 from gateway.session import (
     SessionSource, _session_key_namespace, build_channel_continuity_note,
@@ -2387,11 +2388,12 @@ class GatewayTurnMixin:
         persist_user_display_kind = (
             "internal_notification" if getattr(event, "internal", False) else None
         )
-        # Delivery IDs are only unique in their transport namespace. Keyless turns
-        # need their own identity, even when another process writes to this session.
+        # Delivery IDs are only unique in their transport namespace, and an edit is another input than
+        # the message it changes. Keyless turns need their own identity, even when another process
+        # writes to this session.
         import uuid
         _owner_namespace = [source.platform.value, source.profile, source.scope_id,
-                            source.chat_id, source.thread_id, str(event.message_id)]
+                            source.chat_id, source.thread_id, str(event.edit_id or event.message_id)]
         persistence_owner = (str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(_owner_namespace)))
                              if event.message_id else str(uuid.uuid4()))
         # Build the context prompt to inject.  The render is pinned per
@@ -4123,7 +4125,7 @@ class GatewayTurnMixin:
                 persist_user_timestamp=persist_user_timestamp,
                 persist_user_display_kind=persist_user_display_kind,
                 persist_user_display_metadata={
-                    "gateway_input_owner": persistence_owner, **diagnostic_metadata(event)},
+                    "gateway_input_owner": persistence_owner, **diagnostic_metadata(event), **message_metadata(event)},
                 message_type=event.message_type,
                 turn_started_at=_msg_start_time,
             )
@@ -4475,6 +4477,7 @@ class GatewayTurnMixin:
                         if persist_user_timestamp is not None
                         else ts
                     ),
+                    "display_metadata": message_metadata(event) or None,
                 }
                 if persist_user_display_kind:
                     _user_entry["display_kind"] = persist_user_display_kind
@@ -4534,6 +4537,7 @@ class GatewayTurnMixin:
                             if persist_user_timestamp is not None
                             else ts
                         ),
+                        "display_metadata": message_metadata(event) or None,
                     }
                     if persist_user_display_kind:
                         _user_entry["display_kind"] = persist_user_display_kind
@@ -4744,7 +4748,7 @@ class GatewayTurnMixin:
                                 else time.time()
                             ),
                             "display_metadata": {
-                                "gateway_input_owner": persistence_owner,
+                                "gateway_input_owner": persistence_owner, **message_metadata(event),
                             },
                         }
                         if 'persist_user_display_kind' in locals() and persist_user_display_kind:
@@ -5606,6 +5610,9 @@ class GatewayTurnMixin:
     ) -> Dict[str, Any]:
         """Profile-scoping wrapper around ``_run_agent_inner`` (same keyword parameters; pass-through
         when multiplexing is off)."""
+        if turn_kwargs.get("session_key"):
+            turn = self._session_state(turn_kwargs["session_key"]).turn
+            turn.event, turn.next_up = turn_kwargs.get("turn_event"), []
         with self._profile_scope_for_source(source):
             return await self._run_agent_inner(message, context_prompt, history, source, session_id, **turn_kwargs)
 
@@ -7665,7 +7672,7 @@ class GatewayTurnMixin:
                             _edit_err,
                         )
 
-        pending_event = None
+        pending_event, next_up = None, []
         try:
             # Run in thread pool to not block.  Use an *inactivity*-based
             # timeout instead of a wall-clock limit: the agent can run for
@@ -7747,9 +7754,7 @@ class GatewayTurnMixin:
                     name=f"gateway-turn-watchdog-{_turn_task_id[:12]}",
                     daemon=True,
                 ).start()
-            _executor_task = asyncio.ensure_future(
-                self._run_in_executor_with_context(_run_sync_with_timeout_lifecycle)
-            )
+            _executor_task = self._start_turn_worker(session_key, agent_holder, _run_sync_with_timeout_lifecycle)
 
             _inactivity_timeout = False
             _POLL_INTERVAL = 5.0
@@ -8071,6 +8076,9 @@ class GatewayTurnMixin:
                         adapter.queue_message(session_key, pending)
                     return result_holder[0] or {"final_response": response, "messages": history}
 
+                if pending_event:
+                    next_up.append(pending_event)
+                    self._session_state(session_key).turn.next_up = next_up
                 was_interrupted = result.get("interrupted")
                 # A muted diagnostic wake suppresses this turn's reply on the outermost frame
                 # (base.py's ``diagnostic_wake_muted`` final gate); the queued lane below sends
@@ -8084,16 +8092,15 @@ class GatewayTurnMixin:
                     # Skip if streaming already delivered it.
                     _sc = stream_consumer_holder[0]
                     if _sc and stream_task:
-                        try:
-                            await asyncio.wait_for(stream_task, timeout=5.0)
-                        except (asyncio.TimeoutError, asyncio.CancelledError):
+                        # Unlike wait_for, wait raises only when this turn is cancelled, which must end it:
+                        # the session may be someone else's by now.
+                        await asyncio.wait({stream_task}, timeout=5.0)
+                        if not stream_task.done():
                             stream_task.cancel()
-                            try:
-                                await stream_task
-                            except asyncio.CancelledError:
-                                pass
-                        except Exception as e:
-                            logger.debug("Stream consumer wait before queued message failed: %s", e)
+                            await asyncio.wait({stream_task})
+                        if not stream_task.cancelled() and stream_task.exception():
+                            logger.debug("Stream consumer wait before queued message failed: %s",
+                                         stream_task.exception())
                     # The queued branch needs raw ``result`` for interruption,
                     # history, and recursion state, but delivery must use the
                     # finalized task result. The latter contains empty/failure
@@ -8227,7 +8234,8 @@ class GatewayTurnMixin:
                     from gateway.run_inbound import strip_discord_triggering_note
                     next_persist_message = strip_discord_triggering_note(pending_event, next_message)
                     next_display_kind = display_kind_for_event(pending_event)
-                    next_display_metadata = diagnostic_metadata(pending_event) or None
+                    next_display_metadata = {
+                        **diagnostic_metadata(pending_event), **message_metadata(pending_event)} or None
                     next_inbound_id = (
                         str(pending_event.message_id) if getattr(pending_event, "message_id", None) else None
                     )
@@ -8285,9 +8293,10 @@ class GatewayTurnMixin:
                         turn_started_at=time.perf_counter(),
                     )
                 except asyncio.CancelledError:
-                    await _run_followup_processing_hook(
-                        _hook_adapter, pending_event, "on_processing_complete",
-                        _followup_cancel_outcome(_hook_adapter))
+                    if next_up:  # empty: back in the queue, so a later turn finishes it
+                        await _run_followup_processing_hook(
+                            _hook_adapter, pending_event, "on_processing_complete",
+                            _followup_cancel_outcome(_hook_adapter))
                     raise
                 except BaseException:
                     await _run_followup_processing_hook(
@@ -8310,7 +8319,8 @@ class GatewayTurnMixin:
                     user_config=user_config,
                 )
         finally:
-            settle_replay_completion(pending_event, ProcessingOutcome.DEFERRED)  # dequeued, then cut off before its turn
+            while next_up:  # dequeued, then cut off before its turn
+                settle_replay_completion(next_up.pop(), ProcessingOutcome.DEFERRED)
             # Capture the exact mutable object an early return may already have
             # evaluated before awaiting stream cleanup below.
             _held_agent_result = result_holder[0]
