@@ -1282,7 +1282,7 @@ class TurnRunner(_TurnRunnerCore):
         last_edit_ts = 0.0
         EDIT_INTERVAL = 1.5  # Minimum seconds between edits (platform flood control)
         pending = None
-        dirty = False
+        dirty = failed = False
 
         async def _publish(msg) -> bool:
             """Deliver the current buffer. False = transient edit failure, retry."""
@@ -1303,6 +1303,10 @@ class TurnRunner(_TurnRunnerCore):
             # per iteration so remaining sends/edits/typing ride the current transport.
             st.adapter = self._runner._delivery_adapter_for(ctx.source) or st.adapter
             try:
+                if failed:  # pause here, not in the handler below: a cancel must still reach the drain
+                    failed = False
+                    await asyncio.sleep(1)
+                    continue
                 if not ctx._run_still_current():
                     self._drain_progress_queue()
                     return
@@ -1441,7 +1445,7 @@ class TurnRunner(_TurnRunnerCore):
                 return
             except Exception as e:
                 logger.error("Progress message error: %s", e)
-                await asyncio.sleep(1)
+                failed = True
 
     # ── ID-bearing lifecycle callbacks (agent thread) ───────────────────────────────────────
 

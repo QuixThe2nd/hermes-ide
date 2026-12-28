@@ -128,6 +128,9 @@ async def play(steps, limit=1936, grouping="accumulate", edit_error=None, failed
             adapter.late = arg
         elif verb == "sending":
             await asyncio.wait_for(adapter.in_flight.wait(), timeout=5)
+        elif verb == "answer":  # answered before the turn ends, which then comes right after it
+            adapter.answered.set()
+            await asyncio.sleep(0.2)
         elif verb == "stop":
             ctx.agent_holder[0] = SimpleNamespace(is_interrupted=True)
         elif verb == "hold":
@@ -244,6 +247,7 @@ LONG = [letter * 70 for letter in "ABC"]
     (["late accept", *CARD, "row T3"], {}, [["Head", "T1", "T2", "T3"]]),
     (["late fail", *CARD, "row T3"], {}, [["Head", "T1", "T2", "T3"]]),
     (["late raise", *CARD], {}, [["Head", "T1", "T2"]]),
+    (["late raise", *CARD, "answer"], {}, [["Head", "T1", "T2"]]),
     (["late fail", *CARD, "reset", "row T3"], {}, [["Head", "T1", "T2"]]),
     (["late never", *CARD, "row T3", "header More"], {}, [["Head", "T1", "T2"]]),
     (["late accept", *CARD, "stop"], {}, [["Head", "T1", "T2"]]),
