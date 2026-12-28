@@ -201,6 +201,32 @@ async def test_finally_cleanup_drains_late_arrival_pending():
 
 
 @pytest.mark.asyncio
+async def test_a_message_waiting_behind_a_stopped_turn_runs_alone():
+    """The cancelled turn used to start it under /stop's guard, which /stop then released."""
+    adapter, running, together, release = _make_adapter(), [], [], asyncio.Event()
+
+    async def handler(event):
+        if event.text == "/stop":
+            return
+        running.append(event.text)
+        together.append(list(running))
+        try:
+            await release.wait()
+        finally:
+            running.remove(event.text)
+
+    adapter._message_handler = handler
+    for text in ("M1", "M2", "/stop", "M3"):
+        await adapter.handle_message(_make_event(text))
+        await asyncio.sleep(0.1)
+    release.set()
+    async with asyncio.timeout(5):
+        while _sk() in adapter._active_sessions:
+            await asyncio.sleep(0.01)
+    assert together == [["M1"], ["M2"], ["M3"]]
+
+
+@pytest.mark.asyncio
 async def test_no_pending_cleans_up_normally():
     """Regression guard: when no pending message exists, the finally
     block must still delete _active_sessions as before (no leak)."""

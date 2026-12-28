@@ -10,12 +10,14 @@ import importlib.machinery
 import importlib.util
 import logging
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Tuple
 
 _log = logging.getLogger(__name__)
 
 _PLUGINS_ROOT = Path(__file__).parent
+_IMPORT_LOCK = threading.RLock()  # re-entrant: a plugin may load another while importing
 
 
 def register_synthetic_package(name: str, search_locations: List[str]) -> None:
@@ -89,6 +91,15 @@ def _exec(mod: Any, logger: Optional[logging.Logger] = None) -> bool:
         return False
 
 
+@contextlib.contextmanager
+def _one_import_at_a_time():
+    """A module sits in sys.modules while it is still importing; a second thread must not take it as
+    loaded, or its agent silently runs without the plugin."""
+    with _IMPORT_LOCK:
+        yield
+
+
+@_one_import_at_a_time()
 def load_plugin_module(module_name: str, plugin_dir: Path, *, parents: Tuple[str, ...],
                        logger: logging.Logger, synthetic_namespace: Optional[str] = None) -> Optional[Any]:
     """Import ``plugin_dir/__init__.py`` as *module_name* (reusing sys.modules when loaded).

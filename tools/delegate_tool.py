@@ -27,8 +27,7 @@ from tools.delegate_tool_child_run import (  # noqa: F401
     _lease_child_credential, _merge_late_steer, _register_child, _start_heartbeat, _validate_child_output_schema,
 )
 from tools.delegate_tool_config import (  # noqa: F401
-    _DEFAULT_MAX_CONCURRENT_CHILDREN, _get_child_timeout, _get_max_async_children, _get_max_concurrent_children,
-    _get_max_spawn_depth, _get_oneshot_max_children, _get_orchestrator_enabled, _get_worktree_isolation,
+    _get_child_timeout, _get_max_spawn_depth, _get_oneshot_max_children, _get_orchestrator_enabled, _get_worktree_isolation,
     _inherit_parent_capabilities, _load_config, _merge_request_overrides, _resolve_child_credential_pool,
     _resolve_child_runtime, _resolve_delegation_credentials,
 )
@@ -284,8 +283,7 @@ def _build_child_agent(
         child._credential_pool = child_pool
 
     _attach_child(parent_agent, child)  # interrupt propagation
-    # spawn_requested now — the child may queue for seconds when the pool is
-    # saturated — then the subagent_start lifecycle hook.
+    # spawn_requested now, then the subagent_start lifecycle hook.
     _safe_progress(child_progress_cb, "subagent.spawn_requested", preview=goal)
     with _quiet("subagent_start hook invocation failed", exc_info=True):
         from hermes_cli.lifecycle import invoke_hook as _invoke_hook
@@ -527,8 +525,7 @@ def delegate_task(
         # Explicit-pin preflight failures (e.g. pinned delegation.command missing from PATH) refuse the
         # spawn loudly (#80450).
         return tool_error(str(exc))
-    max_children = _get_max_concurrent_children()
-    task_list, err = _normalize_task_list(goal, context, tasks, output_schema, top_role, max_children)
+    task_list, err = _normalize_task_list(goal, context, tasks, output_schema, top_role)
     if not err:
         # Lane dispatch is single-task; direct batches retain per-task material.
         for t in task_list:
@@ -562,7 +559,7 @@ def delegate_task(
     if err:
         return tool_error(err)
     batch = _Batch(
-        task_list, children, parent_agent, creds, context, top_role, max_children,
+        task_list, children, parent_agent, creds, context, top_role,
         live_deleg_id, live_writers, live_paths, *origin, overall_start,
     )
     return _run_batch(batch, background)
@@ -578,8 +575,7 @@ delegate_agent = delegate_task
 # ── OpenAI function-calling schema ──────────────────────────────────────────
 
 def _build_top_level_description(*, independent_completions=None) -> str:
-    """delegate_task description: ONLY guidance stated nowhere else in the schema
-    (limits live in the 'tasks' parameter description, rebuilt per get_definitions())."""
+    """delegate_task description: ONLY guidance stated nowhere else in the schema."""
     try:
         orchestration_available = _get_max_spawn_depth() >= 2 and _get_orchestrator_enabled()
     except Exception:
@@ -606,8 +602,8 @@ def _build_top_level_description(*, independent_completions=None) -> str:
 
 _DESCRIPTION_HEAD = (
     "Spawn subagents in isolated contexts; each gets its own conversation, terminal session, and toolset, and only its "
-    "final summary returns to you. Pass every task in `tasks` — one entry spawns one subagent, several run in parallel "
-    "(limit in the tasks description).\n\n"
+    "final summary returns to you. Pass every task in `tasks` — one entry spawns one subagent, several run in "
+    "parallel.\n\n"
     "Runs in the background: dispatch returns live transcript paths and results re-enter "
     "as a new message when subagents finish ({delivery}). Background results are delivered only "
     "BETWEEN your turns: finish independent work, give a one-line status, END YOUR TURN. Never "
@@ -636,19 +632,6 @@ _DESCRIPTION_TAIL = (
     "- Children inherit the parent model unless pinned via delegation.provider / delegation.model in config.yaml."
 )
 
-def _build_tasks_param_description() -> str:
-    """Compose the 'tasks' parameter description with current concurrency limit."""
-    try:
-        max_children = _get_max_concurrent_children()
-    except Exception:
-        max_children = _DEFAULT_MAX_CONCURRENT_CHILDREN
-    return (
-        f"The task(s), up to {max_children} in parallel for this user (set "
-        "via delegation.max_concurrent_children). Each entry spawns one "
-        "subagent with isolated context and terminal session; a single task "
-        "is a one-entry array. Required when spawning."
-    )
-
 def _build_dynamic_schema_overrides() -> dict:
     """Per-call schema overrides (ToolEntry.dynamic_schema_overrides): every
     get_definitions() pass rewrites the descriptions to the user's actual limits."""
@@ -658,7 +641,6 @@ def _build_dynamic_schema_overrides() -> dict:
     overrides_params = {**DELEGATE_TASK_SCHEMA["parameters"]}
     # Copy properties so the static schema dict is never mutated.
     overrides_params["properties"] = {k: dict(v) for k, v in DELEGATE_TASK_SCHEMA["parameters"]["properties"].items()}
-    overrides_params["properties"]["tasks"]["description"] = _build_tasks_param_description()
 
     if not independent_completions:
         tasks = overrides_params["properties"]["tasks"]
@@ -676,8 +658,8 @@ def _p(type_: str, description: str, **extra) -> dict:
 
 DELEGATE_TASK_SCHEMA = {
     "name": "delegate_agent",
-    # description / tasks.description are placeholders: the real text is built per get_definitions() call by
-    # _build_dynamic_schema_overrides() so the model sees the user's actual max_concurrent_children / max_spawn_depth.
+    # description is a placeholder: the real text is built per get_definitions() call by
+    # _build_dynamic_schema_overrides() so the model sees the user's actual max_spawn_depth.
     # Lazy (not at import) so cli.CLI_CONFIG isn't forced to load before the test conftest redirects HERMES_HOME.
     "description": (
         "Spawn one or more subagents in isolated contexts. "
@@ -746,8 +728,7 @@ DELEGATE_TASK_SCHEMA = {
             ),
             # The handler also accepts the legacy single-goal shape (top-level `goal`/`context`/`output_schema`),
             # wrapped into a one-entry batch at dispatch, and a per-task `role` (legacy, ignored: capability is
-            # depth-derived). Both unadvertised on purpose (old transcripts only); do not re-add. No maxItems — the
-            # runtime limit (delegation.max_concurrent_children) is enforced with a clear error in delegate_task().
+            # depth-derived). Both unadvertised on purpose (old transcripts only); do not re-add.
             "tasks": {
                 "type": "array",
                 "minItems": 1,
@@ -789,7 +770,10 @@ DELEGATE_TASK_SCHEMA = {
                     },
                     "required": ["goal"],
                 },
-                "description": "(rebuilt at get_definitions() time)",
+                "description": (
+                    "The task(s). Each entry spawns one subagent with isolated context and terminal session; a single "
+                    "task is a one-entry array. Required when spawning."
+                ),
             },
             "action": _p(
                 "string",

@@ -484,6 +484,11 @@ def maybe_run_boot_bootstrap(project_root: Path) -> None:
     """The one call boot paths use. Never raises: a bootstrap problem must
     not stop the gateway/serve/CLI from starting."""
     try:
+        from hermes_cli.rename_memory import mark_unused_homes_fresh
+        mark_unused_homes_fresh()
+    except Exception as exc:
+        logger.warning("could not check whether this home is new (continuing boot): %s", exc)
+    try:
         run_boot_bootstrap(Path(project_root))
     except Exception as exc:
         logger.warning("boot bootstrap failed (continuing boot): %s", exc)

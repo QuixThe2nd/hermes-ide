@@ -219,8 +219,9 @@ def _delegation_state(monkeypatch):
     monkeypatch.setattr(process_registry, "completion_queue", queue.Queue())
     ad._reset_for_tests()
     yield
-    if ad._executor:
-        ad._executor.shutdown(wait=True)
+    for thread in threading.enumerate():
+        if thread.name.startswith("async-delegate-") and thread is not ad._monitor_thread:
+            thread.join(10)
     ad._reset_for_tests()
 
 

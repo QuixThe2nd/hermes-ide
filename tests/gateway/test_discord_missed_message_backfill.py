@@ -515,6 +515,13 @@ def test_success_outcome_completes_row_without_reply_anchor(adapter):
     assert adapter._discord_message_is_persistently_complete("94") is False
 
 
+def test_success_outcome_completes_a_message_without_a_row(adapter):
+    """A message queued behind a reply is answered without ever being recorded as seen."""
+    event = MessageEvent(text="next", message_type=MessageType.TEXT, message_id="96")
+    adapter._record_discord_processing_complete(event, ProcessingOutcome.SUCCESS)
+    assert adapter._discord_message_is_persistently_complete("96") is True
+
+
 @pytest.mark.asyncio
 async def test_redispatch_of_one_message_is_bounded(adapter, monkeypatch):
     """A row that never completes is dispatched at most max_attempts times across scans, and a scan

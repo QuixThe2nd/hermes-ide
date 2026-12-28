@@ -120,6 +120,10 @@ except AttributeError:
 # open a real DB must export HERMES_STATE_DB_GUARD_BYPASS=1 in that child's
 # env instead of stripping markers.
 os.environ["HERMES_TEST_ISOLATION"] = os.environ.get("HERMES_HOME", "") or "1"
+# Same scope for the machine's systemd units: see hermes_cli/isolation_guard.py.
+from hermes_cli import isolation_guard  # noqa: E402
+
+isolation_guard.install()
 
 #: HERMES_HOME as it stood when conftest was imported - i.e. before any test
 #: module could import code that configures logging. Recorded so the guard in

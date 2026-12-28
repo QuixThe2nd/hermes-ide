@@ -168,7 +168,9 @@ class GatewaySessionCommandsMixin:
         self._evict_cached_agent(session_key)
         # Conversation boundary: ALL conversation-scoped per-session state + security state in one
         # funnel call (see _CONVERSATION_SCOPED_STATE in gateway/run.py).
-        self._clear_conversation_scope(session_key, reason="session_reset")
+        # A message in the adapter's slot runs after this command, so those behind it stay in line too.
+        waiting = getattr(self._adapter_for_source(source), "_pending_messages", None) or ()
+        self._clear_conversation_scope(session_key, reason="session_reset", keep_messages=session_key in waiting)
         # In-flight async delegations end WITH the conversation: once the id rotates their
         # completions have no live owner. Expire by durable id, routing key as legacy fallback.
         with contextlib.suppress(Exception):
@@ -395,6 +397,7 @@ class GatewaySessionCommandsMixin:
         except ValueError as exc:
             return f"Cannot retry that message safely: {exc}"
 
+        parts, author = await self._retried_messages(session_entry.session_id)
         if handoff is not None:
             # Composite carrier (one row = retained summary + live ask): the carrier-aware rewind
             # archives it and inserts the pure scaffold atomically, reselecting the latest carrier
@@ -409,14 +412,24 @@ class GatewaySessionCommandsMixin:
             if rewind_result is None:
                 return "Retry failed; transcript was not changed."
             last_user_msg = rewind_result["target_text"]
+            removed = rewind_result.get("message_ids") or ()
+            parts = {message_id: said for message_id, said in parts.items() if message_id in removed}
         # active_only preserves the active=0/compacted=1 archive left by in-place compaction.
         elif not await self.async_session_store.rewrite_transcript(
             session_entry.session_id, truncated, active_only=True, reject_active_turn_lease=True):
             return "Retry failed; transcript was not changed."
         session_entry.last_prompt_tokens = 0  # transcript was truncated
-        return await self._handle_message(MessageEvent(
+        # No message id: the platform message was already answered, so a turn under its id would be taken
+        # for a duplicate. ``message_parts`` alone lets a later edit of it find this turn.
+        retry = MessageEvent(
             text=last_user_msg, message_type=MessageType.TEXT, source=source,
-            raw_message=event.raw_message, channel_prompt=event.channel_prompt))
+            raw_message=event.raw_message, channel_prompt=event.channel_prompt, message_author=author,
+            message_parts=[[message_id, said, ""] for message_id, said in parts.items()])
+        event._gateway_replay_message_ids += parts  # the answer to the retry is theirs, for restart recovery too
+        adapter = self._adapter_for_source(source)
+        if guard := getattr(adapter, "_active_sessions", {}).get(self._session_key_for_source(source)):
+            guard.event = retry  # what the session is answering, until the turn itself says so
+        return await self._handle_message(retry)
 
     async def _handle_undo_command(self, event: MessageEvent) -> str:
         """Handle /undo [N] — back up N user turns (default 1), soft-deleting the truncated rows and
@@ -431,16 +444,18 @@ class GatewaySessionCommandsMixin:
             except ValueError:
                 return t("gateway.undo.invalid_count", arg=raw_args.split()[0])
         session_entry = await self.async_session_store.get_or_create_session(source)
-        result = await self.async_session_store.rewind_session(session_entry.session_id, n)
+        result = await self._undo_turns(source, session_entry.session_id, n)
         if result is None:
             return t("gateway.undo.nothing")
         session_entry.last_prompt_tokens = 0  # transcript was truncated
+        key = self._session_key_for_source(source)
         try:
             # The cache is keyed by the profile-namespaced key; a bare build_session_key(source)
             # yields ``agent:main:…`` and misses for every secondary profile.
-            self._evict_cached_agent(self._session_key_for_source(source))
+            self._evict_cached_agent(key)
         except Exception as e:
             logger.debug("undo: cached-agent eviction skipped: %s", e)
+        await self._forget_removed_messages(source, key, result.get("message_ids"))
         target_text = result["target_text"]
         preview = target_text[:200] + "..." if len(target_text) > 200 else target_text
         return t("gateway.undo.removed", turns=result["turns_undone"],

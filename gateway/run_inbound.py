@@ -18,7 +18,8 @@ import time
 from contextlib import suppress
 from gateway.config import Platform
 from gateway.platforms.base import DeferredReply, EphemeralReply
-from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, awaits_turn, settle_replay_completion
+from gateway.platforms.event import (
+    MessageEvent, MessageType, ProcessingOutcome, awaits_turn, is_pending_edit, settle_replay_completion)
 from gateway.run_common import _UNSET
 from gateway.run_inbound_unauthorized import (
     PAIRING_RATE_LIMITED_REPLY, UnauthorizedOwnerNotifier, pairing_code_reply, pairing_profile_arg,
@@ -493,6 +494,8 @@ class GatewayInboundMixin:
         from tools import slash_confirm as _slash_confirm_mod
         _pending_confirm = _slash_confirm_mod.get_pending(_quick_key)
         if not _pending_confirm:
+            return None
+        if _pending_confirm["user_id"] not in (None, event.source.user_id):
             return None
         # Accept bang-prefixed replies (`!always`, `!cancel`) verbatim: Slack/Matrix show the `!`
         # prefix (typed `/` is blocked in Slack threads) and adapters only rewrite
@@ -1274,16 +1277,20 @@ class GatewayInboundMixin:
         teardown, the same loss the admission exists to prevent. The count
         overlaps the running-agent registration deliberately; only the zero
         crossing matters to the drain.
+
+        An edit is counted for the same reason: until its rerun has started or
+        been handed over, nothing else shows that this process still owes it.
         """
         from gateway.overlap_restart import admits_local_drain_turn
 
-        if not admits_local_drain_turn(self, event.source):
+        edit = is_pending_edit(event)
+        if not edit and not admits_local_drain_turn(self, event.source):
             response = await self._handle_message_pipeline(event)
             self._release_held_goal_intent(event)
             return response
         self._drain_local_turns_inflight = getattr(self, "_drain_local_turns_inflight", 0) + 1
         try:
-            return await self._handle_message_pipeline(event)
+            return await (self._handle_message_edit(event) if edit else self._handle_message_pipeline(event))
         finally:
             self._drain_local_turns_inflight -= 1
 
@@ -1610,43 +1617,11 @@ class GatewayInboundMixin:
                                     exc_info=True,
                                 )
 
-        # Intercept replies to a pending slash-confirm prompt. Recognized replies
-        # include /approve, /always, /cancel and short aliases; the registry rejects
-        # choices not offered by the individual prompt. Anything else falls through
-        # to normal dispatch — a stale pending confirm does NOT block other commands.
-        from tools import slash_confirm as _slash_confirm_mod
-        _pending_confirm = _slash_confirm_mod.get_pending(_quick_key)
-        if allow_gateway_control and _pending_confirm:
-            _raw_reply = (event.text or "").strip()
-            # Accept bang-prefixed replies (`!always`, `!cancel`) verbatim.
-            # Slack/Matrix instruction text shows the `!` prefix (typed `/`
-            # is blocked in Slack threads), but the adapters only rewrite
-            # `!<known-command>` — `always`/`cancel` are confirm keywords,
-            # not registered commands, so the `!` survives to here.
-            _norm_reply = _raw_reply.lstrip("!/").lower()
-            _cmd_reply = event.get_command()
-            _confirm_choice = None
-            if _cmd_reply in {"approve", "yes", "ok", "confirm"}:
-                _confirm_choice = "once"
-            elif _cmd_reply in {"always", "remember"}:
-                _confirm_choice = "always"
-            elif _cmd_reply in {"cancel", "no", "deny", "nevermind"}:
-                _confirm_choice = "cancel"
-            elif _norm_reply in {"approve", "approve once", "once"}:
-                _confirm_choice = "once"
-            elif _norm_reply in {"always", "always approve"}:
-                _confirm_choice = "always"
-            elif _norm_reply in {"cancel", "nevermind", "no"}:
-                _confirm_choice = "cancel"
-            if _confirm_choice is not None:
-                _resolved = await _slash_confirm_mod.resolve(
-                    _quick_key, _pending_confirm.get("confirm_id"), _confirm_choice,
-                )
-                return _resolved or ""
-            # Stale pending + unrelated command: drop the pending state so
-            # the confirm doesn't block normal usage indefinitely.  The user
-            # clearly moved on.
-            _slash_confirm_mod.clear_if_stale(_quick_key)
+        # A stale pending confirm does NOT block other commands.
+        if allow_gateway_control:
+            _confirm_reply = await self._hm_slash_confirm_reply(event, _quick_key)
+            if _confirm_reply is not None:
+                return _confirm_reply
 
         # PRIORITY handling when an agent is already running for this session.
         # Default behavior is to interrupt immediately so user text/stop messages
@@ -2060,6 +2035,8 @@ class GatewayInboundMixin:
             if await handoff_overlap_event(
                 self, event, _quick_key, require_successor_ready=True,
             ):
+                # No turn of this session will take the next message off the queue.
+                self._fill_queue_slot(_quick_key, self._adapter_for_source(source))
                 return None
             # Plain text / media the gate refused keeps the honest notice: a
             # restart never durably snapshots another chat's drain-window
@@ -2586,6 +2563,8 @@ class GatewayInboundMixin:
                 _orphan_adapter is not None
                 and not bool(getattr(event, "internal", False))
                 and not event.get_command()
+                and (not getattr(event, "_gateway_queue_head", False)
+                     or self._internal_event_is_next(_quick_key))
             ):
                 _rescued = self._rescue_orphaned_overflow(
                     _quick_key, _orphan_adapter

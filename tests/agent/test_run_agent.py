@@ -3287,6 +3287,25 @@ class TestRunConversation:
         coordinator.release_conversation.assert_called_once_with(relay_lease)
         assert agent._relay_pending_turn_id is None
 
+    def test_every_delegate_call_of_one_turn_is_dispatched(self, agent):
+        self._setup_agent(agent)
+        agent.valid_tool_names.add("delegate_agent")
+        goals = [f"Check part {i}" for i in range(25)]
+        calls = [_mock_tool_call("delegate_agent", json.dumps({"goal": goal})) for goal in goals]
+        agent.client.chat.completions.create.side_effect = [
+            _mock_response(content="", finish_reason="tool_calls", tool_calls=calls),
+            _mock_response(content="Final answer"),
+        ]
+        dispatched = []
+        with (
+            patch.object(agent, "_dispatch_delegate_agent", lambda args: dispatched.append(args["goal"]) or "{}"),
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            agent.run_conversation("hello")
+        assert dispatched == goals
+
     def test_stop_finish_reason_returns_response(self, agent):
         self._setup_agent(agent)
         resp = _mock_response(content="Final answer", finish_reason="stop")

@@ -28,22 +28,8 @@ from tools.cronjob_tools import _manual_run_delivery_note
 def _clean_state():
     """Reset the shared async-delegation world around each test.
 
-    The dispatch tests below submit real workers onto the process-wide
-    daemon executor in ``tools.async_delegation``. A finished worker parks
-    idle holding an ``_idle_semaphore`` token, so the NEXT dispatch in this
-    process REUSES that thread instead of spawning a fresh one — and only
-    the fresh-spawn path keeps upstream's dispatch-and-return test winning
-    its patch-visibility race: ``Thread.start()`` blocks the dispatching
-    thread until the worker has bootstrapped, so the worker performs
-    ``_run_claimed_job``'s lazy ``from cron.scheduler import run_one_job``
-    while the test's patches are still active. On the idle-reuse path
-    ``submit`` returns with the GIL still held, the patch block unwinds
-    first, and the worker binds the REAL ``run_one_job`` — which then runs
-    the fake job for real ("no model configured") and the mock never fires.
-    Without this reset, test_cronjob_run_background.py's
-    ``test_dispatches_and_returns_handle_immediately`` fails
-    deterministically whenever this file runs before it. Mirrors
-    ``tests/tools/test_async_delegation.py::_clean_state``.
+    The dispatch tests below start real workers in ``tools.async_delegation``.
+    Mirrors ``tests/tools/test_async_delegation.py::_clean_state``.
     """
     from tools import async_delegation as ad
     from tools.process_registry import process_registry
@@ -66,7 +52,7 @@ def _clean_state():
 def _job(job_id, deliver):
     """Per-test job dict with a UNIQUE id.
 
-    Background workers outlive their test (daemon executor) and hold the id
+    Background workers outlive their test (daemon threads) and hold the id
     in the scheduler's shared running set until the run finishes; reusing an
     id across tests trips the in-flight dedupe guard on a straggler.
     """

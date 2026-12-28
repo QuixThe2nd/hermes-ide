@@ -190,13 +190,13 @@ async def test_goal_waits_for_last_owned_completion(hermes_home, monkeypatch, re
     # Admit real workers but run their bodies synchronously in completion order.
     workers = []
 
-    def submit(fn):
+    def submit(fn, **_kw):
         future = Future()
         request.addfinalizer(future.cancel)
         workers.append(lambda: future.set_result(fn()))
         return future
 
-    monkeypatch.setattr(ad, "_get_executor", lambda n: MagicMock(submit=submit))
+    monkeypatch.setattr(ad, "spawn_daemon", submit)
     monkeypatch.setattr(ad, "_records", {})
     monkeypatch.setattr(process_registry, "completion_queue", Queue())
     routing = dict(session_key=entry.session_key, parent_session_id=sid)
@@ -273,13 +273,13 @@ async def test_only_last_owned_event_judges_even_if_both_already_finished(hermes
         monkeypatch.setattr("tools.workstart_bridge._invoke", lambda *args: None)
     workers = []
 
-    def submit(fn):
+    def submit(fn, **_kw):
         future = Future()
         workers.append(lambda: future.set_result(fn()))
         return future
 
-    monkeypatch.setattr(ad, "_get_executor", lambda n: MagicMock(submit=submit))
-    routing = dict(session_key=entry.session_key, parent_session_id=entry.session_id, max_async_children=4)
+    monkeypatch.setattr(ad, "spawn_daemon", submit)
+    routing = dict(session_key=entry.session_key, parent_session_id=entry.session_id)
     mgr = goals.GoalManager(entry.session_id)
     for _ in range(2):
         mgr.set("same text")

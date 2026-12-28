@@ -324,7 +324,7 @@ def test_lane_dispatch_captures_owning_session_routing(monkeypatch, lane_harness
     assert CLIProcessNotificationsMixin._owns_process_notification(foreign, evt) is False
 
 
-def test_lane_at_capacity_rejected_without_execution(monkeypatch, lane_harness):
+def test_rejected_lane_dispatch_runs_nothing(monkeypatch, lane_harness):
     """Interactive dispatch rejection NEVER falls back inline: an interactive
     work-start must not block the turn, and the rejected call must not run
     the lane (no double execution when the caller retries). The error names
@@ -337,7 +337,7 @@ def test_lane_at_capacity_rejected_without_execution(monkeypatch, lane_harness):
     monkeypatch.setattr(
         ad,
         "dispatch_background_delegation",
-        lambda **kw: {"status": "rejected", "error": "pool at capacity"},
+        lambda **kw: {"status": "rejected", "error": "can't start new thread"},
     )
     workdir, control = lane_harness
     control["release"].set()  # would let an inline run finish — it must not run
@@ -350,7 +350,7 @@ def test_lane_at_capacity_rejected_without_execution(monkeypatch, lane_harness):
 
     assert out["success"] is False
     assert out["status"] == "dispatch_rejected"
-    assert "capacity" in out["error"]
+    assert "can't start new thread" in out["error"]
     assert "NO WORK WAS STARTED" in out["error"]
     assert "retry" in out["error"]
     assert not control.get("finished"), "rejected dispatch must not run the lane"
@@ -368,7 +368,7 @@ def test_lane_rejection_cleans_up_claude_soul_file(monkeypatch, tmp_path):
     monkeypatch.setattr(
         ad,
         "dispatch_background_delegation",
-        lambda **kw: {"status": "rejected", "error": "pool at capacity"},
+        lambda **kw: {"status": "rejected", "error": "can't start new thread"},
     )
     workdir = tmp_path / "ws"
     workdir.mkdir()

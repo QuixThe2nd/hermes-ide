@@ -1046,10 +1046,8 @@ def _dispatch_claude_background(
             logger.debug("claude background interrupt failed", exc_info=True)
 
     try:
-        from tools.delegate_tool import _get_max_async_children
         from tools.session_context import get_current_session_key
-    except Exception:  # pragma: no cover — both always importable in-tree
-        _get_max_async_children = None
+    except Exception:  # pragma: no cover — always importable in-tree
         get_current_session_key = None
 
     session_key = ""
@@ -1065,8 +1063,6 @@ def _dispatch_claude_background(
     except Exception:
         parent_session_id = None
 
-    max_children = _get_max_async_children() if _get_max_async_children else 3
-
     dispatch = dispatch_background_delegation(
         tool="delegate_claude_agent",
         result_kind=RESULT_KIND_CLI_AGENT,
@@ -1077,7 +1073,6 @@ def _dispatch_claude_background(
         interrupt_fn=_interrupt,
         session_key=session_key,
         parent_session_id=parent_session_id,
-        max_async_children=max_children,
         startup_evidence=evidence,
         model=model_name or None,
         note=workstart_bridge.claude_acceptance_note(),
@@ -1088,8 +1083,8 @@ def _dispatch_claude_background(
     )
 
     if dispatch.get("status") != "dispatched":
-        # Capacity unavailable — the runner never started, so the subprocess
-        # was never spawned. Fail clearly rather than silently running inline.
+        # The runner never started, so the subprocess was never spawned.
+        # Fail clearly rather than silently running inline.
         logger.info(
             "delegate_claude_agent: background dispatch rejected (%s); "
             "no work started.",

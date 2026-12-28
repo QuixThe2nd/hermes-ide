@@ -6,6 +6,7 @@ was CLEARED: ``turn`` at the end of every turn; ``conversation`` at conversation
 from __future__ import annotations
 
 from collections.abc import MutableMapping
+import asyncio
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
@@ -33,6 +34,12 @@ class TurnState:
     steer_delivery_bindings: Dict[str, Any] = field(default_factory=dict)
     steer_delivery_message_ids: set = field(default_factory=set)
     steer_delivery_lock: Any = field(default_factory=threading.Lock, repr=False)
+    event: Any = None  # the MessageEvent this turn answers
+    steered_messages: Dict[str, str] = field(default_factory=dict)  # message id -> digest, added mid-turn
+    # The event this turn took off the queue, until that event's own turn starts. The turn holds the
+    # same list, so whoever empties it has the event; clear() leaves the turn's copy alone.
+    next_up: List[Any] = field(default_factory=list)
+
     def clear(self) -> None:
         """Reset the turn slot and detach callbacks before a cached agent can be reused."""
         with self.steer_delivery_lock:
@@ -45,6 +52,7 @@ class TurnState:
         self.started_ts = 0.0
         self.lease = None
         self.busy_ack_ts = 0.0
+        self.event, self.steered_messages, self.next_up = None, {}, []
 
 
 @dataclass
@@ -91,6 +99,9 @@ class PersistentState:
     # not). gateway.run mirrors this value to the DB keyed by session_key so the same semantics also survive
     # gateway restarts.
     hygiene_failure_streak: int = 0
+    edits: Dict[str, str] = field(default_factory=dict)  # message id -> its newest edit seen
+    edit_lock: Any = field(default_factory=asyncio.Lock, repr=False)
+    turn_workers: List[Any] = field(default_factory=list)  # TurnWorkers whose thread may still be writing
 
 
 @dataclass

@@ -176,6 +176,19 @@ def test_existing_guild_is_reordered_notifications_first(
     assert len(discord.mutations) == mutations
 
 
+def test_reconcile_keeps_the_quota_rows_in_score_order(hermes, make_discord, state):
+    """The quota tick orders its rows by score; reconcile must not undo that."""
+    discord = make_discord()
+    reconcile(http_fn=discord)
+    quota_rows = state()["channels"]["quotas"].values()
+    for position, cid in enumerate(reversed(quota_rows)):
+        discord.channels[cid]["position"] = position
+    mutations = len(discord.mutations)
+
+    assert reconcile(http_fn=discord)["positioned"] == []
+    assert len(discord.mutations) == mutations
+
+
 def test_state_persists_the_template_fingerprint(hermes, make_discord, state):
     reconcile(http_fn=make_discord())
     stored = state()["template_fingerprint"]
@@ -257,7 +270,7 @@ def test_disabled_modules_are_skipped_entirely(
     names = {c["name"] for c in discord.channels.values()}
     assert "Speeds" not in names
     assert "qBittorrent" not in names
-    assert "Lounges" in names and "Models" in names
+    assert "Lounges" in names and "Providers" in names
 
     # Disabled modules must not be wired either.
     assert "speed_channels" not in read_config()
@@ -457,9 +470,9 @@ def test_notifications_welcome_embed_is_posted_once(hermes, make_discord, state)
 
 
 def test_dynamic_category_label_is_adopted_not_duplicated(hermes, make_discord, state):
-    """A "Models • <clock>" category from the live poller matches Models."""
+    """A "Providers • <clock>" category from the live poller matches Providers."""
     discord = make_discord()
-    discord.add_channel(id=7001, name="Models \u2022 25/8 3:30pm", type=4)
+    discord.add_channel(id=7001, name="Providers \u2022 25/8 3:30pm", type=4)
     for i, key in enumerate(("Codex", "Kimi", "z.ai", "Grok")):
         discord.add_channel(id=7100 + i, name=key, type=2, parent_id=7001)
     # Leftover from before OpenRouter left the template: never deleted.
@@ -467,9 +480,9 @@ def test_dynamic_category_label_is_adopted_not_duplicated(hermes, make_discord, 
 
     report = reconcile(http_fn=discord)
 
-    assert "category:Models" not in report["created"]
+    assert "category:Providers" not in report["created"]
     assert report["renamed"] == []
-    assert report["adopted"] == ["category:Models"]
+    assert report["adopted"] == ["category:Providers"]
     assert state()["categories"]["quotas"] == "7001"
     # No duplicate voice channels were minted: the four template rows plus the
     # OpenRouter leftover, which reconcile leaves where it is.
@@ -666,21 +679,21 @@ def test_disabled_feature_is_a_noop(hermes, make_discord, write_config):
     assert discord.mutations == []
 
 
-def test_models_template_has_four_voice_channels(hermes, make_discord, state):
-    """The canonical fresh provision creates a Models category with four rows
+def test_providers_template_has_four_voice_channels(hermes, make_discord, state):
+    """The canonical fresh provision creates a Providers category with four rows
     (OpenRouter and Cursor left the template — a fresh provision must not mint
     either)."""
     discord = make_discord()
     reconcile(http_fn=discord)
 
-    models_cat = state()["categories"]["quotas"]
+    providers_cat = state()["categories"]["quotas"]
     voices = sorted(
         c["name"]
         for c in discord.channels.values()
-        if c["type"] == 2 and c["parent_id"] == models_cat
+        if c["type"] == 2 and c["parent_id"] == providers_cat
     )
     assert voices == ["Codex", "Grok", "Kimi", "z.ai"]
-    assert discord.channels[models_cat]["name"] == "Models"
+    assert discord.channels[providers_cat]["name"] == "Providers"
 
 
 def test_fresh_provision_creates_the_lounges_category(hermes, make_discord, state):
@@ -703,85 +716,13 @@ def test_fresh_provision_creates_the_lounges_category(hermes, make_discord, stat
     assert "Chat" not in names
 
 
-def test_legacy_dynamic_quotas_category_is_renamed_in_place(
+def test_legacy_quotas_is_left_alone_when_providers_already_exists(
     hermes, make_discord, state
 ):
-    """A pre-Models provision: the dynamic Quotas category is PATCHed to
-    Models, the five child IDs survive, and no extra voice is created."""
-    discord = make_discord()
-    discord.add_channel(id=7001, name="Quotas • 25/8 3:30pm", type=4)
-    legacy = {}
-    for i, name in enumerate(("Codex", "Kimi", "z.ai", "Grok")):
-        cid = str(7100 + i)
-        legacy[name] = cid
-        discord.add_channel(id=cid, name=name, type=2, parent_id=7001)
-
-    report = reconcile(http_fn=discord)
-
-    assert report["renamed"] == ["category:Quotas->Models"]
-    assert "category:Models" not in report["created"]
-    # Same Discord ID, new name — one in-place PATCH, no second category.
-    assert discord.channels["7001"]["name"] == "Models"
-    assert discord.count("PATCH", "/channels/7001") == 1
-    assert state()["categories"]["quotas"] == "7001"
-    category_names = [
-        c["name"]
-        for c in discord.channels.values()
-        if c["type"] == 4 and "Quotas" in c["name"]
-    ]
-    assert category_names == []
-    # The four legacy children keep their IDs and stay under the category.
-    for name, cid in legacy.items():
-        assert state()["channels"]["quotas"][name] == cid
-        assert str(discord.channels[cid]["parent_id"]) == "7001"
-        assert f"channel:{name}" not in report["created"]
-    # OpenRouter left the template: nothing new is created for this module.
-    assert report["created"].count("channel:OpenRouter") == 0
-    voices = [
-        c
-        for c in discord.channels.values()
-        if c["type"] == 2 and str(c["parent_id"]) == "7001"
-    ]
-    assert len(voices) == 4
-
-    # Idempotent: a second reconcile renames nothing and creates nothing.
-    codex_id = state()["channels"]["quotas"]["Codex"]
-    mutations = len(discord.mutations)
-    second = reconcile(http_fn=discord)
-    assert second["created"] == []
-    assert second["renamed"] == []
-    assert second["adopted"] == []
-    assert len(discord.mutations) == mutations
-    assert state()["channels"]["quotas"]["Codex"] == codex_id
-
-
-def test_legacy_exact_quotas_category_is_renamed_in_place(hermes, make_discord, state):
-    """The exact (non-dynamic) legacy spelling migrates the same way."""
-    discord = make_discord()
-    discord.add_channel(id=7002, name="Quotas", type=4)
-    for i, name in enumerate(("Codex", "Kimi", "z.ai", "Grok")):
-        discord.add_channel(id=7200 + i, name=name, type=2, parent_id=7002)
-
-    report = reconcile(http_fn=discord)
-
-    assert report["renamed"] == ["category:Quotas->Models"]
-    assert discord.channels["7002"]["name"] == "Models"
-    assert state()["categories"]["quotas"] == "7002"
-    voices = [
-        c
-        for c in discord.channels.values()
-        if c["type"] == 2 and str(c["parent_id"]) == "7002"
-    ]
-    assert len(voices) == 4
-
-
-def test_legacy_quotas_is_left_alone_when_models_already_exists(
-    hermes, make_discord, state
-):
-    """Canonical wins: with a Models category present the legacy Quotas
+    """Canonical wins: with a Providers category present the legacy Quotas
     category is neither renamed nor deleted."""
     discord = make_discord()
-    discord.add_channel(id=7301, name="Models", type=4)
+    discord.add_channel(id=7301, name="Providers", type=4)
     discord.add_channel(id=7302, name="OpenRouter", type=2, parent_id=7301)
     discord.add_channel(id=7399, name="Quotas", type=4)
 

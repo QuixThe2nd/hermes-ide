@@ -10,7 +10,7 @@ import (
 // ProviderSpec is one row of the display-provider registry. The registry is
 // the single place that knows how a pool slug, a base_url host, a token
 // shape, or an upstream model family maps to the provider shown on the
-// Discord Models wall.
+// Discord Providers wall.
 type ProviderSpec struct {
 	ID    string
 	Label string

@@ -369,7 +369,7 @@ def test_unsupported_channel_rejects_before_any_side_effect(
         assert list(runs_dir.iterdir()) == []
 
 
-def test_capacity_rejection_starts_no_subprocess(monkeypatch, repo, fake_binary):
+def test_rejected_dispatch_starts_no_subprocess(monkeypatch, repo, fake_binary):
     from tools import async_delegation as ad
     from tools import claude_agent_tool
 
@@ -377,7 +377,7 @@ def test_capacity_rejection_starts_no_subprocess(monkeypatch, repo, fake_binary)
     _patch_delivery(monkeypatch, True)
 
     def _reject(**kw):
-        return {"status": "rejected", "error": "pool at capacity (test)"}
+        return {"status": "rejected", "error": "no thread left (test)"}
 
     monkeypatch.setattr(
         "tools.async_delegation.dispatch_background_delegation", _reject
@@ -394,29 +394,8 @@ def test_capacity_rejection_starts_no_subprocess(monkeypatch, repo, fake_binary)
     parsed = json.loads(out)
     assert parsed["success"] is False
     assert "NO WORK WAS STARTED" in parsed["error"]
-    assert "pool at capacity" in parsed["error"]
+    assert "no thread left" in parsed["error"]
     assert "then retry" in parsed["error"]
-    assert ad.active_count() == 0
-    assert process_registry.completion_queue.empty()
-
-
-def test_real_capacity_rejection_uses_the_shared_cap(monkeypatch, repo, fake_binary):
-    """The real dispatch path rejects (not queues) past max_concurrent_children."""
-    from tools import async_delegation as ad
-    from tools import claude_agent_tool
-
-    _patch_binary(monkeypatch, fake_binary)
-    _patch_delivery(monkeypatch, True)
-    monkeypatch.setattr(
-        "tools.delegate_tool._get_max_async_children", lambda: 0
-    )
-
-    out = claude_agent_tool.delegate_claude_agent(
-        task="must not start", workdir=str(repo), background=True
-    )
-    parsed = json.loads(out)
-    assert parsed["success"] is False
-    assert "capacity" in parsed["error"].lower()
     assert ad.active_count() == 0
     assert process_registry.completion_queue.empty()
 

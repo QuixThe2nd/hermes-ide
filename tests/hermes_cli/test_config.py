@@ -993,7 +993,7 @@ class TestConfigSupportFloor:
         "agent": {"verify_on_stop": False},
         "auxiliary": {"compression": {"model": "gpt-x"}},
         "compression": {},
-        "delegation": {"max_concurrent_children": 8},
+        "delegation": {},
         "display": {
             "platforms": {"discord": {"tool_progress": "verbose"}},
             "tool_progress_overrides": {"discord": "verbose"},
@@ -1676,8 +1676,18 @@ class TestVerifyOnStopMigration:
         (tmp_path / "config.yaml").write_text(body, encoding="utf-8")
 
 
-class TestDelegationCapUnificationMigration:
-    """v32 → v33: fold deprecated max_async_children into max_concurrent_children."""
+class TestRetiredDelegationCap:
+    """Delegation has no concurrency cap: a config that still sets one loads, and migrating drops the key."""
+
+    @pytest.mark.parametrize("version", [12, 32, 36, 46])
+    @pytest.mark.parametrize("key", ["max_concurrent_children", "max_async_children"])
+    def test_old_cap_loads_and_is_dropped(self, tmp_path, monkeypatch, key, version):
+        path = tmp_path / "config.yaml"
+        path.write_text(yaml.safe_dump({"_config_version": version, "delegation": {key: 3, "max_spawn_depth": 4}}))
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        assert load_config()["delegation"]["max_spawn_depth"] == 4
+        migrate_config(interactive=False, quiet=True)
+        assert yaml.safe_load(path.read_text())["delegation"] == {"max_spawn_depth": 4}
 
     def _write(self, tmp_path, body):
         (tmp_path / "config.yaml").write_text(body, encoding="utf-8")
