@@ -22,6 +22,7 @@ import json
 import os
 import socket
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -336,8 +337,11 @@ async def test_stale_release_cannot_steal_successor_ownership(short_af_unix_path
         successor_version = successor.adapter._session_versions.get(
             successor.session_key_for(_chat_frame("successor's turn", "m2")))
         assert successor_version is not None
-        # A clean release resets the fence; the successor's claim is fresh.
-        assert successor_version == 1
+        # A clean release retains the version counter across owners (a
+        # draining predecessor's later handoff must keep routing, so
+        # unregister releases ownership only); the successor's claim is a
+        # new version strictly newer than the predecessor's fence.
+        assert successor_version > old_version
 
         # A stale unregister from the old generation (version fence from the
         # pre-handoff delivery) must not move the session.
@@ -451,13 +455,16 @@ async def test_draining_predecessor_hands_off_unowned_sidebar_event(short_af_uni
 
         event = bs._chat_frame_to_event(_chat_frame("hand me off", "m5"))
         tab_key = old.session_key_for(_chat_frame("hand me off", "m5"))
+        # Arm before triggering: the awaited handoff may already have delivered
+        # m5 to the successor by the time it returns.
+        successor.message_arrived.clear()
         await old.adapter._handle_message_while_active(event, tab_key)
         assert event._gateway_accepted is True
         assert tab_key not in old.adapter._pending_messages
 
-        successor.message_arrived.clear()
         await asyncio.wait_for(successor.message_arrived.wait(), 5)
         assert successor.events[-1].text.endswith("hand me off")
+        assert [e.text.splitlines()[-1] for e in successor.events] == ["hand me off"]
         await ws.close()
 
 
@@ -489,3 +496,44 @@ async def test_status_rpc_reports_nonsecret_generation_state(short_af_unix_path)
         assert status["current_generation"] == successor.adapter._generation_id
         assert TOKEN not in json.dumps(status)
         await ws.close()
+
+
+async def test_forwarded_restart_reaches_the_newest_sidebar_generation(short_af_unix_path):
+    """Live incident: the newest generation's sidebar client dropped the hub's
+    ``restart_request`` control, so the predecessor's restart timed out."""
+    async with _HubSidebar(short_af_unix_path) as hub:
+        old, newest = hub.add_gateway("old"), hub.add_gateway("newest")
+        await old.connect()
+        await newest.connect()
+        requester = {"platform": "discord", "chat_id": "42"}
+        calls = []
+
+        async def _handler(**kwargs):
+            # Only a free read loop can deliver this RPC's own reply.
+            await newest.adapter._call("ping")
+            calls.append(kwargs)
+            return {"status": "restarting", "active_agents": 0}
+
+        newest.adapter.set_restart_request_handler(_handler)
+        result = await old.adapter.forward_restart_to_newest(
+            restart_hub=True, requester=requester, timeout=3)
+        assert result == {"status": "restarting", "active_agents": 0}
+        assert calls == [{"restart_hub": True, "requester": requester}]
+
+
+@pytest.mark.parametrize("method, failure, named", [
+    ("no_such_control", None, "unknown"),
+    ("restart_request", None, "not wired"),
+    ("restart_request", TimeoutError(), "TimeoutError"),
+])
+async def test_sidebar_refuses_controls_with_a_named_error(
+    short_af_unix_path, method, failure, named,
+):
+    async with _HubSidebar(short_af_unix_path) as hub:
+        gateway = hub.add_gateway("only")
+        await gateway.connect()
+        if failure is not None:
+            gateway.adapter.set_restart_request_handler(AsyncMock(side_effect=failure))
+        with pytest.raises(RuntimeError, match=named):
+            await hub.server._request_generation_control(
+                gateway.adapter._generation_id, method, {}, timeout=3)

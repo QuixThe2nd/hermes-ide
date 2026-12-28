@@ -2,6 +2,16 @@ import path from 'path';
 import { mkdirSync, writeFileSync } from 'fs';
 import { randomBytes } from 'crypto';
 
+export const DEFAULT_REPLY_PREFIX = '☤ *Mesmer*\n────────────\n';
+// The default header before the product was renamed to Mesmer. Echoes of replies sent with it
+// can still arrive after an upgrade.
+const PRE_MESMER_REPLY_PREFIX = '☤ *Hermes Agent*\n────────────\n';
+
+/** Whether `body` is a reply this bridge sent, judged by the header it puts on self-chat replies. */
+export function hasOwnReplyPrefix(body, replyPrefix) {
+  return [replyPrefix, PRE_MESMER_REPLY_PREFIX].some((prefix) => Boolean(prefix) && body.startsWith(prefix));
+}
+
 export const MIME_MAP = {
   jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png',
   webp: 'image/webp', gif: 'image/gif',

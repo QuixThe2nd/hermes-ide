@@ -57,9 +57,8 @@ _identity_cache: Optional[dict[str, Any]] = None
 def _static_identity_fields() -> dict[str, Any]:
     """pid / start fingerprint / code sha of this process, computed once.
 
-    These never change for the life of the process, and
-    ``_get_code_identity_fields`` shells out to git — far too slow to repeat
-    per turn. Re-derived if the process pid changes (tests monkeypatch
+    These never change for the life of the process, so they are read once
+    rather than per turn. Re-derived if the process pid changes (tests monkeypatch
     ``os.getpid``), so a stale cache can never name the wrong process.
     """
     global _identity_cache
@@ -170,7 +169,7 @@ def serving_runtime_note(runner: Any) -> str:
     role = fields["role"]
     if role == ROLE_OVERLAP_SUCCESSOR and fields.get("predecessor_pid"):
         return (
-            "[System note: This turn is served by Hermes gateway "
+            "[System note: This turn is served by Mesmer gateway "
             f"{identity}. It is the restart successor: predecessor pid "
             f"{fields['predecessor_pid']} is draining its final in-flight "
             "turns, so systemctl, the pid file and gateway_state.json may "
@@ -196,13 +195,13 @@ def serving_runtime_note(runner: Any) -> str:
             )
 
         return (
-            "[System note: This turn is served by Hermes gateway "
+            "[System note: This turn is served by Mesmer gateway "
             f"{identity}. This process is draining for a queued restart; "
             f"{successor_clause}. Finish this turn's work and do not call "
             "restart again for the same restart.]"
         )
     return (
-        "[System note: This turn is served by Hermes gateway "
+        "[System note: This turn is served by Mesmer gateway "
         f"{identity}. That pid — not any pid reported by systemctl, the "
         "pid file, or gateway status files — is the process running this "
         "conversation.]"
@@ -257,7 +256,7 @@ def serving_transition_note(
         return None
     old_clause = _start_clause(previous.get("pid"), previous.get("start_time"))
     return (
-        "[System note: This conversation moved to a new Hermes gateway "
+        "[System note: This conversation moved to a new Mesmer gateway "
         f"process: {_build_clause(current)} replaced {old_clause}. That was "
         "a process transition, not a new task: the persisted conversation "
         "history and task context carried over and stay valid. "

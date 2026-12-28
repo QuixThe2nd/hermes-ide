@@ -50,7 +50,7 @@ gateway:
     estimated:             "Estimated context: ~{count} tokens across {messages} messages"
     detail_after_first:    "_(Full compression and throughput stats available after the first agent response)_"
     no_data:               "No context data available yet. Send a message to start a session."
-  draining:         "⏳ جارٍ طلب إيقاف مؤقت لـ {count} وكيل نشط ثم إعادة التشغيل..."
+  draining:         "♻ جارٍ إعادة تشغيل البوابة..."
   goal_cleared:     "✓ تم مسح الهدف."
   no_active_goal:   "لا يوجد هدف نشط."
   config_read_failed: "⚠️ تعذّر قراءة config.yaml: {error}"
@@ -115,7 +115,7 @@ gateway:
     header:                "**تم رفع تقرير التصحيح:**"
     auto_delete:           "⏱ ستُحذف اللصقات تلقائيًا خلال 6 ساعات."
     full_logs_hint:        "لرفع السجلات الكاملة، استخدم `hermes debug share` من واجهة الأوامر."
-    share_hint:            "شارك هذه الروابط مع فريق Hermes للحصول على الدعم."
+    share_hint:            "شارك هذه الروابط مع فريق Mesmer للحصول على الدعم."
 
   goal:
     unavailable:           "الأهداف غير متاحة في هذه الجلسة."
@@ -127,7 +127,7 @@ gateway:
     set:                   "⊙ حُدِّد الهدف (ميزانية {budget} دور): {goal}\nسأواصل العمل حتى يكتمل الهدف، أو توقفه/تمسحه، أو تنفد الميزانية.\nالتحكم: /goal status · /goal pause · /goal resume · /goal clear"
 
   help:
-    header:                "📖 **أوامر Hermes**\n"
+    header:                "📖 **أوامر Mesmer**\n"
     skill_header:          "\n⚡ **أوامر المهارات** ({count} نشطة):"
     more_use_commands:     "\n... و{count} آخر. استخدم `/commands` للقائمة الكاملة المُقسّمة إلى صفحات."
 
@@ -169,15 +169,22 @@ gateway:
     title_empty_untitled:  "\n⚠️ العنوان فارغ بعد التنظيف — بدأت الجلسة دون عنوان."
     tip:                   "\n✦ نصيحة: {tip}"
 
+  incognito:
+    status_on:             "🕵️ هذه الجلسة في وضع التخفي: استدعاء الذاكرة الخارجية، والجلب المسبق في قائمة الانتظار، والاحتفاظ بالأدوار المكتملة، والتعبئة غير المحدودة للسجل — كلها معطَّلة."
+    status_off:            "هذه الجلسة ليست في وضع التخفي. استخدم /incognito لبدء جلسة تخفٍّ جديدة."
+    note:                  "🕵️ جلسة تخفٍّ: لا ذاكرة خارجية ولا سجل سابق. يبدأ /new جلسة عادية."
+    write_failed:          "⚠️ بدأت جلسة جديدة، لكن تعذّر حفظ علامة التخفي — هذه الجلسة ليست في وضع التخفي. حاول مرة أخرى."
+
   restart:
     in_progress:           "⏳ إعادة تشغيل البوابة قيد التنفيذ بالفعل..."
     restarting:            "♻ جارٍ إعادة تشغيل البوابة. إن لم تُخطَر خلال 60 ثانية، أعِد التشغيل من وحدة التحكّم باستخدام `hermes gateway restart`."
+    forwarded:            "♻ أُعيد توجيه إعادة تشغيل البوابة إلى أحدث جيل (PID {pid})..."
 
   resume:
     db_unavailable:        "قاعدة بيانات الجلسات غير متاحة."
     parse_error:           "⚠️ تعذّر تحليل وسائط `/resume`: {error}.\nاستخدم علامات اقتباس حول العناوين التي تحتوي مسافات، مثال: `/resume \"Project A Plan\"`."
     matrix_no_named_sessions: "لم يُعثر على جلسات مُسمّاة لغرفة Matrix هذه.\nاستخدم `/title My Session` لتسمية جلسة الغرفة الحالية، أو `/resume --all` لسرد كل جلسات Matrix، أو `/resume --cross-room <session name>` لتجاوز حدود الغرفة صراحةً."
-    matrix_blocked_no_origin: "⚠️ حُجب /resume في Matrix: هذه الجلسة المُسمّاة لا تملك أصل غرفة مُسجّلًا، لذا لن يستأنفها Hermes داخل الغرفة الحالية افتراضيًا. استخدم `/resume --cross-room {name}` إن كنت تريد عمدًا تجاوز حدود الغرفة."
+    matrix_blocked_no_origin: "⚠️ حُجب /resume في Matrix: هذه الجلسة المُسمّاة لا تملك أصل غرفة مُسجّلًا، لذا لن يستأنفها Mesmer داخل الغرفة الحالية افتراضيًا. استخدم `/resume --cross-room {name}` إن كنت تريد عمدًا تجاوز حدود الغرفة."
     matrix_blocked_other_room: "⚠️ حُجب /resume في Matrix: تلك الجلسة تخصّ غرفة Matrix مختلفة ({room}). استخدم `/resume --cross-room {name}` إن كنت تريد عمدًا استئنافها هنا."
     matrix_cross_room_success: "⚠️ استئناف عبر الغرف: استُؤنفت **{title}** داخل غرفة Matrix ‏**{room}**.\nستستخدم الرسائل المستقبلية في هذه الغرفة ذلك النص حتى `/reset` أو `/resume` آخر.{msg_part}"
     blocked_not_owner:     "⚠️ حُجب /resume: '**{name}**' تخصّ مستخدمًا أو محادثة مختلفة. يمكنك فقط استئناف جلسات هذه المحادثة."
@@ -233,8 +240,16 @@ gateway:
 لا تُستبدل قنوات الإشعارات الموجودة أبدًا.
 تعمل إعادة المزامنة تلقائيًا مرة واحدة في الساعة على الأكثر."
 
+  set_notify:
+    save_failed:           "تعذّر حفظ قناة الإشعارات: {error}"
+    success:               "✅ ضُبطت إشعارات دورة حياة البوابة على **{name}** (المعرّف: {chat_id}).\nستُسلَّم إعلانات إيقاف/تشغيل البوابة هنا."
+
+  clear_notify:
+    failed:                "تعذّر مسح قناة الإشعارات: {error}"
+    success:               "✅ مُسحت قناة الإشعارات.\nتُتخطى إعلانات دورة حياة البوابة حتى يُضبط قناة إشعارات."
+
   status:
-    header:                "📊 **حالة بوابة Hermes**"
+    header:                "📊 **حالة بوابة Mesmer**"
     matrix_scope_header:   "**نطاق Matrix:**"
     matrix_scope_room:     "  الغرفة: {room}"
     matrix_scope_room_id:  "  معرّف الغرفة: {room_id}"
@@ -280,9 +295,9 @@ gateway:
   update:
     platform_not_messaging:  "✗ /update متاح فقط من منصّات المراسلة. شغّل `hermes update` من الطرفية."
     not_git_repo:            "✗ ليس مستودع git — لا يمكن التحديث."
-    hermes_cmd_not_found:    "✗ تعذّر تحديد موقع أمر `hermes`. Hermes يعمل، لكن أمر التحديث لم يجد الملف التنفيذي على PATH أو عبر مُفسّر Python الحالي. جرّب تشغيل `hermes update` يدويًا في طرفيتك."
+    hermes_cmd_not_found:    "✗ تعذّر تحديد موقع أمر `hermes`. Mesmer يعمل، لكن أمر التحديث لم يجد الملف التنفيذي على PATH أو عبر مُفسّر Python الحالي. جرّب تشغيل `hermes update` يدويًا في طرفيتك."
     start_failed:            "✗ فشل بدء التحديث: {error}"
-    starting:                "☤ جارٍ بدء تحديث Hermes… سأبثّ التقدّم هنا."
+    starting:                "☤ جارٍ بدء تحديث Mesmer… سأبثّ التقدّم هنا."
 
   verbose:
     not_enabled:           "الأمر `/verbose` غير مُفعّل لمنصّات المراسلة.\n\nفعّله في `config.yaml`:\n```yaml\ndisplay:\n  tool_progress_command: true\n```"
@@ -291,6 +306,8 @@ gateway:
     mode_all:              "⚙️ تقدّم الأدوات: **ALL** — يُعرض كل استدعاء أداة (طول المعاينة: `display.tool_preview_length`، افتراضي 40)."
     mode_verbose:          "⚙️ تقدّم الأدوات: **VERBOSE** — كل استدعاء أداة مع وسائطه الكاملة."
     mode_log:              "⚙️ تقدّم الأدوات: **LOG** — صامت في المحادثة؛ تُكتب استدعاءات الأدوات إلى ~/.hermes/logs/tool_calls.log."
+    mode_compact:          "⚙️ تقدّم الأدوات: **COMPACT** — سطر واحد لكل أداة: `name({full JSON args})`."
+    mode_describe:         "⚙️ تقدّم الأدوات: **DESCRIBE** — سطر قصير واحد يوضّح الغرض من كل استدعاء أداة بدلًا من الأمر/الكود الخام."
     saved_suffix:          "_(حُفظ لـ **{platform}** — يسري على الرسالة التالية)_"
     save_failed:           "_(تعذّر الحفظ في الإعدادات: {error})_"
 

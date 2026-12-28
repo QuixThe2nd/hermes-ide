@@ -315,7 +315,7 @@ def _refresh_agent_tool_definitions(agent) -> bool:
     when new tools were added. Never raises: tool staleness must not fail
     a compaction.
     """
-    from tools.mcp_tool import refresh_agent_mcp_tools
+    from tools.mcp_tool_agent import refresh_agent_mcp_tools
 
     added = refresh_agent_mcp_tools(agent, content_aware=True)
     if added:
@@ -1327,6 +1327,14 @@ def _rebuild_system_prompt_at_boundary(agent: Any, system_message: str) -> str:
             agent._compaction_prompt_drift_logged = True
     return new_system_prompt
 
+
+# 4 MB leaves headroom under Anthropic's 5 MB; shrinking loses quality but only
+# runs after a confirmed provider rejection, so the alternative is failure.
+_IMAGE_SHRINK_TARGET_BYTES = 4 * 1024 * 1024
+_IMAGE_SUFFIX_BY_MIME = {
+    "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp",
+    "image/jpeg": ".jpg", "image/jpg": ".jpg", "image/bmp": ".bmp",
+}
 
 def _data_url_mime(header: str, default: str = "image/jpeg") -> str:
     """``image/*`` mime from a ``data:`` URL header, else ``default``."""
@@ -3755,7 +3763,7 @@ def _lower_threshold_to_aux_context(
             f"  To make this permanent, use a larger compression model in config.yaml:\n       auxiliary:\n"
             f"         compression:\n           model: <model-with-{old_threshold:,}+-context>\n"
             f"  (Lowering compression.threshold cannot help here — with {_main_label}'s {main_ctx:,}-token window, "
-            f"Hermes's small-context floor and output reservation would recompute the trigger to "
+            f"Mesmer's small-context floor and output reservation would recompute the trigger to "
             f"{recomputed_threshold:,} tokens, still above the compression model's {aux_context:,}.)"
         )
     _emit_feasibility_notice(agent, msg)
@@ -3832,7 +3840,7 @@ def check_compression_model_feasibility(agent: Any) -> None:
                 )
             else:
                 msg = (
-                    "⚠ No auxiliary LLM provider configured: Hermes has no helper model for summarising "
+                    "⚠ No auxiliary LLM provider configured: Mesmer has no helper model for summarising "
                     "long chats, so older messages will be cut without a summary. Run `hermes setup` to add one."
                 )
             _emit_feasibility_notice(agent, msg)
@@ -3875,7 +3883,7 @@ def check_compression_model_feasibility(agent: Any) -> None:
             raise ValueError(
                 f"Auxiliary compression model {aux_model} has a context "
                 f"window of {aux_context:,} tokens, which is below the "
-                f"minimum {MINIMUM_CONTEXT_LENGTH:,} required by Hermes "
+                f"minimum {MINIMUM_CONTEXT_LENGTH:,} required by Mesmer "
                 f"Agent.  Choose a compression model with at least "
                 f"{MINIMUM_CONTEXT_LENGTH // 1000}K context (set "
                 f"auxiliary.compression.model in config.yaml), or set "
@@ -5262,7 +5270,7 @@ def _warn_summary_or_aux_fallback(agent: Any) -> None:
                 _aux_fail_model, _aux_fail_err or "unknown error",
             )
             agent._emit_warning(
-                f"ℹ Configured compression model '{_aux_fail_model}' failed, so Hermes summarised "
+                f"ℹ Configured compression model '{_aux_fail_model}' failed, so Mesmer summarised "
                 "with your main model instead. Check auxiliary.compression.model in your config."
             )
 

@@ -126,11 +126,13 @@ def test_direct_warning_delivery_keeps_failure_state(tmp_path, monkeypatch, enab
     gateway._delivery_adapter_for = lambda source: adapter
     gateway._session_db_init_error = "database is locked"
     gateway._session_db_handle_cache = None
-    gateway._home_channel_transports = lambda: [(Platform.SLACK, None, SimpleNamespace(chat_id="chat"), adapter)]
-    gateway._send_home_channel_message = AsyncMock()
+    # Home-channel resolution was removed in b6a6850f56; warnings now go to the
+    # configured notification channels via _notification_channel_transports.
+    gateway._notification_channel_transports = lambda: [(Platform.SLACK, None, SimpleNamespace(chat_id="chat"), adapter)]
+    gateway._send_notification_channel_message = AsyncMock()
     asyncio.run(gateway._hmwa_hygiene_notify(source, {}, "Compression failed", "failure"))
     asyncio.run(gateway._run_agent_inactivity_warning(SimpleNamespace(agent_warning=60, agent_timeout=120), source, {}))
     asyncio.run(gateway._send_session_db_warning_notifications())
     assert len(adapter.sent) == (2 if enabled else 0)
-    assert gateway._send_home_channel_message.await_count == int(enabled)
+    assert gateway._send_notification_channel_message.await_count == int(enabled)
     assert gateway._session_db_init_error == "database is locked"

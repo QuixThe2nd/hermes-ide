@@ -28,9 +28,19 @@ You can also provision explicitly with `action='setup'`.
 
 Every public inbox opener uses the same delivery path. The opening is posted in
 the channel and a public thread is anchored on it; starts are named
-`Start #N — <kind>`. When `mention_user_id` is configured, its mention always
-shares the anchor with real opening text, and the owner is added to the thread
-on a best-effort basis. Openings longer than the message limit split on
+`Start #N — <kind>`.
+
+**Every start pings the bot's owner.** The owner is the Discord application
+owner behind the bot token, resolved live from `GET /applications/@me` on each
+start (for a team-owned app, the team owner — never the team pseudo-user) and
+persisted in `state.json` as the fallback when a lookup fails. If no owner can
+be resolved live or from state, the start is refused and nothing is posted: a
+start the owner is not pinged about is treated as a bug, never posted
+silently. The owner is the only ping target — resolved in code, with no
+setting to add another one. A leftover `mention_user_id` key in config.yaml
+is ignored, with a warning when it names someone other than the owner.
+Mentions always
+thread on a best-effort basis. Openings longer than the message limit split on
 paragraph or word boundaries — the first part is the channel message, the rest
 go in the thread. If start thread creation fails, the whole opening stays in
 the channel and the start still reports success.

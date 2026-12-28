@@ -264,7 +264,7 @@ class CLISessionMixin:
         except Exception:
             ctx_label = None
 
-        lines = ["Hermes CLI Status", "", *status_lines(fields, "session_id", "path", "title", "model")]
+        lines = ["Mesmer CLI Status", "", *status_lines(fields, "session_id", "path", "title", "model")]
         optional = (("Reasoning", reasoning_label), ("Context", ctx_label))
         for label, value in optional:
             if value:
@@ -375,7 +375,7 @@ class CLISessionMixin:
                 _cli_visible_print(f"    {preview}{suffix}")
                 continue
 
-            _cli_visible_print(f"\n  [Hermes #{visible_index}]{_ts_suffix(msg)}")
+            _cli_visible_print(f"\n  [Mesmer #{visible_index}]{_ts_suffix(msg)}")
             n_calls = len(msg.get("tool_calls") or [])
             if not content_text:
                 suffix = ""

@@ -38,11 +38,12 @@ def test_extract_only_config_does_not_reroute_search(monkeypatch):
     assert web_tools._get_extract_backend() == "keenable"
 
 
-def test_managed_use_gateway_still_resolves_firecrawl(monkeypatch):
+def test_never_configured_install_with_ready_gateway_resolves_firecrawl(monkeypatch):
     from tools import web_tools
 
-    _ladder_env(monkeypatch, {"use_gateway": True})
-    # Ladder would find ddgs if it ran — the managed selection must not reach it.
+    _ladder_env(monkeypatch, {})
+    # A ready tool gateway is the managed slot on the ladder: it must win over ddgs.
+    monkeypatch.setattr(web_tools, "_is_tool_gateway_ready", lambda: True)
     assert web_tools._get_backend() == "firecrawl"
 
 
@@ -55,7 +56,7 @@ def test_ladder_derived_firecrawl_takes_managed_path_on_gateway_ready_install(mo
     import plugins.web.firecrawl.provider as prov
 
     _ladder_env(monkeypatch, {"extract_backend": "keenable"})
-    gw = SimpleNamespace(nous_user_token="tok", gateway_origin="https://gw.example")
+    gw = SimpleNamespace(gateway_token="tok", gateway_origin="https://gw.example")
     monkeypatch.setattr(prov._gateway, "resolve_managed_tool_gateway", lambda *a, **k: gw)
     monkeypatch.setattr(prov, "_wt", lambda: SimpleNamespace())
     monkeypatch.setattr(prov, "Firecrawl", lambda **kwargs: SimpleNamespace(kwargs=kwargs), raising=False)

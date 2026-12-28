@@ -1,4 +1,4 @@
-"""Spendability scoring for the Discord Models quota channels."""
+"""Spendability scoring for the Discord Providers quota channels."""
 
 from __future__ import annotations
 

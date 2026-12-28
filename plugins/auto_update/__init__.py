@@ -8,21 +8,23 @@ logger = logging.getLogger(__name__)
 
 
 def register(ctx) -> None:
+    from hermes_cli.service_checkout import automatic_refresh
     from plugins.auto_update.cli import auto_update_command, register_cli
 
     ctx.register_cli_command(
         name="auto_update",
-        help="Unattended Hermes update scheduler (Linux/systemd)",
+        help="Unattended Mesmer update scheduler (Linux/systemd)",
         setup_fn=register_cli,
         handler_fn=auto_update_command,
         description=(
             "Install and manage an independent systemd timer that prepares every "
             "available update on each tick (`hermes update --yes --defer-restart`) "
-            "and restarts the fleet onto it only once Hermes is idle and the "
+            "and restarts the fleet onto it only once Mesmer is idle and the "
             "preparation is proven complete (`hermes auto_update activate`)."
         ),
     )
 
+    @automatic_refresh()
     def _on_gateway_start(**kwargs) -> None:
         from plugins.auto_update.lifecycle import reconcile_scheduler_on_load
 

@@ -13,7 +13,9 @@ the predecessor's terminals and PIDs as if they were current.
 
 from __future__ import annotations
 
+import asyncio
 import json
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -249,10 +251,11 @@ def _seam_ctx(session_id):
     return ctx
 
 
-def _wire(runner, ctx):
+def _wire(runner, ctx, tool_names=()):
     from gateway.run_turn_runner import TurnRunner
 
     agent = _SeamAgent()
+    agent.valid_tool_names = set(tool_names)
     TurnRunner(runner, ctx)._wire_turn_agent_callbacks(
         agent, {}, None, None, None, False)
     return agent
@@ -375,7 +378,7 @@ def test_persist_sidecar_stamp_confirms_pending_note(tmp_path):
     db.create_session("sess-1", source="cli")
     db.append_message("sess-1", "user", content="hi")
     row_id = db.get_messages("sess-1")[0]["id"]
-    note = "[System note: This turn is served by Hermes gateway pid 1.]"
+    note = "[System note: This turn is served by Mesmer gateway pid 1.]"
     db.set_meta("served_by:sess-1", json.dumps({"pid": 1, "start_time": 2}))
     agent = SimpleNamespace(
         session_id="sess-1", _session_db=db, _last_compaction_in_place=False,
@@ -396,7 +399,7 @@ def test_persist_sidecar_without_stamp_leaves_proof_unwritten(tmp_path):
 
     db = _db(tmp_path)
     db.set_meta("served_by:sess-1", json.dumps({"pid": 1, "start_time": 2}))
-    note = "[System note: This turn is served by Hermes gateway pid 1.]"
+    note = "[System note: This turn is served by Mesmer gateway pid 1.]"
     agent = SimpleNamespace(
         session_id="sess-1", _session_db=db, _last_compaction_in_place=False,
         _gateway_serving_note_pending=note)
@@ -416,10 +419,10 @@ def test_wire_transition_after_handoff_on_both_channels(tmp_path, monkeypatch):
                 json.dumps({"pid": _OLD_PID, "start_time": _OLD_START}))
     agent = _wire(_runner(session_store=db), ctx)
     # The ordinary turn-note channel (current user message sidecar).
-    assert "moved to a new Hermes gateway process" in agent._gateway_turn_context_notes
+    assert "moved to a new Mesmer gateway process" in agent._gateway_turn_context_notes
     assert f"pid {_OLD_PID}" in agent._gateway_turn_context_notes
     # The transparent-continuation channel (no new user row) carries it too.
-    assert "moved to a new Hermes gateway process" in agent._gateway_continuation_note
+    assert "moved to a new Mesmer gateway process" in agent._gateway_continuation_note
     assert f"pid {_OLD_PID}" in agent._gateway_continuation_note
 
 
@@ -432,7 +435,7 @@ def test_wire_continuation_note_composes_identity_then_transition(tmp_path):
     agent = _wire(_runner(session_store=db), ctx)
     continuation = agent._gateway_continuation_note
     assert "This turn is served by" in continuation
-    assert "moved to a new Hermes gateway process" in continuation
+    assert "moved to a new Mesmer gateway process" in continuation
     assert continuation.index("This turn is served by") < continuation.index("moved to a new")
 
 
@@ -443,8 +446,8 @@ def test_continuation_sidecar_stamps_transition_note(tmp_path):
     from agent.turn_context import _stamp_continuation_note_sidecar
 
     note = (
-        "[System note: This turn is served by Hermes gateway pid 1. Generic body.]"
-        "\n\n[System note: This conversation moved to a new Hermes gateway process: "
+        "[System note: This turn is served by Mesmer gateway pid 1. Generic body.]"
+        "\n\n[System note: This conversation moved to a new Mesmer gateway process: "
         f"pid {_NEW_PID} replaced pid {_OLD_PID}. Revalidate process-local state.]"
     )
     agent = SimpleNamespace(_gateway_continuation_note=note)
@@ -522,15 +525,15 @@ def test_wire_handoff_build_change_carries_delta_on_both_channels(
     with _canned_delta():
         agent = _wire(_runner(session_store=db), ctx)
     # The ordinary turn-note channel: delta bytes tagged with their kind.
-    assert "The Hermes gateway build changed" in agent._gateway_turn_context_notes
+    assert "The Mesmer gateway build changed" in agent._gateway_turn_context_notes
     assert agent._gateway_turn_note_kinds[-1] == "code_delta"
     # The transparent-continuation channel carries it too.
-    assert "The Hermes gateway build changed" in agent._gateway_continuation_note
+    assert "The Mesmer gateway build changed" in agent._gateway_continuation_note
     # Ordering: identity → transition → delta.
     continuation = agent._gateway_continuation_note
     assert continuation.index("This turn is served by") < \
         continuation.index("moved to a new") < \
-        continuation.index("The Hermes gateway build changed")
+        continuation.index("The Mesmer gateway build changed")
 
 
 def test_wire_unacked_handoff_re_emits_delta(tmp_path, monkeypatch):
@@ -542,8 +545,8 @@ def test_wire_unacked_handoff_re_emits_delta(tmp_path, monkeypatch):
     with _canned_delta():
         first = _wire(_runner(session_store=db), ctx)
         second = _wire(_runner(session_store=db), ctx)
-    assert "The Hermes gateway build changed" in first._gateway_turn_context_notes
-    assert "The Hermes gateway build changed" in second._gateway_turn_context_notes
+    assert "The Mesmer gateway build changed" in first._gateway_turn_context_notes
+    assert "The Mesmer gateway build changed" in second._gateway_turn_context_notes
     assert second._gateway_turn_note_kinds[-1] == "code_delta"
 
 
@@ -560,9 +563,9 @@ def test_wire_suppressed_delta_after_the_ack(tmp_path, monkeypatch):
     confirm_served_note(db, "sess-w", agent._gateway_serving_note_pending)
     with _canned_delta():
         settled = _wire(_runner(session_store=db), ctx)
-    assert "The Hermes gateway build changed" not in (
+    assert "The Mesmer gateway build changed" not in (
         settled._gateway_turn_context_notes or "")
-    assert "The Hermes gateway build changed" not in (
+    assert "The Mesmer gateway build changed" not in (
         settled._gateway_continuation_note or "")
     assert "code_delta" not in (settled._gateway_turn_note_kinds or [])
 
@@ -575,7 +578,7 @@ def test_persist_sidecar_stamp_settles_the_delta_channel(tmp_path, monkeypatch):
     db.create_session("sess-1", source="cli")
     db.append_message("sess-1", "user", content="hi")
     row_id = db.get_messages("sess-1")[0]["id"]
-    note = "[System note: This turn is served by Hermes gateway pid 1.]"
+    note = "[System note: This turn is served by Mesmer gateway pid 1.]"
     db.set_meta("served_by:sess-1", json.dumps(
         {"pid": 1, "start_time": 2, "code_sha": _OLD_BUILD}))
     monkeypatch.setattr(si, "_static_identity_fields", lambda: _current_identity())
@@ -589,3 +592,92 @@ def test_persist_sidecar_stamp_settles_the_delta_channel(tmp_path, monkeypatch):
     record = json.loads(db.get_meta("served_by:sess-1"))
     assert record["note"] == note
     assert record["code_sha"] == _NEW_BUILD
+
+
+# ── only the main profile's turns get serving notes ────────────────────────
+
+
+def _profile_home(tmp_path, profile):
+    """The home of an existing profile; the one called ``linked`` is a symlink."""
+    from hermes_cli.profiles import get_profile_dir
+
+    home = get_profile_dir(profile)
+    if profile == "linked":
+        (tmp_path / "data").mkdir()
+        home.parent.mkdir(exist_ok=True)
+        home.symlink_to(tmp_path / "data", target_is_directory=True)
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.yaml").touch()
+    return home
+
+
+def _profile_turn(home, runner, session_id, tool_names=()):
+    """Wire one turn as a multiplexed gateway does: the profile scope is entered
+    on the event loop and the wiring runs on an executor thread."""
+    from gateway.run import GatewayRunner, _profile_runtime_scope
+
+    home.mkdir(parents=True, exist_ok=True)
+    with ThreadPoolExecutor(1) as pool, _profile_runtime_scope(home):
+        return asyncio.run(GatewayRunner._run_in_executor_with_context(
+            SimpleNamespace(_get_executor=lambda: pool),
+            _wire, runner, _seam_ctx(session_id), tool_names))
+
+
+@pytest.mark.parametrize("profile", ["coder", "custom", "linked"])
+def test_one_runner_gives_serving_notes_to_main_turns_and_none_to_named_ones(
+        tmp_path, monkeypatch, profile):
+    from gateway import serving_transition
+    from gateway.context_injection_labels import tag_turn_note
+
+    db = _db(tmp_path)
+    monkeypatch.setattr(si, "_static_identity_fields", lambda: _current_identity())
+    stored = json.dumps(_handoff_record())
+    for session_id in ("before", "named", "after"):
+        db.set_meta(f"served_by:{session_id}", stored)
+    runner = _runner(session_store=db, _consume_pending_turn_sidecar_notes=lambda _key: [
+        tag_turn_note("session_reset", "reset note"), "legacy plain note"])
+    main, named_home = _profile_home(tmp_path, "default"), _profile_home(tmp_path, profile)
+    with _canned_delta(), patch.object(
+            serving_transition, "session_turn_notes",
+            wraps=serving_transition.session_turn_notes) as staged:
+        before = _profile_turn(main, runner, "before")
+        named = _profile_turn(named_home, runner, "named", ("terminal", "restart"))
+        after = _profile_turn(main, runner, "after")
+    assert [call.args[1] for call in staged.call_args_list] == ["before", "after"]
+    for agent in (before, after):
+        assert agent._gateway_turn_note_kinds == [
+            "session_reset", None, "process", "restart", "code_delta"]
+    # The named profile keeps the notes that are about its own conversation.
+    assert named._gateway_turn_context_notes == "reset note\n\nlegacy plain note"
+    assert named._gateway_turn_note_kinds == ["session_reset", None]
+    assert named._gateway_continuation_note == ""
+    assert named._gateway_serving_note_pending is None
+    assert db.get_meta("served_by:named") == stored
+
+
+@pytest.mark.parametrize("tool_names", [(), ("terminal", "restart")])
+@pytest.mark.parametrize("install", ["default", "custom", "linked", "lookup fails"])
+def test_main_install_gets_the_full_notes_whatever_its_tools(
+        tmp_path, monkeypatch, install, tool_names):
+    from gateway.serving_transition import session_turn_notes
+    from hermes_cli import profiles
+
+    db = _db(tmp_path)
+    monkeypatch.setattr(si, "_static_identity_fields", lambda: _current_identity())
+    for session_id in ("expected", "wired"):
+        db.set_meta(f"served_by:{session_id}", json.dumps(_handoff_record()))
+    if install == "linked":
+        (tmp_path / "linked").symlink_to(
+            profiles.get_profile_dir("default"), target_is_directory=True)
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "linked"))
+    home = tmp_path / "elsewhere" if install == "custom" else profiles.get_profile_dir("default")
+    if install == "lookup fails":
+        home = profiles.get_profile_dir("coder")
+        monkeypatch.setattr(profiles, "_get_profiles_root", MagicMock(side_effect=OSError))
+    with _canned_delta():
+        *notes, pending = session_turn_notes(db, "expected", _runner())
+        agent = _profile_turn(home, _runner(session_store=db), "wired", tool_names)
+    assert agent._gateway_turn_context_notes == "\n\n".join(notes)
+    assert agent._gateway_continuation_note == "\n\n".join(notes)
+    assert agent._gateway_serving_note_pending == pending
+    assert db.get_meta("served_by:wired") == db.get_meta("served_by:expected")

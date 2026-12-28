@@ -115,12 +115,12 @@ CATALOG: List[CatalogEntry] = [
     CatalogEntry(
         key="catalog:gateway-log-scout",
         title="Gateway log scout",
-        description="Periodically checks Hermes logs for errors and crashes, "
+        description="Periodically checks Mesmer logs for errors and crashes, "
         "slowly widening which logs it watches, and only speaks up when "
         "something actually needs attention.",
         job_spec={
             "prompt": (
-                "You are the Hermes log scout. You run unattended with no "
+                "You are the Mesmer log scout. You run unattended with no "
                 "chat context, so this prompt is your entire brief. Keep run "
                 "state in ~/.hermes/logs/.log-scout-state.json: a JSON object "
                 "with an integer \"depth\" and a \"suppressions\" list of at "
@@ -136,7 +136,7 @@ CATALOG: List[CatalogEntry] = [
                 "gateway-exit-diag.log and "
                 "gateway-shutdown-diag.log; level 6: plus "
                 "gateway-startup-watchdog.log; level 7: plus journalctl for "
-                "the Hermes gateway service over the last 24h (error and "
+                "the Mesmer gateway service over the last 24h (error and "
                 "traceback lines only). Tail at most ~400 lines per file and "
                 "skip files that do not exist. Hunt for: tracebacks and "
                 "exceptions (dedupe each to a pattern with a count and time "

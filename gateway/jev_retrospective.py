@@ -1,8 +1,10 @@
 """Profile-scoped Python boundary for the Go retrospective Jev classifier.
 
-Classification, recovery policy, and notice formatting live in
+Classification, verdict formatting, and the (removed) recovery policy live in
 ``internal/jevnotices``. This module only transports one exchange over stdin,
-validates the structured result, and fails closed without an LLM fallback.
+validates the structured result, and fails closed without an LLM fallback. A
+result carrying ``recover: true`` is rejected outright: the verdict is
+audit-only and may never start or modify a goal.
 When the Go process itself cannot return a result, a fixed local failure notice
 keeps the required status visible without attempting classification.
 """
@@ -37,6 +39,12 @@ def _bridge_failure(error: str) -> Dict[str, Any]:
 def _valid_result(
     result: Any, *, initial_label: str, initial_confidence: float
 ) -> Dict[str, Any] | None:
+    """Sanitize one bridge result; ``None`` means reject (the caller fails closed).
+
+    ``recover`` must be ``False``. The field stays in the JSON contract for
+    compatibility, but no verdict may request recovery, whatever the Go side
+    says — a stale or mismatched binary cannot re-enable the removed arm.
+    """
     if not isinstance(result, dict):
         return None
     label = result.get("label")
@@ -63,12 +71,12 @@ def _valid_result(
         return None
     if not error and (label == "unknown" or not notice):
         return None
-    if recover and not (
-        initial_label in {"chat", "unknown"}
-        and label == "task"
-        and confidence >= 0.6
-        and initial_confidence >= 0
-    ):
+    if recover:
+        # Recovery was removed (never a correct goal on real traffic; its
+        # drafted contracts could instruct credential extraction). A bridge
+        # that still asks for it is stale or mismatched, so the whole result
+        # is rejected and the caller sees a visible fail-closed verdict rather
+        # than a verdict it might be tempted to act on.
         return None
     return {
         "label": label,

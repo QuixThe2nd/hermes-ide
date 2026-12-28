@@ -27,8 +27,7 @@ from tools.delegate_tool_child_run import (  # noqa: F401
     _lease_child_credential, _merge_late_steer, _register_child, _start_heartbeat, _validate_child_output_schema,
 )
 from tools.delegate_tool_config import (  # noqa: F401
-    _DEFAULT_MAX_CONCURRENT_CHILDREN, _get_child_timeout, _get_max_async_children, _get_max_concurrent_children,
-    _get_max_spawn_depth, _get_oneshot_max_children, _get_orchestrator_enabled, _get_worktree_isolation,
+    _get_child_timeout, _get_max_spawn_depth, _get_oneshot_max_children, _get_orchestrator_enabled, _get_worktree_isolation,
     _inherit_parent_capabilities, _load_config, _merge_request_overrides, _resolve_child_credential_pool,
     _resolve_child_runtime, _resolve_delegation_credentials,
 )
@@ -284,8 +283,7 @@ def _build_child_agent(
         child._credential_pool = child_pool
 
     _attach_child(parent_agent, child)  # interrupt propagation
-    # spawn_requested now — the child may queue for seconds when the pool is
-    # saturated — then the subagent_start lifecycle hook.
+    # spawn_requested now, then the subagent_start lifecycle hook.
     _safe_progress(child_progress_cb, "subagent.spawn_requested", preview=goal)
     with _quiet("subagent_start hook invocation failed", exc_info=True):
         from hermes_cli.lifecycle import invoke_hook as _invoke_hook
@@ -471,23 +469,23 @@ def delegate_task(
     # background applies to single tasks AND batches: a batch is ONE async unit
     # that joins on every child and re-enters as a single consolidated message.
     #
-    # Uniform delegation lifecycle: an explicit argument is never
-    # second-guessed — true detaches, false blocks. Only the OMITTED case
-    # (None, exactly as run_agent forwards it) resolves through the one
-    # shared capability-aware default: delegation.default_background (on by
-    # default) detached WHEN this session can receive a late completion,
-    # otherwise today's blocking behavior, silently.
+    # Uniform delegation lifecycle: an explicit argument from an INTERNAL
+    # caller is never second-guessed — true detaches, false blocks. Only the
+    # OMITTED case (None, exactly as run_agent forwards it) takes the
+    # session-derived work-start mode: detached WHEN this session can
+    # receive a late completion, otherwise today's blocking behavior,
+    # silently. No config key participates.
     if background is None:
-        from tools.async_delegation import resolve_background_arg
+        from tools.async_delegation import resolve_work_start_background
 
-        background = resolve_background_arg({})
+        background = resolve_work_start_background()
     else:
         background = is_truthy_value(background)
 
     # Fail clearly BEFORE any child is built when background delivery has no
     # channel. A session that can never receive a detached completion must not
     # be handed a handle it can never collect, and must not silently fall back
-    # to a foreground run the model did not ask for.
+    # to a foreground run the caller did not ask for.
     if background:
         from tools.async_delegation import background_delivery_supported
 
@@ -527,8 +525,7 @@ def delegate_task(
         # Explicit-pin preflight failures (e.g. pinned delegation.command missing from PATH) refuse the
         # spawn loudly (#80450).
         return tool_error(str(exc))
-    max_children = _get_max_concurrent_children()
-    task_list, err = _normalize_task_list(goal, context, tasks, output_schema, top_role, max_children)
+    task_list, err = _normalize_task_list(goal, context, tasks, output_schema, top_role)
     if not err:
         # Lane dispatch is single-task; direct batches retain per-task material.
         for t in task_list:
@@ -562,7 +559,7 @@ def delegate_task(
     if err:
         return tool_error(err)
     batch = _Batch(
-        task_list, children, parent_agent, creds, context, top_role, max_children,
+        task_list, children, parent_agent, creds, context, top_role,
         live_deleg_id, live_writers, live_paths, *origin, overall_start,
     )
     return _run_batch(batch, background)
@@ -578,8 +575,7 @@ delegate_agent = delegate_task
 # ── OpenAI function-calling schema ──────────────────────────────────────────
 
 def _build_top_level_description(*, independent_completions=None) -> str:
-    """delegate_task description: ONLY guidance stated nowhere else in the schema
-    (limits live in the 'tasks' parameter description, rebuilt per get_definitions())."""
+    """delegate_task description: ONLY guidance stated nowhere else in the schema."""
     try:
         orchestration_available = _get_max_spawn_depth() >= 2 and _get_orchestrator_enabled()
     except Exception:
@@ -606,16 +602,14 @@ def _build_top_level_description(*, independent_completions=None) -> str:
 
 _DESCRIPTION_HEAD = (
     "Spawn subagents in isolated contexts; each gets its own conversation, terminal session, and toolset, and only its "
-    "final summary returns to you. Pass every task in `tasks` — one entry spawns one subagent, several run in parallel "
-    "(limit in the tasks description).\n\n"
-    "Sessions with no later-result consumer (one-shot CLI, cron) join the children "
-    "and return results in this call. "
-    "Prefer blocking (background=false): avoid running in the background unless you are doing "
-    "multiple things at a time (other independent work to continue, or several parallel delegations). "
-    "Otherwise runs in the background: dispatch returns live transcript paths and results re-enter "
+    "final summary returns to you. Pass every task in `tasks` — one entry spawns one subagent, several run in "
+    "parallel.\n\n"
+    "Runs in the background: dispatch returns live transcript paths and results re-enter "
     "as a new message when subagents finish ({delivery}). Background results are delivered only "
     "BETWEEN your turns: finish independent work, give a one-line status, END YOUR TURN. Never "
     "wait or poll on transcripts or CI for a child. "
+    "Sessions with no later-result consumer (one-shot CLI, cron) join the children "
+    "and return the results in this call instead. "
     "While children run, `action` (list/steer/stop) controls them live.\n\n"
     "USE FOR: reasoning-heavy subtasks, work that would flood your context, or independent parallel workstreams.\n"
     "DO NOT USE FOR (use these instead):\n"
@@ -638,19 +632,6 @@ _DESCRIPTION_TAIL = (
     "- Children inherit the parent model unless pinned via delegation.provider / delegation.model in config.yaml."
 )
 
-def _build_tasks_param_description() -> str:
-    """Compose the 'tasks' parameter description with current concurrency limit."""
-    try:
-        max_children = _get_max_concurrent_children()
-    except Exception:
-        max_children = _DEFAULT_MAX_CONCURRENT_CHILDREN
-    return (
-        f"The task(s), up to {max_children} in parallel for this user (set "
-        "via delegation.max_concurrent_children). Each entry spawns one "
-        "subagent with isolated context and terminal session; a single task "
-        "is a one-entry array. Required when spawning."
-    )
-
 def _build_dynamic_schema_overrides() -> dict:
     """Per-call schema overrides (ToolEntry.dynamic_schema_overrides): every
     get_definitions() pass rewrites the descriptions to the user's actual limits."""
@@ -660,7 +641,6 @@ def _build_dynamic_schema_overrides() -> dict:
     overrides_params = {**DELEGATE_TASK_SCHEMA["parameters"]}
     # Copy properties so the static schema dict is never mutated.
     overrides_params["properties"] = {k: dict(v) for k, v in DELEGATE_TASK_SCHEMA["parameters"]["properties"].items()}
-    overrides_params["properties"]["tasks"]["description"] = _build_tasks_param_description()
 
     if not independent_completions:
         tasks = overrides_params["properties"]["tasks"]
@@ -678,8 +658,8 @@ def _p(type_: str, description: str, **extra) -> dict:
 
 DELEGATE_TASK_SCHEMA = {
     "name": "delegate_agent",
-    # description / tasks.description are placeholders: the real text is built per get_definitions() call by
-    # _build_dynamic_schema_overrides() so the model sees the user's actual max_concurrent_children / max_spawn_depth.
+    # description is a placeholder: the real text is built per get_definitions() call by
+    # _build_dynamic_schema_overrides() so the model sees the user's actual max_spawn_depth.
     # Lazy (not at import) so cli.CLI_CONFIG isn't forced to load before the test conftest redirects HERMES_HOME.
     "description": (
         "Spawn one or more subagents in isolated contexts. "
@@ -748,8 +728,7 @@ DELEGATE_TASK_SCHEMA = {
             ),
             # The handler also accepts the legacy single-goal shape (top-level `goal`/`context`/`output_schema`),
             # wrapped into a one-entry batch at dispatch, and a per-task `role` (legacy, ignored: capability is
-            # depth-derived). Both unadvertised on purpose (old transcripts only); do not re-add. No maxItems — the
-            # runtime limit (delegation.max_concurrent_children) is enforced with a clear error in delegate_task().
+            # depth-derived). Both unadvertised on purpose (old transcripts only); do not re-add.
             "tasks": {
                 "type": "array",
                 "minItems": 1,
@@ -791,39 +770,9 @@ DELEGATE_TASK_SCHEMA = {
                     },
                     "required": ["goal"],
                 },
-                "description": "(rebuilt at get_definitions() time)",
-            },
-            # Fork delta (background semantics): upstream deprecated/unadvertised
-            # the `background` parameter; the fork deliberately keeps it ADVERTISED
-            # because omitted-vs-explicit decides the delivery mode here (cron /
-            # one-shot sessions block inline — see resolve_background_arg).
-            "background": {
-                "type": "boolean",
-                # No static "default": the omitted-arg behavior is
-                # capability-conditional (see resolve_background_arg), so a
-                # plain schema default would lie on half the sessions.
                 "description": (
-                    "Prefer blocking (background=false): avoid running in "
-                    "the background unless you are doing multiple things at "
-                    "a time (other independent work to continue, or several "
-                    "parallel delegations). "
-                    "Delivery mode for this delegation. Omitted: runs in the "
-                    "background and the results are delivered later — the "
-                    "call returns immediately with a handle and the "
-                    "consolidated results re-enter the conversation as a new "
-                    "message when every child has finished; on sessions that "
-                    "cannot receive a late completion (one-shot `hermes -z` "
-                    "runs, cron jobs, stateless HTTP "
-                    "endpoints) an omitted argument instead blocks to "
-                    "completion and returns the results inline this turn. "
-                    "Configuring delegation.default_background=false "
-                    "restores blocking for omitted arguments on every "
-                    "session. "
-                    "background=false: always block inline this turn (use "
-                    "whenever you need the results to continue working). "
-                    "background=true: detach; rejected up front — with no "
-                    "work started — on sessions that cannot receive a late "
-                    "completion."
+                    "The task(s). Each entry spawns one subagent with isolated context and terminal session; a single "
+                    "task is a one-entry array. Required when spawning."
                 ),
             },
             "action": _p(
@@ -859,16 +808,17 @@ from tools.registry import registry, tool_error
 def _model_background_value(args: dict, parent_agent=None) -> bool:
     """Background flag for the MODEL-facing dispatch path (registry fallback).
 
-    Uniform delegation lifecycle: an explicit ``background`` argument decides
-    the mode exactly as the model wrote it; only an OMITTED argument takes
-    the shared capability-aware default (async where the session can receive
-    a late completion, blocking otherwise). The live path is
-    ``run_agent._dispatch_delegate_agent``; this mirrors it for the rare case
-    the intercept is bypassed.
+    Uniform delegation lifecycle: there is no public ``background``
+    parameter, so a model-supplied value (replayed transcript, stale cached
+    schema) is NOT honored — the mode is derived from the session alone:
+    detached where the session can receive a late completion, blocking
+    otherwise. The live path is ``run_agent._dispatch_delegate_agent``;
+    this mirrors it for the rare case the intercept is bypassed.
     """
-    from tools.async_delegation import resolve_background_arg
+    del args, parent_agent  # model input no longer participates
+    from tools.async_delegation import resolve_work_start_background
 
-    return resolve_background_arg(args)
+    return resolve_work_start_background()
 
 _MODEL_HIDDEN_TASK_FIELDS = {"acp_command", "acp_args"}
 
@@ -895,8 +845,9 @@ _SUBAGENT_ONLY_PARAMS = (
     "tasks", "context", "output_schema", "images", "action", "subagent_id", "message", "max_iterations", "role",
 )
 _CLAUDE_ONLY_PARAMS = ("allowed_tools", "permission_mode", "system_prompt_file")
-# Forwarded verbatim to the external backend when present.
-_EXTERNAL_SHARED_PARAMS = ("model", "timeout_seconds", "background")
+# Forwarded verbatim to the external backend when present. Delivery mode is
+# NOT among them: it is derived from the session in the backend's handler.
+_EXTERNAL_SHARED_PARAMS = ("model", "timeout_seconds")
 
 
 def _normalize_backend(value: Any) -> str:
@@ -940,10 +891,13 @@ def _delegate_agent_handler(args: dict, **kw):
     """Shared dispatch body for ``delegate_agent`` and its legacy aliases.
 
     ``backend`` (default subagent) routes the call; every other argument is
-    forwarded verbatim. ``background`` is decided exactly once — the subagent
-    path resolves it via ``_model_background_value``, the external backends
-    receive the argument untouched and resolve it in their own handler — so an
-    aliased dispatch can never reintroduce context-dependent mode decisions.
+    forwarded verbatim. Delivery mode is decided exactly once, never from
+    model input: the subagent path resolves it from the session via
+    ``_model_background_value``, the external backends resolve it in their
+    own handler. An internal caller may pin the mode through the trusted
+    ``background`` kwarg (never model args — a stale ``background`` there is
+    ignored); the lane runner uses this to guarantee its inline-receipt
+    contract.
     """
     backend = _normalize_backend(args.get("backend"))
     if backend not in _BACKENDS:
@@ -970,7 +924,7 @@ def _delegate_agent_handler(args: dict, **kw):
             tasks=_strip_model_hidden_task_fields(args.get("tasks")),
             max_iterations=args.get("max_iterations"),
             role=args.get("role"),
-            background=_model_background_value(args, parent_agent),
+            background=_model_background_value(args, parent_agent) if "background" not in kw else is_truthy_value(kw.pop("background")),
             output_schema=args.get("output_schema"),
             images=args.get("images"),
             action=args.get("action"),
@@ -1008,6 +962,10 @@ def _delegate_agent_handler(args: dict, **kw):
     for p in _CLAUDE_ONLY_PARAMS:
         if args.get(p) is not None:
             forwarded[p] = args.get(p)
+    if "background" in kw:
+        # Trusted internal pin (see docstring) — travels in kw, never in
+        # model-visible args; the backend handler honors it verbatim.
+        kw["background"] = is_truthy_value(kw.pop("background"))
     return handler(forwarded, **kw)
 
 
@@ -1026,7 +984,7 @@ registry.register(
 # lifecycle). The old name stays DISPATCHABLE forever — replayed transcripts,
 # cached tool schemas, user prompts, and third-party scripts still emit it —
 # but is hidden (advertise=False) so it costs no schema tokens. It forwards
-# every argument, including ``background``, verbatim.
+# every argument verbatim (a stale ``background`` is ignored — see above).
 _LEGACY_ALIAS_DESCRIPTION = (
     "Deprecated alias for delegate_agent. Kept dispatchable so old "
     "transcripts and scripts keep working; new calls should use "

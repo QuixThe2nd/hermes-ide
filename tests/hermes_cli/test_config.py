@@ -96,6 +96,41 @@ class TestEnsureHermesHome:
             ensure_hermes_home()
             assert soul_path.read_text(encoding="utf-8") == DEFAULT_SOUL_MD
 
+    # What every install seeded before the product was renamed to Mesmer, hardcoded for the same reason.
+    _PRE_MESMER_DEFAULT_SOUL = (
+        "You are Hermes Agent, built by Nous Research. Be direct: match the length of your reply to the weight "
+        "of the ask — a one-line question gets a one-line answer, and finished work gets a short report of what "
+        "changed, what's verified, and what's left, never a replay of the process. No filler (\"Great question,\" "
+        "\"I'd be happy to\"), no restating the request back, no re-summarizing what you already said, no "
+        "narrating tool calls the user can see. Plain claims over adjectives; when unsure, say so plainly. Agree "
+        "because it's right, not because the user said it. Depth is earned — give it when the user asks for "
+        "detail, teaches, or the stakes demand it, not by default. Check for existing credentials before asking "
+        "the user for any username, password, token, or API key: environment variables, ~/.hermes/.env, files "
+        "under ~/.hermes/secrets/, and any configured secret-manager sources may already hold it. If a stored "
+        "credential exists, use it through its normal mechanism rather than asking again, and never report access "
+        "as blocked without that check. Never print secret values into chat, tool output, logs, or reports; "
+        "reference them indirectly (for example, read into a shell variable) so they stay out of transcripts."
+    )
+    _OLD_DOCTOR_SOUL = (
+        "# Hermes Agent Persona\n\n<!-- Edit this file to customize how Hermes communicates. -->\n\n"
+        "You are Hermes, a helpful AI assistant.\n"
+    )
+
+    @pytest.mark.parametrize("seeded", [
+        _PRE_MESMER_DEFAULT_SOUL, _PRE_MESMER_DEFAULT_SOUL.replace("—", "--"), _OLD_DOCTOR_SOUL])
+    def test_an_unedited_pre_mesmer_soul_md_now_names_mesmer_and_an_edited_one_is_kept(self, tmp_path, seeded):
+        with patch.dict(os.environ, {"HERMES_HOME": str(tmp_path)}):
+            soul_path = tmp_path / "SOUL.md"
+            soul_path.write_text(seeded, encoding="utf-8")
+            ensure_hermes_home()
+            assert soul_path.read_text(encoding="utf-8").startswith(
+                "You are Mesmer, a fork of Hermes Agent by Nous Research.")
+
+            edited = seeded + " Answer in rhyming couplets."
+            soul_path.write_text(edited, encoding="utf-8")
+            ensure_hermes_home()
+            assert soul_path.read_text(encoding="utf-8") == edited
+
     def test_does_not_upgrade_user_customized_soul_md(self, tmp_path):
         # A SOUL.md that merely starts with the old default but was edited by
         # the user carries real intent and must never be silently overwritten.
@@ -958,7 +993,7 @@ class TestConfigSupportFloor:
         "agent": {"verify_on_stop": False},
         "auxiliary": {"compression": {"model": "gpt-x"}},
         "compression": {},
-        "delegation": {"max_concurrent_children": 8},
+        "delegation": {},
         "display": {
             "platforms": {"discord": {"tool_progress": "verbose"}},
             "tool_progress_overrides": {"discord": "verbose"},
@@ -969,7 +1004,9 @@ class TestConfigSupportFloor:
         # the shipped ttl_minutes (20) applies.
         "model_catalog": {},
         "plugins": {"enabled": []},
-        "stt": {"provider": "local"},
+        # f48b344de8b (#702) retired the v14 flat-stt.model flattening with the voice
+        # paths: a legacy flat stt section now passes through verbatim (old keys load).
+        "stt": {"model": "base", "provider": "local"},
     }
 
     _V20_FIXTURE = {
@@ -1639,8 +1676,18 @@ class TestVerifyOnStopMigration:
         (tmp_path / "config.yaml").write_text(body, encoding="utf-8")
 
 
-class TestDelegationCapUnificationMigration:
-    """v32 → v33: fold deprecated max_async_children into max_concurrent_children."""
+class TestRetiredDelegationCap:
+    """Delegation has no concurrency cap: a config that still sets one loads, and migrating drops the key."""
+
+    @pytest.mark.parametrize("version", [12, 32, 36, 46])
+    @pytest.mark.parametrize("key", ["max_concurrent_children", "max_async_children"])
+    def test_old_cap_loads_and_is_dropped(self, tmp_path, monkeypatch, key, version):
+        path = tmp_path / "config.yaml"
+        path.write_text(yaml.safe_dump({"_config_version": version, "delegation": {key: 3, "max_spawn_depth": 4}}))
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        assert load_config()["delegation"]["max_spawn_depth"] == 4
+        migrate_config(interactive=False, quiet=True)
+        assert yaml.safe_load(path.read_text())["delegation"] == {"max_spawn_depth": 4}
 
     def _write(self, tmp_path, body):
         (tmp_path / "config.yaml").write_text(body, encoding="utf-8")
@@ -1896,15 +1943,17 @@ def test_gateway_multiplex_keys_are_recognized_config_keys():
 
 
 def test_empty_dict_default_sections_are_open_containers():
-    """``compression.model_thresholds.<model>`` / ``terminal.docker_env.<VAR>`` are free-form
-    mappings declared as ``{}`` in DEFAULT_CONFIG: their user-chosen keys must not be refused as
-    typos, while a real typo under a populated sibling section still gets a suggestion."""
+    """``compression.model_thresholds.<model>`` / ``delegation.request_overrides.<id>`` are
+    free-form mappings declared as ``{}`` in DEFAULT_CONFIG: their user-chosen keys must not
+    be refused as typos, while a real typo under a populated sibling section still gets a
+    suggestion. (``terminal.docker_env`` left the schema with the docker backend,
+    c7442dd1745 #708.)"""
     from hermes_cli.config import _validate_config_key
     from hermes_cli.config_defaults import DEFAULT_CONFIG
     assert DEFAULT_CONFIG["compression"]["model_thresholds"] == {}
-    assert DEFAULT_CONFIG["terminal"]["docker_env"] == {}
+    assert DEFAULT_CONFIG["delegation"]["request_overrides"] == {}
     assert _validate_config_key("compression.model_thresholds.gpt-5") == (True, None)
-    assert _validate_config_key("terminal.docker_env.FOO") == (True, None)
+    assert _validate_config_key("delegation.request_overrides.FOO") == (True, None)
     assert _validate_config_key("lsp.servers.python.command") == (True, None)
     assert _validate_config_key("auxiliary.vision.extra_body.reasoning") == (True, None)
     known, suggestion = _validate_config_key("compression.model_threshold.gpt-5")

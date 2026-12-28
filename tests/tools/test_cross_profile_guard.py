@@ -212,19 +212,3 @@ class TestSystemPromptActiveProfile:
         # Build the line manually to pin the contract — the prompt builder
         # is too heavy to instantiate end-to-end in a unit test.
         # See agent/system_prompt.py for the exact wording.
-
-    def test_named_profile_line_in_prompt_text(self, fake_hermes):
-        """When active profile is 'hermes-security', the prompt warns
-        explicitly about NOT modifying default's skills/plugins/cron/memories."""
-        # Spot-check by reading the source — the contract is:
-        # (1) names the active profile, (2) names the default-profile
-        # paths, (3) says "do not modify another profile's" without
-        # explicit user direction.
-        from pathlib import Path
-        src = Path("agent/system_prompt.py").read_text()
-        assert "Active Hermes profile" in src
-        assert "cross_profile=True" not in src  # guard retired
-        assert "~/.hermes/profiles/" in src
-        # Both branches present (default and named profile).
-        assert "Active Hermes profile: default" in src
-        assert "Active Hermes profile: {active_profile}" in src

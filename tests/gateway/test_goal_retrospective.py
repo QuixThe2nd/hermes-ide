@@ -323,33 +323,74 @@ async def test_every_initial_label_gets_visible_retrospective_and_audit(
 
 
 @pytest.mark.asyncio
-async def test_high_confidence_task_recovers_goal_and_judges_same_response(runner):
+@pytest.mark.parametrize("initial_label", ["chat", "unknown"])
+async def test_retrospective_task_verdict_never_mints_a_goal(
+    runner, hermes_home, initial_label
+):
+    """A post-turn task verdict is a recorded judgement, never a goal start.
+
+    On real traffic the recovery arm fired 20 times and every one was chat
+    (questions, complaints, pasted text). Two of its auto-drafted contracts
+    told the agent to copy the user's login token and cookies out of the
+    browser. A message that only asked a question must stay question-shaped.
+    """
     result = await _run_turn(
         runner,
-        initial_label="chat",
-        retrospective=_verdict("task", 0.93, recover=True),
+        initial_label=initial_label,
+        initial_confidence=0.4 if initial_label == "chat" else 0.0,
+        retrospective=_verdict("task", 0.99, recover=True),
     )
 
-    state = _goal_state(result["entry"].session_id)
-    assert state is not None and state.status == "active"
-    assert state.goal == "fix the proxy"
-    assert state.subgoals == []
-    assert result["judge_calls"] == [
-        ("fix the proxy", "I only explained the likely cause.")
+    assert _goal_state(result["entry"].session_id) is None
+    assert result["judge_calls"] == []
+    assert not [
+        call for call in result["deferred"].await_args_list if "🎯" in call.args[1]
     ]
+    assert result["verdict"].call_count == 1
+    rows = _audit_rows(hermes_home)
+    assert len(rows) == 1
+    assert rows[0]["label"] == "task"
+    assert rows[0]["recovery_requested"] is True
 
 
 @pytest.mark.asyncio
-async def test_unknown_initial_decision_can_be_recovered(runner):
-    result = await _run_turn(
-        runner,
-        initial_label="unknown",
-        initial_confidence=0.0,
-        retrospective=_verdict("task", 0.9, recover=True),
-    )
+async def test_recovered_decision_is_never_applied(runner, hermes_home):
+    """The bridge verdict is audit-only: the initial decision comes back as-is."""
+    initial_decision = {
+        "label": "chat",
+        "confidence": 0.9,
+        "contract_draft": None,
+        "message": "anything i gotta do?",
+        "session_id": "session-1",
+        "last_assistant": "",
+    }
+    verdict = Mock(return_value=_verdict("task", 0.99, recover=True))
+    bridge = SimpleNamespace(classify_retrospective=verdict)
+    event = _event("anything i gotta do?")
 
-    state = _goal_state(result["entry"].session_id)
-    assert state is not None and state.goal == "fix the proxy"
+    with (
+        patch.dict(sys.modules, {"gateway.jev_retrospective": bridge}),
+        patch.object(
+            runner,
+            "_retrospective_goals_enabled",
+            lambda _source: True,
+        ),
+    ):
+        returned = await runner._retrospective_auto_goal_decision(
+            event=event,
+            source=event.source,
+            session_entry=SimpleNamespace(session_id="session-1"),
+            final_response="Nothing on your side. You're all set.",
+            initial_decision=initial_decision,
+            is_internal=False,
+        )
+
+    assert returned is initial_decision
+    assert returned["label"] == "chat"
+    rows = _audit_rows(hermes_home)
+    assert len(rows) == 1
+    assert rows[0]["recovery_requested"] is True
+    assert rows[0]["label"] == "task"
 
 
 @pytest.mark.asyncio

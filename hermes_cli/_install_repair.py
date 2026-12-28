@@ -32,6 +32,7 @@ from pathlib import Path
 from hermes_cli import _early_recovery as _er
 
 
+@contextlib.contextmanager
 def _stdout_to_stderr():
     """Route fd 1 (and sys.stdout) to stderr for the duration of an install.
 

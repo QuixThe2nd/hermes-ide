@@ -9,7 +9,8 @@ after the overlap successor took MAINPID the unit STAYED deactivating:
 timer kept running against the cgroup the live successor serves in. The
 notification must therefore be suppressed whenever the overlap evidence
 that picks exit 76 says a successor carries the line; a normal stop keeps
-notifying exactly as before, and the watchdog ping task stops either way.
+notifying exactly as before. systemd keeps expecting ``WATCHDOG=1`` from a
+predecessor that stays silent, so its pings go on until the stop finishes.
 """
 
 from __future__ import annotations
@@ -17,12 +18,15 @@ from __future__ import annotations
 import asyncio
 import subprocess
 import sys
+import time
 from typing import Any
 
 import pytest
 
+import cron.scheduler as sched
 import gateway.systemd_notify as systemd_notify
 from gateway.run_shutdown import GatewayShutdownMixin
+from tests.gateway.restart_test_helpers import make_restart_runner
 
 
 class _StopHeadDouble:
@@ -78,6 +82,12 @@ def _assert_ping_task_stopped(
     assert watchdog.task is None  # ... and the stop still ended it
 
 
+async def _assert_still_pinging(watchdog: systemd_notify.SystemdWatchdog) -> None:
+    """systemd was not told about the stop, so it still expects pings."""
+    assert watchdog.task is not None and not watchdog.task.done()
+    await watchdog.stop(notify_stopping=False)
+
+
 @pytest.fixture
 def live_successor():
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
@@ -117,7 +127,7 @@ async def test_stop_sends_no_stopping_beside_a_live_successor(
     await GatewayShutdownMixin._stop_systemd_watchdog(runner)
 
     assert "STOPPING=1" not in notify_sink
-    _assert_ping_task_stopped(notify_sink, watchdog)
+    await _assert_still_pinging(watchdog)
 
 
 @pytest.mark.asyncio
@@ -135,7 +145,7 @@ async def test_phased_stop_twin_sends_no_stopping_beside_a_live_successor(
     )
 
     assert "STOPPING=1" not in notify_sink
-    _assert_ping_task_stopped(notify_sink, watchdog)
+    await _assert_still_pinging(watchdog)
 
 
 @pytest.mark.asyncio
@@ -164,6 +174,88 @@ async def test_phased_stop_twin_sends_exactly_one_stopping_on_normal_stop(notify
 
     assert notify_sink.count("STOPPING=1") == 1
     _assert_ping_task_stopped(notify_sink, watchdog)
+
+
+def _restarting_gateway(monkeypatch, watchdog, successor=None):
+    """A real runner that a scheduled job keeps from finishing its stop."""
+    monkeypatch.setattr("gateway.status.remove_pid_file", lambda: None)
+    monkeypatch.setattr("gateway.status.write_runtime_status", lambda **_kw: None)
+    monkeypatch.setattr(sched, "_running_job_ids", {"nightly"})
+    runner, _adapter = make_restart_runner()
+    vars(runner).update(_restart_requested=True, _systemd_watchdog=watchdog)
+    if successor is not None:
+        vars(runner).update(_overlap_attrs(successor), _overlap_successor_systemd_managed=True)
+    return runner
+
+
+both_stop_paths = pytest.mark.parametrize("stop", [
+    pytest.param(lambda runner: runner.stop(restart=True, service_restart=True), id="live"),
+    pytest.param(GatewayShutdownMixin._stop_impl, id="phased"),
+])
+
+
+@both_stop_paths
+@pytest.mark.parametrize("suppressed", [True, False], ids=["suppressed", "permitted"])
+@pytest.mark.asyncio
+async def test_whole_stop_pings_through_a_job_only_when_suppressed(
+    notify_sink, live_successor, monkeypatch, stop, suppressed
+):
+    """2026-12-24 incident: the pings ended before the wait for a scheduled
+    job, so systemd's watchdog killed the unit under that job."""
+    watchdog = await _armed_watchdog()
+    runner = _restarting_gateway(monkeypatch, watchdog, live_successor if suppressed else None)
+    stopping = asyncio.create_task(stop(runner))
+    await asyncio.sleep(0.5)
+    notify_sink.append("half-way")
+    await asyncio.sleep(0.5)
+
+    assert not stopping.done()
+    assert ("WATCHDOG=1" in notify_sink[notify_sink.index("half-way"):]) is suppressed
+    sched._running_job_ids.clear()
+    await asyncio.wait_for(stopping, timeout=30)
+    assert watchdog.task is None
+    assert notify_sink.count("STOPPING=1") == (0 if suppressed else 1)
+
+
+@both_stop_paths
+@pytest.mark.asyncio
+async def test_suppressed_stop_that_fails_leaves_no_ping_task(
+    notify_sink, live_successor, monkeypatch, stop
+):
+    """A leaked task would vouch for a gateway that no longer serves."""
+    watchdog = await _armed_watchdog()
+    runner = _restarting_gateway(monkeypatch, watchdog, live_successor)
+
+    async def broken_drain(*_args):
+        assert watchdog.task is not None  # still pinging when the wait begins
+        raise RuntimeError("drain broke")
+
+    runner._drain_active_agents = broken_drain
+    with pytest.raises(RuntimeError, match="drain broke"):
+        await stop(runner)
+
+    assert watchdog.task is None
+
+
+@pytest.mark.asyncio
+async def test_stuck_loop_goes_quiet_during_a_suppressed_stop(
+    notify_sink, live_successor, monkeypatch
+):
+    """Pinging through the stop must not hide a loop that stopped turning."""
+    watchdog = await _armed_watchdog()
+    runner = _restarting_gateway(monkeypatch, watchdog, live_successor)
+
+    async def wedge_the_loop():
+        time.sleep(1.5)  # past the watchdog's one-second lag tolerance
+        notify_sink.append("wedged")
+        sched._running_job_ids.clear()
+
+    runner._notify_active_sessions_of_shutdown = wedge_the_loop
+    await asyncio.wait_for(runner.stop(restart=True, service_restart=True), timeout=30)
+
+    after = notify_sink[notify_sink.index("wedged"):]
+    assert "STATUS=watchdog unhealthy: event loop progress is late" in after
+    assert not {"WATCHDOG=1", "STOPPING=1"} & set(after)
 
 
 def test_dead_successor_keeps_notifying():

@@ -54,6 +54,15 @@ def _make_large_history_tokens(target_tokens: int) -> list:
     content_size = max(10, (target_chars // n_msgs) - msg_overhead)
     return _make_history(n_msgs, content_size=content_size)
 
+def _reply_body(result: str) -> str:
+    """Reply body without the always-on runtime footer (#589; the /footer
+    toggle was removed in #687, so final replies carry the footer tail by
+    design). Assertions bind the reply BODY, not the footer.
+    Same retarget as tests/gateway/test_session_hygiene_turnhold_adoption.py
+    (f75a69d061)."""
+    return result.split("\n\n", 1)[0]
+
+
 
 class HygieneCaptureAdapter(BasePlatformAdapter):
     def __init__(self):
@@ -340,7 +349,7 @@ async def test_session_hygiene_preserves_transcript_when_no_rotation(monkeypatch
 
     result = await runner._handle_message(event)
 
-    assert result == "ok"
+    assert _reply_body(result) == "ok"
     # The transcript must NOT be rewritten — the original is preserved.
     runner.session_store.rewrite_transcript.assert_not_called()
     # #98206: hygiene compaction must scope the dedup reset to the LIVE
@@ -490,7 +499,7 @@ async def test_session_hygiene_preserves_transcript_when_in_place_configured_but
 
     result = await runner._handle_message(event)
 
-    assert result == "ok"
+    assert _reply_body(result) == "ok"
     # The config says in_place=True, but the DB write failed (no session_db)
     # so _last_compaction_in_place is False. Transcript must NOT be rewritten.
     runner.session_store.rewrite_transcript.assert_not_called()
@@ -626,7 +635,7 @@ async def test_session_hygiene_timeout_continues_to_agent_and_sets_cooldown(monk
 
     result = await runner._handle_message(event)
 
-    assert result == "ok"
+    assert _reply_body(result) == "ok"
     assert worker_started.is_set()
     assert runner._run_agent.await_count == 1
     # Cooldown must be persisted to the state DB (survives restart, #74136),
@@ -656,7 +665,7 @@ async def test_session_hygiene_timeout_continues_to_agent_and_sets_cooldown(monk
 
 @pytest.mark.asyncio
 async def test_session_hygiene_turn_hold_budget_abandons_streaming_wait(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, request
 ):
     """A compression that still streams progress must not hold the turn hostage.
 
@@ -674,6 +683,11 @@ async def test_session_hygiene_turn_hold_budget_abandons_streaming_wait(
 
     worker_started = threading.Event()
     release_worker = threading.Event()
+    # The streaming worker loops until released; a mid-test assertion failure
+    # must still release it, or the leaked executor thread hangs interpreter
+    # exit (ThreadPoolExecutor._python_exit joins it) and the per-file
+    # watchdog SIGKILLs the whole file after every result was already in.
+    request.addfinalizer(release_worker.set)
     cleanup_done = threading.Event()
     fake_db = MagicMock()
     fake_db.get_compression_failure_cooldown.return_value = None
@@ -795,7 +809,7 @@ async def test_session_hygiene_turn_hold_budget_abandons_streaming_wait(
 
     # The turn proceeded on the uncompressed transcript well under the 600s
     # ceiling — the turn-hold budget (~0.3s) abandoned the streaming wait.
-    assert result == "ok"
+    assert _reply_body(result) == "ok"
     assert elapsed < 5.0, f"turn held for {elapsed:.1f}s despite the turn-hold budget"
     assert worker_started.is_set()
     assert runner._run_agent.await_count == 1
@@ -851,7 +865,7 @@ async def test_session_hygiene_turn_hold_budget_abandons_streaming_wait(
 
 @pytest.mark.asyncio
 async def test_session_hygiene_idle_timeout_still_takes_failure_path(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, request
 ):
     """A genuine no-progress idle timeout must still take the existing
     failure path: AGENT_COMPRESSION_TIMEOUT provenance, "no output" user
@@ -866,6 +880,10 @@ async def test_session_hygiene_idle_timeout_still_takes_failure_path(
 
     worker_started = threading.Event()
     release_worker = threading.Event()
+    # Same leak guard as the turn-hold test: the stalled worker loops until
+    # released, so release it at teardown even when an assertion fails first —
+    # otherwise the executor thread hangs interpreter exit past the watchdog.
+    request.addfinalizer(release_worker.set)
     cleanup_done = threading.Event()
     fake_db = MagicMock()
     fake_db.get_compression_failure_cooldown.return_value = None
@@ -971,7 +989,7 @@ async def test_session_hygiene_idle_timeout_still_takes_failure_path(
 
     # The turn proceeded on the uncompressed transcript after the idle
     # timeout fired (~0.1s).
-    assert result == "ok"
+    assert _reply_body(result) == "ok"
     assert elapsed < 5.0
     assert worker_started.is_set()
     assert runner._run_agent.await_count == 1
@@ -1134,7 +1152,7 @@ async def test_session_hygiene_forces_in_place_compaction_with_bound_session_db(
 
     result = await runner._handle_message(event)
 
-    assert result == "ok"
+    assert _reply_body(result) == "ok"
     agent = FakeInPlaceCompressAgent.last_instance
     assert agent is not None
     async_session_db.get_session.assert_awaited_once_with("sess-1")
@@ -1259,7 +1277,7 @@ async def test_session_hygiene_honors_configurable_hard_message_limit(
 
     result = await runner._handle_message(event)
 
-    assert result == "ok"
+    assert _reply_body(result) == "ok"
     # The compression agent was instantiated → hard-limit fired on the
     # configured value (10), not the hardcoded 400 default.
     assert FakeCompressAgent.last_instance is not None, (
@@ -1491,7 +1509,7 @@ async def test_hygiene_compression_cooldown_survives_gateway_restart(
         runner1, _adapter1, event1 = _make_cooldown_runner(
             monkeypatch, tmp_path, AbortingCompressAgent, db, session_id
         )
-        assert await runner1._handle_message(event1) == "ok"
+        assert _reply_body(await runner1._handle_message(event1)) == "ok"
         assert AbortingCompressAgent.instances == 1
         assert len(streak_threads) == 1
         assert streak_threads[0] != main_thread
@@ -1525,7 +1543,7 @@ async def test_hygiene_compression_cooldown_survives_gateway_restart(
         runner2, _adapter2, event2 = _make_cooldown_runner(
             monkeypatch, tmp_path, ShouldNotRunAgent, db, session_id
         )
-        assert await runner2._handle_message(event2) == "ok"
+        assert _reply_body(await runner2._handle_message(event2)) == "ok"
         assert ShouldNotRunAgent.instances == 0, (
             "REGRESSION (#74136): a fresh GatewayRunner on the same state DB "
             "re-ran the failing hygiene compression — the failure cooldown "
@@ -1541,7 +1559,7 @@ async def test_hygiene_compression_cooldown_survives_gateway_restart(
         runner3, _adapter3, event3 = _make_cooldown_runner(
             monkeypatch, tmp_path, AbortingCompressAgent, db, session_id
         )
-        assert await runner3._handle_message(event3) == "ok"
+        assert _reply_body(await runner3._handle_message(event3)) == "ok"
         assert AbortingCompressAgent.instances == 2
         assert len(streak_threads) == 2
         assert all(thread_id != main_thread for thread_id in streak_threads)
@@ -1599,7 +1617,7 @@ async def test_hygiene_fence_cancel_records_cooldown_without_abort_flag(
         runner1, adapter1, event1 = _make_cooldown_runner(
             monkeypatch, tmp_path, FenceCancelCompressAgent, db, session_id
         )
-        assert await runner1._handle_message(event1) == "ok"
+        assert _reply_body(await runner1._handle_message(event1)) == "ok"
         assert FenceCancelCompressAgent.instances == 1
         state = db.get_compression_failure_cooldown(session_id)
         assert state is not None and state["remaining_seconds"] > 0, (
@@ -1629,7 +1647,7 @@ async def test_hygiene_fence_cancel_records_cooldown_without_abort_flag(
         runner2, _adapter2, event2 = _make_cooldown_runner(
             monkeypatch, tmp_path, ShouldNotRunAgent, db, session_id
         )
-        assert await runner2._handle_message(event2) == "ok"
+        assert _reply_body(await runner2._handle_message(event2)) == "ok"
         assert ShouldNotRunAgent.instances == 0, (
             "REGRESSION (#96953): hygiene re-armed after a commit-fence "
             "cancel instead of honoring the failure cooldown"
@@ -1696,7 +1714,7 @@ async def test_hygiene_does_not_wait_ceiling_after_fence_cancel(
         result = await runner._handle_message(event)
         elapsed = time.monotonic() - started
 
-        assert result == "ok"
+        assert _reply_body(result) == "ok"
         assert worker_started.wait(timeout=2)
         assert elapsed < 2.0, (
             f"hygiene host waited {elapsed:.1f}s after fence cancel — "
@@ -1746,7 +1764,7 @@ async def test_hygiene_skips_when_compression_already_in_flight(
             monkeypatch, tmp_path, ShouldNotRunAgent, db, session_id
         )
         runner._session_has_compression_in_flight = AsyncMock(return_value=True)
-        assert await runner._handle_message(event) == "ok"
+        assert _reply_body(await runner._handle_message(event)) == "ok"
         assert ShouldNotRunAgent.instances == 0
         assert runner._run_agent.await_count == 1
     finally:
@@ -1951,7 +1969,7 @@ async def test_hygiene_miss_bounds_the_model_payload(monkeypatch, tmp_path):
         transcript,
     )
     try:
-        assert await asyncio.wait_for(runner._handle_message(event), timeout=15) == "ok"
+        assert _reply_body(await asyncio.wait_for(runner._handle_message(event), timeout=15)) == "ok"
         assert worker_started.wait(timeout=2)
 
         payload = _turn_payload(runner)
@@ -1979,7 +1997,7 @@ async def test_hygiene_miss_bounds_the_model_payload(monkeypatch, tmp_path):
             monkeypatch, tmp_path, _LandedCompressAgent, db, "sess-landed"
         )
         runner2.session_store.load_transcript.return_value = _make_bound_probe_transcript()
-        assert await asyncio.wait_for(runner2._handle_message(event2), timeout=15) == "ok"
+        assert _reply_body(await asyncio.wait_for(runner2._handle_message(event2), timeout=15)) == "ok"
         assert _turn_payload(runner2) is _LandedCompressAgent.last_compressed
     finally:
         release_worker.set()

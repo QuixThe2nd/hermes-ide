@@ -90,8 +90,8 @@ class TestAllowlist:
         # every install layout, immune to PEP 668) and carry the same specs
         # as the default uv form.
         import sys as _sys
-        default = ld.feature_install_command("platform.teams")
-        venv = ld.feature_install_command("platform.teams", venv_pip=True)
+        default = ld.feature_install_command("platform.discord")
+        venv = ld.feature_install_command("platform.discord", venv_pip=True)
         assert default is not None and venv is not None
         assert venv.startswith(f"{_sys.executable} -m pip install ")
         assert default.startswith("uv pip install ")
@@ -321,17 +321,20 @@ class TestRefreshActiveFeatures:
         assert ld.refresh_active_features() == {}
 
 
-    def test_restore_snapshot_skips_discord_with_lazy_installs_disabled(
+    def test_restore_snapshot_fails_loudly_on_sealed_deployment(
         self, monkeypatch
     ):
-        """The security opt-out also blocks updater-driven restoration."""
-        monkeypatch.setattr(ld, "_allow_lazy_installs", lambda: False)
+        """A restore that cannot run must report "failed", not "skipped": a silent
+        skip would drop the user's features after a managed-runtime rebuild. The
+        sealed branch fires before the allow_lazy_installs check (explicit_update
+        deliberately bypasses that opt-out), so pin it deterministically."""
+        monkeypatch.setattr(ld, "_sealed_without_durable_lazy_target", lambda: True)
         monkeypatch.setattr(ld, "_is_satisfied", lambda spec: False)
         monkeypatch.setattr(
             ld,
             "_venv_pip_install",
             lambda *args, **kwargs: pytest.fail(
-                "pip must not run when lazy installs are disabled"
+                "pip must not run on a sealed deployment"
             ),
         )
 
@@ -339,8 +342,9 @@ class TestRefreshActiveFeatures:
 
         assert result == {
             "platform.discord": (
-                "skipped: lazy installs disabled "
-                "(security.allow_lazy_installs=false)"
+                "failed: runtime installs are disabled on this deployment: "
+                "the agent environment is immutable and no writable install "
+                "target is configured (HERMES_LAZY_INSTALL_TARGET)"
             )
         }
 

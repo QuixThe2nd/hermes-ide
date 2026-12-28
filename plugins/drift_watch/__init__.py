@@ -8,6 +8,7 @@ logger = logging.getLogger(__name__)
 
 
 def register(ctx) -> None:
+    from hermes_cli.service_checkout import automatic_refresh
     from plugins.drift_watch.cli import drift_watch_command, register_cli
 
     ctx.register_cli_command(
@@ -16,13 +17,14 @@ def register(ctx) -> None:
         setup_fn=register_cli,
         handler_fn=drift_watch_command,
         description=(
-            "Inventory the live Hermes checkout's uncommitted drift on a timer, "
+            "Inventory the live Mesmer checkout's uncommitted drift on a timer, "
             "auto-capture a patch plus untracked copies whenever the drift set "
             "changes, and attribute writes via auditd where available. Read-only "
             "toward git state: it never reverts or deletes drift."
         ),
     )
 
+    @automatic_refresh()
     def _on_gateway_start(**kwargs) -> None:
         from plugins.drift_watch.systemd import reconcile_scheduler_on_load
 

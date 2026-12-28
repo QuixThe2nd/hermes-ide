@@ -18,7 +18,8 @@ from typing import Any, Dict, Optional
 
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
-from gateway.platforms.event import MessageEvent, ProcessingOutcome
+from gateway.platforms.event import (
+    MessageEvent, ProcessingOutcome, awaits_turn, is_pending_edit, settle_replay_completion)
 from hermes_constants import get_default_hermes_root, get_hermes_home
 from plugins.platforms.discord.hub import default_socket_path
 
@@ -34,7 +35,80 @@ _OVERLAP_SUCCESSOR_ATTACH_POLL_SECONDS = 0.5
 _HUB_STREAM_LIMIT = 16 * 1024 * 1024
 
 
-class HubOverlapClientMixin:
+async def ack_hub_delivery(adapter: Any, hub_label: str, session_key: str,
+                           version: Any) -> None:
+    """Best-effort delivery receipt, shared by hub-attached client adapters.
+
+    The hub retains a copy of every delivery whose own socket write failed
+    ambiguously; this receipt is how it learns the frame DID arrive and the
+    retained copy must not replay to a successor. A failed receipt only
+    means the hub keeps its retain-and-replay fallback, so every error is
+    swallowed — the event path must never break on a receipt.
+    """
+    if not session_key or version is None:
+        return
+    try:
+        await adapter._call("delivery_receipt", {
+            "session_key": session_key, "version": int(version),
+        })
+    except Exception:
+        logger.debug("[%s] %s delivery receipt failed",
+                     adapter.name, hub_label, exc_info=True)
+
+
+class HubControlClientMixin:
+    """Answers controls the hub sends to a generation, for every hub-attached
+    adapter: each one gets a ``control_result``, because the hub blocks on it.
+
+    Hosts provide ``_writer`` and ``_write_lock``, and override
+    ``_platform_control`` for controls only they understand.
+    """
+    _hub_label: str
+    _writer: Optional[asyncio.StreamWriter]
+    _write_lock: asyncio.Lock
+
+    def set_restart_request_handler(self, handler) -> None:
+        """Wire the runner's forwarded-restart entry (gateway/run.py)."""
+        self._restart_request_handler = handler
+
+    async def _restart_request_control(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Hub-control entry: a newer-generation restart was forwarded here."""
+        handler = getattr(self, "_restart_request_handler", None)
+        if not callable(handler):
+            raise RuntimeError("gateway restart handler is not wired")
+        requester = params.get("requester")
+        try:
+            result = await handler(
+                restart_hub=bool(params.get("restart_hub")),
+                requester=requester if isinstance(requester, dict) else None,
+            )
+        except Exception as exc:
+            if str(exc).strip():
+                raise
+            # The hub reads a blank error as success.
+            raise RuntimeError(type(exc).__name__) from exc
+        return result if isinstance(result, dict) else {"status": "restarting"}
+
+    async def _platform_control(self, method: Any, params: Dict[str, Any]) -> Any:
+        raise ValueError(f"unknown {self._hub_label} control method")
+
+    async def _receive_control(self, message: Dict[str, Any]) -> None:
+        response = {"type": "control_result", "id": message.get("id")}
+        try:
+            method, params = message.get("method"), message.get("params") or {}
+            if method == "restart_request":
+                response["result"] = await self._restart_request_control(params)
+            else:
+                response["result"] = await self._platform_control(method, params)
+        except Exception as exc:
+            response["error"] = str(exc)
+        if self._writer is not None:
+            async with self._write_lock:
+                self._writer.write((json.dumps(response, separators=(",", ":")) + "\n").encode())
+                await self._writer.drain()
+
+
+class HubOverlapClientMixin(HubControlClientMixin):
     """Client half of the instant-overlap hub protocol, shared by hub-attached
     adapters (Discord, browser sidebar).
 
@@ -46,7 +120,6 @@ class HubOverlapClientMixin:
     ``BasePlatformAdapter`` session-state maps. Compose BEFORE
     ``BasePlatformAdapter`` so the release hooks wrap the base lifecycle.
     """
-
     supports_overlap_restart = True
     # Read by gateway.overlap_restart.handoff_overlap_event: how long a
     # draining predecessor keeps retrying a hub-parked handoff before the
@@ -59,6 +132,9 @@ class HubOverlapClientMixin:
     async def _receive_event(self, message: Dict[str, Any]) -> None:
         from gateway.run_drain_queue import deserialize_drain_event
 
+        accepted = False
+        session_key = ""
+        version = None
         try:
             record = message["record"]
             session_key = str(message.get("session_key") or record.get("session_key") or "")
@@ -66,6 +142,9 @@ class HubOverlapClientMixin:
             if session_key and version is not None:
                 self._session_versions[session_key] = int(version)
             session_key, event = deserialize_drain_event(record)
+            # The version stamped on THIS event's delivery: the handoff fence
+            # keys on it so a stale session-version cache cannot wedge routing.
+            event._hub_version = int(version) if version is not None else None
             event._hub_delivered = True
             event._hub_handoffs = list(record.get(self._hub_version_handoff_field) or [])
             # Restart-resume (router-set, owner-change turn only): the gateway
@@ -79,8 +158,17 @@ class HubOverlapClientMixin:
                 }
             self._decorate_hub_event(event, record)
             await self.handle_message(event)
+            accepted = bool(getattr(event, "_gateway_accepted", False))
+            if is_pending_edit(event):  # no turn took the delivery, so nothing else releases the session
+                self._release_if_idle(session_key)
         except Exception:
             logger.exception("[%s] Could not admit %s event", self.name, self._hub_label)
+        # Admission is the receipt: once this generation has durably taken the
+        # event (queued or scheduled), the hub must drop any copy it retained
+        # of an ambiguously failed write. Sent only after handle_message
+        # returns, so a handoff inside admission always reaches the hub first.
+        if accepted and version is not None:
+            await ack_hub_delivery(self, self._hub_label, session_key, version)
 
     def _decorate_hub_event(self, event: MessageEvent, record: Dict[str, Any]) -> None:
         """Stamp platform-specific metadata onto a hub-delivered event."""
@@ -91,8 +179,7 @@ class HubOverlapClientMixin:
         self._release_tasks.add(task)
         task.add_done_callback(self._release_tasks.discard)
 
-    def _cleanup_finished_session_task(self, session_key: str, interrupt_event) -> None:
-        super()._cleanup_finished_session_task(session_key, interrupt_event)
+    def _release_if_idle(self, session_key: str) -> None:
         if (
             session_key not in self._active_sessions
             and session_key not in self._pending_messages
@@ -100,17 +187,27 @@ class HubOverlapClientMixin:
         ):
             self._schedule_ownership_release(session_key)
 
+    async def claim_session(self, session_key: str) -> bool:
+        """Own the session before starting work in it that no delivery carried."""
+        try:
+            registration = await self._call("register", {"session_key": session_key})
+        except (ConnectionError, RuntimeError):
+            return False
+        if registration.get("owner") != self._generation_id:
+            return False
+        self._session_versions[session_key] = int(registration["version"])
+        return True
+
+    def _cleanup_finished_session_task(self, session_key: str, interrupt_event) -> None:
+        super()._cleanup_finished_session_task(session_key, interrupt_event)
+        self._release_if_idle(session_key)
+
     async def cancel_session_processing(self, session_key: str, *, release_guard: bool = True,
                                         discard_pending: bool = True) -> None:
         await super().cancel_session_processing(
             session_key, release_guard=release_guard, discard_pending=discard_pending,
         )
-        if (
-            session_key not in self._active_sessions
-            and session_key not in self._pending_messages
-            and session_key not in self._session_tasks
-        ):
-            self._schedule_ownership_release(session_key)
+        self._release_if_idle(session_key)
 
     def _heal_stale_session_lock(self, session_key: str) -> bool:
         healed = super()._heal_stale_session_lock(session_key)
@@ -120,12 +217,7 @@ class HubOverlapClientMixin:
 
     async def _drain_pending_after_session_command(self, session_key: str, command_guard) -> None:
         await super()._drain_pending_after_session_command(session_key, command_guard)
-        if (
-            session_key not in self._active_sessions
-            and session_key not in self._pending_messages
-            and session_key not in self._session_tasks
-        ):
-            self._schedule_ownership_release(session_key)
+        self._release_if_idle(session_key)
 
     async def _release_ownership(self, session_key: str, version: int) -> None:
         try:
@@ -152,6 +244,7 @@ class HubOverlapClientMixin:
             accepted = await self._call("handoff", {
                 "session_key": session_key,
                 "version": self._session_versions.get(session_key, 0),
+                "event_version": getattr(event, "_hub_version", None),
                 "record": record,
                 "target_pid": target_pid,
             })
@@ -204,10 +297,6 @@ class HubOverlapClientMixin:
                     f"{self._hub_label} successor did not attach within {timeout:g} seconds")
             await asyncio.sleep(min(_OVERLAP_SUCCESSOR_ATTACH_POLL_SECONDS, remaining))
 
-    def set_restart_request_handler(self, handler) -> None:
-        """Wire the runner's forwarded-restart entry (gateway/run.py)."""
-        self._restart_request_handler = handler
-
     async def forward_restart_to_newest(self, *, restart_hub: bool = False,
                                         requester: Optional[dict] = None,
                                         timeout: float = 30.0) -> Optional[dict]:
@@ -234,18 +323,6 @@ class HubOverlapClientMixin:
                          self.name, self._hub_label, exc)
             return None
         return result if isinstance(result, dict) else None
-
-    async def _restart_request_control(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Hub-control entry: a newer-generation restart was forwarded here."""
-        handler = getattr(self, "_restart_request_handler", None)
-        if not callable(handler):
-            raise RuntimeError("gateway restart handler is not wired")
-        requester = params.get("requester")
-        result = await handler(
-            restart_hub=bool(params.get("restart_hub")),
-            requester=requester if isinstance(requester, dict) else None,
-        )
-        return result if isinstance(result, dict) else {"status": "restarting"}
 
     async def spawn_overlap_successor(
         self, *, via_service: bool = False, predecessor_pid: Optional[int] = None
@@ -508,7 +585,7 @@ class DiscordHubClientAdapter(HubOverlapClientMixin, BasePlatformAdapter):
                             future.set_exception(RuntimeError(message["error"]))
                         else:
                             future.set_result(message.get("result"))
-                elif message.get("type") == "event":
+                elif message.get("type") in ("event", "edit"):  # an older gateway drops an edit instead of running it
                     task = asyncio.create_task(self._receive_event(message))
                     self._inbound_tasks.add(task)
                     task.add_done_callback(self._inbound_tasks.discard)
@@ -549,16 +626,18 @@ class DiscordHubClientAdapter(HubOverlapClientMixin, BasePlatformAdapter):
                 return
             owner = registration.get("owner")
             if owner != self._generation_id:
-                # A replay's completion callback is process-local. Decline it so
-                # its durable owner retains the claim instead of acknowledging a
-                # deserialized remote copy that could never settle the original.
-                if owner and not callable(getattr(event, "_gateway_replay_completion", None)):
+                # A replay's completion callback never crosses the hub: the routing receipt settles
+                # it here. Without one the event is declined and its durable owner keeps the claim.
+                # A background result goes only from a stopping gateway to its successor, never back.
+                if owner and (not awaits_turn(event) or getattr(self.gateway_runner, "_draining", False)):
                     record = serialize_drain_event(session_key, event)
                     generation = await self._call("route", {
                         "session_key": session_key,
                         "record": record,
                     })
                     event._gateway_accepted = generation is not None
+                    if event._gateway_accepted:
+                        settle_replay_completion(event, ProcessingOutcome.SUCCESS)
                 return
             version = registration.get("version")
             if version is None:
@@ -584,30 +663,21 @@ class DiscordHubClientAdapter(HubOverlapClientMixin, BasePlatformAdapter):
             "discord_hub_token": self._token_key,
         }
 
-    async def _receive_control(self, message: Dict[str, Any]) -> None:
-        try:
-            method = message.get("method")
-            params = message.get("params") or {}
-            if method == "restart_request":
-                result = await self._restart_request_control(params)
-            elif method == "invoke_picker_callback":
-                picker_id = str(params.get("picker_id") or "")
-                callback = self._picker_callbacks.pop(picker_id, None)
-                if not callable(callback):
-                    raise RuntimeError("Discord picker is no longer available")
-                result = callback(*(params.get("args") or []))
-                if inspect.isawaitable(result):
-                    result = await result
-            else:
-                raise ValueError("unknown Discord hub control method")
-            response = {"type": "control_result", "id": message.get("id"), "result": result}
-        except Exception as exc:
-            response = {"type": "control_result", "id": message.get("id"), "error": str(exc)}
-        if self._writer is not None:
-            async with self._write_lock:
-                self._writer.write((json.dumps(response, separators=(",", ":")) + "\n").encode())
-                await self._writer.drain()
+    async def _platform_control(self, method: Any, params: Dict[str, Any]) -> Any:
+        handler = {"invoke_picker_callback": self._invoke_picker_callback,
+                   "resolve_slash_confirm": self._resolve_slash_confirm}.get(method)
+        return await (handler(params) if handler else super()._platform_control(method, params))
 
+    async def _resolve_slash_confirm(self, params: Dict[str, Any]) -> Optional[str]:
+        from tools.slash_confirm import resolve_click
+        return await resolve_click(*params["args"])
+
+    async def _invoke_picker_callback(self, params: Dict[str, Any]) -> Any:
+        callback = self._picker_callbacks.pop(str(params.get("picker_id") or ""), None)
+        if not callable(callback):
+            raise RuntimeError("Discord picker is no longer available")
+        result = callback(*(params.get("args") or []))
+        return await result if inspect.isawaitable(result) else result
 
     async def _rpc(self, method: str, *args: Any, **kwargs: Any) -> Any:
         return await self._call("rpc", {
@@ -733,10 +803,10 @@ class DiscordHubClientAdapter(HubOverlapClientMixin, BasePlatformAdapter):
 
     async def send_slash_confirm(self, chat_id: str, title: str, message: str, session_key: str,
                                  confirm_id: str, metadata: Optional[dict] = None,
-                                 include_always: bool = True) -> SendResult:
+                                 include_always: bool = True, user_id: Optional[str] = None) -> SendResult:
         return self._send_result(await self._rpc(
             "send_slash_confirm", chat_id, title, message, session_key, confirm_id,
-            metadata=metadata, include_always=include_always))
+            metadata=metadata, include_always=include_always, **({"user_id": user_id} if user_id else {})))
 
     async def send_update_prompt(self, chat_id: str, prompt: str, default: str = "", session_key: str = "",
                                  metadata: Optional[Dict[str, Any]] = None) -> SendResult:
@@ -898,6 +968,15 @@ class DiscordHubClientAdapter(HubOverlapClientMixin, BasePlatformAdapter):
                     "token_key": self._token_key, "method": "add_reaction",
                     "message_id": event.message_id, "emoji": "👀",
                 })
+
+    async def settle_messages(self, message_ids: list[str], reopened: str = "") -> list[list]:
+        return self._value(await self._rpc("settle_messages", message_ids, reopened))
+
+    async def restore_messages(self, records: list[list]) -> None:
+        await self._rpc("restore_messages", records)
+
+    async def message_answered(self, message_id: str) -> bool:
+        return self._value(await self._rpc("message_answered", message_id))
 
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         from gateway.run_drain_queue import serialize_drain_event

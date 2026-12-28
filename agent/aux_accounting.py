@@ -66,7 +66,7 @@ def record_aux_usage(
 
         from agent.usage_pricing import estimate_usage_cost, normalize_usage
 
-        usage = normalize_usage(raw_usage, provider=provider)
+        usage = normalize_usage(raw_usage)  # chat shape on every route: the adapters convert it
         if not (
             usage.input_tokens or usage.output_tokens
             or usage.cache_read_tokens or usage.cache_write_tokens

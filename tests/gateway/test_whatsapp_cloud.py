@@ -770,6 +770,63 @@ class TestDownloadMedia:
         local_path, mime = await adapter._download_media_to_cache("missing")
         assert local_path is None and mime is None
 
+class TestDownloadMediaCacheHome:
+    """The inbound media cache is scoped to the owning profile's home: a secondary
+    adapter's downloads never land in the default profile's home, and the primary
+    keeps the process-default cache (local-only storage paths, no network)."""
+
+    @staticmethod
+    def _mock_two_step(adapter):
+        meta_resp = MagicMock(status_code=200)
+        meta_resp.json = MagicMock(return_value={
+            "url": "https://lookaside.fbsbx.com/whatsapp/m/...",
+            "mime_type": "image/jpeg",
+            "id": "media_xyz",
+        })
+        blob_resp = MagicMock(status_code=200, content=b"\xff\xd8\xff\xe0jpegdata")
+        adapter._http_client = MagicMock()
+        adapter._http_client.get = AsyncMock(side_effect=[meta_resp, blob_resp])
+
+    @pytest.mark.asyncio
+    async def test_secondary_adapter_cache_scopes_to_owning_home(self, tmp_path, monkeypatch):
+        home = tmp_path / "hh"
+        (home / "profiles" / "team_b").mkdir(parents=True)
+        monkeypatch.setenv("HERMES_HOME", str(home))
+
+        adapter = _make_adapter()
+        adapter.set_owner_profile("team_b")
+        self._mock_two_step(adapter)
+
+        local_path, mime = await adapter._download_media_to_cache("media_xyz")
+
+        assert mime == "image/jpeg"
+        assert local_path is not None
+        # The file lives inside the owning profile's home and nowhere else.
+        owned = home / "profiles" / "team_b"
+        assert _os.path.dirname(local_path) == str(
+            owned / "platforms" / "whatsapp_cloud" / "media"
+        )
+        assert _os.path.exists(local_path)
+        assert not (home / "platforms" / "whatsapp_cloud" / "media").exists()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", [None, "default"], ids=["unowned", "default"])
+    async def test_primary_adapter_cache_keeps_process_default(self, tmp_path, owner):
+        from gateway.platforms import whatsapp_cloud as wac
+
+        adapter = _make_adapter()
+        if owner is not None:
+            adapter.set_owner_profile(owner)
+        self._mock_two_step(adapter)
+
+        with _patch.object(wac, "_INBOUND_MEDIA_CACHE", tmp_path):
+            local_path, mime = await adapter._download_media_to_cache("media_xyz")
+
+        assert mime == "image/jpeg"
+        assert local_path is not None
+        assert _os.path.dirname(local_path) == str(tmp_path)
+        assert _os.path.exists(local_path)
+
 
 class TestInboundMediaDispatch:
     """End-to-end: webhook with image_id -> adapter downloads -> MessageEvent.media_urls populated."""

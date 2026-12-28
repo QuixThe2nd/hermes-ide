@@ -15,11 +15,12 @@ from unittest.mock import AsyncMock
 import pytest
 
 from gateway.config import Platform, PlatformConfig
-from gateway.platforms.event import MessageEvent, MessageType
+from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.session import SessionSource
 from plugins.platforms.discord.hub import DiscordHubServer
 from plugins.platforms.discord.hub_client import DiscordHubClientAdapter
 from plugins.platforms.matrix.hub import MatrixHub
+from plugins.platforms.matrix.hub_client import MatrixHubClientAdapter
 
 
 def _event(platform: Platform) -> MessageEvent:
@@ -101,20 +102,26 @@ class TestDiscordHubInboundAcceptance:
         assert adapter._call.await_args.args[0] == "register"
         handler.assert_not_awaited()
 
-    async def test_remote_owned_replay_is_declined_without_losing_its_completion(self):
-        adapter = DiscordHubClientAdapter(PlatformConfig(token="fake-token"))
-        adapter._writer = SimpleNamespace()
-        adapter._call = AsyncMock(return_value={"owner": "other", "version": None})
-        handler = AsyncMock(return_value=None)
-        adapter.set_message_handler(handler)
-        event = _event(Platform.DISCORD)
-        event.internal = True
-        event._gateway_replay_completion = lambda _outcome: None
 
-        await adapter.handle_message(event)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("generation", ["other", None], ids=["routed", "refused"])
+@pytest.mark.parametrize("client, platform", [
+    (DiscordHubClientAdapter, Platform.DISCORD), (MatrixHubClientAdapter, Platform.MATRIX)])
+async def test_remote_owned_result_settles_on_the_hub_receipt(client, platform, generation):
+    """The remote copy cannot carry the local completion callback, so the hub's receipt
+    settles it here. Without a receipt the event is declined and its callback stays bound."""
+    adapter = client(PlatformConfig(token="fake-token"))
+    adapter._writer = SimpleNamespace()
+    adapter._call = AsyncMock(side_effect=[{"owner": "other", "version": None}, generation])
+    handler, settled = AsyncMock(return_value=None), []
+    adapter.set_message_handler(handler)
+    event = _event(platform)
+    event.internal, event._gateway_replay_completion = True, settled.append
 
-        assert event._gateway_accepted is False
-        adapter._call.assert_awaited_once_with("register", {
-            "session_key": adapter._event_session_key(event),
-        })
-        handler.assert_not_awaited()
+    await adapter.handle_message(event)
+
+    assert [call.args[0] for call in adapter._call.await_args_list] == ["register", "route"]
+    assert event._gateway_accepted is (generation is not None)
+    assert settled == ([ProcessingOutcome.SUCCESS] if generation else [])
+    assert callable(event._gateway_replay_completion) is (generation is None)
+    handler.assert_not_awaited()

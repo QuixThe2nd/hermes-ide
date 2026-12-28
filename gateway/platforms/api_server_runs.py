@@ -1104,7 +1104,10 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
         with suppress(Exception):
             run.put_event(_run_event(run_id, f"run.{status}", **fields, **extra))
 
+    from gateway.startup_mcp import wait_for_startup_mcp_off_loop
     try:
+        # Before the checks below, so nothing can suspend between them and the agent build.
+        await wait_for_startup_mcp_off_loop(self.gateway_runner)
         # Shutdown landed between admission and the task's first tick: nothing to
         # interrupt yet, and starting a turn now would outlive the gateway.
         if run_id in self._shutdown_interrupted_run_ids:

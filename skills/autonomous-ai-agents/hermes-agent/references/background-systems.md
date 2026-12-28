@@ -11,8 +11,8 @@ across all three delegate tools (`delegate_agent`, `delegate_claude_agent`,
 explicit `background` argument.
 
 - **Single:** `delegate_agent(goal, context)`.
-- **Batch:** `delegate_agent(tasks=[{goal, ...}, ...])` runs children in
-  parallel, capped by `delegation.max_concurrent_children` (default 3).
+- **Batch:** `delegate_agent(tasks=[{goal, ...}, ...])` runs all children in
+  parallel; the number of children is not capped.
 - **Foreground (default):** omitted/false `background` blocks the calling
   turn until the work is terminal and returns the final result inline.
 - **Background:** `delegate_agent(background=true)` returns a handle

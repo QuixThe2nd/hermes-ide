@@ -167,17 +167,21 @@ class IsolationCase(unittest.TestCase):
 
     # ---- sentinels -------------------------------------------------
 
-    def decoy_digest(self):
-        with open(self.decoy_db, "rb") as fh:
-            return hashlib.sha256(fh.read()).hexdigest()
+    def decoy_snapshot(self):
+        """Every file under the decoy home mapped to its content digest.
 
-    def decoy_files(self):
-        out = []
+        Write isolation is proven on CONTENT, not just a final file list:
+        a path that rewrites an existing decoy file (the seeded SOUL.md,
+        the schema-columns cache, the canary DB) without adding a new one
+        would slip past a names-only comparison."""
+        out = {}
         for root, _dirs, names in os.walk(self.decoy):
             for name in names:
-                out.append(os.path.relpath(os.path.join(root, name),
-                                           self.decoy))
-        return sorted(out)
+                full = os.path.join(root, name)
+                with open(full, "rb") as fh:
+                    out[os.path.relpath(full, self.decoy)] = (
+                        hashlib.sha256(fh.read()).hexdigest())
+        return out
 
 
 class TestLiveHomeUntouchable(IsolationCase):
@@ -191,8 +195,19 @@ class TestLiveHomeUntouchable(IsolationCase):
         # file-set assertion below about the plugin's own writes, not
         # core's one-time cache materialization.
         hermes_state.SessionDB._parse_schema_columns(SCHEMA_SQL)
-        digest_before = self.decoy_digest()
-        files_before = self.decoy_files()
+        # Same one-time materialization for the seeded default SOUL.md,
+        # proven by stack trace: the fixture-DB read path
+        #   load_sessions → SessionDB(read_only) → apply_database_pragmas
+        #   → load_config_readonly → _load_config_impl → ensure_hermes_home
+        # seeds SOUL.md into the ambient home on a cold home only. A real
+        # deployment's live home has carried it since first boot, so the
+        # exercised plugin paths write nothing there. Priming under the
+        # decoy keeps the snapshot assertion about the plugin's own
+        # writes — and the content-digest snapshot below would still catch
+        # any path that REWROTE the seeded file.
+        from hermes_cli.config import ensure_hermes_home
+        ensure_hermes_home()
+        snapshot_before = self.decoy_snapshot()
 
         seen = []
 
@@ -271,9 +286,10 @@ class TestLiveHomeUntouchable(IsolationCase):
         for text in seen:
             self.assertNotIn("SENTINEL-live-row", text)
         self.assertNotIn("live canary", "".join(seen))
-        # The decoy was never written: same bytes, same file set.
-        self.assertEqual(self.decoy_digest(), digest_before)
-        self.assertEqual(self.decoy_files(), files_before)
+        # The decoy was never written: identical file set AND identical
+        # per-file content digests (a rewrite of SOUL.md, the schema
+        # cache, or the canary DB would change a digest).
+        self.assertEqual(self.decoy_snapshot(), snapshot_before)
         # ...and the fixture paths DID move: the writes landed there.
         con = sqlite3.connect("file:%s?mode=ro" % self.fixture_db,
                               uri=True)

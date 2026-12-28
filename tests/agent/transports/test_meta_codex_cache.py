@@ -38,9 +38,9 @@ class TestMetaRetention:
             assert kw.get("prompt_cache_retention") == "24h", f"model={model!r}"
 
     def test_meta_retention_helper_direct(self):
-        assert _default_prompt_cache_retention_for_request("muse-spark-1.2", "https://api.meta.ai/v1") == "24h"
-        assert _default_prompt_cache_retention_for_request("muse-spark-1.2", "https://API.META.AI/v1") == "24h"
-        assert _default_prompt_cache_retention_for_request("muse-spark-1.2", "https://api.meta.ai:443/v1") == "24h"
+        assert _default_prompt_cache_retention_for_request("https://api.meta.ai/v1") == "24h"
+        assert _default_prompt_cache_retention_for_request("https://API.META.AI/v1") == "24h"
+        assert _default_prompt_cache_retention_for_request("https://api.meta.ai:443/v1") == "24h"
 
     def test_meta_retention_override_wins(self, transport):
         kw = transport.build_kwargs(
@@ -64,7 +64,7 @@ class TestMetaRetention:
         assert "prompt_cache_retention" not in kw
 
     def test_non_meta_no_retention_helper(self):
-        assert _default_prompt_cache_retention_for_request("muse-spark-1.2", "https://generic.example.com/v1") is None
+        assert _default_prompt_cache_retention_for_request("https://generic.example.com/v1") is None
 
     def test_meta_prompt_cache_key_is_content_addressed(self, transport):
         messages = [{"role": "user", "content": "Hi"}]

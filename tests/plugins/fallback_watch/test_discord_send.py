@@ -84,6 +84,6 @@ class TestSendDiscordAlert:
         assert event is not None
         send_discord_alert(format_alert(event), CHAT_ID, token="tok", http_fn=http_fn)
         assert captured["data"]["content"].startswith(
-            "⚠️ Hermes primary model fallback activated"
+            "⚠️ Mesmer primary model fallback activated"
         )
         assert json.loads(json.dumps(captured["data"])) == captured["data"]

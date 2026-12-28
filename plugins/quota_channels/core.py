@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -16,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
+
 from plugins.quota_channels.reliability import (
     ReliabilityRates,
     rates_for_providers,
@@ -27,6 +29,8 @@ from plugins.quota_channels.scoring import (
     sanitize_reset_expiry_horizons,
     score_provider,
 )
+
+logger = logging.getLogger(__name__)
 
 HttpFn = Callable[[urllib.request.Request, float], Tuple[int, bytes]]
 SleepFn = Callable[[float], None]
@@ -67,6 +71,16 @@ CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 CODEX_PROFILE_URL = "https://chatgpt.com/backend-api/wham/profiles/me"
 ZAI_MODEL_USAGE_URL = "https://api.z.ai/api/monitor/usage/model-usage"
 
+# Anthropic OAuth usage + identity (verified live 2026-12-20): usage returns
+# five_hour/seven_day windows with utilization_precise + resets_at RFC3339;
+# the profile endpoint supplies the account UUID the Go discovery merges on.
+ANTHROPIC_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+ANTHROPIC_PROFILE_URL = "https://api.anthropic.com/api/oauth/profile"
+_ANTHROPIC_OAUTH_HEADERS = {
+    "anthropic-beta": "oauth-2025-04-20",
+    "anthropic-version": "2023-06-01",
+    "User-Agent": "claude-cli/2.0.0 (external, cli)",
+}
 TOKEN_WINDOW_DAYS = 7
 
 # Only credits of this reset type spend against the Codex quota channel, and
@@ -76,8 +90,8 @@ CODEX_RESET_STATUS_AVAILABLE = "available"
 
 STATE_FILENAME = "quota_channels_state.json"
 
-# Dynamic category label prefix: "Models • <ts> • Next: <time>".
-CATEGORY_PREFIX = "Models"
+# Dynamic category label prefix: "Providers • <ts> • Next: <time>".
+CATEGORY_PREFIX = "Providers"
 
 # Quota key -> routing provider slug, used to load per-provider reliability
 # from the ledger shared with existing installations.
@@ -207,6 +221,11 @@ def save_state(
             state[key] = wallet_state[key]
         elif key in prior:
             state[key] = prior[key]
+    # Discovery-owned keys (channel bindings + per-account rate cache) ride
+    # forward untouched; only the modelaccounts module writes them.
+    for key, value in prior.items():
+        if key.startswith("modelaccount_"):
+            state[key] = value
     path = state_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(
@@ -278,6 +297,25 @@ def http_bin(
     return status, body
 
 
+class WindowedReset(float):
+    """Seconds until one quota window resets, carrying that window.
+
+    A plain float to every reader except the row label, which shows the
+    window's length beside the countdown. ``window`` is the selected window as
+    the response stated it and ``source`` names its shape for the Go label
+    reader (``internal/modelaccounts/quota_window.go``).
+    """
+
+    source: str
+    window: Any
+
+    def __new__(cls, seconds: float, source: str = "", window: Any = None) -> "WindowedReset":
+        self = super().__new__(cls, seconds)
+        self.source = source
+        self.window = window
+        return self
+
+
 def _window_span_seconds(window: Mapping[str, Any]) -> Optional[float]:
     """Numeric limit_window_seconds of a rate-limit window, else None."""
     value = window.get("limit_window_seconds")
@@ -322,7 +360,7 @@ def parse_codex_usage(text: str) -> Tuple[int, float]:
             "codex: invalid primary_window fields in usage payload"
         ) from exc
     remaining = max(0, 100 - used)
-    reset_secs = max(0.0, reset_after)
+    reset_secs = WindowedReset(max(0.0, reset_after), "codex", primary)
     return remaining, reset_secs
 
 
@@ -501,54 +539,6 @@ def format_codex_name(
     return name
 
 
-def parse_kimi_usage(text: str, now_fn: NowFn = time.time) -> Tuple[int, float]:
-    try:
-        payload = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise QuotaChannelsError("kimi: invalid usage payload JSON") from exc
-    if not isinstance(payload, dict):
-        raise QuotaChannelsError("kimi: invalid usage payload JSON")
-    usage = payload.get("usage")
-    if not usage:
-        raise QuotaChannelsError(f"no usage object in kimi payload: {text[:200]}")
-    if not isinstance(usage, dict):
-        raise QuotaChannelsError("kimi: invalid usage object in payload")
-    if "remaining" in usage:
-        # legacy shape: a ready-made remaining percentage
-        try:
-            remaining = int(usage["remaining"])
-        except (TypeError, ValueError) as exc:
-            raise QuotaChannelsError("kimi: invalid remaining in usage payload") from exc
-    else:
-        # current shape: no `remaining`, derive it from limit/used (numbers or
-        # numeric strings). used beyond the limit clamps to 0% left.
-        try:
-            limit = float(usage["limit"])
-            used = float(usage["used"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise QuotaChannelsError("kimi: invalid limit/used in usage payload") from exc
-        if not (math.isfinite(limit) and math.isfinite(used)) or limit <= 0:
-            raise QuotaChannelsError("kimi: invalid limit/used in usage payload")
-        remaining = min(100, max(0, round((limit - used) / limit * 100)))
-    reset_raw = usage.get("resetTime")
-    if not isinstance(reset_raw, str):
-        raise QuotaChannelsError("kimi: invalid resetTime in usage payload")
-    try:
-        if reset_raw.endswith("Z"):
-            reset_raw = reset_raw[:-1] + "+00:00"
-        reset_at = datetime.fromisoformat(reset_raw)
-    except ValueError as exc:
-        raise QuotaChannelsError("kimi: invalid resetTime in usage payload") from exc
-    if reset_at.tzinfo is None or reset_at.utcoffset() is None:
-        raise QuotaChannelsError("kimi: invalid resetTime in usage payload")
-    now = datetime.fromtimestamp(now_fn(), tz=timezone.utc)
-    try:
-        reset_secs = max(0.0, (reset_at - now).total_seconds())
-    except TypeError as exc:
-        raise QuotaChannelsError("kimi: invalid resetTime in usage payload") from exc
-    return remaining, reset_secs
-
-
 def format_kimi_name(remaining: int, reset_secs: float) -> str:
     return f"Kimi: {remaining}% \u2022 {format_reset_left(reset_secs)}"
 
@@ -619,16 +609,21 @@ def _zai_selected_window(limits: Sequence[Mapping[str, Any]]) -> Mapping[str, An
     )
 
 
-def parse_zai_usage(text: str, now_fn: NowFn = time.time) -> Tuple[int, float]:
+def _zai_reading(text: str, now_fn: NowFn) -> Tuple[Mapping[str, Any], int, float]:
+    """(window, remaining, reset_secs) for the window the row represents."""
     limits = _zai_usage_limits(text)
     try:
-        weekly = _zai_selected_window(limits)
-        used = int(weekly.get("percentage", 0))
-        reset_ms = float(weekly.get("nextResetTime") or 0)
+        window = _zai_selected_window(limits)
+        used = int(window.get("percentage", 0))
+        reset_ms = float(window.get("nextResetTime") or 0)
     except (AttributeError, TypeError, ValueError) as exc:
         raise QuotaChannelsError("z.ai: invalid limits fields in usage payload") from exc
-    remaining = max(0, 100 - used)
-    reset_secs = max(0.0, reset_ms / 1000 - now_fn())
+    reset_secs = WindowedReset(max(0.0, reset_ms / 1000 - now_fn()), "zai", window)
+    return window, max(0, 100 - used), reset_secs
+
+
+def parse_zai_usage(text: str, now_fn: NowFn = time.time) -> Tuple[int, float]:
+    _, remaining, reset_secs = _zai_reading(text, now_fn)
     return remaining, reset_secs
 
 
@@ -791,6 +786,15 @@ def grpc_web_unwrap(body: bytes) -> bytes:
     return msg
 
 
+def _pb_timestamp(message: bytes) -> int:
+    """Epoch seconds of a protobuf Timestamp, 0 when unset."""
+    seconds = 0
+    for field, wire, val in pb_fields(message):
+        if field == 1 and wire == 0:
+            seconds = val
+    return seconds
+
+
 def parse_grok_usage(
     body_bytes: bytes, now_fn: NowFn = time.time
 ) -> Tuple[int, float]:
@@ -806,19 +810,24 @@ def parse_grok_usage(
         used_pct = 0.0
         period_end = 0
         usage_period_type = None
+        usage_period = {2: 0, 3: 0}  # start and end timestamps, by field number
         for field, wire, val in pb_fields(config):
             if field == 1 and wire == 5:
                 ratio_present = True
                 used_pct = struct.unpack("<f", val.to_bytes(4, "little"))[0]
             elif field == 5 and wire == 2:
-                for tfield, twire, tval in pb_fields(val):
-                    if tfield == 1 and twire == 0:
-                        period_end = tval
+                period_end = _pb_timestamp(val)
             elif field == 8 and wire == 2:
                 for sfield, swire, sval in pb_fields(val):
                     if sfield == 1 and swire == 0:
                         usage_period_type = sval
-        reset_secs = max(0.0, period_end - now_fn())
+                    elif sfield in usage_period and swire == 2:
+                        usage_period[sfield] = _pb_timestamp(sval)
+        reset_secs = WindowedReset(
+            max(0.0, period_end - now_fn()),
+            "grok",
+            {"start": usage_period[2], "end": usage_period[3], "reset_at": period_end},
+        )
         if ratio_present:
             remaining = round(100 - used_pct)
             return remaining, reset_secs
@@ -961,16 +970,12 @@ def validate_quota_config(
             continue
         channel_id = channel_ids.get(key)
         if require_discord and not channel_id:
-            raise QuotaChannelsError(
-                f"quota_channels.channel_ids.{key} required when {key} is enabled"
-            )
+            # channel_ids are seed bindings now: account discovery creates
+            # rows, so a missing id never blocks validation.
+            continue
         active.append((key, label, str(channel_id) if channel_id else ""))
 
-    if not active:
-        if require_discord:
-            raise QuotaChannelsError(
-                "quota_channels requires at least one enabled provider with a channel id"
-            )
+    if not active and not require_discord:
         raise QuotaChannelsError(
             "quota_channels requires at least one enabled provider"
         )
@@ -980,6 +985,8 @@ def validate_quota_config(
         "category_id": str(category_id) if category_id else "",
         "channel_ids": {key: cid for key, _, cid in active if cid},
         "providers": active,
+        # normalized hide list: discovery-created rows honor it too
+        "enabled_providers": dict(enabled),
         "quota_interval_seconds": int(
             section.get("quota_interval_seconds", DEFAULT_QUOTA_INTERVAL_SECONDS)
         ),
@@ -1370,11 +1377,93 @@ def run_codex_provider(
 def _kimi_quota_metrics(
     http_fn: HttpFn = default_http,
     now_fn: NowFn = time.time,
+    api_key: Optional[str] = None,
 ) -> Tuple[int, float]:
-    status, text = fetch_kimi_usage(kimi_api_key(), http_fn=http_fn)
+    key = api_key if api_key is not None else kimi_api_key()
+    status, text = fetch_kimi_usage(key, http_fn=http_fn)
     if status != 200:
         raise QuotaChannelsError(f"kimi usage endpoint returned {status}: {text[:200]}")
-    return parse_kimi_usage(text, now_fn=now_fn)
+    from plugins.quota_channels import modelaccounts
+
+    return modelaccounts.read_kimi_quota(text, now_fn)
+
+
+def fetch_anthropic_usage(
+    secret: str,
+    http_fn: HttpFn = default_http,
+) -> Tuple[int, str]:
+    req = urllib.request.Request(
+        ANTHROPIC_USAGE_URL,
+        headers={
+            "Authorization": f"Bearer {secret}",
+            **_ANTHROPIC_OAUTH_HEADERS,
+        },
+    )
+    return http_text(req, http_fn=http_fn)
+
+
+def _anthropic_window(payload: Mapping[str, Any], name: str, now_fn: NowFn) -> Optional[Tuple[int, float]]:
+    """(remaining_pct, reset_secs) for one usage window, else None."""
+    window = payload.get(name)
+    if not isinstance(window, Mapping):
+        return None
+    used = window.get("utilization_precise", window.get("utilization"))
+    if not isinstance(used, (int, float)) or isinstance(used, bool):
+        return None
+    # utilization is 0..100 percent throughout: 0.5 means half a percent used
+    remaining = max(0, min(100, round(100.0 - float(used))))
+    resets_at = window.get("resets_at")
+    reset_secs = 0.0
+    if isinstance(resets_at, str) and resets_at.strip():
+        try:
+            parsed = datetime.fromisoformat(resets_at.strip().replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            reset_secs = max(0.0, parsed.timestamp() - now_fn())
+        except ValueError:
+            reset_secs = 0.0
+    return remaining, WindowedReset(reset_secs, "anthropic", name)
+
+
+def parse_anthropic_usage(
+    text: str, now_fn: NowFn = time.time
+) -> Tuple[int, float]:
+    """(remaining, reset_secs) from /api/oauth/usage.
+
+    The weekly window is the plan's real quota horizon and scores the row;
+    the 5-hour window is shown only when it is the binding constraint (less
+    remaining than the weekly one) — a capped 5h window must never hide
+    behind a healthy weekly number.
+    """
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise QuotaChannelsError("anthropic: invalid usage JSON") from exc
+    if not isinstance(payload, Mapping):
+        raise QuotaChannelsError("anthropic: usage payload is not an object")
+    weekly = _anthropic_window(payload, "seven_day", now_fn)
+    five_hour = _anthropic_window(payload, "five_hour", now_fn)
+    if weekly is None and five_hour is None:
+        raise QuotaChannelsError("anthropic: usage payload has no readable window")
+    if weekly is None:
+        return five_hour
+    if five_hour is None:
+        return weekly
+    return five_hour if five_hour[0] < weekly[0] else weekly
+
+
+def _anthropic_quota_metrics(
+    secret: str,
+    *,
+    http_fn: HttpFn = default_http,
+    now_fn: NowFn = time.time,
+) -> Tuple[int, float]:
+    if not secret:
+        raise QuotaChannelsError("anthropic: credential unreadable")
+    status, text = fetch_anthropic_usage(secret, http_fn=http_fn)
+    if status != 200:
+        raise QuotaChannelsError(f"anthropic: usage fetch returned HTTP {status}")
+    return parse_anthropic_usage(text, now_fn=now_fn)
 
 
 def run_kimi_provider(
@@ -1394,15 +1483,7 @@ def _zai_quota_metrics(
     status, text = fetch_zai_usage(key, http_fn=http_fn)
     if status != 200:
         raise QuotaChannelsError(f"z.ai usage endpoint returned {status}: {text[:200]}")
-    limits = _zai_usage_limits(text)
-    try:
-        window = _zai_selected_window(limits)
-        used = int(window.get("percentage", 0))
-        reset_ms = float(window.get("nextResetTime") or 0)
-    except (AttributeError, TypeError, ValueError) as exc:
-        raise QuotaChannelsError("z.ai: invalid limits fields in usage payload") from exc
-    remaining = max(0, 100 - used)
-    reset_secs = max(0.0, reset_ms / 1000 - now_fn())
+    window, remaining, reset_secs = _zai_reading(text, now_fn)
     # read-only reset-card lookup against the window the row represents; a
     # failure degrades to None + a redacted error, never a stale quota read
     resets, reset_error = zai_reset_cards(key, window, http_fn=http_fn, now_fn=now_fn)
@@ -1720,7 +1801,7 @@ def quota_display_ranks(
     """Display rank per quota key: ascending rank = display order (best first).
 
     The quota_channels ordering policy, expressed as a single ascending sort
-    key for plan_position_moves: healthy entries by descending
+    key for sort_voice_channels: healthy entries by descending
     score_provider() (quota_frac * 168/hours_remaining, plus one full wallet
     per pending usage-limit reset on its own expiry clock, all times the
     uptime factors from the shared reliability ledger), entries the shared
@@ -1737,9 +1818,15 @@ def quota_display_ranks(
     rates = reliability or {}
     ranks: Dict[str, float] = {}
     for key, entry in readings.items():
-        provider = QUOTA_KEY_TO_PROVIDER.get(key, key)
-        if str(key).startswith("zai:"):
-            provider = "zai"
+        key_str = str(key)
+        provider = QUOTA_KEY_TO_PROVIDER.get(key_str)
+        if provider is None and ":" in key_str:
+            # account keys are "<provider>:<hex>"; the prefix maps like a
+            # legacy quota key (covers the old "zai:<entry_id>" shape too)
+            prefix = key_str.split(":", 1)[0]
+            provider = QUOTA_KEY_TO_PROVIDER.get(prefix, prefix)
+        if provider is None:
+            provider = key_str
         reading = QuotaReading(
             channel_key=key,
             provider=provider,
@@ -1760,30 +1847,6 @@ def quota_display_ranks(
         bucket = 1 if is_low_quota(reading) else 0
         ranks[key] = bucket * _RANK_BUCKET_STRIDE - score
     return ranks
-
-
-def plan_position_moves(
-    entries: Sequence[Tuple[str, str, float]],
-    guild_channels: Sequence[Mapping[str, Any]],
-) -> List[dict]:
-    ordered = sorted(entries, key=lambda item: item[2])
-    channel_ids = {cid for _, cid, _ in entries}
-    positions: Dict[str, Any] = {}
-    for channel in guild_channels:
-        cid = channel.get("id")
-        if cid in channel_ids:
-            positions[cid] = channel.get("position")
-    if len(positions) != len(entries):
-        raise QuotaChannelsError(
-            f"expected {len(entries)} quota voice channels in guild, "
-            f"found {len(positions)}"
-        )
-    slots = sorted(positions.values())
-    moves: List[dict] = []
-    for (_, cid, _), slot in zip(ordered, slots):
-        if positions[cid] != slot:
-            moves.append({"id": cid, "position": slot})
-    return moves
 
 
 def apply_position_moves(
@@ -1818,6 +1881,8 @@ def sort_voice_channels(
     headers: dict,
     http_fn: HttpFn = default_http,
 ) -> bool:
+    from plugins.quota_channels.modelaccounts import plan_row_moves
+
     req = urllib.request.Request(
         f"https://discord.com/api/v10/guilds/{config['guild_id']}/channels",
         headers=headers,
@@ -1831,7 +1896,7 @@ def sort_voice_channels(
         guild_channels = json.loads(text)
     except json.JSONDecodeError as exc:
         raise QuotaChannelsError("discord: invalid guild channels response JSON") from exc
-    moves = plan_position_moves(entries, guild_channels)
+    moves = plan_row_moves(config["category_id"], entries, guild_channels)
     return apply_position_moves(
         config["guild_id"], moves, headers, http_fn=http_fn
     )
@@ -1997,31 +2062,25 @@ def run_zai_wallet_quota(
     return display_label, reset_secs, name, rename, provider_info
 
 
-def run_tick(
+def _legacy_quota_tick(
     config: dict,
+    state: Mapping[str, Any],
+    last: float,
+    headers: dict,
     *,
-    force: bool = False,
-    sleep_fn: SleepFn = time.sleep,  # kept for API compatibility; no longer called
-    now_fn: NowFn = time.time,
-    http_fn: HttpFn = default_http,
-) -> dict:
+    http_fn: HttpFn,
+    now_fn: NowFn,
+) -> Tuple[Dict[str, Any], bool, float]:
+    """Config-driven 4-provider tick (the pre-discovery behavior), kept as
+    the fallback when account discovery is unavailable. Returns
+    (provider_results, sorted_channels, last_quota_success).
+    """
     from plugins.quota_channels import zai_wallets
-
-    state = load_state()
-    interval = config["quota_interval_seconds"]
-    did_quota = quota_due(state, interval, force, now_fn=now_fn)
+    from plugins.quota_channels.modelaccounts import reorder_rows
 
     provider_results: Dict[str, Any] = {}
     sorted_channels = False
-
-    try:
-        last = float(state.get("last_quota_success") or 0)
-    except (TypeError, ValueError):
-        last = 0.0
-
-    headers = discord_headers()
-
-    if did_quota:
+    if True:  # legacy `if did_quota:` body, kept at one indent for the move
         successes: List[Tuple[str, str, str]] = []
         prior_readings = state.get("readings") or {}
         if not isinstance(prior_readings, Mapping):
@@ -2238,14 +2297,57 @@ def run_tick(
                     entries.append((label, channel_id, _NEVER_SCORED_RANK))
                 else:
                     entries.append((label, channel_id, ranks[key]))
-            sorted_channels = sort_voice_channels(
-                config, entries, headers, http_fn=http_fn
-            )
+            sorted_channels = reorder_rows(config, entries, headers, http_fn)
 
         if successes:
             last = save_state(
                 readings, now_fn=now_fn, wallet_state=wallet_state or None
             )
+
+    return provider_results, sorted_channels, last
+
+
+def run_tick(
+    config: dict,
+    *,
+    force: bool = False,
+    sleep_fn: SleepFn = time.sleep,  # kept for API compatibility; no longer called
+    now_fn: NowFn = time.time,
+    http_fn: HttpFn = default_http,
+) -> dict:
+    state = load_state()
+    interval = config["quota_interval_seconds"]
+    did_quota = quota_due(state, interval, force, now_fn=now_fn)
+
+    provider_results: Dict[str, Any] = {}
+    sorted_channels = False
+    litellm_info: Dict[str, Any] = {}
+    try:
+        last = float(state.get("last_quota_success") or 0)
+    except (TypeError, ValueError):
+        last = 0.0
+
+    headers = discord_headers()
+
+    if did_quota:
+        try:
+            from plugins.quota_channels import modelaccounts
+
+            discovery = modelaccounts.run_accounts_quota(
+                config, state, headers=headers, http_fn=http_fn, now_fn=now_fn
+            )
+        except Exception as exc:  # discovery must never kill the tick
+            logger.warning("modelaccounts discovery failed; legacy rows only: %s", exc)
+            discovery = None
+        if discovery is None:
+            provider_results, sorted_channels, last = _legacy_quota_tick(
+                config, state, last, headers, http_fn=http_fn, now_fn=now_fn
+            )
+        else:
+            provider_results = discovery["providers"]
+            sorted_channels = discovery["sorted"]
+            last = discovery["last"]
+            litellm_info = discovery.get("litellm") or {}
 
     category_status = update_category(
         config["category_id"],
@@ -2256,13 +2358,16 @@ def run_tick(
         now_fn=now_fn,
     )
 
-    return {
+    result = {
         "success": True,
         "did_quota": did_quota,
         "providers": provider_results,
         "category": category_status,
         "sorted": sorted_channels,
     }
+    if litellm_info:
+        result["litellm"] = litellm_info
+    return result
 
 
 def _remaining_from_name(channel_name: str, label: str) -> Any:

@@ -162,14 +162,14 @@ class IdenticalCallObservation:
 
 @dataclass(frozen=True)
 class ToolCallSignature:
-    """Stable, non-reversible identity for a tool name plus canonical args."""
+    """Stable, non-reversible identity for a tool name plus the canonical args the tool acts on."""
 
     tool_name: str
     args_hash: str
 
     @classmethod
     def from_call(cls, tool_name: str, args: Mapping[str, Any] | None) -> "ToolCallSignature":
-        return cls(tool_name=tool_name, args_hash=_sha256(canonical_tool_args(args or {})))
+        return cls(tool_name=tool_name, args_hash=_sha256(_acted_on_args(tool_name, args or {})))
 
     def to_metadata(self) -> dict[str, str]:
         """Return public metadata without raw argument values."""
@@ -206,11 +206,17 @@ def _canonical_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
 
 
-def canonical_tool_args(args: Mapping[str, Any]) -> str:
-    """Return sorted compact JSON for parsed tool arguments."""
+def canonical_tool_args(args: Mapping[str, Any], *, omit: frozenset[str] = frozenset()) -> str:
+    """Return sorted compact JSON for parsed tool arguments, without the top-level *omit* names."""
     if not isinstance(args, Mapping):
         raise TypeError(f"tool args must be a mapping, got {type(args).__name__}")
-    return _canonical_json(args)
+    return _canonical_json({k: v for k, v in args.items() if k not in omit} if omit else args)
+
+
+def _acted_on_args(tool_name: str, args: Mapping[str, Any]) -> str:
+    """Canonical args minus the ones registered as display-only: a reworded progress phrase is the same call."""
+    from tools.registry import registry
+    return canonical_tool_args(args, omit=registry.get_display_args(tool_name))
 
 
 def classify_tool_failure(tool_name: str, result: str | None) -> tuple[bool, str]:
@@ -333,7 +339,7 @@ class ToolCallGuardrailController:
         # (signature, result_hash, repeatable) for every observed call this turn, so a repeating
         # multi-call cycle (A,B,A,B,...) is caught even though it resets the consecutive streak above.
         self._call_history: deque[tuple[ToolCallSignature, str, bool]] = deque(maxlen=_STALL_GUARD_CYCLE_HISTORY)
-        # tool_call_id -> spillover path, so a stub referencing a persisted-output preview can't dangle.
+        # tool_call_id -> saved file, so a stub referencing page one of a saved result can't dangle.
         self._persisted_result_paths: dict[str, str] = {}
         self._turn_web_search_count = 0
         self._turn_subagent_count = 0
@@ -529,7 +535,7 @@ class ToolCallGuardrailController:
 
     def _build_result_reference_stub(self, tool_name: str, args: Mapping[str, Any] | None) -> str:
         """Reference stub for a byte-identical duplicate result (tool + args preview)."""
-        args_preview = canonical_tool_args(_coerce_args(args))
+        args_preview = _acted_on_args(tool_name, _coerce_args(args))
         if len(args_preview) > _RESULT_STUB_ARGS_PREVIEW_CHARS:
             args_preview = args_preview[:_RESULT_STUB_ARGS_PREVIEW_CHARS] + "…"
         first_id = self._identical_streak_first_call_id
@@ -541,7 +547,8 @@ class ToolCallGuardrailController:
         )
         spill_path = self._persisted_result_paths.get(first_id) if first_id else None
         if spill_path:
-            stub += f"\n[The referenced result was persisted to: {spill_path} — page through it with read_file if you need the full content.]"
+            stub += (f"\n[The referenced result was saved in full; read it with "
+                     f"read_file(path={json.dumps(spill_path, ensure_ascii=False)}, char_offset=1).]")
         return stub
 
     def _check_loop_cap(

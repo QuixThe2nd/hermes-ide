@@ -245,7 +245,7 @@ CURATOR_DRY_RUN_BANNER = (
     "\n"
     "  • DO NOT call skill_manage with action=patch, create, delete, "
     "write_file, or remove_file.\n"
-    "  • skills_list and skill_view are FINE — read as much as you need.\n"
+    "  • skill_view is FINE — read as much as you need.\n"
     "\n"
     "Your output IS the deliverable. Produce the exact same "
     "human-readable summary and structured YAML block you would "
@@ -261,7 +261,7 @@ CURATOR_DRY_RUN_BANNER = (
 
 
 CURATOR_REVIEW_PROMPT = (
-    "You are running as Hermes' background skill CURATOR. This is an "
+    "You are running as Mesmer's background skill CURATOR. This is an "
     "UMBRELLA-BUILDING consolidation pass, not a passive audit and not a "
     "duplicate-finder.\n\n"
     "The goal of the skill collection is a LIBRARY OF CLASS-LEVEL "
@@ -381,7 +381,7 @@ CURATOR_REVIEW_PROMPT = (
     "and look for the NEXT umbrella opportunity. Don't stop after 3 "
     "merges.\n\n"
     "Your toolset:\n"
-    "  - skills_list, skill_view        — read the current landscape\n"
+    "  - skill_view                     — read the current landscape\n"
     "    READ BEFORE WRITE — enforced, not advisory. Before skill_manage "
     "action=patch, action=write_file on a file that already "
     "exists, or action=remove_file, call skill_view on that SAME target in "

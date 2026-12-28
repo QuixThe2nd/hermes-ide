@@ -2,7 +2,7 @@
 
 Covers the dispatch handle, non-blocking behavior, completion-event delivery
 onto the shared process_registry.completion_queue, the rich re-injection block
-formatting, capacity rejection, and crash handling.
+formatting, and crash handling.
 """
 
 import json
@@ -133,7 +133,7 @@ def test_dispatch_returns_immediately_without_blocking():
     t0 = time.monotonic()
     res = ad.dispatch_async_delegation(
         goal="g", context=None, toolsets=None, role="leaf", model="m",
-        session_key="", runner=runner, max_async_children=3,
+        session_key="", runner=runner,
     )
     elapsed = time.monotonic() - t0
 
@@ -158,7 +158,7 @@ def test_async_executor_workers_are_daemon_threads():
 
     res = ad.dispatch_async_delegation(
         goal="daemon check", context=None, toolsets=None, role="leaf", model="m",
-        session_key="", runner=runner, max_async_children=1,
+        session_key="", runner=runner,
     )
     assert res["status"] == "dispatched"
 
@@ -187,7 +187,7 @@ def test_completion_event_lands_on_shared_queue_with_session_key():
         goal="compute X", context="some context", toolsets=["web", "file"],
         role="leaf", model="test-model", session_key="agent:main:cli:dm:local",
         parent_session_id="20260703_parent_sid",
-        runner=runner, max_async_children=3,
+        runner=runner,
     )
     assert res["status"] == "dispatched"
 
@@ -209,7 +209,7 @@ def test_rich_reinjection_block_is_self_contained():
         goal="Compute the meaning of life",
         context="User is a philosopher. Respond tersely.",
         toolsets=["web"], role="leaf", model="test-model",
-        session_key="", runner=runner, max_async_children=3,
+        session_key="", runner=runner,
     )
     evt = _drain_one()
     assert evt is not None
@@ -225,29 +225,6 @@ def test_rich_reinjection_block_is_self_contained():
         "API calls: 7",
     ]:
         assert needle in text, f"missing {needle!r}"
-
-
-def test_dispatch_rejected_at_capacity():
-    ev = threading.Event()
-
-    def blocker():
-        ev.wait(timeout=60)
-        return {"status": "completed", "summary": "x"}
-
-    for i in range(2):
-        r = ad.dispatch_async_delegation(
-            goal=f"task{i}", context=None, toolsets=None, role="leaf",
-            model="m", session_key="", runner=blocker, max_async_children=2,
-        )
-        assert r["status"] == "dispatched"
-
-    r3 = ad.dispatch_async_delegation(
-        goal="task3", context=None, toolsets=None, role="leaf", model="m",
-        session_key="", runner=blocker, max_async_children=2,
-    )
-    assert r3["status"] == "rejected"
-    assert "capacity reached" in r3["error"]
-    ev.set()
 
 
 def test_interrupt_all_signals_running_children():
@@ -272,7 +249,7 @@ def test_interrupt_all_signals_running_children():
     r = ad.dispatch_async_delegation(
         goal="long task", context=None, toolsets=None, role="leaf",
         model="m", session_key="", runner=blocker,
-        interrupt_fn=interrupt_fn, max_async_children=3,
+        interrupt_fn=interrupt_fn,
     )
     n = ad.interrupt_all(reason="test")
     assert n == 1
@@ -286,26 +263,22 @@ def test_interrupt_all_signals_running_children():
     assert evt["status"] == "interrupted"
 
 
-def test_recycled_worker_thread_starts_next_delegation_uninterrupted():
-    """A cancelled delegation must not poison the pooled worker thread.
+def test_recycled_worker_thread_starts_next_delegation_uninterrupted(monkeypatch):
+    """A cancelled delegation must not poison the next thread with its ident.
 
-    ``_signal_runner_interrupt`` sets the worker thread's process-global
-    interrupt bit (the ``runner_tid`` channel) in addition to the tool's
-    ``interrupt_fn``. The daemon pool RECYCLES that thread for later
-    delegations, so a bit left set after a cancel made the next runner
-    begin already interrupted. The worker now clears the CURRENT thread's
-    bit immediately before invoking the runner and again in ``finally``
-    — never touching another runner's thread.
+    ``_signal_runner_interrupt`` sets the interrupt bit of the worker's thread
+    IDENT (the ``runner_tid`` channel) in addition to the tool's
+    ``interrupt_fn``, and the OS reuses idents. The worker clears the CURRENT
+    thread's bit immediately before invoking the runner and again in
+    ``finally`` — never touching another runner's thread.
     """
-    from tools.interrupt import is_interrupted
+    from tools.interrupt import is_interrupted, set_interrupt
 
     started1 = threading.Event()
     release = threading.Event()
     first_saw_interrupt = {}
-    threads_seen = []
 
     def first_runner():
-        threads_seen.append(threading.current_thread().ident)
         started1.set()
         # Wakes only because interrupt_fn fired; by then _signal_runner_
         # interrupt has already set THIS thread's bit, so the cancellation
@@ -317,17 +290,15 @@ def test_recycled_worker_thread_starts_next_delegation_uninterrupted():
                 "error": "cancelled"}
 
     def second_runner():
-        threads_seen.append(threading.current_thread().ident)
         return {
             "status": "completed",
             "summary": f"entry_interrupted={is_interrupted()}",
         }
 
-    # One worker: both delegations are guaranteed to share the thread.
     r1 = ad.dispatch_async_delegation(
         goal="first", context=None, toolsets=None, role="leaf", model="m",
         session_key="recycle-test", runner=first_runner,
-        interrupt_fn=release.set, max_async_children=1,
+        interrupt_fn=release.set,
     )
     assert r1["status"] == "dispatched"
     assert started1.wait(timeout=5), "first runner never started"
@@ -342,52 +313,42 @@ def test_recycled_worker_thread_starts_next_delegation_uninterrupted():
     # The cancellation really did set the worker thread's interrupt bit.
     assert first_saw_interrupt.get("value") is True
 
+    # The next worker gets a dead thread's ident with the bit still set.
+    spawn = ad.spawn_daemon
+    monkeypatch.setattr(ad, "spawn_daemon", lambda fn, **kw: spawn(lambda: (set_interrupt(True), fn()), **kw))
     r2 = ad.dispatch_async_delegation(
         goal="second", context=None, toolsets=None, role="leaf", model="m",
         session_key="recycle-test", runner=second_runner,
-        max_async_children=1,
     )
     assert r2["status"] == "dispatched"
     evt2 = _drain_for(r2["delegation_id"])
     assert evt2 is not None
 
-    # Same recycled worker thread, and the second runner began clean.
-    assert len(threads_seen) == 2
-    assert threads_seen[1] == threads_seen[0]
     assert evt2["summary"] == "entry_interrupted=False"
 
 
 def test_finalization_failure_still_clears_recycled_worker_interrupt(monkeypatch):
-    """A raising finalize must not strand the interrupt bit on the pooled thread.
+    """A raising finalize must not strand the interrupt bit on the thread's ident.
 
     The single-task ``_worker`` ran ``_finalize`` and then the current-thread
     interrupt wipe in ONE flat ``finally`` block, so a ``_finalize`` that
     raised (durable store failure mid-finalization) skipped the wipe and the
-    recycled worker carried a set bit into its NEXT delegation. The nested
-    ``try/finally`` guarantees the wipe regardless. Same shape for the batch
-    worker's ``_finalize_batch``.
+    next thread with that ident began interrupted. The nested
+    ``try/finally`` guarantees the wipe regardless.
     """
-    from tools.interrupt import is_interrupted, is_thread_interrupted, set_interrupt
-
-    real_push = ad._push_completion_event
-    pushes = {"n": 0}
+    from tools.interrupt import is_thread_interrupted, set_interrupt
 
     def exploding_push(record, result, status):
-        pushes["n"] += 1
-        if pushes["n"] == 1:
-            # Fail the FIRST finalization after it has claimed the record
-            # (stranding it in 'finalizing') but before its event publish.
-            raise RuntimeError("durable store exploded mid-finalization")
-        return real_push(record, result, status)
+        # Fail after finalization has claimed the record (stranding it in
+        # 'finalizing') but before its event publish.
+        raise RuntimeError("durable store exploded mid-finalization")
 
     monkeypatch.setattr(ad, "_push_completion_event", exploding_push)
 
     bit_set = threading.Event()
     release = threading.Event()
-    threads_seen = []
 
     def first_runner():
-        threads_seen.append(threading.current_thread().ident)
         # A /stop-style signal lands after the runner's last interrupt check
         # — exactly the set bit the post-finalize wipe exists for. Held
         # until the test has observed it so the True window cannot be missed.
@@ -396,18 +357,9 @@ def test_finalization_failure_still_clears_recycled_worker_interrupt(monkeypatch
         release.wait(timeout=30)
         return {"status": "interrupted", "summary": None, "error": "cancelled"}
 
-    def second_runner():
-        threads_seen.append(threading.current_thread().ident)
-        return {
-            "status": "completed",
-            "summary": f"entry_interrupted={is_interrupted()}",
-        }
-
-    # One worker: both delegations are guaranteed to share the thread.
     r1 = ad.dispatch_async_delegation(
         goal="first", context=None, toolsets=None, role="leaf", model="m",
         session_key="finalize-fail-test", runner=first_runner,
-        max_async_children=1,
     )
     assert r1["status"] == "dispatched"
 
@@ -431,25 +383,12 @@ def test_finalization_failure_still_clears_recycled_worker_interrupt(monkeypatch
     while time.monotonic() < deadline and is_thread_interrupted(tid):
         time.sleep(0.02)
     assert is_thread_interrupted(tid) is False, (
-        "interrupt bit survived a raising _finalize on the recycled worker"
+        "interrupt bit survived a raising _finalize"
     )
     with ad._records_lock:
         # Finalization really did raise mid-way: the record is stranded in
         # 'finalizing' (claimed, never finished) — not silently completed.
         assert ad._records[r1["delegation_id"]]["status"] == "finalizing"
-
-    # The next task on the same one-worker pool starts un-interrupted.
-    r2 = ad.dispatch_async_delegation(
-        goal="second", context=None, toolsets=None, role="leaf", model="m",
-        session_key="finalize-fail-test", runner=second_runner,
-        max_async_children=1,
-    )
-    assert r2["status"] == "dispatched"
-    evt2 = _drain_for(r2["delegation_id"])
-    assert evt2 is not None
-    assert len(threads_seen) == 2
-    assert threads_seen[1] == threads_seen[0]
-    assert evt2["summary"] == "entry_interrupted=False"
 
 
 def _fast_stale_monitor(monkeypatch, *, idle=0.15, in_tool=0.3, grace=0.15):
@@ -475,7 +414,7 @@ def test_stalled_runner_is_interrupted_then_finalized(monkeypatch):
     res = ad.dispatch_async_delegation(
         goal="stuck child", context=None, toolsets=None, role="leaf",
         model="m", session_key="", runner=stuck_runner,
-        interrupt_fn=interrupt_fn, max_async_children=1,
+        interrupt_fn=interrupt_fn,
         # Frozen progress token: the child never advances an API call.
         progress_fn=lambda: ((0, None), False),
     )
@@ -519,7 +458,7 @@ def test_progressing_runner_is_never_stalled(monkeypatch):
     res = ad.dispatch_async_delegation(
         goal="slow child", context=None, toolsets=None, role="leaf",
         model="m", session_key="", runner=slow_but_alive_runner,
-        max_async_children=1, progress_fn=progress_fn,
+        progress_fn=progress_fn,
     )
     assert res["status"] == "dispatched"
 
@@ -557,7 +496,7 @@ def test_stalling_runner_that_honors_interrupt_keeps_its_result(monkeypatch):
     res = ad.dispatch_async_delegation(
         goal="responsive child", context=None, toolsets=None, role="leaf",
         model="m", session_key="", runner=runner,
-        interrupt_fn=interrupted.set, max_async_children=1,
+        interrupt_fn=interrupted.set,
         progress_fn=lambda: ((3, None), False),
     )
     assert res["status"] == "dispatched"
@@ -587,7 +526,7 @@ def test_streaming_child_counts_as_alive(monkeypatch):
 
     res = ad.dispatch_async_delegation(
         goal="streaming child", context=None, toolsets=None, role="leaf",
-        model="m", session_key="", max_async_children=1,
+        model="m", session_key="",
         runner=lambda: (gate.wait(timeout=10), {"status": "completed", "summary": "streamed"})[1],
         progress_fn=progress_fn,
     )
@@ -612,7 +551,7 @@ def test_stalled_event_carries_structured_stall_metadata(monkeypatch):
 
     res = ad.dispatch_async_delegation(
         goal="stall metadata", context=None, toolsets=None, role="leaf",
-        model="m", session_key="", max_async_children=1,
+        model="m", session_key="",
         runner=lambda: {} if gate.wait(timeout=10) else {},
         progress_fn=lambda: ((0, "terminal"), True),
     )
@@ -639,7 +578,7 @@ def test_list_async_delegations_exposes_live_activity(monkeypatch):
 
     res = ad.dispatch_async_delegation(
         goal="live listing", context=None, toolsets=None, role="leaf",
-        model="m", session_key="", max_async_children=1,
+        model="m", session_key="",
         runner=lambda: {} if gate.wait(timeout=10) else {},
         progress_fn=lambda: (((3, "web_search", base_ts),), True),
     )
@@ -675,7 +614,7 @@ def test_in_tool_stall_uses_higher_threshold(monkeypatch):
 
     res = ad.dispatch_async_delegation(
         goal="long tool child", context=None, toolsets=None, role="leaf",
-        model="m", session_key="", runner=runner, max_async_children=1,
+        model="m", session_key="", runner=runner,
         # Frozen token but in_tool=True — a legitimately slow terminal
         # command / web fetch. Must NOT be stalled at the idle threshold.
         progress_fn=lambda: ((1, "terminal"), True),
@@ -874,38 +813,6 @@ def test_delegate_agent_background_uses_live_tui_agent_session_id(monkeypatch):
     assert evt["type"] == "async_delegation"
     assert evt["session_key"] == "post-compress-tip"
     assert evt["origin_ui_session_id"] == "origin-tab"
-
-
-def test_concurrent_dispatch_respects_capacity():
-    """Two threads racing dispatch with cap=1 must yield exactly one accept
-    (capacity check and record insert are atomic under the records lock)."""
-    gate = threading.Event()
-
-    def blocker():
-        gate.wait(timeout=60)
-        return {"status": "completed", "summary": "x"}
-
-    results = []
-    barrier = threading.Barrier(2)
-
-    def racer():
-        barrier.wait(timeout=5)
-        results.append(
-            ad.dispatch_async_delegation(
-                goal="race", context=None, toolsets=None, role="leaf",
-                model="m", session_key="", runner=blocker,
-                max_async_children=1,
-            )
-        )
-
-    threads = [threading.Thread(target=racer) for _ in range(2)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=10)
-    statuses = sorted(r["status"] for r in results)
-    assert statuses == ["dispatched", "rejected"]
-    gate.set()
 
 
 # ---------------------------------------------------------------------------
@@ -1116,7 +1023,7 @@ def test_batch_model_rejection_notice_requires_configured_model_in_text(monkeypa
 
 # ---------------------------------------------------------------------------
 # Per-group completion units: ungrouped tasks return alone, a `group` returns
-# together, and the units of one call share ONE capacity slot.
+# together.
 # ---------------------------------------------------------------------------
 
 def _grouped_fanout(monkeypatch, tasks, gates):
@@ -1182,25 +1089,6 @@ def test_ungrouped_task_completes_alone_and_group_completes_together(monkeypatch
     assert [r["task_index"] for r in _drain_one()["results"]] == [0]
 
 
-def test_units_of_one_call_share_a_single_capacity_slot():
-    """Splitting a call into per-task completions must not consume more pool capacity than the call did."""
-    gate = threading.Event()
-
-    def blocker():
-        gate.wait(timeout=60)
-        return {"results": [], "total_duration_seconds": 0}
-
-    common = dict(goals=["a", "b"], context=None, toolsets=None, role="leaf", model="m", session_key="",
-                  runner=blocker, max_async_children=1)
-    first = ad.dispatch_async_delegation_batch(delegation_id="deleg_call-1", task_indexes=[0], **common)
-    second = ad.dispatch_async_delegation_batch(delegation_id="deleg_call-2", task_indexes=[1],
-                                                slot_key="deleg_call-1", **common)
-    other = ad.dispatch_async_delegation_batch(delegation_id="deleg_other", **common)
-    assert (first["status"], second["status"], other["status"]) == ("dispatched", "dispatched", "rejected")
-    assert ad.active_task_count() == 2
-    gate.set()
-
-
 def test_multi_task_call_is_one_completion_unless_independent_completions(monkeypatch):
     """Default: a background fan-out returns as ONE message when every task is done, so an orchestrator
     is not woken N times per call; `group` is inert until delegation.independent_completions is on."""
@@ -1219,37 +1107,23 @@ def test_multi_task_call_is_one_completion_unless_independent_completions(monkey
     assert sorted(r["task_index"] for r in evt["results"]) == [0, 1, 2]
 
 
-def test_units_beyond_slot_count_still_start_and_are_not_stalled_while_queued(monkeypatch):
-    """Units of one call share a slot, so live units can exceed the slot cap; every unit must still get a worker,
-    and a unit must not be judged stalled for time it spent waiting to start."""
+def test_unit_that_has_not_started_is_not_judged_stalled(monkeypatch):
+    """The stall clock starts with the runner: a unit held up by a slow ledger write accrues no idle time."""
     _fast_stale_monitor(monkeypatch, idle=0.3, grace=0.2)
-    started, release = [], threading.Event()
-    frozen = lambda: (((0, None, None),), False)  # noqa: E731 - child never progresses => token never changes
+    persist, seen = ad._persist_dispatch, []
 
-    def blocker(uid):
-        def run():
-            started.append(uid)
-            release.wait(timeout=10)
-            return {"results": [{"task_index": 0, "status": "completed"}], "total_duration_seconds": 0}
-        return run
+    def slow_persist(record):
+        time.sleep(0.7)  # > idle + grace with the runner still waiting for this row
+        with ad._records_lock:
+            seen.append(ad._records["deleg_q"]["status"])
+        persist(record)
 
-    common = dict(goals=["x"], context=None, toolsets=None, role="leaf", model="m", session_key="", max_async_children=1)
-    ad.dispatch_async_delegation_batch(delegation_id="deleg_c-1", runner=blocker("c-1"), progress_fn=frozen, **common)
-    ad.dispatch_async_delegation_batch(delegation_id="deleg_c-2", runner=blocker("c-2"), slot_key="deleg_c-1", **common)
-    deadline = time.monotonic() + 2.0
-    while len(started) < 2 and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert sorted(started) == ["c-1", "c-2"]  # second unit started despite a 1-slot pool
-
-    # A unit whose runner has NOT started yet must not accrue stall time: pin the pool so it stays queued.
-    monkeypatch.setattr(ad, "_get_executor", lambda n: ad._executor)
-    ad.dispatch_async_delegation_batch(delegation_id="deleg_q", runner=blocker("q"), progress_fn=frozen,
-                                       **{**common, "max_async_children": 3})
-    time.sleep(0.7)  # > idle + grace with the unit still queued
-    with ad._records_lock:
-        assert ad._records["deleg_q"]["status"] == "running"
-    assert "q" not in started
-    release.set()
+    monkeypatch.setattr(ad, "_persist_dispatch", slow_persist)
+    ad.dispatch_async_delegation_batch(
+        delegation_id="deleg_q", goals=["x"], context=None, toolsets=None, role="leaf", model="m", session_key="",
+        runner=lambda: {"results": [], "total_duration_seconds": 0}, progress_fn=lambda: (((0, None, None),), False))
+    assert seen == ["running"]
+    assert _drain_for("deleg_q")["status"] != "stalled"
 
 
 def test_child_finished_before_crash_is_recovered_with_its_result(tmp_path):
@@ -1320,14 +1194,14 @@ def test_connect_creates_state_db_0o600_under_permissive_umask(tmp_path, monkeyp
 def test_persist_failure_still_delivers_result_and_frees_slot(monkeypatch):
     """A failing terminal durable write (locked/full state.db) must not eat the completion
     event or park the record on ``finalizing`` (#76605, #112030): the event is the only delivery
-    path and ``finalizing`` counts against ``max_concurrent_children`` forever."""
+    path and ``finalizing`` counts as live forever."""
     def boom(event, result):
         raise RuntimeError("database is locked")
 
     monkeypatch.setattr(ad, "_persist_completion", boom)
     res = ad.dispatch_async_delegation(
         goal="g", context=None, toolsets=None, role="leaf", model="m", session_key="",
-        runner=lambda: {"status": "completed", "summary": "done"}, max_async_children=1,
+        runner=lambda: {"status": "completed", "summary": "done"},
     )
     evt = _drain_for(res["delegation_id"])
 

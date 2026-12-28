@@ -45,6 +45,17 @@ def test_rewind_default_one_turn(store):
     assert [m["role"] for m in active] == ["user", "assistant", "user", "assistant"]
 
 
+def test_only_messages_the_conversation_still_holds_count_as_already_saved(store):
+    """A resent message must be saved again after a rewind, but not after compaction."""
+    sid = _seed(store, "gw-saved", turns=0)
+    store._db.append_message(sid, "user", "summarised", platform_message_id="m1")
+    store._db.archive_and_compact(sid, [{"role": "assistant", "content": "summary"}])
+    store._db.append_message(sid, "user", "live", platform_message_id="m2")
+    assert store.has_platform_message_id(sid, "m1") and store.has_platform_message_id(sid, "m2")
+    store.rewind_session(sid)
+    assert store.has_platform_message_id(sid, "m1") and not store.has_platform_message_id(sid, "m2")
+
+
 def test_rewind_n_turns(store):
     sid = _seed(store, "gw-2")
     res = store.rewind_session(sid, 2)
@@ -52,6 +63,14 @@ def test_rewind_n_turns(store):
     assert res["target_text"] == "q2"
     assert res["rewound_count"] == 4  # q2,a2,q3,a3
     assert len(store.load_transcript(sid)) == 2  # q1,a1
+
+
+def test_rewind_to_a_named_turn(store):
+    sid = _seed(store, "gw-row")
+    q2 = store._db.get_messages(sid)[2]["id"]
+    assert store.rewind_session(sid, target_row=q2)["turns_undone"] == 2
+    assert store.rewind_session(sid, target_row=q2) is None  # already removed: nothing else goes
+    assert [m["content"] for m in store.load_transcript(sid)] == ["q1", "a1"]
 
 
 def test_rewind_pins_raw_active_ids_when_projection_hides_review_harness(store):

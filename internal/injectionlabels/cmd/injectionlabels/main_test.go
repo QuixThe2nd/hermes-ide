@@ -40,10 +40,79 @@ func TestRunDecodesEveryOpShape(t *testing.T) {
 			`["🗂️ Injecting pkg/AGENTS.md"]`,
 		},
 		{
-			"continuation",
-			`{"op":"continuation","kinds":["spillover"],"meta":{"spillover":"result.txt"},` +
-				`"default":"📦 Large tool result saved to disk (result.txt)"}`,
-			`"📄 Large tool result saved to disk (continued)"`,
+			"heading_saved_notes_ignores_recalled_count",
+			`{"op":"heading","kinds":["saved_notes"],"memory_sourced":true,` +
+				`"recalled_count":2}`,
+			`["📌 Injecting saved notes"]`,
+		},
+		{
+			"llm_call_heading_first_attempt",
+			`{"op":"llm_call_heading","model":"gpt-5.2","attempt":1}`,
+			`"📤 Sending to gpt-5.2"`,
+		},
+		{
+			"llm_call_heading_retry",
+			`{"op":"llm_call_heading","model":"gpt-5.2","attempt":2}`,
+			`"📤 Sending to gpt-5.2 (retry 2)"`,
+		},
+		{
+			"llm_call_heading_bare_label",
+			`{"op":"llm_call_heading"}`,
+			`"📤 Sending to LLM provider"`,
+		},
+		{
+			"llm_call_gate_open",
+			`{"op":"llm_call_gate","tool_progress":true,"run_current":true,"interrupted":false}`,
+			`true`,
+		},
+		{
+			"llm_call_gate_progress_off",
+			`{"op":"llm_call_gate","tool_progress":false,"run_current":true,"interrupted":false}`,
+			`false`,
+		},
+		{
+			"llm_call_gate_interrupted",
+			`{"op":"llm_call_gate","tool_progress":true,"run_current":true,"interrupted":true}`,
+			`false`,
+		},
+		{
+			"llm_call_gate_missing_keys_default_closed",
+			`{"op":"llm_call_gate"}`,
+			`false`,
+		},
+		{
+			"llm_call_retry_continues",
+			`{"op":"llm_call_retry","base_request_id":"t:api:3","current_request_id":"t:api:3",` +
+				`"base_attempt":1,"extra":1}`,
+			`{"attempt":2,"emit":true}`,
+		},
+		{
+			"llm_call_retry_stale_base_silent",
+			`{"op":"llm_call_retry","base_request_id":"t:api:3","current_request_id":"t:api:4",` +
+				`"base_attempt":1,"extra":1}`,
+			`{"attempt":0,"emit":false}`,
+		},
+		{
+			"llm_call_retry_missing_keys_default_closed",
+			`{"op":"llm_call_retry"}`,
+			`{"attempt":0,"emit":false}`,
+		},
+		{
+			"text_queue_gate_open",
+			`{"op":"text_queue_gate","tool_progress":true,"has_queue":true,` +
+				`"native_cards":false,"can_edit":true}`,
+			`true`,
+		},
+		{
+			"text_queue_gate_native_cards",
+			`{"op":"text_queue_gate","tool_progress":true,"has_queue":true,` +
+				`"native_cards":true,"can_edit":true}`,
+			`false`,
+		},
+		{
+			"text_queue_gate_missing_keys_default_closed",
+			`{"op":"text_queue_gate"}`,
+			`false`,
 		},
 		{
 			"classify",
@@ -54,12 +123,6 @@ func TestRunDecodesEveryOpShape(t *testing.T) {
 			"steer_card",
 			`{"op":"steer_card","text":"turn left"}`,
 			cardJSON("steer", "turn left", "user"),
-		},
-		{
-			"spillover_card",
-			`{"op":"spillover_card","stub":"<persisted-output>/tmp/s</persisted-output>"}`,
-			cardJSON("spillover", "<persisted-output>/tmp/s</persisted-output>",
-				"tool_result"),
 		},
 		{
 			"subdirectory_card",
@@ -99,17 +162,6 @@ func TestRunDecodesEveryOpShape(t *testing.T) {
 			`{"op":"compaction_summary","before":[],` +
 				`"after":[{"role":"user","content":"[CONTEXT SUMMARY]: x"}]}`,
 			`{"summary":"[CONTEXT SUMMARY]: x","changed":true}`,
-		},
-		{
-			"spilled_stub_string",
-			`{"op":"spilled_stub","text":"<persisted-output>x</persisted-output>"}`,
-			`{"stub":"<persisted-output>x</persisted-output>","found":true}`,
-		},
-		{
-			"spilled_stub_parts",
-			`{"op":"spilled_stub","parts":[{"type":"text","text":"clean"},` +
-				`{"type":"text","text":"<persisted-output>y"}]}`,
-			`{"stub":"<persisted-output>y","found":true}`,
 		},
 	}
 	for _, c := range cases {

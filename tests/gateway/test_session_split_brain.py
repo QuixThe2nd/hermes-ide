@@ -25,7 +25,7 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import (
     BasePlatformAdapter,
 )
-from gateway.platforms.event import MessageEvent, MessageType
+from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, build_session_key
 
@@ -209,6 +209,22 @@ class TestStaleSessionLockSelfHeal:
             "stale lock trapped a normal message — split-brain not healed"
         )
 
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("dropped_by", ["heal", "cancel"])
+    async def test_result_dropped_with_the_lock_is_handed_back(self, dropped_by):
+        """Nothing else would settle a background result once it is out of the waiting slot."""
+        adapter, sk, settled = _make_adapter(), _session_key(), []
+        adapter._pending_messages[sk] = event = _make_event("background result")
+        event._gateway_replay_completion = settled.append
+        adapter._active_sessions[sk] = asyncio.Event()
+        adapter._session_tasks[sk] = done = asyncio.create_task(asyncio.sleep(0))
+        await done
+        if dropped_by == "heal":
+            assert adapter._heal_stale_session_lock(sk)
+        else:
+            await adapter.cancel_session_processing(sk)
+        assert (settled, adapter._pending_messages) == ([ProcessingOutcome.DEFERRED], {})
 
     @pytest.mark.asyncio
     async def test_cleanup_releases_and_deletes_when_guard_matches(self):

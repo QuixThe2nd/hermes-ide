@@ -90,11 +90,26 @@ class TestSupportsMediaInToolResults:
         assert _supports_media_in_tool_results("", "anything") is False
         assert _supports_media_in_tool_results(None, "anything") is False  # type: ignore[arg-type]
 
+    def _register_veto_profile(self):
+        """Synthetic profile declaring the tool-message veto (the bundled xiaomi
+        profile that motivated #89981 was removed in db4ffa2532, #719)."""
+        from providers import _REGISTRY, register_provider
+        from providers.base import ProviderProfile
+
+        register_provider(ProviderProfile(
+            name="fakevendor-veto", display_name="Fake Veto",
+            supports_vision=True, supports_vision_tool_messages=False,
+        ))
+        self._veto_registry = _REGISTRY
+
     def test_profile_tool_message_veto_overrides_supports_vision(self):
         """supports_vision_tool_messages=False is a hard veto even when the
-        profile declares supports_vision=True (xiaomi/MiMo 400s on list-type
-        tool-result content, #89981)."""
-        assert _supports_media_in_tool_results("xiaomi", "mimo-v2.5") is False
+        profile declares supports_vision=True (#89981)."""
+        self._register_veto_profile()
+        try:
+            assert _supports_media_in_tool_results("fakevendor-veto", "m1") is False
+        finally:
+            self._veto_registry.pop("fakevendor-veto", None)
 
     def test_profile_veto_applies_even_when_vision_capable_lookup_agrees(self):
         """A capability source marking the model vision-capable must not
@@ -103,7 +118,8 @@ class TestSupportsMediaInToolResults:
         from agent.auxiliary_client import set_runtime_main, clear_runtime_main
         from agent import image_routing
 
-        set_runtime_main("xiaomi", "mimo-v2.5")
+        self._register_veto_profile()
+        set_runtime_main("fakevendor-veto", "m1")
         try:
             with patch.object(
                 image_routing, "decide_image_input_mode", return_value="native"
@@ -113,14 +129,16 @@ class TestSupportsMediaInToolResults:
                 assert _should_use_native_vision_fast_path() is False
         finally:
             clear_runtime_main()
+            self._veto_registry.pop("fakevendor-veto", None)
 
-    def test_openrouter_xiaomi_route_vetoes_native_fast_path(self):
-        """A vision-capable catalog entry cannot override a routed Xiaomi veto."""
+    def test_aggregator_route_to_veto_profile_vetoes_native_fast_path(self):
+        """A vision-capable catalog entry cannot override a routed target's veto."""
         from tools.vision_tools import _should_use_native_vision_fast_path
         from agent.auxiliary_client import set_runtime_main, clear_runtime_main
         from agent import image_routing
 
-        set_runtime_main("openrouter", "xiaomi/mimo-v2.5")
+        self._register_veto_profile()
+        set_runtime_main("openrouter", "fakevendor-veto/m1")
         try:
             with patch.object(
                 image_routing, "decide_image_input_mode", return_value="native"
@@ -130,6 +148,7 @@ class TestSupportsMediaInToolResults:
                 assert _should_use_native_vision_fast_path() is False
         finally:
             clear_runtime_main()
+            self._veto_registry.pop("fakevendor-veto", None)
 
 
 # ─── _build_native_vision_tool_result ────────────────────────────────────────

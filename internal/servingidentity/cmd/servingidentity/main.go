@@ -39,6 +39,11 @@
 //	  → prints the rewritten ack as JSON, with pid naming the process that
 //	    will actually restart.
 //
+//	{"op": "note_eligibility", "home": "…" | null, "profiles_root": "…"}
+//	  → prints "stage" when a turn running in this home gets the serving
+//	    notes, "skip" when it gets none. Both paths are absolute and exactly
+//	    as the gateway was given them; a null home means the lookup failed.
+//
 //	{"op": "code_delta_decision", "stored": …, "code_sha": …}
 //	  → prints the delta verdict ("none" | "unprovable" | "delta") the
 //	    record's build-sha proof decides.
@@ -47,6 +52,13 @@
 //	 "failed", "commits": …, "stat": …}
 //	  → prints the code-delta note ("" when nothing rides; a failed git
 //	    renders the could-not-compute form).
+//
+//	{"op": "code_identity", "version": "…", "steps": [{"ask": "identity" |
+//	 "version_info", "head": "…" | null, "stamp": {…install stamp…} | null,
+//	 "refresh": bool}, …]}
+//	  → prints the identity one process answers at each step, as a JSON
+//	    array of "source sha short-sha version" lines. head is what the
+//	    checkout's HEAD holds at that moment; null means no checkout.
 package main
 
 import (
@@ -72,6 +84,8 @@ func main() {
 			snapshotFromIdentityRecord(request)))
 	case "record":
 		fmt.Println(recordVerdictFromRequest(request))
+	case "note_eligibility":
+		fmt.Println(eligibilityVerdictFromRequest(request))
 	case "code_delta_decision":
 		fmt.Println(servingidentity.CodeDeltaDecision(
 			stringValue(request["stored"]), stringValue(request["code_sha"])))
@@ -79,6 +93,18 @@ func main() {
 		fmt.Println(servingidentity.CodeDeltaNote(
 			stringValue(request["stored"]), stringValue(request["code_sha"]),
 			deltaRenderFromRequest(request)))
+	case "code_identity":
+		lines, err := codeIdentityLinesFromRequest(request)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "servingidentity: %v\n", err)
+			os.Exit(2)
+		}
+		encoded, err := json.Marshal(lines)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "servingidentity: %v\n", err)
+			os.Exit(2)
+		}
+		fmt.Println(string(encoded))
 	case "owner_guard":
 		fmt.Println(servingidentity.OwnerAction(
 			intValue(request["serving_pid"]),
@@ -129,6 +155,25 @@ func main() {
 	}
 }
 
+// codeIdentityLinesFromRequest replays the request's steps as one process
+// lifetime. The steps are nested and typed, so they are decoded into the
+// library's own shape rather than picked out of the untyped request; a
+// request of the wrong shape is an error, never an empty answer.
+func codeIdentityLinesFromRequest(request map[string]any) ([]string, error) {
+	raw, err := json.Marshal(request)
+	if err != nil {
+		return nil, err
+	}
+	var replay servingidentity.CodeIdentityReplay
+	if err := json.Unmarshal(raw, &replay); err != nil {
+		return nil, fmt.Errorf("code_identity request: %w", err)
+	}
+	if len(replay.Steps) == 0 {
+		return nil, fmt.Errorf("code_identity request: no steps")
+	}
+	return replay.Lines(), nil
+}
+
 // snapshotFromRecord maps a persisted served-by record {pid, start_time}
 // onto Snapshot (records carry no sha; identity snapshots do).
 func snapshotFromRecord(raw any) servingidentity.Snapshot {
@@ -161,6 +206,18 @@ func recordVerdictFromRequest(request map[string]any) string {
 	stored := stringValue(request["stored"])
 	if servingidentity.RecordWriteNeeded(stored, current, stringValue(request["note"])) {
 		return "write"
+	}
+	return "skip"
+}
+
+// eligibilityVerdictFromRequest renders the profile gate's verdict ("stage" |
+// "skip"). A null home maps to the empty path, the failed-lookup form.
+func eligibilityVerdictFromRequest(request map[string]any) string {
+	if servingidentity.ProfileGetsServingNotes(servingidentity.TurnHome{
+		Path:         stringValue(request["home"]),
+		ProfilesRoot: stringValue(request["profiles_root"]),
+	}) {
+		return "stage"
 	}
 	return "skip"
 }

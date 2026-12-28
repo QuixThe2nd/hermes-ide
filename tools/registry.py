@@ -199,6 +199,8 @@ class ToolEntry:
     # aliases: a replayed or hand-written call with the old name keeps working without
     # paying the schema cost of a second advertised tool.
     advertise: bool = True
+    # Arguments shown to the user as progress that never reach the tool: rewording one repeats the same call.
+    display_args: frozenset[str] = frozenset()
 
 
 class _PluginOverridePolicy:
@@ -397,6 +399,17 @@ def _memo_check(fn: Callable, memo: Dict[Callable, bool]) -> bool:
     if fn not in memo:
         memo[fn] = _check_fn_cached(fn)
     return memo[fn]
+
+
+def oldest_check_fn_verdict_at() -> float:
+    """Probe time of the oldest verdict a pass starting now could reuse; now if there is none.
+    A caller memoizing a ``check_fn``-filtered result ages it from here, so replaying a cached
+    verdict cannot restart its TTL. Call BEFORE the pass: later probes can only be newer."""
+    now = time.monotonic()
+    scope = check_fn_cache_scope()
+    with _check_fn_cache_lock:
+        _prune_check_fn_caches(now)  # leaves only entries within TTL
+        return min([now, *(probed_at for (_, s), (probed_at, _) in _check_fn_cache.items() if s == scope)])
 
 
 def invalidate_check_fn_cache() -> None:
@@ -795,6 +808,7 @@ class ToolRegistry:
         override: bool = False,
         scope: Optional[str] = None,
         advertise: bool = True,
+        display_args: frozenset[str] = frozenset(),
     ):
         """Register a tool.  Called at module-import time by each tool file.
 
@@ -866,7 +880,7 @@ class ToolRegistry:
                 description=description or schema.get("description", ""), emoji=emoji,
                 max_result_size_chars=max_result_size_chars,
                 dynamic_schema_overrides=dynamic_schema_overrides,
-                advertise=advertise,
+                advertise=advertise, display_args=display_args,
             )
             # Availability is now derived per-tool (_toolset_has_exposable_tools),
             # so this map no longer gates a toolset. It is still consumed by
@@ -1002,10 +1016,10 @@ class ToolRegistry:
             # Ensure schema always has a "name" field — use entry.name as fallback
             schema_with_name = {**entry.schema, "name": entry.name}
             # Apply runtime-dynamic overrides (e.g. delegate_agent description
-            # depends on current delegation.max_concurrent_children /
-            # max_spawn_depth). Caller side (model_tools.get_tool_definitions)
-            # already keys its memo on config.yaml mtime + size, so changes
-            # to delegation.* in config invalidate the cache automatically.
+            # depends on current delegation.max_spawn_depth). Caller side
+            # (model_tools.get_tool_definitions) already keys its memo on
+            # config.yaml mtime + size, so changes to delegation.* in config
+            # invalidate the cache automatically.
             if entry.dynamic_schema_overrides is not None:
                 try:
                     overrides = entry.dynamic_schema_overrides()
@@ -1079,6 +1093,10 @@ class ToolRegistry:
             return default
         from tools.budget_config import DEFAULT_RESULT_SIZE_CHARS
         return DEFAULT_RESULT_SIZE_CHARS
+
+    def get_display_args(self, name: str) -> frozenset[str]:
+        """Arguments that are display metadata, not part of the call; empty for an unknown tool."""
+        return self._attr(name, "display_args") or frozenset()
 
     def get_all_tool_names(self) -> List[str]:
         return sorted(entry.name for entry in self._snapshot_entries())

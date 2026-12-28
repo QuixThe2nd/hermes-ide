@@ -17,6 +17,7 @@ import logging
 import os
 import socket
 import struct
+import sys
 import tempfile
 import uuid
 from collections import OrderedDict
@@ -26,6 +27,7 @@ from typing import Any, Awaitable, Callable, Dict, Optional
 import psutil
 
 from agent.async_utils import consume_detached_task_result
+from gateway.edit_rollback import event_identity, frame_type
 from gateway.generations import (
     AttachedGeneration,
     RoutingState,
@@ -33,11 +35,18 @@ from gateway.generations import (
     register_decision,
     route_choice,
 )
+from gateway.generations_receipts import DeliveryLedger
 from hermes_constants import get_default_hermes_root
 
 logger = logging.getLogger(__name__)
 
 Delivery = Callable[[str, Dict[str, Any]], Awaitable[None]]
+
+# Delivery provenance retained per session; far above any drain queue depth,
+# so only long-served deliveries that can no longer be handed back — or whose
+# ambiguous write can no longer be receipt-confirmed — age out (fail closed
+# to retain-and-replay, never to silent loss).
+_LEDGER_CAPACITY_PER_SESSION = 1024
 
 
 def _pid_gone(pid: Optional[int]) -> bool:
@@ -72,9 +81,17 @@ class DiscordSessionRouter:
         self._owners: Dict[str, str] = {}
         self._versions: Dict[str, int] = {}
         self._current: Optional[str] = None
+        self._handoff_consumed: Dict[str, Dict[tuple, str]] = {}
+        # session → version → stamped delivery attempt (recipient, event
+        # identity, receipt state): the provenance a per-event handoff must
+        # match AND the record a delivery receipt resolves an ambiguous write
+        # against. Stamped BEFORE the socket write (see _route_locked).
+        self._ledger = DeliveryLedger(max_per_session=_LEDGER_CAPACITY_PER_SESSION)
         self._undelivered: list[Dict[str, Any]] = []
         self._store_path: Optional[Path] = None
         self._lock = asyncio.Lock()
+        # Strong references to router-owned work whose caller was cancelled.
+        self._owned_tasks: set[asyncio.Future] = set()
         self._transport = transport
         self._version_field = version_field
         self._handoff_field = f"{version_field}_handoffs"
@@ -151,8 +168,14 @@ class DiscordSessionRouter:
             return False
         if version is not None and self._versions.get(session_key) != version:
             return False
+        # Release ownership ONLY. The version counter and the consumed-handoff
+        # ledger must outlive every owner's cleanup: a still-draining
+        # predecessor can hand off a queued event — or retry a handoff whose
+        # ack was lost — after the successor's idle session unregistered, and
+        # deleting either piece would refuse that handoff forever or re-route
+        # an already-consumed event. Ownership alone gates where NEW events
+        # route, so retaining the counter changes nothing for fresh traffic.
         del self._owners[session_key]
-        self._versions.pop(session_key, None)
         return True
 
     async def register(self, session_key: str, generation_id: str) -> Dict[str, Any]:
@@ -208,8 +231,15 @@ class DiscordSessionRouter:
                 delivered_record["_hub_generation_changed"] = True
                 delivered_record["_hub_previous_generation"] = previous_owner
                 delivered_record["_hub_previous_pid"] = self._client_pids.get(previous_owner)
+            # Stamp BEFORE the write: a failed write or a drain cancelled
+            # after the bytes left is ambiguous — the frame may already have
+            # reached the generation. The ledger entry is what a later
+            # delivery receipt (or a handback of the ambiguous copy)
+            # resolves against.
+            self._ledger.record(
+                session_key, version, generation, self._event_identity(record))
             await self._clients[generation](session_key, delivered_record)
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             # A gateway that was SIGKILLed cannot have received anything. Its
             # socket write fails before the server notices EOF, so drop that
             # generation now and route to a live one instead of parking the
@@ -225,6 +255,10 @@ class DiscordSessionRouter:
                     session_key, record, excluded=excluded | {generation},
                 )
             # Do not send a possibly-received event to a second generation.
+            # Cancellation is the same ambiguity: callers are shielded (see
+            # _router_owned), so the callback itself or loop teardown stopped
+            # it at an unknown point — possibly after its bytes were written.
+            # Swallowing it keeps the outcome "delivered or retained".
             self._hold(record)
             logger.exception("%s hub retained an event for %s after delivery failed", self._transport, session_key)
             return None
@@ -235,13 +269,135 @@ class DiscordSessionRouter:
         if not session_key:
             raise ValueError("session_key is required")
         excluded = frozenset(str(item) for item in record.get(self._handoff_field) or [])
-        async with self._lock:
-            return await self._route_locked(session_key, record, excluded=excluded)
+
+        async def locked() -> Optional[str]:
+            async with self._lock:
+                return await self._route_locked(session_key, record, excluded=excluded)
+        return await self._router_owned(locked())
+
+    def _router_owned(self, work: Awaitable[Any]) -> Awaitable[Any]:
+        """Run routing — lock wait, delivery, outcome bookkeeping — to completion.
+
+        A cancelled caller (RPC handler, inbound adapter task) only stops
+        waiting; the work it started still delivers or retains the event and
+        records that outcome, so a retry never acknowledges a half-done route.
+        """
+        task = asyncio.ensure_future(work)
+        self._owned_tasks.add(task)
+        task.add_done_callback(self._owned_tasks.discard)
+        task.add_done_callback(consume_detached_task_result)
+        return asyncio.shield(task)
+
+    @staticmethod
+    def _event_identity(record: Dict[str, Any]) -> tuple[str, str]:
+        """The original message's identity, stable across client re-serialization.
+
+        The platform message id when the DELIVERED record carries one; a
+        delivery without it (sparse fixtures, synthetic events) falls back to
+        the text, which the client's full re-serialization preserves even when
+        it adds fields — a message id included — the delivery never had.
+        """
+        event = record.get("event")
+        event = event if isinstance(event, dict) else {}
+        return event_identity(event.get("edit_id"), event.get("message_id"), str(event.get("text") or ""))
+
+    def _issued_matches(self, session_key: str, event_version: int,
+                        generation_id: str, record: Dict[str, Any]) -> bool:
+        """Was ``event_version`` delivered to ``generation_id`` carrying this message?"""
+        entry = self._ledger.get(session_key, event_version)
+        if entry is None or entry.recipient != generation_id:
+            return False
+        event = record.get("event")
+        event = event if isinstance(event, dict) else {}
+        # Compare on the DELIVERY's identity kind: the client's full
+        # re-serialization may add a message id the sparse delivery lacked.
+        return str(event.get(entry.kind) or "") == entry.value
+
+    def _legacy_event_version(self, session_key: str, generation_id: str, version: int,
+                              record: Dict[str, Any],
+                              current: Optional[int]) -> tuple[bool, Optional[int]]:
+        """Resolve a legacy (no ``event_version``) handoff to its delivery's stamp.
+
+        Old clients send only their cached session version, which falls
+        behind the moment their own first handoff advances the session. The
+        hub still knows what it delivered: a record whose platform message id
+        was issued to exactly this generation (and not yet handed back), or
+        whose identical event this generation already handed off, resolves to
+        that version and takes the stamped admission path — routed once,
+        retries acknowledged through the consumed ledger. Text alone never
+        resolves (identical-text deliveries are indistinguishable), so such
+        records, unknown ids and ambiguous matches keep the equality fence.
+        Returns ``(admissible, event_version)``; ``None`` means equality fence.
+        """
+        if current is None or not 0 < version <= current:
+            return False, None
+        identity = self._event_identity(record)
+        if identity[0] != "message_id":
+            return True, None
+        fingerprint = self._handoff_fingerprint(record)
+        matches = [
+            (recipient, consumed_version)
+            for (recipient, consumed_version), consumed_fingerprint
+            in self._handoff_consumed.get(session_key, {}).items()
+            if consumed_fingerprint == fingerprint
+        ] + [
+            (recipient, issued_version)
+            for issued_version, recipient
+            in self._ledger.find_identity(session_key, identity)
+        ]
+        owned = [stamp for recipient, stamp in matches if recipient == generation_id]
+        if len(owned) == 1:
+            # A cache older than the delivery it presents is a conflict.
+            return owned[0] <= version, owned[0]
+        if not owned and matches:
+            # Issued to (or handed back by) another generation: a sibling's
+            # record is not provenance, whatever cache it presents.
+            return False, None
+        return True, None
+
+    def _handoff_fingerprint(self, record: Dict[str, Any]) -> str:
+        """Stable identity of the handed-off event across client re-serialization.
+
+        The client re-flattens the event on every handoff attempt, so the
+        volatile envelope field it regenerates (the queue timestamp) and the
+        hub's own stamps (version, handoff trail) are excluded; everything
+        that identifies the ORIGINAL delivery — source, event payload,
+        timestamps — stays in. A retry of the same event fingerprints
+        identically; a different record reusing its token does not.
+        """
+        stable = {
+            key: value for key, value in record.items()
+            if key not in ("queued_at", self._handoff_field, self._version_field)
+        }
+        return hashlib.sha256(
+            json.dumps(stable, sort_keys=True, separators=(",", ":"),
+                       default=str).encode("utf-8")
+        ).hexdigest()
 
     async def handoff(self, session_key: str, generation_id: str,
                       version: int, record: Dict[str, Any], *,
-                      target_pid: Optional[int] = None) -> bool:
-        """Return an admitted event to the hub without revisiting a generation."""
+                      target_pid: Optional[int] = None,
+                      event_version: Optional[int] = None) -> bool:
+        """Return an admitted event to the hub without revisiting a generation.
+
+        ``event_version`` is the hub version stamped on THIS event's original
+        delivery; clients from before the stale-version fix omit it and send
+        only ``version`` (their latest cached session version). Such a record
+        is resolved to its delivery's stamp by unique platform message id and
+        recipient (``_legacy_event_version``); anything unresolvable keeps
+        the plain equality fence, which refuses a stale cache. Fenced on the
+        per-event version instead, a predecessor whose cache fell behind —
+        the successor owns and advanced the session, including via the
+        predecessor's own earlier handoffs — re-admits its unserved event:
+        it is routed once under the lock, and the (generation, event_version)
+        token is remembered WITH the event's fingerprint, so a retried
+        handoff of the SAME event (its ack was lost) is acknowledged without
+        a duplicate delivery while a different record reusing the token is a
+        conflict and refuses. An ``event_version`` the hub never issued
+        conflict, not staleness, and still refuses rather than overwriting
+        the newer session. Non-positive versions are never issued by the hub
+        and refuse before any token acknowledgement or routing.
+        """
         if not session_key:
             raise ValueError("session_key is required")
         visited = list(dict.fromkeys([
@@ -250,34 +406,141 @@ class DiscordSessionRouter:
         ]))
         handed_record = dict(record)
         handed_record[self._handoff_field] = visited
+        return await self._router_owned(self._handoff_fenced(
+            session_key, generation_id, version, record, handed_record, visited,
+            target_pid=target_pid, event_version=event_version,
+        ))
+
+    async def _handoff_fenced(self, session_key: str, generation_id: str,
+                              version: int, record: Dict[str, Any],
+                              handed_record: Dict[str, Any], visited: list[str], *,
+                              target_pid: Optional[int],
+                              event_version: Optional[int]) -> bool:
         async with self._lock:
-            if self._versions.get(session_key) != version:
+            current = self._versions.get(session_key)
+            if event_version is None:
+                admissible, event_version = self._legacy_event_version(
+                    session_key, generation_id, version, record, current,
+                )
+                if not admissible:
+                    return False
+            if event_version is not None:
+                event_version = int(event_version)
+                if event_version <= 0:
+                    # The hub stamps versions from 1; a non-positive
+                    # event_version was never issued. Refuse it before the
+                    # retry-token ack so it neither acknowledges nor routes,
+                    # and never enters the consumed ledger.
+                    return False
+                token = (generation_id, event_version)
+                fingerprint = self._handoff_fingerprint(record)
+                consumed = self._handoff_consumed.get(session_key, {})
+                if token in consumed:
+                    # Routed already; the ack never reached the client.
+                    # Acknowledge only the identical original event — a
+                    # different record reusing the token is a conflict.
+                    return consumed[token] == fingerprint
+                if current is None or current < event_version:
+                    return False
+                # Only the generation the hub delivered this version to may
+                # hand it back, and only for the message it carried: a sibling
+                # replaying another generation's stamp, a register-only
+                # version, or a different message under a real stamp would
+                # otherwise route a second copy of an event already in flight.
+                if not self._issued_matches(session_key, event_version, generation_id, record):
+                    return False
+            elif current != version:
                 return False
             if target_pid is not None and not handoff_eligible(
                 self._routing_state(), visited=visited, target_pid=target_pid,
             ):
                 return False
+            if event_version is not None:
+                # A handback proves the client received this delivery. If the
+                # original socket write failed ambiguously and the hub retained
+                # a copy, that copy must not replay beside the routed handoff.
+                # Purge BEFORE the route below: a copy the route itself retains
+                # (no eligible generation) is THIS event's one live copy. The
+                # purge keys on the hub-stamped identity, not the client's
+                # re-serialization (which may add an id the delivery lacked).
+                entry = self._ledger.get(session_key, event_version)
+                if entry is not None:
+                    self._purge_retained(session_key, (entry.kind, entry.value))
             # None means the hub retained the record after a delivery failure or
             # with no eligible generation; either way the caller must not queue it.
             await self._route_locked(
                 session_key, handed_record, excluded=frozenset(visited),
                 target_pid=target_pid,
             )
+            if event_version is not None:
+                # Consumed only once the event is delivered or retained (the
+                # lock keeps retries out until then); retries now ack through
+                # the consumed ledger above.
+                self._handoff_consumed.setdefault(session_key, {})[token] = fingerprint
+                self._ledger.consume(session_key, event_version)
             return True
 
     async def replay_undelivered(self) -> int:
         """Replay retained records after an attach; leave failures queued."""
         pending, self._undelivered = self._undelivered, []
         delivered = 0
-        for record in pending:
-            key = str(record.get("session_key") or "")
-            if not key:
-                self._hold(record)
-                continue
-            if await self.route(key, record) is not None:
-                delivered += 1
-        self._save_undelivered()
+        try:
+            while pending:
+                record = pending.pop(0)
+                key = str(record.get("session_key") or "")
+                if not key:
+                    self._hold(record)
+                    continue
+                if await self.route(key, record) is not None:
+                    delivered += 1
+        finally:
+            # A cancelled replay keeps the records it never reached; the one
+            # in flight is router-owned and lands delivered or retained.
+            self._undelivered.extend(pending)
+            self._save_undelivered()
         return delivered
+
+    def _purge_retained(self, session_key: str, identity: tuple[str, str]) -> bool:
+        """Drop the oldest retained copy of a delivery proven received.
+
+        One copy per proof: two retained copies of the same event identity
+        are two ambiguous writes, and a single receipt (or handback)
+        confirms only one of them.
+        """
+        for index, retained in enumerate(self._undelivered):
+            if str(retained.get("session_key") or "") != session_key:
+                continue
+            if self._event_identity(retained) != identity:
+                continue
+            del self._undelivered[index]
+            self._save_undelivered()
+            return True
+        return False
+
+    async def confirm_delivery(self, session_key: str, generation_id: str,
+                               version: int) -> bool:
+        """Validate a client's delivery receipt and drop the copy it replaces.
+
+        The hub's own result of a socket write is ambiguous exactly when
+        the write or the drain failed: the frame may already have reached
+        the generation, which then processed the event while the hub
+        retained a copy for replay. A receipt resolves the ambiguity — the
+        generation took responsibility for this stamped delivery — so the
+        retained copy must not be admitted again. Only the generation the
+        stamp was issued to can confirm it, only once, and only while the
+        stamp is still on the ledger: an unknown delivery id is never
+        proof of ownership, a replayed or foreign receipt changes nothing,
+        and a stamp already consumed by a handoff confirms nothing (the
+        handoff itself already purged the copy). Router-owned like route
+        and handoff: a caller cancelled mid-RPC still completes the purge.
+        """
+        async def locked() -> bool:
+            async with self._lock:
+                entry, newly = self._ledger.confirm(session_key, version, generation_id)
+                if newly and entry is not None:
+                    self._purge_retained(session_key, entry.identity)
+                return newly
+        return await self._router_owned(locked())
 
 
 # Tightest AF_UNIX bind limit on supported platforms: macOS's sun_path holds
@@ -297,14 +560,21 @@ def default_socket_path() -> Path:
     — hashed on the hermes root, so every profile and generation still
     converges on the one shared endpoint, and the hub's 0o700 parent-dir
     chmod lands on a directory this installation owns, never the shared
-    temp root.
+    temp root. Hermes points TMPDIR at ``<root>/cache/scratch``, so a deep
+    root makes the temp-dir candidate just as long; in that case the hashed
+    directory anchors at the literal ``/tmp`` instead (same pattern as
+    ``gateway.control_socket._fallback_socket_path``).
     """
     root = get_default_hermes_root()
     candidate = root / "gateway" / "discord-hub.sock"
     if len(str(candidate).encode("utf-8")) <= _MAX_UNIX_SOCKET_PATH:
         return candidate
     digest = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:16]
-    return Path(tempfile.gettempdir()) / f"hermes-discord-hub-{digest}" / "discord-hub.sock"
+    candidates = [
+        Path(tempfile.gettempdir()) / f"hermes-discord-hub-{digest}" / "discord-hub.sock",
+        Path("/tmp") / f"hermes-discord-hub-{digest}" / "discord-hub.sock",  # no-tmp: ok — AF_UNIX 104-byte path limit needs the short /tmp candidate
+    ]
+    return next((c for c in candidates if len(str(c).encode("utf-8")) <= _MAX_UNIX_SOCKET_PATH), candidates[0])
 
 
 def _token_key(token: str) -> str:
@@ -331,6 +601,28 @@ _PROCESSING_REACTION_EMOJI = "👀"
 # long-lived single attachment against pathological RPC volume.
 _MAX_TRACKED_PROCESSING_REACTIONS = 4096
 _ADAPTER_DISCONNECT_TIMEOUT_SECONDS = 5.0
+
+
+def _reaction_http_route(self_id: Optional[int], method: str, emoji: Any,
+                         channel_id: int, message_id: int,
+                         member_id: Optional[int] = None) -> tuple:
+    """Select the discord.HTTPClient route and ordered arguments for a reaction RPC.
+
+    Mirrors discord.Message.add_reaction / remove_reaction (discord.py 2.7.1) —
+    including convert_emoji_reaction and the member.id == state.self_id
+    own-reaction comparison — so the hub can issue the call on the adapter's
+    CURRENT client session instead of the cached message's ``_state.http``,
+    which is the closed session of the pre-reconnect client.
+    """
+    from discord.message import convert_emoji_reaction
+
+    converted = convert_emoji_reaction(emoji)
+    if method == "add_reaction":
+        return ("add_reaction", (channel_id, message_id, converted))
+    if member_id == self_id:
+        return ("remove_own_reaction", (channel_id, message_id, converted))
+    return ("remove_reaction", (channel_id, message_id, converted, member_id))
+
 
 
 def _send_result_dict(result: Any) -> Dict[str, Any]:
@@ -361,7 +653,9 @@ class _Client:
     peer_pid: Optional[int] = None
 
     async def deliver(self, session_key: str, record: Dict[str, Any]) -> None:
-        await self.send({"type": "event", "session_key": session_key, "record": record})
+        event = record.get("event") or {}
+        kind = frame_type(event.get("edit_id"), event.get("edit_applied") is True)
+        await self.send({"type": kind, "session_key": session_key, "record": record})
 
     async def send(self, payload: Dict[str, Any]) -> None:
         async with self.write_lock:
@@ -374,13 +668,23 @@ def _socket_peer_pid(writer: asyncio.StreamWriter) -> Optional[int]:
     if peercred:
         return int(peercred[0])
     raw_socket = writer.get_extra_info("socket")
-    if raw_socket is None or not hasattr(socket, "SO_PEERCRED"):
+    return None if raw_socket is None else peer_pid(raw_socket)
+
+
+# macOS <sys/un.h>, which the socket module does not export.
+_SOL_LOCAL, _LOCAL_PEERPID = 0, 0x002
+
+
+def peer_pid(connection: Any) -> Optional[int]:
+    """The process at the other end of a unix socket, or None where that is not reported."""
+    if sys.platform == "darwin":
+        level, option, layout = _SOL_LOCAL, _LOCAL_PEERPID, "i"
+    elif hasattr(socket, "SO_PEERCRED"):
+        level, option, layout = socket.SOL_SOCKET, socket.SO_PEERCRED, "3i"
+    else:
         return None
     try:
-        credentials = raw_socket.getsockopt(
-            socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"),
-        )
-        return struct.unpack("3i", credentials)[0]
+        return struct.unpack(layout, connection.getsockopt(level, option, struct.calcsize(layout)))[0]
     except (OSError, struct.error):
         return None
 
@@ -388,11 +692,12 @@ def _socket_peer_pid(writer: asyncio.StreamWriter) -> Optional[int]:
 class DiscordHubServer:
     """Host shared Discord, Matrix, and browser sidebar transports."""
 
-    def __init__(self, socket_path: Optional[Path] = None) -> None:
+    def __init__(self, socket_path: Optional[Path] = None, *, build_sha: Optional[str] = None) -> None:
         from gateway.overlap_registry import OverlapSuccessorRegistry
         from plugins.platforms.matrix.hub import MatrixHub
 
         self.socket_path = Path(socket_path or default_socket_path())
+        self.build_sha = build_sha
         self.router = DiscordSessionRouter()
         self._rpc_tasks: set[asyncio.Task] = set()
         self._routers: Dict[str, DiscordSessionRouter] = {}
@@ -483,6 +788,23 @@ class DiscordHubServer:
             # token, so detached cleanup cannot unlink that replacement's lock later.
             adapter._release_platform_lock()
 
+    @staticmethod
+    def _pin_gate_state(adapter: Any, gate_credential: Optional[str],
+                        gate_env: Optional[Dict[str, Any]]) -> None:
+        # The attaching gateway resolved the judge credential and gate env under ITS
+        # profile's scope; pin them hub-side so gate reads never fall back to this
+        # hub process's (unscoped, possibly default-profile) env. "" pins "no key" —
+        # fail closed. Only known gate keys with string values cross; missing keys
+        # stay unset so gate readers fall through to config.extra. A legacy attach
+        # without gate_env leaves any existing pin untouched.
+        adapter._hub_gate_credential = str(gate_credential or "")
+        if gate_env is not None:
+            from plugins.platforms.discord.adapter import _GATE_ENV_KEYS
+            adapter._hub_gate_env = {
+                key: gate_env[key] for key in _GATE_ENV_KEYS
+                if isinstance(gate_env.get(key), str)
+            }
+
     async def _attach_adapter(self, generation_id: str, config_data: Dict[str, Any], profile: str,
                               profile_routes: Optional[list] = None,
                               gate_credential: Optional[str] = None,
@@ -492,6 +814,7 @@ class DiscordHubServer:
         from gateway.config import PlatformConfig
         from gateway.platforms.helpers import ThreadParticipationTracker
         from gateway.profile_routing import parse_profile_routes
+        from plugins.platforms.discord import outbox_free, outbox_notice
         from plugins.platforms.discord.adapter import DiscordAdapter
 
         if hermes_home is not None:
@@ -531,25 +854,52 @@ class DiscordHubServer:
                 may_adopt = current_profile == incoming_profile or (
                     current_profile == "default" and incoming_profile != "default"
                 )
+                if may_adopt:
+                    if current_profile != incoming_profile:
+                        # A new owner starts clean: no evidence from the previous profile's
+                        # gate, and no live reload from that profile's file. Naming its own
+                        # file below turns live reload back on.
+                        adapter._response_gate = None
+                        adapter._response_gate_reloadable = False
+                    # A same-profile gateway restart re-attaches with its CURRENT
+                    # config: refresh everything derived from it so config.yaml
+                    # changes apply without a hub restart. The websocket and the
+                    # adapter identity stay; the token key IS the identity, so the
+                    # incoming config cannot pin a different token onto the live
+                    # client. Method guards keep pre-refresh adapters attachable.
+                    adapter.config = config
+                    self._pin_gate_state(adapter, gate_credential, gate_env)
+                    for method in ("_snapshot_gate_env", "_capture_response_gate_credential",
+                                   "_response_gate_init"):
+                        if callable(getattr(adapter, method, None)):
+                            getattr(adapter, method)()
+                    if callable(getattr(adapter, "_get_allowed_users", None)):
+                        adapter._allowed_user_ids = adapter._get_allowed_users()
+                    if callable(getattr(adapter, "_get_allowed_roles", None)):
+                        adapter._allowed_role_ids = adapter._get_allowed_roles()
                 if reaction_gate_reload is not None and may_adopt:
                     next_scope = dict(reaction_gate_reload)
                     next_scope["profile_name"] = incoming_profile
                     if not str(next_scope.get("config_path") or "").strip():
                         raise ValueError("Discord hub reaction-gate reload scope requires config_path")
                     # Keep the shared Discord transport, but atomically replace the
-                    # watcher owner and its pinned judge credential. The new watcher's
-                    # boot reconciliation applies the new profile's current file.
-                    adapter._hub_gate_credential = str(gate_credential or "")
-                    adapter._capture_response_gate_credential()
+                    # watcher owner (its judge credential was re-pinned above). The
+                    # new watcher's boot reconciliation applies the profile's file.
                     adapter._hub_reaction_gate_reload_scope = next_scope
                     adapter._reaction_gate_start_reload_watcher()
+                # The tracker owner is pinned independently of the reaction-gate
+                # scope so the adoption rule also holds for home-only attaches;
+                # legacy adapters fall back to the gate identity computed above.
+                thread_owner = str(
+                    getattr(adapter, "_hub_thread_scope_profile", "") or ""
+                ).strip() or current_profile
+                adapter._profile_home = outbox_free.pinned_home(
+                    getattr(adapter, "_profile_home", None) or "", thread_owner, incoming_profile, hermes_home or "")
+                # An already connected client reports ready only once, possibly before this home was known.
+                ready = getattr(adapter, "_ready_event", None)
+                if ready is not None and ready.is_set():
+                    outbox_notice.start(adapter)
                 if hermes_home is not None:
-                    # The tracker owner is pinned independently of the reaction-gate
-                    # scope so the adoption rule also holds for home-only attaches;
-                    # legacy adapters fall back to the gate identity computed above.
-                    thread_owner = str(
-                        getattr(adapter, "_hub_thread_scope_profile", "") or ""
-                    ).strip() or current_profile
                     may_adopt_home = thread_owner == incoming_profile or (
                         thread_owner == "default" and incoming_profile != "default"
                     )
@@ -562,28 +912,14 @@ class DiscordHubServer:
                 return
             adapter = DiscordAdapter(config)
             adapter._owner_profile = None
-            # The attaching gateway resolved the owning profile's judge credential under
-            # that profile's secret scope; pin it before connect() so the hub-side
-            # adapter never falls back to this hub process's (unscoped, possibly
-            # default-profile) env. "" pins "no key" — fail closed, not env fallback.
-            adapter._hub_gate_credential = str(gate_credential or "")
-            if gate_env is not None:
-                # The attaching gateway snapshot the gate env vars under ITS profile's
-                # runtime scope (hub_client connect()); pin them before connect() so the
-                # hub-side adapter's gate snapshot never falls back to this hub process's
-                # (unscoped, possibly default-profile) env. Only known gate keys with
-                # string values cross the wire; anything else is dropped, and missing
-                # keys stay unset so gate readers fall through to config.extra.
-                from plugins.platforms.discord.adapter import _GATE_ENV_KEYS
-                adapter._hub_gate_env = {
-                    key: gate_env[key] for key in _GATE_ENV_KEYS
-                    if isinstance(gate_env.get(key), str)
-                }
+            self._pin_gate_state(adapter, gate_credential, gate_env)
             if reaction_gate_reload is not None:
                 # The owning gateway captured these under its profile scope. Once
                 # supplied, never substitute the hub process's default-profile home.
                 adapter._hub_reaction_gate_reload_scope = dict(reaction_gate_reload)
                 adapter._hub_reaction_gate_reload_scope["profile_name"] = profile_name
+            # Never None here: connect() would then capture the hub process's own home.
+            adapter._profile_home = hermes_home or ""
             if hermes_home is not None:
                 # Pin the thread tracker to the attaching profile's home before
                 # connect(); legacy attaches keep the hub-local default.
@@ -749,7 +1085,7 @@ class DiscordHubServer:
                         if client.router is not None:
                             await client.router.replay_undelivered()
                         continue
-                    if client is None and method not in {"sync_rpc", "overlap_successors", "browser_sidebar_status"}:
+                    if client is None and method not in {"sync_rpc", "overlap_successors", "browser_sidebar_status", "hub_build"}:
                         raise RuntimeError("attach is required before hub RPC")
                     if client is not None and method in _CONCURRENT_RPC_METHODS:
                         # Platform API calls (Discord REST, Matrix) can sit in a
@@ -813,6 +1149,8 @@ class DiscordHubServer:
         await writer.drain()
 
     async def _dispatch(self, client: _Client, method: str, params: Dict[str, Any]) -> Any:
+        if method == "hub_build":
+            return {"sha": self.build_sha, "pid": os.getpid()}
         if method == "overlap_successors":
             return {"successors": self._successors.snapshot()}
         if method == "browser_sidebar_status":
@@ -840,10 +1178,19 @@ class DiscordHubServer:
             )
         if method == "handoff":
             target_pid = params.get("target_pid")
+            event_version = params.get("event_version")
             return await (client.router or self.router).handoff(
                 str(params["session_key"]), client.generation_id,
                 int(params["version"]), params["record"],
                 target_pid=int(target_pid) if target_pid is not None else None,
+                event_version=int(event_version) if event_version is not None else None,
+            )
+        if method == "delivery_receipt":
+            # Deliberately NOT in _CONCURRENT_RPC_METHODS: the receipt must be
+            # applied in wire order, after this client's earlier handoff RPCs.
+            return await (client.router or self.router).confirm_delivery(
+                str(params["session_key"]), client.generation_id,
+                int(params["version"]),
             )
         if method == "ping":
             return {
@@ -896,7 +1243,8 @@ class DiscordHubServer:
         if not client.processing_reactions:
             return
         adapter = self._adapters.get(client.token_key)
-        hub_user = getattr(getattr(adapter, "_client", None), "user", None) if adapter else None
+        live_client = getattr(adapter, "_client", None) if adapter else None
+        hub_user = getattr(live_client, "user", None)
         raw_keys = list(client.processing_reactions)
         client.processing_reactions.clear()
         for raw_key in raw_keys:
@@ -904,7 +1252,21 @@ class DiscordHubServer:
             if message is None or hub_user is None:
                 continue
             with contextlib.suppress(Exception):
-                await message.remove_reaction(_PROCESSING_REACTION_EMOJI, hub_user)
+                # Same live-session rule as the reaction RPC branch of
+                # _adapter_rpc: the cached message binds the session of the
+                # client that RECEIVED it, which a reconnect has since closed,
+                # so message.remove_reaction would die with
+                # RuntimeError('Session is closed') inside this suppress and
+                # the 👀 would stay. Issue the removal on the adapter's
+                # CURRENT session with the library's own route. When the
+                # adapter (and with it hub_user) is gone there is no live
+                # session to use — skip, the same best-effort outcome the
+                # cached-message path produced in that case.
+                state = live_client._connection
+                route, args = _reaction_http_route(
+                    state.self_id, "remove_reaction", _PROCESSING_REACTION_EMOJI,
+                    message.channel.id, message.id, member_id=hub_user.id)
+                await getattr(state.http, route)(*args)
 
     async def _adapter_rpc(self, client: _Client, params: Dict[str, Any]) -> Any:
         token_key = str(params.get("token_key") or "")
@@ -919,13 +1281,25 @@ class DiscordHubServer:
             if message is None:
                 return False
             emoji = params.get("emoji")
-            fn = getattr(message, method)
+            # The cached message binds the session of the client that received
+            # it (message._state.http); after the hub reconnects a fresh client
+            # that session is closed and the call dies with
+            # RuntimeError('Session is closed'). Issue the HTTP call on the
+            # adapter's CURRENT client session instead, with the same route and
+            # arguments discord.Message.add_reaction/remove_reaction would use.
+            state = adapter._client._connection
             if method == "remove_reaction":
-                result = await fn(emoji, adapter._client.user)
+                member = adapter._client.user
+                route, args = _reaction_http_route(
+                    state.self_id, method, emoji, message.channel.id, message.id,
+                    member_id=member.id)
+                result = await getattr(state.http, route)(*args)
                 if emoji == _PROCESSING_REACTION_EMOJI and result is not False:
                     client.processing_reactions.pop(raw_key, None)
             else:
-                result = await fn(emoji)
+                route, args = _reaction_http_route(
+                    state.self_id, method, emoji, message.channel.id, message.id)
+                result = await getattr(state.http, route)(*args)
                 if emoji == _PROCESSING_REACTION_EMOJI and result is not False:
                     client.processing_reactions.pop(raw_key, None)
                     client.processing_reactions[raw_key] = None
@@ -977,6 +1351,15 @@ class DiscordHubServer:
                     {"picker_id": picker_id, "args": list(callback_args)}, timeout=120)
 
             kwargs[callback_keyword] = invoke_picker
+        elif method == "send_slash_confirm":
+            async def resolve_confirm(*answer: Any) -> Any:
+                if client.generation_id not in self._clients:
+                    from tools.slash_confirm import INACTIVE_PROMPT
+                    return INACTIVE_PROMPT
+                return await self._request_generation_control(
+                    client.generation_id, "resolve_slash_confirm", {"args": list(answer)}, timeout=120)
+
+            kwargs["resolver"] = resolve_confirm
         result = fn(*args, **kwargs)
         if inspect.isawaitable(result):
             result = await result
@@ -1057,13 +1440,16 @@ class _HubProfileResolver:
 
 def main() -> None:
     import argparse
+    from hermes_cli.build_info import get_code_identity
     from hermes_logging import setup_logging
 
-    parser = argparse.ArgumentParser(description="Own shared platform transports for attached Hermes gateways")
+    # Read before anything slow: an update may move the checkout under this process.
+    build_sha = get_code_identity()["sha"]
+    parser = argparse.ArgumentParser(description="Own shared platform transports for attached Mesmer gateways")
     parser.add_argument("--socket", type=Path, default=default_socket_path())
     args = parser.parse_args()
     setup_logging()
-    hub = DiscordHubServer(args.socket)
+    hub = DiscordHubServer(args.socket, build_sha=build_sha)
 
     async def _run() -> None:
         await hub.start()

@@ -62,21 +62,31 @@ def _agent(session_id, session_db=None, key=None):
 
 
 def _sticky_key(session_id):
-    from providers import get_provider_profile
+    # The OpenRouter profile hook that used to own this probe was removed with
+    # the model-provider strip (#719); the surviving contextvar-reading sticky
+    # seam is opencode_session_headers (x-opencode-session).
+    from agent.opencode_affinity import opencode_session_headers
 
-    return get_provider_profile("openrouter").build_extra_body(session_id=session_id)[
-        "session_id"
+    return opencode_session_headers("opencode-go", None, session_id)[
+        "x-opencode-session"
     ]
 
 
-def _grok_headers(session_id):
-    from providers import get_provider_profile
+def _grok_headers(agent):
+    # Same retarget: the profile hook is gone; x-grok-conv-id now lives in the
+    # Responses transport, fed by resolve_prompt_cache_scope (which reads the
+    # declared scope off the agent), exactly as production wires it.
+    from agent.transports.codex import ResponsesApiTransport
 
-    _extra_body, top_level = get_provider_profile("openrouter").build_api_kwargs_extras(
+    kwargs = ResponsesApiTransport().build_kwargs(
         model="x-ai/grok-4",
-        session_id=session_id,
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[],
+        session_id=agent.session_id,
+        cache_scope_id=resolve_prompt_cache_scope(agent),
+        is_xai_responses=True,
     )
-    return top_level["extra_headers"]
+    return kwargs.get("extra_headers", {})
 
 
 class TestDeclaredConversationScope:
@@ -380,7 +390,7 @@ class TestPromptCacheKeyStability:
 
 
 class TestProviderStickyKeys:
-    """OpenRouter / Nous sticky ids and x-grok-conv-id read the same scope."""
+    """The x-opencode-session sticky id and x-grok-conv-id read the same scope."""
 
     @pytest.fixture(autouse=True)
     def _clean_context(self):
@@ -414,12 +424,8 @@ class TestProviderStickyKeys:
 
     def test_grok_conv_id_follows_the_declared_scope(self):
         scope = declared_conversation_scope(_agent(RUN_1, None, CHAT_KEY))
-        token = set_affinity_scope(scope)
-        try:
-            headers = _grok_headers(RUN_1)
-            headers_next = _grok_headers(RUN_2)
-        finally:
-            reset_affinity_scope(token)
+        headers = _grok_headers(_agent(RUN_1, None, CHAT_KEY))
+        headers_next = _grok_headers(_agent(RUN_2, None, CHAT_KEY))
 
         assert headers["x-grok-conv-id"] == headers_next["x-grok-conv-id"] == scope
 

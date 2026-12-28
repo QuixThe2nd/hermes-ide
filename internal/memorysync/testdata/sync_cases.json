@@ -1,0 +1,47 @@
+{
+  "marker": "[Automatic goal-loop continuation prompt; not written by the user.]",
+  "cases": [
+    {
+      "name": "goal_continuation_maps_to_marker",
+      "text": "[Continuing toward your standing goal]\nGoal: ship it",
+      "kind": "goal",
+      "expect": "[Automatic goal-loop continuation prompt; not written by the user.]"
+    },
+    {
+      "name": "sender_wrapped_goal_continuation_maps_to_marker",
+      "text": "[bob] [Continuing toward your standing goal]\nGoal: ship it",
+      "kind": "goal",
+      "expect": "[Automatic goal-loop continuation prompt; not written by the user.]"
+    },
+    {
+      "name": "gate_failed_goal_continuation_maps_to_marker",
+      "text": "[Continuing toward your standing goal — a quality gate failed]\nGoal: ship it",
+      "kind": "goal",
+      "expect": "[Automatic goal-loop continuation prompt; not written by the user.]"
+    },
+    {
+      "name": "typed_message_passes_through_verbatim",
+      "text": "what changed since yesterday?",
+      "kind": "",
+      "expect": "what changed since yesterday?"
+    },
+    {
+      "name": "mid_text_goal_phrase_passes_through_verbatim",
+      "text": "todos: pick up [Continuing toward your standing goal] items tomorrow",
+      "kind": "",
+      "expect": "todos: pick up [Continuing toward your standing goal] items tomorrow"
+    },
+    {
+      "name": "skill_invocation_passes_through_verbatim",
+      "text": "[IMPORTANT: The user has invoked the \"research\" skill, indicating they want you to follow its instructions.]",
+      "kind": "skill",
+      "expect": "[IMPORTANT: The user has invoked the \"research\" skill, indicating they want you to follow its instructions.]"
+    },
+    {
+      "name": "double_wrapped_turn_passes_through_verbatim",
+      "text": "[alice] [bob] [Continuing toward your standing goal]\nGoal: ship it",
+      "kind": "",
+      "expect": "[alice] [bob] [Continuing toward your standing goal]\nGoal: ship it"
+    }
+  ]
+}

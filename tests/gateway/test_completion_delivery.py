@@ -9,6 +9,7 @@ state (when available) is acknowledged through its authoritative SQLite API.
 import asyncio
 import json
 import queue
+import time
 from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -16,17 +17,19 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from gateway.config import Platform
+from gateway.platforms.event import ProcessingOutcome, settle_replay_completion
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
 from tools.process_registry import ProcessRegistry, ProcessSession
 
 
 class AdmittingHandler(AsyncMock):
-    """Fake transport whose successful insertion issues the production receipt."""
+    """Fake transport whose accepted event is admitted and its turn started at once."""
 
     async def _execute_mock_call(self, event, *args, **kwargs):
         result = await super()._execute_mock_call(event, *args, **kwargs)
         event._gateway_accepted = True
+        settle_replay_completion(event, ProcessingOutcome.SUCCESS)
         return result
 
 
@@ -893,6 +896,149 @@ def test_sibling_claimed_by_other_consumer_is_not_double_delivered(
     assert "Result for deleg_owned_1" not in delivered.text
     row = async_delegation.get_durable_delegation(events[1]["delegation_id"])
     assert row["delivery_state"] == "pending"
+
+
+def _watch(monkeypatch, runner, now, ticks=1):
+    """Run the real watcher for this many drains at this wall-clock time."""
+    monkeypatch.setattr("time.time", lambda: now)
+    runner._running = True
+    _stop_after_sleeps(monkeypatch, runner, count=ticks + 1)
+    asyncio.run(runner._async_delegation_watcher(interval=0))
+
+
+@pytest.mark.parametrize("case", ["offline", "ledger_error", "api"])
+def test_restored_result_claimed_elsewhere_stays_queued_once(monkeypatch, isolated_registry, tmp_path, case):
+    """A crashed process left one of a session's two results claimed. However a tick ends, each
+    undelivered result stays queued exactly once, and it is delivered once when that is possible."""
+    from hermes_state import SessionDB
+    from tools import async_delegation
+    names, now, queued = ["claimed", "pending"], time.time(), isolated_registry.completion_queue
+    handler, db, api = AdmittingHandler(), SessionDB(tmp_path / "api.db"), case == "api"
+    db.create_session("client", "api_server")
+    runner = _runner(SimpleNamespace(handle_message=handler))
+    runner.adapters[Platform.API_SERVER] = SimpleNamespace(supports_async_delivery=False, _ensure_session_db=lambda: db)
+    for name in names:
+        event = dict(_distinct_async_event(name), completed_at=now)
+        _persist_pending_completion(event | {"session_key": "client", "origin_session_id": "client"} if api else event)
+    assert async_delegation.claim_completion_delivery("claimed", "crashed-process")
+    assert async_delegation.restore_undelivered_completions(queued) == 2
+    with monkeypatch.context() as broken:
+        if case == "offline":
+            broken.setattr(runner, "adapters", {})
+        elif case == "ledger_error":
+            broken.setattr(async_delegation, "completion_claimed", lambda unit: unit == "claimed" or 1 / 0)
+        _watch(broken, runner, now, ticks=4)
+    assert sorted(event["delegation_id"] for event in queued.queue) == (["claimed"] if api else names)
+    _watch(monkeypatch, runner, now + 360)  # the claim has expired
+    texts = [call.args[0].text for call in handler.await_args_list] + [row["content"] for row in db.get_messages("client")]
+    db.close()
+    assert [sum(f"Result for {name}" in text for text in texts) for name in names] == [1, 1]
+    assert {async_delegation.get_durable_delegation(name)["delivery_state"] for name in names} == {"delivered"}
+    assert queued.empty()
+
+
+def test_ledger_error_while_batching_hands_back_the_claims_already_taken(monkeypatch, isolated_registry):
+    from tools import async_delegation
+    names, handler, claim = ["first", "second", "third"], AdmittingHandler(), async_delegation.claim_event_delivery
+    for name in names:
+        event = _distinct_async_event(name)
+        _persist_pending_completion(event)
+        isolated_registry.completion_queue.put(event)
+    runner = _runner(SimpleNamespace(handle_message=handler))
+    with monkeypatch.context() as broken:
+        broken.setattr(async_delegation, "claim_event_delivery",
+                       lambda evt, consumer: 1 / 0 if evt["delegation_id"] == "third" else claim(evt, consumer))
+        _watch(broken, runner, time.time())
+    _watch(monkeypatch, runner, time.time())
+    assert all(f"Result for {name}" in handler.await_args.args[0].text for name in names)
+    assert {async_delegation.get_durable_delegation(name)["delivery_state"] for name in names} == {"delivered"}
+
+
+def test_waiting_claim_is_renewed_and_its_handed_back_row_is_retried(monkeypatch, isolated_registry):
+    """A result can wait behind a turn longer than the 300s claim. The successor's restored copy
+    must neither run beside it nor be forgotten: it runs once the holder hands the row back."""
+    accepted, event = [], dict(_distinct_async_event("deleg_waiting"), completed_at=time.time())
+    _persist_pending_completion(event)
+
+    async def accept(synthetic):
+        synthetic._gateway_accepted = True
+        accepted.append(synthetic)
+
+    started, handler = time.time(), AdmittingHandler()
+    holder = _runner(SimpleNamespace(handle_message=accept))
+    successor = _runner(SimpleNamespace(handle_message=handler))
+    isolated_registry.completion_queue.put(dict(event))
+    for elapsed in (0, 200, 400):
+        _watch(monkeypatch, holder, started + elapsed)
+    isolated_registry.completion_queue.put(dict(event, restored=True))
+    _watch(monkeypatch, successor, started + 401)
+    handler.assert_not_awaited()
+    accepted[0]._gateway_replay_completion(ProcessingOutcome.CANCELLED)
+    _watch(monkeypatch, successor, started + 402)
+    handler.assert_awaited_once()
+    assert len(accepted) == 1 and isolated_registry.completion_queue.empty()
+
+
+@pytest.mark.parametrize("stolen", ["first", "second"])
+def test_result_claimed_between_the_look_and_the_claim_is_not_forgotten(monkeypatch, isolated_registry, stolen):
+    """Another process claims one of a chat's two results in that gap, then hands it back. It stays
+    queued once, without a query on every tick, and then runs once."""
+    from tools import async_delegation
+    names, now, looks, look = ["first", "second"], time.time(), [], async_delegation.completion_claimed
+    handler, queued = AdmittingHandler(), isolated_registry.completion_queue
+    runner = _runner(SimpleNamespace(handle_message=handler))
+    for name in names:
+        _persist_pending_completion(dict(_distinct_async_event(name), completed_at=now))
+    async_delegation.restore_undelivered_completions(queued)
+
+    def claimed_right_after(unit):
+        held = look(unit)
+        if unit == stolen and unit not in looks:
+            assert async_delegation.claim_completion_delivery(unit, "old-process")
+        looks.append(unit)
+        return held
+
+    with monkeypatch.context() as race:
+        race.setattr(async_delegation, "completion_claimed", claimed_right_after)
+        _watch(race, runner, now, ticks=4)
+        assert ([event["delegation_id"] for event in queued.queue].count(stolen), looks.count(stolen)) == (1, 1)
+        assert async_delegation.return_completion_delivery(stolen, "old-process")
+        race.setattr(runner, "adapters", {})
+        _watch(race, runner, now + 5, ticks=4)
+    assert [event["delegation_id"] for event in queued.queue].count(stolen) == 1
+    _watch(monkeypatch, runner, now + 60, ticks=3)
+    texts = [call.args[0].text for call in handler.await_args_list]
+    assert [sum(f"Result for {name}" in text for text in texts) for name in names] == [1, 1]
+    rows = [async_delegation.get_durable_delegation(name) for name in names]
+    assert [(row["delivery_state"], row["delivery_attempts"]) for row in rows] == [("delivered", 1)] * 2
+    assert queued.empty()
+
+
+def test_running_gateway_takes_only_results_no_other_process_still_has(monkeypatch, isolated_registry):
+    """A CLI on the same ledger still has these queued or in work. Only its death frees them, and
+    then one without a chat is left for a resumed CLI."""
+    from tools import async_delegation
+    now, alive, handler, names = time.time(), [True], AdmittingHandler(), ["queued", "claimed", "no_chat", "too_old"]
+    monkeypatch.setattr("gateway.status._pid_exists", lambda _pid: alive[0])
+    for name in names:
+        event = _distinct_async_event(name, *["cli-session"] * (name == "no_chat"))
+        _persist_pending_completion(event if name == "too_old" else event | {"completed_at": now})
+    with monkeypatch.context() as clock:
+        clock.setattr("time.time", lambda: now)
+        assert async_delegation.claim_completion_delivery("claimed", "cli")
+    runner = _runner(SimpleNamespace(handle_message=handler))
+
+    def states():
+        return [async_delegation.get_durable_delegation(name)["delivery_state"] for name in names]
+
+    _watch(monkeypatch, runner, now + 10, ticks=3)
+    assert (states(), handler.await_count) == (["pending"] * 4, 0)
+    alive[0] = False
+    _watch(monkeypatch, runner, now + 300, ticks=3)
+    assert (states(), handler.await_count) == (["delivered", "pending", "pending", "dropped"], 1)
+    _watch(monkeypatch, runner, now + 301, ticks=3)
+    assert (states(), handler.await_count) == (["delivered", "delivered", "pending", "dropped"], 2)
+    assert isolated_registry.completion_queue.empty()
 
 
 @pytest.mark.parametrize("unavailable", ["raw_adapter", "transport", "owner_db", "api_db"])

@@ -845,11 +845,13 @@ def _redact_gateway_user_facing_secrets(text: str) -> str:
 # first because a quota/429 envelope often also carries an auth-shaped preamble ("Provider
 # authentication failed: ... quota exhausted (429) ... Credentials are still valid") and re-auth can
 # never fix a quota, so text with both signals must fail safe toward the quota reply (#89401). Copy
-# names the slash command the chat user can run; raw provider text stays in the gateway log.
+# names the slash command the chat user can run where one exists; the auth reply is operator-directed
+# instead (``hermes auth`` on the host) since /login was removed (#763). Raw provider text stays in
+# the gateway log.
 _PROVIDER_ERROR_REPLIES = (
     (_GATEWAY_RATE_LIMIT_RE, "⏱️ The AI model service is rate-limiting requests. Wait a moment, then use /retry."),
     (_GATEWAY_AUTH_ERROR_RE, "⚠️ Sign-in to the AI model service failed. Ask whoever runs this bot "
-                             "to reconnect the provider with `hermes auth` or run `hermes doctor` on the host."),
+                             "to reconnect it with `hermes auth` or run `hermes doctor` on the host."),
     (_GATEWAY_PROVIDER_POLICY_RE, "⚠️ The AI model service rejected this request. Try rephrasing your "
                                   "message, or use /model to switch models."),
     (_GATEWAY_CONNECTION_ERROR_RE, "⚠️ The AI model service isn't reachable right now — the configured model "
@@ -2053,6 +2055,10 @@ def _warm_turn_machinery_sync() -> int:
       probes don't run (and fail cold) inside the user's first turn;
     * ``_resolve_gateway_model_context`` — primes the process-local model
       catalog caches so first-turn AIAgent construction is a cache hit;
+    * the local Python toolchain probe (#106064) — the resolver owns the
+      ``agent.environment_probe`` opt-out read here, remote-backend omission,
+      the single worker and its cache, so the first prompt build finds the
+      line cached instead of blocking on python/pip subprocesses.
     Context files are deliberately NOT warmed here: building them needs the
     active turn's agent, so they stay lazy (upstream 87661da3).
 
@@ -2071,6 +2077,15 @@ def _warm_turn_machinery_sync() -> int:
         logger.info("Model context warmed: %s -> %d tokens (%s)", ctx.model, ctx.context_length, ctx.context_source)
     except Exception:
         logger.debug("model-context warm-up failed (non-fatal)", exc_info=True)
+    from hermes_cli.config import load_config_readonly
+
+    agent_cfg = load_config_readonly().get("agent")
+    if not isinstance(agent_cfg, dict) or agent_cfg.get("environment_probe", True):
+        # The resolver owns remote-backend omission, the single worker, its cache and the bounded
+        # wait; calling it here is what the first prompt build would otherwise do on the hot path.
+        from tools.env_probe import get_environment_probe_line
+
+        get_environment_probe_line()
     return len(tool_defs)
 
 
@@ -2340,12 +2355,14 @@ def _build_replay_entry(
     # api_content sidecar (persist-what-you-send, prompt-cache stability):
     # forward the exact bytes previously sent to the API for this message so
     # the agent's api_messages build can substitute them and keep the request
-    # prefix byte-stable across turns. Forward ONLY when this replay pipeline
-    # did not rewrite the content (timestamp injection, auto-continue strip,
-    # mirror prefix): a rewritten clean content means the pipeline decided
-    # different bytes must replay — resending the stored sidecar would
-    # reintroduce exactly what was stripped. Dropping it costs one cache
-    # boundary; resending stripped noise is a behavior regression.
+    # prefix byte-stable across turns. Preserve exact sent content unless
+    # cleanup rewrote the body: a rewritten clean content means the pipeline
+    # decided different bytes must replay — resending the stored sidecar
+    # would reintroduce exactly what was stripped. Timestamp-only rendering
+    # is checked separately by the history builder (exact rendered match or
+    # the normal "\n\n" context separator); the mirror rewrite pops the
+    # sidecar at its own site. Dropping it costs one cache boundary;
+    # resending stripped noise is a behavior regression.
     _sidecar = msg.get("api_content")
     if (
         role in ("user", "assistant")
@@ -2505,6 +2522,7 @@ def _build_gateway_agent_history(
     from hermes_time import get_timezone as _get_msg_tz
     from gateway.message_timestamps import (
         render_user_content_with_timestamp as _render_msg_ts,
+        strip_leading_message_timestamps as _strip_msg_ts,
     )
 
     _msg_tz = _get_msg_tz()
@@ -2527,9 +2545,9 @@ def _build_gateway_agent_history(
             continue
 
         content = msg.get("content")
-        if inject_timestamps and role == "user" and isinstance(content, str):
-            content = _render_msg_ts(content, msg.get("timestamp"), tz=_msg_tz)
         if separate_observed_context and msg.get("observed") and role == "user" and content:
+            if inject_timestamps and isinstance(content, str):
+                content = _render_msg_ts(content, msg.get("timestamp"), tz=_msg_tz)
             observed_group_context.append(str(content).strip())
             continue
 
@@ -2543,25 +2561,45 @@ def _build_gateway_agent_history(
             clean_msg = {k: v for k, v in msg.items() if k not in {"timestamp", "observed"}}
             agent_history.append(clean_msg)
         elif content or _has_replayable_sidecar(role, content, msg):
+            replay_timestamp = msg.get("timestamp")
             # Strip gateway-injected auto-continue notes that were persisted
             # as part of user messages during interrupted turns.  Keep the
             # user's real text after the note, but never replay the recovery
             # instruction itself — that is what caused infinite re-execution
             # loops for interrupted long-running tools.
+            # Clean before rendering: a timestamp prefix hides recovery notes
+            # from the startswith-based stripper. Retain an embedded original time.
             if role == "user":
-                content = _strip_auto_continue_noise(content)
+                if isinstance(content, str):
+                    body, embedded_timestamp = _strip_msg_ts(content, tz=_msg_tz)
+                    clean_body = _strip_auto_continue_noise(body)
+                    if clean_body != body:
+                        content = clean_body
+                        if embedded_timestamp is not None:
+                            replay_timestamp = embedded_timestamp
                 if not content:
                     continue
-            # Simple text message - just need role and content.
-            if msg.get("mirror"):
-                mirror_src = msg.get("mirror_source", "another session")
-                content = f"[Delivered from {mirror_src}] {content}"
             # Preserve the timestamp on user messages so the
             # stale-dangerous-confirmation stripper in agent/replay_cleanup.py
             # can read it. The timestamp is dropped from assistant messages
             # because they don't need it; the replay-tail strippers look at
             # assistant(tool_calls), not timestamps.
             entry = _build_replay_entry(role, content, msg, preserve_timestamp=(role == "user"))
+            if inject_timestamps and role == "user" and isinstance(content, str):
+                rendered = _render_msg_ts(content, replay_timestamp, tz=_msg_tz)
+                # Preserve only a sidecar matching the complete rendered message,
+                # optionally followed by the normal context separator. Cleanup
+                # above already invalidated sidecars containing stripped content.
+                sidecar = entry.get("api_content")
+                if rendered != content and sidecar and not (
+                    sidecar == rendered or sidecar.startswith(rendered + "\n\n")
+                ):
+                    entry.pop("api_content", None)
+                entry["content"] = rendered
+            if msg.get("mirror"):
+                mirror_src = msg.get("mirror_source", "another session")
+                entry["content"] = f"[Delivered from {mirror_src}] {entry['content']}"
+                entry.pop("api_content", None)
             agent_history.append(entry)
 
     # Replay cleanup runs in the canonicalizer's fixed order (interrupted-block,
@@ -3099,16 +3137,10 @@ from contextlib import (
 
 # Platforms that bind a host TCP port (HTTP/webhook listeners). In a profile
 # multiplexer the default profile owns the single shared listener and serves
-# every profile through the /p/<profile>/ URL prefix, so a SECONDARY profile
-# enabling one of these is always a misconfiguration. We skip that secondary
-# profile (SecondaryPortBindingConfigError) so a single bad profile cannot
-# take down the whole multiplexer. The set lives in gateway.config so the
-# dashboard's pre-write validation enforces the same policy.
-from gateway.config import (
-    PORT_BINDING_PLATFORM_VALUES as _PORT_BINDING_PLATFORM_VALUES,
-    SHARED_LISTENER_MIRROR_PLATFORMS,
-    platform_binds_port as _platform_binds_port,
-)
+# every profile through the /p/<profile>/ URL prefix: a SECONDARY profile's
+# port-binder is built in shared-listener mode (gateway/platforms/shared_ingress.py),
+# and api_server/webhook are mirrored on the default's listener. The set lives in
+# gateway.config so the migration preflight enforces the same policy.
 
 
 class MultiplexConfigError(RuntimeError):
@@ -3120,8 +3152,6 @@ class MultiplexConfigError(RuntimeError):
     """
 
 
-class SecondaryPortBindingConfigError(MultiplexConfigError):
-    """A secondary profile conflicts with the multiplexer's shared listener."""
 class HygieneTurnHoldExceeded(Exception):
     """The hygiene-compression turn-hold budget elapsed while the summary
     model was still streaming progress.
@@ -3380,27 +3410,41 @@ async def _discover_gateway_mcp_tools(config: object) -> None:
     """Run startup MCP discovery for every profile this gateway serves.
 
     Under multiplex, run it once per served profile inside that profile's ``_profile_runtime_scope`` and
-    carry the scope into the executor thread with ``copy_context()`` (the same shape as
-    ``_run_in_executor_with_context``). See #95518.
+    carry the scope into the worker thread (``DaemonThreadPoolExecutor.submit`` copies the context). See #95518.
 
     No gateway run can complete a browser OAuth flow (nobody watches its stdout),
     so discovery runs with interactive OAuth suppressed — the
     same gate the CLI's background discovery uses. An expired token then parks the server with an
     actionable ``hermes mcp login`` warning instead of opening an authorize tab.
     """
+    from tools.daemon_pool import DaemonThreadPoolExecutor
     from tools.mcp_oauth import suppress_interactive_oauth
     from tools.mcp_tool_discovery import discover_mcp_tools
+
+    def _discover() -> None:
+        try:
+            discover_mcp_tools()
+        except concurrent.futures.CancelledError as exc:
+            # /reload-mcp stopped the MCP loop under this pass. asyncio would re-raise this as a
+            # cancellation of the awaiting task and drop the profiles still to come.
+            raise RuntimeError("MCP loop was shut down during discovery") from exc
+
     loop = asyncio.get_running_loop()
-    with suppress_interactive_oauth():
-        if not getattr(config, "multiplex_profiles", False):
-            await loop.run_in_executor(None, copy_context().run, discover_mcp_tools)
-            return
-        for profile_name, profile_home in _multiplex_profile_homes(config):
-            try:
-                with _profile_runtime_scope(Path(profile_home)):
-                    await loop.run_in_executor(None, copy_context().run, discover_mcp_tools)
-            except Exception:
-                logger.warning("MCP tool discovery failed for profile '%s'", profile_name, exc_info=True)
+    # Not the default executor: ``asyncio.run`` joins it, so a stuck connect would hold process exit.
+    pool = DaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="startup-mcp-discovery")
+    try:
+        with suppress_interactive_oauth():
+            if not getattr(config, "multiplex_profiles", False):
+                await loop.run_in_executor(pool, _discover)
+                return
+            for profile_name, profile_home in _multiplex_profile_homes(config):
+                try:
+                    async with _async_profile_runtime_scope(Path(profile_home)):
+                        await loop.run_in_executor(pool, _discover)
+                except Exception:
+                    logger.warning("MCP tool discovery failed for profile '%s'", profile_name, exc_info=True)
+    finally:
+        pool.shutdown(wait=False)
 
 
 def _platform_has_bot_credential(platform: "Platform", platform_config: "PlatformConfig") -> bool:
@@ -3919,9 +3963,11 @@ from gateway.run_watchers import GatewaySessionWatchersMixin
 from gateway.run_notifications import GatewayNotificationsMixin
 from gateway.run_inbound import GatewayInboundMixin
 from gateway.run_goals import GatewayGoalsMixin
+from gateway.run_message_edit import GatewayMessageEditMixin
 from gateway.run_goal_intent import GatewayGoalIntentMixin
 from gateway.run_goal_auto import GatewayGoalAutoMixin
 from gateway.run_goal_retrospective import GatewayGoalRetrospectiveMixin
+from gateway.run_friction_retrospective import GatewayFrictionRetrospectiveMixin
 from gateway.run_agent_cache import GatewayAgentCacheMixin
 from gateway.run_profile_reconcile import GatewayProfileReconcileMixin
 from gateway.run_hygiene_compression import GatewayHygieneCompressionMixin
@@ -3957,7 +4003,6 @@ from gateway.restart import (
     DEFAULT_GATEWAY_RESTART_AFTER_TURN_TIMEOUT,
     DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT,
     DEFAULT_GATEWAY_SIGNAL_INTERRUPT_GRACE_TIMEOUT,
-    GATEWAY_FATAL_CONFIG_EXIT_CODE,
     GATEWAY_SERVICE_RESTART_EXIT_CODE,
     clear_pre_array_chain_marker,
     detached_restart_spawn_blocked,
@@ -4119,26 +4164,6 @@ def _resolve_runtime_agent_kwargs() -> dict:
     _primary_model = (_model_cfg.get("default") or "").strip()
     _primary_provider = (_model_cfg.get("provider") or "").strip()
 
-    def _max_tokens_for(runtime: dict):
-        """Hermes fork: global model.max_tokens (or HERMES_MAX_TOKENS) wins; else a
-        per-provider custom_providers ``max_output_tokens`` cap from the resolved runtime."""
-        model_cfg = _get_model_config()
-        max_tokens = None
-        _env_mt = os.environ.get("HERMES_MAX_TOKENS")
-        if _env_mt:
-            try:
-                max_tokens = int(_env_mt)
-            except (ValueError, TypeError):
-                max_tokens = None
-        elif isinstance(model_cfg, dict):
-            mt = model_cfg.get("max_tokens")
-            if isinstance(mt, int):
-                max_tokens = mt
-        if max_tokens is None:
-            _runtime_mot = runtime.get("max_output_tokens")
-            if isinstance(_runtime_mot, int) and _runtime_mot > 0:
-                max_tokens = _runtime_mot
-        return max_tokens
 
     try:
         runtime, fallback_entry = resolve_runtime_with_fallback(_load_gateway_config())
@@ -4168,7 +4193,9 @@ def _resolve_runtime_agent_kwargs() -> dict:
         "args": list(runtime.get("args") or []),
         "credential_pool": runtime.get("credential_pool"),
         "request_overrides": runtime.get("request_overrides"),
-        "max_tokens": _max_tokens_for(runtime),
+        # User configuration must not impose generation caps (fd3565deec);
+        # wire budgets remain internal. None = provider default.
+        "max_tokens": None,
         "capabilities": capabilities,
     }
     if fallback_entry is not None:
@@ -5514,6 +5541,49 @@ def _preserve_queued_followup_history_offset(
     merged["history_offset"] = current_offset
     return merged
 
+def _finish_queued_followup_result(
+    current_result: dict,
+    followup_result: dict,
+    *,
+    next_inbound_id: Optional[str],
+    next_display_kind: Optional[str],
+    next_display_metadata: Optional[Dict[str, Any]],
+    pending_event: Any,
+    platform: Any = None,
+    user_config: Any = None,
+) -> dict:
+    """Merge a drained queued follow-up into the chain result, terminal turn first.
+
+    The TERMINAL turn of a queued chain owns the presentation classification the outer
+    final send consumes: the ledger identity (``queued_terminal_inbound_id`` — keyed on
+    the last inbound message so a refused earlier reply is never overwritten by an
+    identical-text terminal reply), the display kind deciding whether a bare silence
+    marker may vanish (``queued_terminal_display_kind``), the notification category, and
+    the diagnostic mute verdict. A deeper recursion has already set its own keys, so the
+    whole block is filled only while ``queued_terminal_inbound_id`` is absent — the
+    innermost turn wins.
+    """
+    from gateway.warning_notifications import diagnostic_turn_muted
+
+    merged = _preserve_queued_followup_history_offset(current_result, followup_result)
+    receipts = getattr(pending_event, "_goal_results", None)
+    if isinstance(merged, dict) and isinstance(receipts, list):
+        merged.setdefault("_queued_goal_results", []).extend(receipts)
+    if isinstance(merged, dict) and "queued_terminal_inbound_id" not in merged:
+        merged = {
+            **merged,
+            "queued_terminal_inbound_id": next_inbound_id,
+            "queued_terminal_display_kind": next_display_kind,
+            "queued_terminal_notification_category": (
+                (pending_event.metadata or {}).get("notification_category", "result")
+                if pending_event is not None and pending_event.internal else "result"),
+            # Presentation snapshot for the outer frame's ``diagnostic_wake_muted`` gate:
+            # the terminal turn's own verdict, never the opening event's.
+            "_notification_reply_muted": diagnostic_turn_muted(
+                next_display_metadata, platform, user_config),
+        }
+    return merged
+
 
 async def _dispose_unused_adapter(adapter: "BasePlatformAdapter | None") -> None:
     """Best-effort dispose for an adapter that never made it onto ``self.adapters``.
@@ -5683,10 +5753,7 @@ def _format_context_injection_progress(
         if time_line is None:
             time_line = f"{chr(0x1F550)} Injecting time"
 
-    from gateway.context_injection_labels import (
-        context_injection_heading_lines,
-        triggering_message_id_kind, CONTEXT_INJECTION_SPILLOVER_CONTINUATION_LABEL,
-    )
+    from gateway.context_injection_labels import context_injection_heading_lines, triggering_message_id_kind
 
     # Kind-tagged heading lines: one per classified segment, in payload
     # order. The Discord triggering-id note leads the card bytes, so its
@@ -5730,8 +5797,6 @@ def _format_context_injection_progress(
     # differ, and recalled text must never wake another user by accident.
     visible = visible.replace("@", "@\u200b")
 
-    header = heading
-    continuation = CONTEXT_INJECTION_SPILLOVER_CONTINUATION_LABEL if _heading_kinds == ["spillover"] else heading
     measure = message_len_fn if callable(message_len_fn) else len
 
     try:
@@ -5746,9 +5811,9 @@ def _format_context_injection_progress(
     # plain chunks while preserving every display byte. Real chat adapters have
     # much larger limits, but the helper's cap contract should still be true.
     rich_overhead = measure("\n```\n\n```") if supports_code_blocks else measure("\n")
-    if max(measure(header), measure(continuation)) + rich_overhead >= limit:
+    if measure(heading) + rich_overhead >= limit:
         card_messages = (
-            _split_context_progress_text(header, limit, measure)
+            _split_context_progress_text(heading, limit, measure)
             + _split_context_progress_text(visible, limit, measure)
         )
         return ([time_line] + card_messages) if time_line is not None else card_messages
@@ -5757,22 +5822,14 @@ def _format_context_injection_progress(
         from gateway.stream_consumer import escape_code_fences_for_display
 
         visible = escape_code_fences_for_display(visible)
-        overhead = max(measure(header), measure(continuation)) + measure("\n```\n\n```")
+        overhead = measure(heading) + measure("\n```\n\n```")
         budget = max(1, limit - overhead)
         chunks = _split_context_progress_text(visible, budget, measure)
-        card_messages = [
-            f"{header if index == 0 else continuation}\n```\n{chunk}\n```"
-            for index, chunk in enumerate(chunks)
-        ]
+        card_messages = [f"{heading}\n```\n{chunk}\n```" for chunk in chunks]
         return ([time_line] + card_messages) if time_line is not None else card_messages
 
-    overhead = max(measure(header), measure(continuation)) + measure("\n")
-    budget = max(1, limit - overhead)
-    chunks = _split_context_progress_text(visible, budget, measure)
-    card_messages = [
-        f"{header if index == 0 else continuation}\n{chunk}"
-        for index, chunk in enumerate(chunks)
-    ]
+    chunks = _split_context_progress_text(visible, max(1, limit - measure(heading) - measure("\n")), measure)
+    card_messages = [f"{heading}\n{chunk}" for chunk in chunks]
     return ([time_line] + card_messages) if time_line is not None else card_messages
 
 
@@ -5869,7 +5926,8 @@ class GatewayRunner(
     GatewayShutdownMixin, GatewayBusySessionMixin, GatewayConfigLoadersMixin, GatewayStartupMixin,
     GatewaySessionWatchersMixin, GatewayNotificationsMixin, GatewayInboundMixin, GatewayGoalsMixin,
     GatewayGoalIntentMixin, GatewayGoalAutoMixin, GatewayGoalRetrospectiveMixin, GatewayAgentCacheMixin, GatewayProfileReconcileMixin,
-    GatewayHygieneCompressionMixin, GatewayIncognitoMixin):
+    GatewayHygieneCompressionMixin, GatewayIncognitoMixin, GatewayFrictionRetrospectiveMixin,
+    GatewayMessageEditMixin):
     """Main gateway controller: manages adapter lifecycles, routes messages to/from the agent."""
 
     # Class-level defaults so partial construction in tests doesn't
@@ -5905,6 +5963,7 @@ class GatewayRunner(
     _systemd_watchdog: Optional[Any] = None
     _startup_restore_in_progress: bool = False
     _startup_warmup_task: Optional[asyncio.Task] = None
+    _startup_mcp_discovery: Optional[Any] = None
 
     # ------------------------------------------------------------------
     # Legacy per-session dict adapters.  All per-session state lives in
@@ -6586,7 +6645,7 @@ class GatewayRunner(
         """Fail-closed total for the restart's destructive boundary.
 
         Same classes of work as ``_active_work_count()`` — plus the pending
-        background tasks — but the cron/API probes run STRICT: any exception
+        background tasks — but the cron/API/delegation probes run STRICT: any exception
         propagates to the caller instead of degrading to zero. Callers at a
         stop()/no-stop decision must treat a raised probe as "busy and
         retryable", never as permission to proceed.
@@ -6598,6 +6657,7 @@ class GatewayRunner(
             + self._active_deferred_agent_worker_count()
             + self._pending_background_task_count()
             + self._drain_local_admission_count()
+            + self._active_delegation_count(strict=True)
         )
 
     def _probed_active_work_count(self) -> Optional[int]:
@@ -6605,14 +6665,14 @@ class GatewayRunner(
 
         Returns None when a probe failed: the drain loop treats None as
         "still busy" and keeps waiting (the probe is retried every loop
-        iteration), so an unreadable cron/api state can never satisfy the
+        iteration), so an unreadable cron/api/delegation state can never satisfy the
         wait and can never crash it either.
         """
         try:
             return self._authoritative_active_work_count()
         except Exception as exc:
             logger.warning(
-                "Active-work probe failed (cron/api state unreadable: %s); "
+                "Active-work probe failed (cron/api/delegation state unreadable: %s); "
                 "treating the gateway as busy until every probe answers "
                 "again",
                 exc,
@@ -7572,7 +7632,7 @@ class GatewayRunner(
         # _finish_startup_restore awaits it (bounded) before opening the gate.
         self._start_startup_warmup()
 
-        # Opt-in hub bounce (restart_hub / /restart --hub): consume the marker
+        # Replace a hub on old code, or on request (restart_hub / /restart --hub): consume the marker
         # and bounce hermes-discord-hub.service BEFORE any adapter attaches.
         # Overlap successors defer attach until they are authoritative; bouncing
         # here would consume the marker while the predecessor is still attached.
@@ -7591,6 +7651,7 @@ class GatewayRunner(
         enabled_platform_count = 0
         startup_nonretryable_errors: list[str] = []
         startup_retryable_errors: list[str] = []
+        self._startup_parked_platforms = False  # fresh boot: no platform has failed yet
         _multiplex_on = bool(getattr(self.config, "multiplex_profiles", False))
         _multiplex_skipped_platforms: list[Platform] = []
         # Initialize and connect each configured platform.
@@ -7853,14 +7914,7 @@ class GatewayRunner(
             # fixes config.yaml rather than running a half-wired gateway.
             reason = str(e)
             logger.error("Gateway multiplexer config error: %s", reason)
-            try:
-                from gateway.status import write_runtime_status
-                write_runtime_status(gateway_state="startup_failed", exit_reason=reason)
-            except Exception:
-                pass
-            self._exit_code = GATEWAY_FATAL_CONFIG_EXIT_CODE
-            self._request_clean_exit(reason)
-            self._startup_restore_in_progress = False
+            self._startup_fail_fatal_config(reason)
             return True
         except Exception as e:
             logger.error("Secondary-profile adapter startup failed: %s", e, exc_info=True)
@@ -7888,81 +7942,11 @@ class GatewayRunner(
                     _skipped.value,
                 )
 
-        if connected_count == 0:
-            if startup_nonretryable_errors and not startup_retryable_errors:
-                reason = "; ".join(startup_nonretryable_errors)
-                logger.error("Gateway hit a non-retryable startup conflict: %s", reason)
-                try:
-                    from gateway.status import write_runtime_status
-                    write_runtime_status(gateway_state="startup_failed", exit_reason=reason)
-                except Exception:
-                    pass
-                self._exit_code = GATEWAY_FATAL_CONFIG_EXIT_CODE
-                self._request_clean_exit(reason)
-                self._startup_restore_in_progress = False
-                return True
-            if startup_nonretryable_errors:
-                # Mixed failure mode (NS-609): some platforms are fatally
-                # misconfigured (e.g. WhatsApp enabled but never paired) while
-                # others hit merely transient errors (e.g. a transport TimedOut
-                # during polling startup).  Exiting with
-                # GATEWAY_FATAL_CONFIG_EXIT_CODE here is wrong in both
-                # supervision worlds: under supervisors that honor the
-                # exit-78 contract (systemd RestartPreventExitStatus, s6
-                # finish→125 since #51228) the gateway goes PERMANENTLY down
-                # over a network blip; under anything else it crash-loops.
-                # Either way the retryable platforms never get their retry.
-                # Log the fatal side loudly, then fall through to the
-                # degraded/retry path below: the reconnect watcher recovers
-                # the retryable platforms; the non-retryable ones remain
-                # fatal-parked and visible in runtime status.
-                logger.error(
-                    "%d platform(s) fatally misconfigured and parked: %s. "
-                    "Staying alive so retryable platforms can recover.",
-                    len(startup_nonretryable_errors),
-                    "; ".join(startup_nonretryable_errors),
-                )
-            if enabled_platform_count > 0:
-                if startup_retryable_errors:
-                    # All enabled platforms hit retryable failures (network
-                    # blip, bridge not paired, npm install timeout, etc.).
-                    # Keep the gateway alive so:
-                    #   • cron jobs still run
-                    #   • the reconnect watcher gets a chance to recover the
-                    #     failing platforms once the underlying problem is
-                    #     fixed (e.g. user runs `hermes whatsapp`, fixes
-                    #     proxy, etc.)
-                    # Exiting here used to convert a single misconfigured
-                    # platform into an infinite systemd restart loop.
-                    reason = "; ".join(startup_retryable_errors)
-                    logger.warning(
-                        "Gateway started with no connected platforms — "
-                        "%d platform(s) queued for retry: %s",
-                        len(self._failed_platforms), reason,
-                    )
-                    try:
-                        from gateway.status import write_runtime_status
-                        write_runtime_status(
-                            gateway_state="degraded",
-                            exit_reason=None,
-                        )
-                    except Exception:
-                        pass
-                    # Fall through to the normal "running" state — reconnect
-                    # watcher takes it from here.
-                # All enabled platforms had no adapter (missing library or credentials).
-                # In fleet deployments the same config.yaml is shared across nodes that
-                # may only have credentials for a subset of platforms.  Rather than
-                # failing hard, degrade gracefully and allow cron jobs to run (#5196).
-                logger.warning(
-                    "No adapter could be created for any of the %d configured platform(s). "
-                    "Check that required dependencies are installed and credentials are set. "
-                    "Gateway will continue for cron job execution.",
-                    enabled_platform_count,
-                )
-            else:
-                logger.warning("No messaging platforms enabled.")
-                logger.info("Gateway will continue running for cron job execution.")
+        if self._start_handle_no_connections(
+            connected_count, enabled_platform_count, startup_retryable_errors,
+            startup_nonretryable_errors,
+        ):
+            return True
         
         # Update delivery router with adapters
         if await self._abort_startup_if_shutdown_requested():
@@ -7971,7 +7955,7 @@ class GatewayRunner(
 
         self._running = True
         self._install_plugin_message_injector()
-        self._update_runtime_status("running")
+        self._update_runtime_status(self._serving_state())
 
         self._start_loop_heartbeat_task()
 
@@ -8607,6 +8591,7 @@ class GatewayRunner(
                 )
             finally:
                 _watchdog_done.set()
+                await GatewayRunner._finish_systemd_watchdog(self)
 
         async def _stop_impl_body(_kill_tool_subprocesses, _stop_started_at_box) -> None:
             # Shutdown-path tests and third-party runner doubles may only
@@ -8935,6 +8920,10 @@ class GatewayRunner(
                 "Shutdown phase: all adapters disconnected at +%.2fs",
                 _phase_elapsed(),
             )
+            # Results accepted but never started go back to their rows for the next gateway.
+            from gateway.completion_settlement import unsettled_completions
+            for _settlement in unsettled_completions(self):
+                _settlement.close("return")
 
             for _task in list(self._background_tasks):
                 if _task is self._stop_task:
@@ -9247,14 +9236,14 @@ class GatewayRunner(
     def clear_gate_config_warning(self, *, profile: str, platform: str, gate: str) -> None:
         """Drop one gate's refusals from the accumulator and republish, keeping siblings.
 
-        The writer that learns a refusal went stale (the Discord reaction-gate live
-        reload, after an accepted corrected/disabled block) holds no config to
+        The writer that learns a refusal went stale (a Discord gate's live reload,
+        after an accepted corrected/disabled block) holds no config to
         re-collect from, so it asks the accumulator's owner to prune
         ``<profile>:<platform> <gate>...`` entries and republish through the same
         status write the boot/reconcile path uses. Pruning only the disk record
         would let the next ``_record_served_profiles`` resurrect the warning. Every
         gate ValueError text starts with the gate name, so the prefix selects
-        exactly that gate's refusals (a sibling response_gate warning survives).
+        exactly that gate's refusals (the other gate's warning survives).
         """
         gate_warnings = getattr(self, "_gate_config_warnings", None)
         if not isinstance(gate_warnings, list):
@@ -9607,6 +9596,8 @@ class GatewayRunner(
         }
         if data.get("thread_id"):
             kwargs["thread_id"] = str(data["thread_id"])
+        if data.get("profile"):
+            kwargs["profile"] = str(data["profile"])
         if data.get("delivered_via_upstream_relay") is True:
             kwargs["delivered_via_upstream_relay"] = True
             if data.get("user_id"):
@@ -9615,7 +9606,16 @@ class GatewayRunner(
                 kwargs["scope_id"] = str(data["scope_id"])
         from gateway.session import SessionSource
 
-        return SessionSource(**kwargs)
+        source = SessionSource(**kwargs)
+        # Carry the persisted transport owner as wire-invisible provenance so
+        # ``_restart_notify_payload`` re-persists it byte-for-byte if this
+        # restart is forwarded to yet another generation.
+        from gateway.restart import _MARKER_TRANSPORT_PROFILE_ATTR
+
+        owner = str(data.get("transport_profile", "") or "").strip()
+        if owner:
+            setattr(source, _MARKER_TRANSPORT_PROFILE_ATTR, owner)
+        return source
 
     async def _handle_forwarded_restart(
         self, *, restart_hub: bool, requester: Optional[dict] = None,
@@ -9804,6 +9804,11 @@ class GatewayRunner(
 
             skipped = skip_targets or set()
             message = "♻️ Gateway back online — ready when you are."
+            # Owner-aware in-loop dedup: two marker rows for the same chat can
+            # target different receiving bots; the returned set keeps the
+            # historical (platform, chat, thread) shape for skip_targets
+            # consumers.
+            sent: set[tuple[str, str, Optional[str], Optional[str]]] = set()
             for entry in entries:
                 if not isinstance(entry, dict):
                     continue
@@ -9812,8 +9817,9 @@ class GatewayRunner(
                 if not platform_str or not chat_id:
                     continue
                 thread_id = entry.get("thread_id")
+                owner = str(entry.get("transport_profile") or "").strip() or None
                 target = (str(platform_str), str(chat_id), str(thread_id) if thread_id else None)
-                if target in skipped or target in delivered:
+                if target in skipped or target + (owner,) in sent:
                     logger.info(
                         "Skipping shutdown comeback notice for %s:%s — already notified this boot",
                         platform_str,
@@ -9831,7 +9837,17 @@ class GatewayRunner(
                         )
                         continue
 
-                    transport = resolve_delivery_transport(platform, self.config, self.adapters)
+                    # Deliver through the receiving bot persisted by the ⚠️
+                    # pass (gateway/AGENTS.md § Profile scope). A named but
+                    # disconnected owner fails closed — the default bot never
+                    # impersonates it; rows written before the field existed
+                    # keep the primary-adapters resolution.
+                    adapters = (
+                        self._adapters_for_profile(owner)
+                        if owner is not None
+                        else self.adapters
+                    )
+                    transport = resolve_delivery_transport(platform, self.config, adapters)
                     if transport is None:
                         logger.debug(
                             "Shutdown comeback notice skipped: no live transport for %s",
@@ -9868,6 +9884,7 @@ class GatewayRunner(
                         )
                         continue
 
+                    sent.add(target + (owner,))
                     delivered.add(target)
                     logger.info(
                         "Sent gateway back-online notification to %s:%s",
@@ -10573,6 +10590,7 @@ def _start_gateway_housekeeping(
     """Background thread for gateway-only periodic chores (NOT cron). Separate from the cron trigger
     so chores run under any ``CronScheduler`` provider (external scale-to-zero has no 60s loop).
     Cadences are ticks of ``interval``; inner gates own the real cadence."""
+    from gateway.rename_memory import memory_update_chore
     from gateway.run_profile_reconcile import _mcp_config_reconciler
     chores: list[tuple[int, str, Any]] = [
         # First every tick: re-stamp ``updated_at`` in gateway_state.json so it is a real heartbeat.
@@ -10604,6 +10622,7 @@ def _start_gateway_housekeeping(
         (1, "Deferred FTS retry tick", _housekeeping_deferred_fts_retry),
         (1, "gateway housekeeping memory trim", _housekeeping_memory_trim),
         (1, "MCP config reconcile", _mcp_config_reconciler(runner)),
+        (1, "Mesmer rename memory update", memory_update_chore(runner)),
         # Last: a real prune can hold this thread for a while; every other chore of the tick runs first.
         (1, "Checkpoint prune tick", _housekeeping_checkpoint_prune)]
 
@@ -10682,6 +10701,15 @@ async def _shutdown_mcp_servers_nonblocking(timeout: float = 5.0) -> bool:
             "MCP shutdown did not finish within %.1fs; continuing gateway "
             "teardown (background thread will be reaped at process exit)", timeout)
     return done
+
+
+async def _stop_gateway_mcp(runner: Any) -> None:
+    """End startup discovery, then close the MCP servers. Every ``start_gateway`` exit goes through here."""
+    discovery = getattr(runner, "_startup_mcp_discovery", None)
+    if discovery is not None:
+        discovery.stop()
+    with suppress(Exception):
+        await _shutdown_mcp_servers_nonblocking()
 
 
 def _shutdown_gateway_health_export(runner: Any) -> None:
@@ -11380,8 +11408,7 @@ async def _start_gateway_shutdown_tail(
     _planned_stop_watcher_stop.set()
     _planned_stop_watcher_thread.join(timeout=2)
 
-    with suppress(Exception):
-        await _shutdown_mcp_servers_nonblocking()
+    await _stop_gateway_mcp(runner)
 
     # The failure verdict comes AFTER the cooperative teardown: returning early here leaked the
     # cron ticker + housekeeping threads (and open MCP connections) for embedded callers (#12175).
@@ -11483,7 +11510,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     # The one marked overlap successor may attach to the Discord hub before it wins this claim.
     from gateway.overlap_restart import (
         GATEWAY_CLAIM_SUCCESSOR_PENDING, OVERLAP_PREDECESSOR_PID_ENV, OVERLAP_SUCCESSOR_ENV,
-        overlap_predecessor_pid,
+        feed_watchdog_during_successor_boot, overlap_predecessor_pid,
     )
     runner._launched_as_overlap_successor = os.environ.get(OVERLAP_SUCCESSOR_ENV) == "1"
     _claim_state = _start_gateway_claim_pid_file()
@@ -11498,6 +11525,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         # The runner and claim task now own this one-shot launch state; do not leak it into tool children.
         os.environ.pop(OVERLAP_SUCCESSOR_ENV, None)
         os.environ.pop(OVERLAP_PREDECESSOR_PID_ENV, None)
+    await feed_watchdog_during_successor_boot(runner)
 
     # A pending successor is not a truthful control-plane authority yet; its socket starts after the claim.
     _control_server = None
@@ -11515,23 +11543,21 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     if not runner._overlap_successor_pending:
         _best_effort(_lifecycle_record_startup, "Lifecycle ledger startup record failed: %s")
 
-    # discover_mcp_tools() blocks up to 120s; on the loop thread it would freeze platform heartbeats.
-    try:
-        # MCP tool discovery — run in an executor so the asyncio event loop stays responsive even when a
-        # configured MCP server is slow or unreachable.  discover_mcp_tools() uses a blocking 120s wait
-        # internally; calling it from the loop thread would freeze platform heartbeats (Discord shard,
-        # platform polling) until it returned. See #16856.
-        await _discover_gateway_mcp_tools(runner.config)
-    except Exception as e:
-        logger.debug("MCP tool discovery failed: %s", e)
+    # Beside runner.start(), never before it: an unreachable MCP server holds discovery for up to 120s
+    # per profile, and until the adapters connect nobody picks up messages (an overlap successor is not
+    # attached to its hub, so the hub holds them).
+    from gateway.startup_mcp import StartupMcpDiscovery
+    runner._startup_mcp_discovery = StartupMcpDiscovery(runner.config)
 
     try:
         success = await runner.start()
     except BaseException:
         _shutdown_gateway_health_export(runner)
+        await _stop_gateway_mcp(runner)
         raise
     if not success:
         _shutdown_gateway_health_export(runner)
+        await _stop_gateway_mcp(runner)
         return False
 
     def _recover_pending() -> None:
@@ -11545,6 +11571,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     _best_effort(_recover_pending)
     if runner.should_exit_cleanly:
         _shutdown_gateway_health_export(runner)
+        await _stop_gateway_mcp(runner)
         if runner.exit_reason:
             logger.error("Gateway exiting cleanly: %s", runner.exit_reason)
         # Explicit exit codes (GATEWAY_FATAL_CONFIG_EXIT_CODE) must propagate so s6 finish maps 78 → 125.
@@ -11555,8 +11582,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         # Startup aborted by restart/shutdown before running mode; preserve that path without starting cron.
         try:
             await runner.wait_for_shutdown()
-            with suppress(Exception):
-                await _shutdown_mcp_servers_nonblocking()
+            await _stop_gateway_mcp(runner)
             return _resolve_gateway_exit_verdict(runner, _signal_initiated_shutdown[0])
         finally:
             _shutdown_gateway_health_export(runner)
@@ -11568,20 +11594,20 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         cron_stop, cron_provider, cron_thread, housekeeping_thread = (
             _start_gateway_start_cron_and_housekeeping(
                 runner, in_process_only=True, with_housekeeping=False))
-        from gateway.overlap_restart import claim_authority_when_lock_frees, start_deferred_adapters
+        from gateway.overlap_restart import (
+            claim_authority_when_lock_frees, publish_claimed_status, start_deferred_adapters,
+        )
 
         async def _on_overlap_authoritative() -> None:
             nonlocal _control_server, cron_stop, cron_provider, cron_thread, housekeeping_thread
-            # Authority is ours: re-arm status writes and stamp the shared
-            # record fresh so every consumer (get_running_pid, CLI status,
-            # updater) sees this generation immediately.
-            from gateway.status import clear_runtime_status_released
-
-            clear_runtime_status_released()
+            # Authority is ours: stamp the shared record so every consumer
+            # (get_running_pid, CLI status, updater) sees this generation
+            # immediately.
+            publish_claimed_status(runner)
             _control_server = await _start_gateway_start_control_socket(runner)
             runner._control_server = _control_server
             _best_effort(_lifecycle_record_startup, "Lifecycle ledger startup record failed: %s")
-            # Opt-in hub bounce (restart_hub): consume the marker and bounce
+            # Replace a hub on old code, or on request (restart_hub): consume the marker and bounce
             # hermes-discord-hub.service BEFORE adapters attach. Off-loop —
             # systemctl can block for seconds. Never raises, never fails boot.
             try:
@@ -11700,7 +11726,7 @@ def main():
         logger.debug("boot bootstrap failed", exc_info=True)
 
     import argparse
-    parser = argparse.ArgumentParser(description="Hermes Gateway - Multi-platform messaging")
+    parser = argparse.ArgumentParser(description="Mesmer Gateway - Multi-platform messaging")
     parser.add_argument("--config", "-c", help="Path to gateway config file")
     parser.add_argument("--verbose", "-v", action="store_true", help="Verbose output")
     args = parser.parse_args()
@@ -11797,3 +11823,24 @@ def _exit_after_graceful_shutdown(exit_code: int) -> None:
 
 if __name__ == "__main__":
     main()
+
+
+# ---- BEGIN PLUGIN-COMPAT (revert-scheduled; see COMPAT_MANIFEST.md) ----
+# Names external plugins imported from this module before the Sep 2026 decomposition.
+# Internal code MUST NOT use these (scripts/check_compat_pointers.py fails CI if it does).
+# The whole block is removed by reverting the commit that added it.
+_PLUGIN_COMPAT_LAZY = {
+    'GATEWAY_FATAL_CONFIG_EXIT_CODE': ('gateway.restart', 'GATEWAY_FATAL_CONFIG_EXIT_CODE'),
+    'TurnRunner': ('gateway.run_turn_runner', 'TurnRunner'),
+}
+
+
+def __getattr__(name):  # PEP 562 — lazy so no import cycles
+    target = _PLUGIN_COMPAT_LAZY.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+    from hermes_cli.plugin_compat import warn_once
+    warn_once(__name__, name, *target)
+    return getattr(importlib.import_module(target[0]), target[1])
+# ---- END PLUGIN-COMPAT ----

@@ -15,7 +15,7 @@ Full reference: https://hermes-agent.nousresearch.com/docs/user-guide/configurat
 | `approvals` | `mode` (smart/manual/off), `timeout`, `cron_mode` |
 | `memory` | `memory_enabled`, `user_profile_enabled`, `provider`, `write_approval` |
 | `security` | `redact_secrets`, `tirith_enabled`, `website_blocklist` |
-| `delegation` | `model`, `provider`, `max_concurrent_children`, `max_iterations` (250), `max_spawn_depth` |
+| `delegation` | `model`, `provider`, `max_iterations` (250), `max_spawn_depth` |
 | `checkpoints` | `enabled`, `max_snapshots` (20) |
 | `curator` | `enabled`, `interval_hours`, `stale_after_days` (consolidation always runs) |
 

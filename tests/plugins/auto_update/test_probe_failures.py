@@ -203,7 +203,7 @@ def test_cmd_disable_nonzero_without_success_line_on_probe_failure(
     exit_code = cmd_disable()
     captured = capsys.readouterr().out
     assert exit_code != 0
-    assert "Hermes auto-update disabled; timer stopped." not in captured
+    assert "Mesmer auto-update disabled; timer stopped." not in captured
     assert DBUS_ERR in captured
     assert "unknown (probe failed)" in captured
 
@@ -314,4 +314,4 @@ def test_successful_disable_still_prints_success_line(
     )
 
     assert cmd_disable() == 0
-    assert "Hermes auto-update disabled; timer stopped." in capsys.readouterr().out
+    assert "Mesmer auto-update disabled; timer stopped." in capsys.readouterr().out

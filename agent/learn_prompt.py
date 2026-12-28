@@ -9,7 +9,7 @@ from __future__ import annotations
 
 # House-style rules from AGENTS.md "Skill authoring standards (HARDLINE)".
 _AUTHORING_STANDARDS = """\
-Follow the Hermes skill-authoring standards exactly. These are the same
+Follow the Mesmer skill-authoring standards exactly. These are the same
 HARDLINE rules a maintainer enforces in review:
 
 Frontmatter:
@@ -45,15 +45,15 @@ Body section order (omit a section only if it genuinely has no content):
    do, and the key dependency stance (e.g. "stdlib only").
 2. "## When to Use" — bullet list of concrete trigger phrases.
 3. "## Prerequisites" — exact env vars, install steps, credentials.
-4. "## How to Run" — the canonical invocation, framed through Hermes tools.
+4. "## How to Run" — the canonical invocation, framed through Mesmer tools.
 5. "## Quick Reference" — a flat command/endpoint list, no narration.
 6. "## Procedure" — numbered steps with copy-paste-exact commands.
 7. "## Pitfalls" — known limits, rate limits, things that look broken but aren't.
 8. "## Verification" — a single command/check that proves the skill worked.
 
-Hermes-tool framing (this is what makes it a skill, not shell docs):
+Mesmer-tool framing (this is what makes it a skill, not shell docs):
 - Frame running scripts as "invoke through the `terminal` tool".
-- Reference Hermes tools by name in backticks: `terminal`, `read_file`,
+- Reference Mesmer tools by name in backticks: `terminal`, `read_file`,
   `write_file`, `search_files`, `patch`, `web_extract`, `web_search`,
   `vision_analyze`, `browser_navigate`, `delegate_agent`, `image_generate`,
   `cronjob`, `memory`, `skill_view`, `execute_code`.

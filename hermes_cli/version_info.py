@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Literal, cast
 
 from hermes_cli import __release_date__, __version__
+from hermes_cli.build_info import _resolve_git_head_sha
 
 
 @dataclass(frozen=True)
@@ -46,8 +47,11 @@ def _derived_version(base_version: str, distance: int | None, dirty: bool = Fals
 
 def _run_git(repo_dir: Path, *args: str) -> str | None:
     try:
+        # No optional locks: status and diff would otherwise lock the index to save refreshed stat
+        # data, and being killed at this timeout would leave the checkout's index.lock behind.
         result = subprocess.run(
-            ["git", *args], capture_output=True, text=True, timeout=3, cwd=str(repo_dir)
+            ["git", *args], capture_output=True, text=True, timeout=3, cwd=str(repo_dir),
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -164,35 +168,40 @@ def _stamp_version_info() -> VersionInfo | None:
 # --- Git provenance (source/dev installs) -----------------------------------
 
 
-def _git_version_info(repo_dir: Path) -> VersionInfo:
-    commit = _run_git(repo_dir, "rev-parse", "HEAD")
+def _git_version_info(
+    repo_dir: Path, *, identity_only: bool = False, pinned: VersionInfo | None = None
+) -> VersionInfo:
+    """Describe the checkout's HEAD, or the commit of the *pinned* identity already reported.
+
+    ``identity_only`` stops at the commit, normally read from files without running git: gateway
+    restart and shutdown paths need nothing more, and the rest takes seconds on a busy machine.
+    """
+    if pinned is not None:
+        commit = pinned.commit
+    else:
+        commit = _resolve_git_head_sha(repo_dir) or _run_git(repo_dir, "rev-parse", "HEAD")
+    if identity_only:
+        return VersionInfo(__version__, __version__, None, commit, None, "git")
+    # HEAD may have moved since the pinned lookup, so date and distance follow the pinned commit.
+    # Branch and dirty always describe the checkout as it is now.
+    rev = (pinned and pinned.commit) or "HEAD"
     # A detached HEAD has no branch. Leave the field None: every formatter
     # already prints the commit separately and handles a missing branch.
     branch = _run_git(repo_dir, "branch", "--show-current")
-    commit_date_raw = _run_git(repo_dir, "log", "-1", "--format=%ct", "HEAD")
+    commit_date_raw = _run_git(repo_dir, "log", "-1", "--format=%ct", rev)
     commit_date: int | None = None
     if commit_date_raw and commit_date_raw.isdigit():
         commit_date = int(commit_date_raw)
-    try:
-        # -uno: skip the untracked-file scan. This runs on the startup-banner
-        # path, and a full working-tree walk costs real time on large or cold
-        # checkouts. Same semantics as write_install_stamp.py.
-        dirty_result = subprocess.run(
-            ["git", "status", "--porcelain", "-uno"],
-            capture_output=True,
-            text=True,
-            timeout=3,
-            cwd=str(repo_dir),
-        )
-        dirty = dirty_result.returncode == 0 and bool((dirty_result.stdout or "").strip())
-    except (OSError, subprocess.SubprocessError):
-        dirty = False
+    # -uno: skip the untracked-file scan. This runs on the startup-banner
+    # path, and a full working-tree walk costs real time on large or cold
+    # checkouts. Same semantics as write_install_stamp.py.
+    dirty = _run_git(repo_dir, "status", "--porcelain", "-uno") is not None
 
     # New releases are SemVer tags. The release-date fallback lets existing
     # CalVer-tagged releases display a correct distance during the transition.
     distance = None
     for tag in (f"v{__version__}", f"v{__release_date__}"):
-        raw_distance = _run_git(repo_dir, "rev-list", "--count", f"{tag}..HEAD")
+        raw_distance = _run_git(repo_dir, "rev-list", "--count", f"{tag}..{rev}")
         parsed_distance = _parse_nonnegative(raw_distance)
         if parsed_distance is not None:
             distance = parsed_distance
@@ -206,20 +215,18 @@ def _git_version_info(repo_dir: Path) -> VersionInfo:
 # --- Cache + public API -----------------------------------------------------
 
 _cached_version_info: VersionInfo | None = None
+# What get_code_identity answered first. From git it carries the commit only, so it is kept apart
+# from the full details and pins them when they are looked up later.
+_cached_identity: VersionInfo | None = None
 
 
 def _reset_version_info_cache() -> None:
-    """Test-only cache reset."""
-    global _cached_version_info
-    _cached_version_info = None
+    global _cached_version_info, _cached_identity
+    _cached_version_info = _cached_identity = None
 
 
-def get_version_info() -> VersionInfo:
-    """Return cached provenance from install stamp, git, or unknown."""
-    global _cached_version_info
-    if _cached_version_info is not None:
-        return _cached_version_info
-
+def _resolve_version_info(*, identity_only: bool = False) -> VersionInfo:
+    """Resolve provenance from install stamp, git, or unknown."""
     # 1. Install stamp (packaged builds: Docker, Nix)
     # A malformed stamp (missing/illegal updateMechanism) raises RuntimeError —
     # the build lane that wrote it must be fixed, but a crashing CLI is the wrong
@@ -234,13 +241,26 @@ def get_version_info() -> VersionInfo:
     if info is None:
         repo_dir = _resolve_repo_dir()
         if repo_dir is not None:
-            info = _git_version_info(repo_dir)
+            info = _git_version_info(repo_dir, identity_only=identity_only)
 
     # 3. Unknown — no stamp, no git
     if info is None:
         info = VersionInfo(__version__, __version__, None, None, None, "unknown")
 
-    _cached_version_info = info
+    return info
+
+
+def get_version_info() -> VersionInfo:
+    """Return cached provenance; its commit always matches an identity already reported."""
+    global _cached_version_info
+    info = _cached_version_info
+    if info is None:
+        info = _cached_identity
+        if info is None:
+            info = _resolve_version_info()
+        elif info.source == "git" and (repo_dir := _resolve_repo_dir()) is not None:
+            info = _git_version_info(repo_dir, pinned=info)
+        _cached_version_info = info
     return info
 
 
@@ -250,18 +270,22 @@ def get_code_identity(refresh: bool = False) -> dict:
     Shape: ``{"sha": full sha | None, "short_sha": str | None, "version":
     base package version | None, "source": str}`` — what the update
     receipt, runtime inventory, and gateway status stamping consume.
-    Backed by :func:`get_version_info` (install stamp first, live git
-    second, unknown third), so every consumer shares one resolution
-    policy. Returned dicts are fresh copies, never the shared cache.
+    Resolved in the same order as :func:`get_version_info` (install stamp
+    first, live git second, unknown third), so every consumer shares one
+    policy, but without its git details: only the HEAD commit is looked up.
+    Returned dicts are fresh copies, never the shared cache.
 
-    ``refresh=True`` drops the per-process cache first — the updater uses
-    it to re-read identity after swapping the checkout out from under the
-    running process.
+    The first answer holds for the life of the process, because a running
+    process keeps the code it loaded. ``refresh=True`` drops everything
+    cached first — the updater uses it to re-read identity after swapping
+    the checkout out from under the running process.
     """
-    global _cached_version_info
+    global _cached_identity
     if refresh:
-        _cached_version_info = None
-    info = get_version_info()
+        _reset_version_info_cache()
+    info = _cached_identity or _cached_version_info
+    if info is None:
+        info = _cached_identity = _resolve_version_info(identity_only=True)
     return {
         "sha": info.commit,
         "short_sha": info.commit[:8] if info.commit else None,

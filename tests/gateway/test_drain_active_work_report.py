@@ -11,6 +11,7 @@ import cron.scheduler as sched
 from gateway.run import GatewayRunner
 from gateway.session_state import SessionState
 from hermes_cli.update_cmd_drain_report import drain_progress_reporter
+from tools import async_delegation_restart
 
 
 class _FakeAgent:
@@ -27,8 +28,9 @@ def _runner():
     return runner
 
 
-def test_draining_status_names_chat_and_cron_units_and_clears_when_running(tmp_path, monkeypatch):
+def test_draining_status_names_every_unit_it_waits_on_and_clears_when_running(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(async_delegation_restart, "owned_active_count", lambda: 1)
     runner = _runner()
     state = SessionState()
     state.turn.agent = _FakeAgent()
@@ -44,6 +46,9 @@ def test_draining_status_names_chat_and_cron_units_and_clears_when_running(tmp_p
         assert by_kind["chat"]["session"] == "discord:dm:1" and by_kind["chat"]["current_tool"] == "terminal"
         assert by_kind["cron"]["job_id"] == "job-a" and by_kind["cron"]["pid"] == 4242 and by_kind["cron"]["external"]
         assert record["active_agents"] == len(record["active_work"])
+        out = []
+        drain_progress_reporter(tmp_path, budget_s=600, interval_s=0.0, emit=out.append)()
+        assert "waiting on 3 active work unit(s)" in out[0] and "delegation run" in out[0]
     finally:
         sched.release_running_job("job-a")
     assert sched.get_running_job_details() == []
@@ -51,7 +56,7 @@ def test_draining_status_names_chat_and_cron_units_and_clears_when_running(tmp_p
     assert json.loads((tmp_path / "gateway_state.json").read_text())["active_work"] is None
 
 
-def test_drain_progress_reporter_prints_holder_and_config_knob(tmp_path, monkeypatch):
+def test_drain_progress_reporter_prints_holder_and_wait_reason(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     (tmp_path / "cron").mkdir()
     (tmp_path / "cron" / "jobs.json").write_text(json.dumps({"jobs": [{"id": "job-a", "name": "nightly-scout"}]}))
@@ -64,7 +69,9 @@ def test_drain_progress_reporter_prints_holder_and_config_knob(tmp_path, monkeyp
     tick()
     report = out[0]
     assert "nightly-scout" in report and "job-a" in report and "pid 4242" in report and "1m35s" in report
-    assert "restart_after_turn_timeout" in report
+    # The in-band restart drains WITHOUT a forced-restart deadline (restart_after_turn_timeout
+    # is a legacy knob); the report must explain that wait instead of printing the knob.
+    assert "no forced restart is scheduled" in report
 
     # Pre-fix gateway (no active_work field): the wait still explains itself instead of going silent.
     (tmp_path / "gateway_state.json").write_text(json.dumps({"pid": 1, "gateway_state": "draining"}))

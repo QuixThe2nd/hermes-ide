@@ -97,7 +97,11 @@ async def test_mixed_document_event_preserves_audio_as_non_stt_file_path():
     assert prepared is not None
     assert "/cache/audio.mp3" in prepared
     assert "/cache/report.pdf" in prepared
-    assert "transcrib" in prepared.lower()
+    # Audio rides the file-attachment note since the STT/transcription path was
+    # removed (#687): the note must tell the agent to inspect the file itself,
+    # and must not promise a transcript.
+    assert "audio file attachment" in prepared
+    assert "transcrib" not in prepared.lower()
 
 
 def test_pending_media_merge_preserves_per_attachment_inline_contract():

@@ -85,18 +85,18 @@ class TestChatCompletionsBasic:
 
     @pytest.mark.parametrize("provider", ["openrouter"])
     def test_gpt56_ultra_uses_max_wire_effort(self, transport, provider):
-        from providers import get_provider_profile
-
-        profile = get_provider_profile(provider)
+        # The openrouter ProviderProfile was removed with the model-provider
+        # strip (#719); production now reaches this wire rule through the
+        # legacy flag path (no registered profile), so probe that directly.
         kw = transport.build_kwargs(
             model="openai/gpt-5.6-sol",
             messages=[{"role": "user", "content": "Hi"}],
             tools=[],
             reasoning_config={"enabled": True, "effort": "ultra"},
             supports_reasoning=True,
-            provider_profile=profile,
+            is_openrouter=True,
             provider_name=provider,
-            base_url=profile.base_url,
+            base_url="https://openrouter.ai/api/v1",
         )
         assert kw["extra_body"]["reasoning"] == {"enabled": True, "effort": "max"}
 
@@ -288,12 +288,13 @@ class TestChatCompletionsBuildKwargs:
         assert kw["tools"] == tools
 
     def test_openrouter_provider_prefs(self, transport):
-        from providers import get_provider_profile
-        profile = get_provider_profile("openrouter")
+        # Profile removed with #719; the surviving production path passes
+        # is_openrouter (derived from the base-URL host) with no profile.
         msgs = [{"role": "user", "content": "Hi"}]
         kw = transport.build_kwargs(
             model="gpt-4o", messages=msgs,
-            provider_profile=profile,
+            is_openrouter=True,
+            base_url="https://openrouter.ai/api/v1",
             provider_preferences={"only": ["openai"]},
         )
         assert kw["extra_body"]["provider"] == {"only": ["openai"]}
@@ -367,15 +368,15 @@ class TestChatCompletionsBuildKwargs:
 
     def test_gemini_ultra_thinking_raises_first_request_max_tokens(self, transport):
         from agent.gemini_native_adapter import GEMINI_DEFAULT_MAX_OUTPUT_TOKENS
-        from providers import get_provider_profile
 
-        profile = get_provider_profile("gemini")
+        # The gemini ProviderProfile was removed with the model-provider strip
+        # (#719); production now reaches this wire rule through the legacy flag
+        # path (provider_name + native base_url, no registered profile).
         kw = transport.build_kwargs(
             model="gemini-3.7-flash",
             messages=[{"role": "user", "content": "Hi"}],
-            provider_profile=profile,
             provider_name="gemini",
-            base_url=profile.base_url,
+            base_url="https://generativelanguage.googleapis.com/v1beta",
             max_tokens=4096,
             max_tokens_param_fn=lambda n: {"max_tokens": n},
             reasoning_config={"enabled": True, "effort": "ultra"},
@@ -387,9 +388,8 @@ class TestChatCompletionsBuildKwargs:
         kw38 = transport.build_kwargs(
             model="gemini-3.8-flash",
             messages=[{"role": "user", "content": "Hi"}],
-            provider_profile=profile,
             provider_name="gemini",
-            base_url=profile.base_url,
+            base_url="https://generativelanguage.googleapis.com/v1beta",
             max_tokens=4096,
             max_tokens_param_fn=lambda n: {"max_tokens": n},
             reasoning_config={"enabled": True, "effort": "medium"},
@@ -398,15 +398,11 @@ class TestChatCompletionsBuildKwargs:
         assert kw38["extra_body"]["thinking_config"]["thinkingLevel"] == "medium"
 
     def test_gemini_without_thinking_keeps_explicit_max_tokens(self, transport):
-        from providers import get_provider_profile
-
-        profile = get_provider_profile("gemini")
         kw = transport.build_kwargs(
             model="gemini-3.7-flash",
             messages=[{"role": "user", "content": "Hi"}],
-            provider_profile=profile,
             provider_name="gemini",
-            base_url=profile.base_url,
+            base_url="https://generativelanguage.googleapis.com/v1beta",
             max_tokens=4096,
             max_tokens_param_fn=lambda n: {"max_tokens": n},
         )

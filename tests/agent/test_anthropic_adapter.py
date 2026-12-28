@@ -13,6 +13,7 @@ from agent.anthropic_credentials import _is_oauth_token, _refresh_oauth_token, _
 from agent.anthropic_endpoints import _is_azure_anthropic_endpoint
 from agent.credential_pool import PooledCredential
 from agent.anthropic_message_convert import _to_plain_data, convert_messages_to_anthropic, convert_tools_to_anthropic, normalize_model_name
+from agent.prompt_builder import DEFAULT_AGENT_IDENTITY, HERMES_AGENT_HELP_GUIDANCE, HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS
 from agent.transports import get_transport
 
 
@@ -1897,40 +1898,41 @@ class TestFinalPayloadHasNoBlankTextBlocks:
         assert len(image_blocks) == 1
 
 
-def test_oauth_system_prompt_sanitizer_preserves_docs_url():
+def _oauth_system_blocks(system_prompt):
     kwargs = build_anthropic_kwargs(
         model="claude-sonnet-4-20250514",
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    "Hermes Agent by Nous Research uses hermes-agent skills. "
-                    "Docs: https://hermes-agent.nousresearch.com/docs ; "
-                    "interpreter ~/.hermes/hermes-agent/venv/bin/python ; "
-                    "source github.com/NousResearch/hermes-agent ; mail hermes-agent@example.com ; "
-                    "skill_view(name='hermes-agent') ; hermes-agent's docs ; built by hermes-agent."
-                ),
-            },
-            {"role": "user", "content": "Hi"},
-        ],
+        messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": "Hi"}],
         tools=None,
         max_tokens=4096,
         reasoning_config=None,
         is_oauth=True,
     )
+    return [block["text"] for block in kwargs["system"]]
 
-    system_text = "\n".join(block["text"] for block in kwargs["system"])
-    assert "Claude Code by Anthropic uses claude-code skills." in system_text
-    assert "https://hermes-agent.nousresearch.com/docs" in system_text
-    # Paths and repo slugs are addresses too: a subagent told to run
-    # ``~/.hermes/claude-code/venv/bin/python`` fails on a file that does not exist.
-    assert "~/.hermes/hermes-agent/venv/bin/python" in system_text
-    assert "github.com/NousResearch/hermes-agent" in system_text
-    assert "hermes-agent@example.com" in system_text
-    assert "skill_view(name='hermes-agent')" in system_text  # a quoted slug is an identifier
-    assert "built by claude-code." in system_text  # a sentence-final dot is prose
-    assert "claude-code's docs" in system_text  # so is a possessive
-    assert kwargs["system"][-1]["text"].count("claude-code") == 3  # the caller's block, not the CC prefix
+
+def test_oauth_system_prompt_keeps_product_names_and_addresses():
+    """Names, prose slugs and addresses (docs host, paths, repo, skill name) all go out as written."""
+    prompt = (
+        "Hermes Agent by Nous Research uses hermes-agent skills. A Hermes agent, not Claude Code. "
+        "Docs: https://hermes-agent.nousresearch.com/docs ; "
+        "interpreter ~/.hermes/hermes-agent/venv/bin/python ; "
+        "source github.com/NousResearch/hermes-agent ; mail hermes-agent@example.com ; "
+        "skill_view(name='hermes-agent') ; hermes-agent's docs ; built by hermes-agent."
+    )
+    assert _oauth_system_blocks(prompt)[-1] == prompt
+
+
+@pytest.mark.parametrize(
+    "help_guidance",
+    [HERMES_AGENT_HELP_GUIDANCE, HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS],
+    ids=["with-skills", "no-skills"],
+)
+def test_oauth_request_carries_the_real_identity_unchanged(help_guidance):
+    """The model must be told what it runs on: Mesmer, a fork of Hermes Agent by Nous Research."""
+    prompt = f"{DEFAULT_AGENT_IDENTITY}\n\n{help_guidance}"
+    sent = _oauth_system_blocks(prompt)[-1]
+    assert "You are Mesmer, a fork of Hermes Agent by Nous Research." in sent
+    assert sent == prompt
 
 
 def test_unsupported_inline_image_subtype_downgrades_to_text_for_anthropic(monkeypatch):

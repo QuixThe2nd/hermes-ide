@@ -42,6 +42,17 @@ DEFAULT_CONFIG = {
     },
     # Soft fd limit for long-running server processes; clamped to OS hard limit. 0/false/null = off.
     "runtime": {"nofile_soft_limit": 4096},
+    # Tool-result persistence budgets (runtime reader: tools/budget_config.py). A tool
+    # result over result_size_chars chars is saved to $HERMES_HOME/cache/spillover; its first
+    # preview_chars stay inline and later pages hold at most result_size_chars. mcp_* tools use the tighter
+    # mcp_result_size_chars. Small-context models scale these DOWN automatically —
+    # the smaller of configured and context-scaled wins. Non-positive/invalid falls
+    # back to the defaults below.
+    "tool_budget": {
+        "result_size_chars": 100_000,
+        "preview_chars": 1_500,
+        "mcp_result_size_chars": 50_000,
+    },
     # Global active chat session cap across CLI, TUI/dashboard, and messaging. None/0 = unbounded.
     "max_concurrent_sessions": None,
     # Soft LRU cap on in-memory TUI/desktop/dashboard sessions. Above it the gateway evicts the
@@ -97,7 +108,7 @@ DEFAULT_CONFIG = {
         # active work has drained. 0 = interrupt immediately (upstream
         # default).
         #
-        # NOTE(hermes-ide): fork default is a 24h drain. The drain loop
+        # NOTE(fork): fork default is a 24h drain. The drain loop
         # refuses new sessions and waits for running turns/cron/api work —
         # restarts must never interrupt live sessions (Parsa directive
         # 2026-08-23). systemd unit generation derives
@@ -112,7 +123,7 @@ DEFAULT_CONFIG = {
         # as a permanent failure that nobody is waiting on, so it must not
         # inherit restart_drain_timeout's 0 (#82161). Clamped at runtime to
         # the shutdown-watchdog leash minus teardown headroom.
-        # NOTE(hermes-ide): matches restart_drain_timeout's 24h for the same
+        # NOTE(fork): matches restart_drain_timeout's 24h for the same
         # reason — in-flight cron runs drain instead of dying mid-flight.
         "cron_drain_timeout": 86400,
         # LEGACY, non-authoritative. The in-band restart wait (/restart,
@@ -152,6 +163,13 @@ DEFAULT_CONFIG = {
         # regular retries are exhausted, with capped exponential backoff. Default
         # 25 min rides out WAN outages; 0 restores the fast-fail behavior.
         "transport_retry_window_seconds": 1500,
+        # Total seconds a user turn may keep waiting on rate limits (HTTP 429)
+        # after the regular retries are exhausted — a provider-stated reset
+        # time is the wait (never clamped at the regular 600s Retry-After
+        # cap), the doubling schedule 1→2→4→…→600s applies otherwise, every
+        # wait clamped to the remaining window. Default one week rides out
+        # provider storms; 0 restores the legacy fast-fail.
+        "rate_limit_retry_window_seconds": 604800,
         # Empty-response retry guard (NS-503).  The empty-retry loop
         # re-sends the full conversation input at full price on every
         # attempt; these settings stop it from re-billing *deterministic*
@@ -923,6 +941,9 @@ DEFAULT_CONFIG = {
         # External memory provider plugin (empty = built-in only). The only
         # built-in external provider is "hindsight". Unknown names fail closed.
         "provider": "",
+        # Once per existing profile, after updating to Mesmer, an agent run replaces the old product
+        # name and repository address in this profile's memories. false = never start that run.
+        "rename_update": True,
     },
 
     # Subagent delegation — override the provider:model used by delegate_agent
@@ -962,14 +983,6 @@ DEFAULT_CONFIG = {
         # extras" without silently stripping MCP tools the parent already has.
         # Set to false for strict intersection.
         "inherit_mcp_toolsets": True,
-        # Async-by-default delegation: a delegate_* call whose `background`
-        # argument is OMITTED detaches when the session can receive a late
-        # completion (returns a handle; exactly one completion message
-        # follows) and silently blocks inline where it cannot (cron jobs,
-        # one-shot runs, workers, stateless HTTP endpoints). Set false to
-        # restore the old contract where omitted always blocks inline.
-        # Explicit background=true/false is never overridden by this key.
-        "default_background": True,
         # A user message arriving while the agent is BLOCKED on a synchronous
         # delegation force-backgrounds the still-running children onto the
         # async-delegation rail (never stopped; their results re-enter when
@@ -1000,9 +1013,6 @@ DEFAULT_CONFIG = {
         # Subagent effort: "ultra" | "max" | "xhigh" | "high" | "medium" | "low" | "minimal" |
         # "none" (empty = inherit)
         "reasoning_effort": "",
-        # Max parallel children per batch AND max concurrent background delegation units; async
-        # dispatches beyond it run synchronously. Floor 1, no ceiling.
-        "max_concurrent_children": 10,
         # Background fan-outs return as ONE message when the whole call finishes. true = each task
         # (or `group`) returns on its own as it finishes — more new turns for the orchestrator.
         "independent_completions": False,
@@ -1067,6 +1077,12 @@ DEFAULT_CONFIG = {
         # The retrospective pass reclassifies the completed exchange and can recover a missed task;
         # goals.auto.retrospective.enabled=false keeps only the arrival-time decision.
         "auto": {"enabled": True, "retrospective": {"enabled": True}},
+    },
+    # Papercuts — opt-in post-turn Jev retrospective that flags tool/workflow friction in a
+    # completed exchange. Dry-run by default: candidates are agent.log lines only; setting
+    # dry_run=false logs detected friction through the papercuts plugin into its JSONL journal.
+    "papercuts": {
+        "retrospective": {"enabled": False, "dry_run": True},
     },
     # Loops — /loop re-runs a prompt or slash command on a cadence in-session. Fixed interval fires
     # on the user's clock; self-paced (no interval) starts at the floor and backs off exponentially
@@ -1240,7 +1256,7 @@ DEFAULT_CONFIG = {
     },
 
     "whatsapp": {
-        # reply_prefix: None = built-in "☤ *Hermes Agent*" header; "" disables; \n allowed.
+        # reply_prefix: None = built-in "☤ *Mesmer*" header; "" disables; \n allowed.
     },
 
 
@@ -1999,7 +2015,7 @@ DEFAULT_CONFIG = {
         # Extra ports detection probes for an external llama-server (besides 8080).
         "detect_ports": [],
     },
-    "_config_version": 46,  # Config schema version - bump this when adding new required fields
+    "_config_version": 47,  # Config schema version - bump this when adding new required fields
 }
 
 
@@ -2058,7 +2074,7 @@ OPTIONAL_ENV_VARS = {
     "GEMINI_BASE_URL": _base_url("Google AI Studio", "Gemini"),
     "VERTEX_CREDENTIALS_PATH": _prov(
         "Path to a Google Cloud service account JSON for Vertex AI (Gemini). Vertex uses "
-        "OAuth2, not a static API key — this points at the credentials Hermes mints short-lived "
+        "OAuth2, not a static API key — this points at the credentials Mesmer mints short-lived "
         "tokens from. Falls back to GOOGLE_APPLICATION_CREDENTIALS, then to ADC (gcloud auth "
         "application-default login). Set project/region under vertex: in config.yaml.",
         "Vertex service account JSON path (leave empty to use ADC / "
@@ -2258,7 +2274,7 @@ OPTIONAL_ENV_VARS = {
         help=("In your Slack app, enable Socket Mode, then create Basic Information > App-Level "
         "Tokens with the connections:write scope."), password=True),
     "SLACK_ALLOWED_USERS": _msg(
-        "Comma-separated Slack member IDs allowed to use Hermes, e.g. U01ABC2DEF3. Without "
+        "Comma-separated Slack member IDs allowed to use Mesmer, e.g. U01ABC2DEF3. Without "
         "this, Slack may connect but deny messages by default.", "Allowed Slack member IDs",
         "https://api.slack.com/apps",
         help=("In Slack, open your profile, choose More or the three-dot menu, then Copy member "
@@ -2332,13 +2348,13 @@ OPTIONAL_ENV_VARS = {
         "for the default profile). Useful for multi-user setups with OpenWebUI.",
         "API server model name", None, advanced=True),
     "GATEWAY_PROXY_URL": _msg(
-        "URL of a remote Hermes API server to forward messages to (proxy mode). When set, the "
+        "URL of a remote Mesmer API server to forward messages to (proxy mode). When set, the "
         "gateway handles platform I/O only — all agent work is delegated to the remote server. "
         "Use for Docker E2EE containers that relay to a host agent. Also configurable via "
         "gateway.proxy_url in config.yaml.",
-        "Remote Hermes API server URL (e.g. http://192.168.1.100:8642)", None, advanced=True),
+        "Remote Mesmer API server URL (e.g. http://192.168.1.100:8642)", None, advanced=True),
     "GATEWAY_PROXY_KEY": _msg(
-        "Bearer token for authenticating with the remote Hermes API server (proxy mode). Must "
+        "Bearer token for authenticating with the remote Mesmer API server (proxy mode). Must "
         "match the API_SERVER_KEY on the remote host.", "Remote API server auth key", None,
         password=True, advanced=True),
     "WEBHOOK_ENABLED": _msg(

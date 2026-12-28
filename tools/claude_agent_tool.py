@@ -94,12 +94,16 @@ from tools.delegation_ownership import (
 )
 from tools.registry import registry
 from tools.tool_status import CLAUDE_AGENT_VIEWER_STATUS_PREFIX, emit_tool_status
+from utils import is_truthy_value
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT_SECONDS = 0  # 0 = no wall-clock limit
 MIN_TIMEOUT_SECONDS = 60
-MAX_TIMEOUT_SECONDS = 3600
+# 0 = no ceiling: a positive caller timeout is honored as given after the
+# minimum. Claude Code delegations are the long-running lane, so the tool
+# imposes no wall-clock cap of its own.
+MAX_TIMEOUT_SECONDS = 0
 _clamp_timeout_seconds = partial(
     _clamp_timeout_seconds_impl,
     default=DEFAULT_TIMEOUT_SECONDS,
@@ -557,16 +561,17 @@ def delegate_claude_agent(
 ) -> str:
     """Delegate one dev task to the Claude Code CLI.
 
-    Uniform delegation lifecycle: an explicit ``background`` argument decides
-    the mode exactly as written — ``false`` blocks until the CLI exits and
-    returns the run's result inline; ``true`` first checks the session can
-    receive a late completion (failing clearly, starting nothing, when it
-    cannot) and otherwise returns the shared acceptance envelope, with the
-    terminal result later re-entering the conversation through the completion
-    rail. The model-facing OMITTED case resolves one level up
-    (``_handle_delegate_claude_agent`` → ``resolve_background_arg``): async
-    where the session supports late delivery, blocking otherwise. Direct
-    Python callers keep the blocking default of this signature.
+    Uniform delegation lifecycle: an explicit ``background`` argument from an
+    INTERNAL caller decides the mode exactly as written — ``false`` blocks
+    until the CLI exits and returns the run's result inline; ``true`` first
+    checks the session can receive a late completion (failing clearly,
+    starting nothing, when it cannot) and otherwise returns the shared
+    acceptance envelope, with the terminal result later re-entering the
+    conversation through the completion rail. The MODEL-facing call has no
+    ``background`` parameter: the mode is derived from the session one level
+    up (``_handle_delegate_claude_agent`` → ``resolve_work_start_background``)
+    — async where the session supports late delivery, blocking otherwise.
+    Direct Python callers keep the blocking default of this signature.
 
     The hidden ``session_id``/``tool_call_id`` pair the gateway supplies
     keys the spawn correlation receipt (see ``_spawn_on_spawn``); it is
@@ -957,6 +962,7 @@ def _dispatch_claude_background(
         dispatch_background_delegation,
         record_spawn_log_path,
     )
+    from tools import workstart_bridge
 
     # Pre-minted handle: the spawn hook below can merge the run's log path
     # into THIS delegation's durable row the moment the CLI's log file is
@@ -1040,10 +1046,8 @@ def _dispatch_claude_background(
             logger.debug("claude background interrupt failed", exc_info=True)
 
     try:
-        from tools.delegate_tool import _get_max_async_children
         from tools.session_context import get_current_session_key
-    except Exception:  # pragma: no cover — both always importable in-tree
-        _get_max_async_children = None
+    except Exception:  # pragma: no cover — always importable in-tree
         get_current_session_key = None
 
     session_key = ""
@@ -1059,8 +1063,6 @@ def _dispatch_claude_background(
     except Exception:
         parent_session_id = None
 
-    max_children = _get_max_async_children() if _get_max_async_children else 3
-
     dispatch = dispatch_background_delegation(
         tool="delegate_claude_agent",
         result_kind=RESULT_KIND_CLI_AGENT,
@@ -1071,24 +1073,18 @@ def _dispatch_claude_background(
         interrupt_fn=_interrupt,
         session_key=session_key,
         parent_session_id=parent_session_id,
-        max_async_children=max_children,
         startup_evidence=evidence,
         model=model_name or None,
-        note=(
-            "The Claude Code run is underway in the background. You and the "
-            "user can keep working; its result re-enters the conversation as "
-            "a new message when the run finishes. Do not wait or poll — just "
-            "continue."
-        ),
+        note=workstart_bridge.claude_acceptance_note(),
         control_hint=(
-            "The run streams to a JSONL log under the Hermes home directory; "
+            "The run streams to a JSONL log under the Mesmer home directory; "
             "its path is delivered with the result."
         ),
     )
 
     if dispatch.get("status") != "dispatched":
-        # Capacity unavailable — the runner never started, so the subprocess
-        # was never spawned. Fail clearly rather than silently running inline.
+        # The runner never started, so the subprocess was never spawned.
+        # Fail clearly rather than silently running inline.
         logger.info(
             "delegate_claude_agent: background dispatch rejected (%s); "
             "no work started.",
@@ -1096,15 +1092,8 @@ def _dispatch_claude_background(
         )
         return _make_result(
             success=False,
-            error=(
-                "background=true was rejected and NO WORK WAS STARTED: "
-                + str(
-                    dispatch.get(
-                        "error", "the background delegation pool is at capacity"
-                    )
-                )
-                + " Omit `background` (or pass background=false) to run the "
-                "task in the foreground this turn instead."
+            error=workstart_bridge.claude_rejection_error(
+                str(dispatch.get("error") or "")
             ),
         )
 
@@ -1135,7 +1124,7 @@ DELEGATE_CLAUDE_AGENT_SCHEMA = {
         "the claude-kimi wrapper when Kimi is the target writer (request a "
         "model containing 'kimi'). The CLI performs code edits, terminal "
         "commands, and multi-step dev work inside the specified repository "
-        "directory. Stdout is captured as JSON in a log under the Hermes "
+        "directory. Stdout is captured as JSON in a log under the Mesmer "
         "home directory. Available only when the relevant wrapper binary is "
         "installed."
     ),
@@ -1175,8 +1164,8 @@ DELEGATE_CLAUDE_AGENT_SCHEMA = {
                 "description": (
                     f"Maximum wall-clock seconds before the run is terminated. "
                     f"0 (default) means no limit at all — a quiet run is never "
-                    f"killed for silence. Positive values clamp to "
-                    f"{MIN_TIMEOUT_SECONDS}–{MAX_TIMEOUT_SECONDS}."
+                    f"killed for silence. A positive value is honored as given "
+                    f"(minimum {MIN_TIMEOUT_SECONDS}); there is no upper cap."
                 ),
                 "default": DEFAULT_TIMEOUT_SECONDS,
             },
@@ -1196,29 +1185,6 @@ DELEGATE_CLAUDE_AGENT_SCHEMA = {
                 "default": DEFAULT_PERMISSION_MODE,
                 "enum": list(_ALLOWED_PERMISSION_MODES),
             },
-            "background": {
-                "type": "boolean",
-                # No static "default": the omitted-arg behavior is
-                # capability-conditional (see resolve_background_arg), so a
-                # plain schema default would lie on half the sessions.
-                "description": (
-                    "Delivery mode for this run. Omitted: runs in the "
-                    "background and the result is delivered later — the call "
-                    "returns a handle immediately and the terminal result "
-                    "re-enters the conversation as a new message when the "
-                    "run finishes; on sessions that cannot receive a late "
-                    "completion (one-shot runs, cron jobs, workers, "
-                    "stateless HTTP endpoints) an omitted argument instead "
-                    "blocks to completion and returns the final report "
-                    "inline this turn. Configuring "
-                    "delegation.default_background=false restores blocking "
-                    "for omitted arguments on every session. false: always "
-                    "block inline this "
-                    "turn. true: detach; rejected up front — with no work "
-                    "started — on sessions that cannot receive a late "
-                    "completion."
-                ),
-            },
         },
         "required": ["task", "workdir"],
     },
@@ -1226,8 +1192,18 @@ DELEGATE_CLAUDE_AGENT_SCHEMA = {
 
 
 def _handle_delegate_claude_agent(args, **kw):
-    from tools.async_delegation import resolve_background_arg
+    from tools.async_delegation import resolve_work_start_background
 
+    # No public ``background`` parameter: a value in MODEL args (replayed
+    # transcript, stale cached schema) is NOT honored. An internal caller may
+    # pin the mode through the trusted kwarg channel (registry dispatch never
+    # populates it from model input); anything else derives from the session.
+    raw_background = kw.get("background")
+    background = (
+        resolve_work_start_background()
+        if raw_background is None
+        else is_truthy_value(raw_background)
+    )
     return delegate_claude_agent(
         task=args.get("task", ""),
         workdir=args.get("workdir", ""),
@@ -1236,7 +1212,7 @@ def _handle_delegate_claude_agent(args, **kw):
         allowed_tools=args.get("allowed_tools", DEFAULT_ALLOWED_TOOLS),
         permission_mode=args.get("permission_mode", DEFAULT_PERMISSION_MODE),
         task_id=kw.get("task_id"),
-        background=resolve_background_arg(args),
+        background=background,
         session_id=kw.get("session_id"),
         tool_call_id=kw.get("tool_call_id"),
         system_prompt_file=args.get("system_prompt_file"),

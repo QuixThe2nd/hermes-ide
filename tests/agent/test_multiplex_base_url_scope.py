@@ -40,7 +40,11 @@ def test_base_urls_follow_the_scoped_key_not_default_environ(monkeypatch, second
     monkeypatch.setattr("gateway.run._load_gateway_config", lambda: {})
     assert GatewayTurnMixin._get_proxy_url(GatewayTurnMixin.__new__(GatewayTurnMixin)) is None
     assert browser_camofox.get_camofox_url() == ""
-    assert browser_camofox._auth_headers() == {}
+    # Scoped hit wins over default environ: the header carries the SECONDARY's own key,
+    # never the default profile's. No leak is possible regardless — CAMOFOX_URL is a scoped
+    # miss, so the request path refuses before any header is sent.
+    monkeypatch.setenv("CAMOFOX_API_KEY", "camofox-a")
+    assert browser_camofox._auth_headers() == {"Authorization": "Bearer camofox-b"}
     # xAI video: a scoped miss stays a miss — no environ fallback-after-miss for the key or the URL.
     api_key, base_url = xai_video._resolve_xai_credentials()
     assert api_key == "" and "default.example" not in base_url

@@ -83,11 +83,36 @@ receipt (the agent's next turn is the report) unless the launching turn is still
 The idle completion watcher also drains `watch_match` / `watch_disabled`; no user follow-up is
 required. Notify-off drains these without waking. Transport failures are retried; unavailable
 durable completion owners/transports do not spend delivery attempts. Profile-namespaced process
-events keep their owning adapter, including raw progress/final notices. Adapter acceptance is
-at-least-once admission, not proof that a model turn or final outbound reply completed. API-server
-async completions remain durable delivery rows, never autonomous new model turns. Require the
-`admit_internal_event` receipt for completion/watch injection: a handler returning None is not
-acceptance. Refused admission refunds every claimed batch sibling without spending an attempt;
+events keep their owning adapter, including raw progress/final notices. Adapter acceptance only
+schedules a turn, so it never acknowledges a durable result. The event carries its settlement
+(`completion_settlement.py`) as `_gateway_replay_completion`. Only three places deliver the row: the
+launch of the agent run that receives the text (`run_turn_runner.py`, or the proxy's accepted
+request), a confirmed handoff, and the stored transcript row of an API session. A result still
+unsettled when its event's processing ends (`settle_finished_event`) reached no agent: its row
+returns to pending, so an early return needs no settlement of its own.
+`take_back_completions` reads such rows on every tick of the async-delegation watcher, for the
+launch profile and each served one, so a running gateway delivers them without a restart; a draining
+one takes nothing. A row whose source names no profile (rebuilt from an `agent:main` key, or a raw
+API session) counts as the launch profile's: in the ledger of a profile served only as a secondary
+it stays pending. `may_take_back` picks the rows: handed back by a gateway (`delivery_returns`), or
+stored by a process that is gone. Any other pending row is still queued in a live process (CLI,
+TUI), so never queue it here.
+A restored copy that is refused, and any copy whose row another process claimed first, stays queued
+with `_retry_at` (`postpone_retry`) and costs no query until then; a result that finished in this
+process and is refused by its adapter is offered again on every watcher tick. A turn that ends
+before its agent run, or is refused by the session cap or a drain, sends no notice for a result that
+will be offered again. Code that takes an event out of the queue must run it, queue it again or
+settle it.
+`_clear_conversation_scope` hands back the results a reset drops, and the next
+pre-flight decides by the parent session's end reason: `/new`, `/resume` and the reset after an
+exhausted compression end the result, an idle or daily reset leaves it to the chat's new session.
+A result holds a restart for at most 300 s from its publication (from its first acceptance if it was
+restored): a return ends the hold but keeps that start for the next acceptance
+(`async_delegation_restart.py`). A launched run is not proof that the
+model or the final outbound reply completed. Internal events never interrupt, steer, merge or answer a
+prompt. API-server async completions remain durable delivery rows, never autonomous new model turns.
+Require the `admit_internal_event` receipt for completion/watch injection: a handler returning None is
+not acceptance. Refused admission refunds every claimed batch sibling without spending an attempt;
 actual delivery errors keep their bounded retry policy. Recognized raw API routes resolve after
 persisted messaging origins and defer quietly when unavailable; malformed routes still warn.
 
@@ -143,7 +168,14 @@ verify a fleet.
   `authz_mixin.py::_restored_source`, which re-pins a `RoutingIdentity(transport=None)` via
   `session_identity.restore_identity`; `_delivery_adapter_for` then delivers through that bot's
   adapter or nothing (never the default bot by heuristic). Rows without the column (pre-PR-5)
-  keep the `_is_shared_bot_satellite` fallback. Deferred callbacks capture the identity/home at
+  keep the `_is_shared_bot_satellite` fallback. The durable comeback markers carry the same
+  contract across the process boundary: `.restart_notify.json` and the `.shutdown_notify.json`
+  warn/comeback pair persist the receiving bot as `transport_profile` next to the runtime
+  `profile` (the ⚠️ pass warns and dedupes per `(platform, chat, thread, transport_profile)`),
+  and both comeback paths resolve delivery through the persisted owner with fail-closed
+  semantics — a named-but-disconnected secondary is skipped, never impersonated by the default
+  bot. Markers written before the field existed keep the legacy resolution (requesting profile /
+  shared-bot-satellite for restart, primary adapters for shutdown). Deferred callbacks capture the identity/home at
   command time (deferred picker callbacks); `_run_in_executor_with_context` carries the scope over thread
   hops. Relay: `_with_scope` echoes the routed `profile` on every outbound frame and `follow_up`
   derives it from the key namespace so the connector stamps it on the next `passthrough_forward`.

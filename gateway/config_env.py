@@ -340,6 +340,13 @@ def _enable_plugin_platform(config: GatewayConfig, entry) -> None:
     # is_connected gates only platforms not already enabled by YAML/env.
     if not already_enabled and entry.is_connected is not None and not _plugin_is_configured(entry, existing_extra, seed):
         return
+    # No checker registered and no env evidence: a passive check_fn ("deps are importable")
+    # must not enable a credential-bearing plugin platform the user never configured — the
+    # tokenless adapter then retry-connects forever (browser_sidebar under tokenless secondary
+    # profiles; same class as #31116, which the is_connected gate above covers for plugins
+    # that do register a checker).
+    if not already_enabled and entry.is_connected is None and entry.validate_config is None and not seed:
+        return
     # Dependencies LAST — only for platforms already enabled or past the credential gate.
     try:
         # ``check_fn`` is a PASSIVE probe (never installs); a platform whose deps are missing but which

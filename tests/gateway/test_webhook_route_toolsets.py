@@ -156,9 +156,13 @@ class TestGatewayResolveEnabledToolsetsForSource:
 class TestToolsetsBindToAuthenticatedRoute:
     """Regression for GHSA-2fmg-cjqm-hhrj, end to end through the real HTTP handler."""
 
+    # Marker toolset must be opt-in-only: "web" is a default-on plugin toolset
+    # (_enabled_plugin_toolsets), present in every platform resolution, so it
+    # can no longer tell one route's override from another's. "vision" is not
+    # plugin-default-on, so it appears only when a route explicitly lists it.
     ROUTES = {
         "build": {"secret": "strong-secret", "toolsets": ["terminal", "file"]},
-        "build:external": {"secret": "weak-secret", "toolsets": ["web"], "prompt": "{text}"},
+        "build:external": {"secret": "weak-secret", "toolsets": ["vision"], "prompt": "{text}"},
     }
 
     async def _dispatch(self, path, secret, delivery_id):
@@ -187,7 +191,7 @@ class TestToolsetsBindToAuthenticatedRoute:
     @pytest.mark.asyncio
     async def test_colon_route_gets_its_own_toolsets_not_its_prefix_routes(self):
         res = await self._dispatch("/webhooks/build:external", "weak-secret", "d1")
-        assert "web" in res
+        assert "vision" in res
         assert "terminal" not in res and "file" not in res
 
     @pytest.mark.asyncio
@@ -195,4 +199,4 @@ class TestToolsetsBindToAuthenticatedRoute:
         # Delivery id is attacker-controlled; a right-split would read "build:external" here.
         res = await self._dispatch("/webhooks/build", "strong-secret", "external:d1")
         assert "terminal" in res and "file" in res
-        assert "web" not in res
+        assert "vision" not in res

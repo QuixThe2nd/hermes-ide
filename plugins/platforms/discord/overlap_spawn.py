@@ -46,6 +46,9 @@ def spawn_gateway_successor(*, home: str, predecessor_pid: int, preserve_supervi
         env[OVERLAP_SUCCESSOR_ENV] = "1"
         env[OVERLAP_PREDECESSOR_PID_ENV] = str(predecessor_pid)
         kwargs["env"] = env
-        return subprocess.Popen(argv, **kwargs)
+        # A detached successor must not hold the caller's fd 0 (under the TUI,
+        # stdin is the JSON-RPC pipe — #14036). spawn_replacement_gateway passes
+        # stdin=DEVNULL; keep any explicit override, default it otherwise.
+        return subprocess.Popen(argv, stdin=kwargs.pop("stdin", subprocess.DEVNULL), **kwargs)
 
     return spawn_replacement_gateway(project_root, popen=_popen)

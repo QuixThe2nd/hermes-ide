@@ -120,6 +120,10 @@ except AttributeError:
 # open a real DB must export HERMES_STATE_DB_GUARD_BYPASS=1 in that child's
 # env instead of stripping markers.
 os.environ["HERMES_TEST_ISOLATION"] = os.environ.get("HERMES_HOME", "") or "1"
+# Same scope for the machine's systemd units: see hermes_cli/isolation_guard.py.
+from hermes_cli import isolation_guard  # noqa: E402
+
+isolation_guard.install()
 
 #: HERMES_HOME as it stood when conftest was imported - i.e. before any test
 #: module could import code that configures logging. Recorded so the guard in
@@ -656,6 +660,40 @@ def _state_db_write_guard(request, monkeypatch):
     yield
 
 
+@pytest.fixture(autouse=True)
+def _no_turn_continuation_nudges(request, monkeypatch):
+    """Neutralize plugin-driven turn-continuation gates for loop tests.
+
+    The bundled ``inbox_sparks`` plugin (``default_enabled: true``) hooks the
+    end-of-turn ``pre_turn_end`` gate and injects exactly one extra
+    continuation iteration into every turn when its cooldown state file is
+    absent — which it always is under the per-test temp HERMES_HOME. Any
+    ``run_conversation`` test whose API mock uses a bounded ``side_effect``
+    list, or which asserts an exact API-call count / turn-exit reason, then
+    fails on an iteration it never staged. The ``pre_verify`` gate is the
+    same shape.
+
+    Loop tests need hermetic turns, so the two ``get_*_continue_message``
+    lookups the gates call resolve to "no nudge" here. Tests that re-patch
+    these attributes inside the test body run after every autouse fixture,
+    so their patch wins; direct-import callers (``tests/hermes_cli/
+    test_plugins.py``) are unaffected by module-attribute patching. Tests of
+    the real dispatcher opt out with ``@pytest.mark.real_turn_continuation_gates``.
+    """
+    if request.node.get_closest_marker("real_turn_continuation_gates") is not None:
+        yield
+        return
+    monkeypatch.setattr(
+        "hermes_cli.plugins.get_pre_turn_end_continue_message",
+        lambda **kwargs: None,
+    )
+    monkeypatch.setattr(
+        "hermes_cli.plugins.get_pre_verify_continue_message",
+        lambda **kwargs: None,
+    )
+    yield
+
+
 # ── Module-level state reset — replaced by per-file process isolation ───────
 #
 # ``scripts/run_tests_parallel.py`` runs each test FILE in its own freshly
@@ -689,6 +727,28 @@ def mock_config():
         "compression": {"enabled": False},
         "memory": {"memory_enabled": False, "user_profile_enabled": False},
     }
+
+
+@pytest.fixture()
+def no_tar_filters(monkeypatch):
+    """``tarfile`` as Python 3.11.0-3.11.3 ship it: without extraction filters."""
+    import tarfile
+
+    if not hasattr(tarfile, "data_filter"):
+        return
+    unpack = tarfile.TarFile.extractall
+    unpack_one = tarfile.TarFile.extract
+
+    def extractall(self, path=".", members=None, *, numeric_owner=False):
+        unpack(self, path, members, numeric_owner=numeric_owner, filter="fully_trusted")
+
+    def extract(self, member, path="", set_attrs=True, *, numeric_owner=False):
+        unpack_one(self, member, path, set_attrs, numeric_owner=numeric_owner,
+                   filter="fully_trusted")
+
+    monkeypatch.setattr(tarfile.TarFile, "extractall", extractall)
+    monkeypatch.setattr(tarfile.TarFile, "extract", extract)
+    monkeypatch.delattr(tarfile, "data_filter")
 
 
 # ── Per-test timeout — handled by the isolation plugin ─────────────────────

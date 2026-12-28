@@ -75,7 +75,10 @@ def _flush_value(flush_dir: Path, kind: str, session_key: str, value: Any,
     process drains for a requested restart can prove — at recovery, in the
     successor process — that the restart completed.
     """
+    from gateway.platforms.event import MessageEvent
     try:
+        if isinstance(value, MessageEvent) and callable(value._gateway_replay_completion) and not value.media_urls:
+            return False  # its ledger row replays it; a copy would repeat it. Media is a user's, merged in.
         serialised = _serialise_value(value)
         if serialised is None:
             return False
@@ -292,6 +295,21 @@ def _resolve_session_id_for_key(session_db, session_key: str) -> str:
     return str(row[0]) if row else ""
 
 
+def _owner_home(session_key: str, session_resolver=None) -> Path:
+    """Home of the profile that owns *session_key*, whatever scope is active. The unnamed namespace
+    is the default profile's when the resolver's store is multiplexed, else the process's own. The
+    store's own path will not do, a symlinked profile's is already resolved."""
+    from gateway.session import SessionStore
+    from hermes_cli.profiles import get_profile_dir
+    from hermes_constants import get_process_hermes_home
+    profile = SessionStore._profile_from_session_key(session_key) or "default"
+    config = getattr(getattr(session_resolver, "__self__", None), "config", None)
+    if profile != "default" or getattr(config, "multiplex_profiles", False):
+        with contextlib.suppress(Exception):  # a failed lookup must not block the recovery
+            return get_profile_dir(profile)
+    return get_process_hermes_home()
+
+
 def _recover_one_payload(session_db, path: Path, payload: Dict[str, Any], *,
                          session_resolver=None) -> bool:
     """Append one flush payload to ``session_db``; False (file kept) when structurally invalid."""
@@ -353,8 +371,9 @@ def _recover_one_payload(session_db, path: Path, payload: Dict[str, Any], *,
         drain_restart_receipt_for_record,
         render_drain_restart_receipt,
     )
+    from gateway.serving_transition import active_profile_gets_serving_notes
     receipt = drain_restart_receipt_for_record(payload)
-    if receipt is not None:
+    if receipt is not None and active_profile_gets_serving_notes(_owner_home(session_key, session_resolver)):
         text = f"{render_drain_restart_receipt(receipt)}\n\n{text}"
     target_db.append_message(session_id=session_id, role="user", content=text,
                              timestamp=payload.get("ts", int(time.time())))

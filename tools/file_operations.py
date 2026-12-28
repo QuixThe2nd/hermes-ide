@@ -1057,14 +1057,20 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             return ReadResult(
                 file_size=file_size,
                 error=f"File is too large ({file_size:,} bytes, limit is {max_bytes:,})")
+        # One command opens the path once: a file replaced meanwhile is never mixed with the new one.
         encoded = self._exec(f"base64 < {self._escape_shell_arg(path)}")
         if encoded.exit_code != 0:
-            return ReadResult(error=f"Failed to read binary file: {encoded.stdout}")
+            # Whatever arrived is raw file content past every redaction step; base64 holds no spaces.
+            reason = next((line for line in reversed(encoded.stdout.splitlines()) if " " in line),
+                          f"exit code {encoded.exit_code}")
+            return ReadResult(error=f"Failed to read binary file: {reason}")
         compact = "".join(_strip_terminal_fence_leaks(encoded.stdout).split())
         try:
-            base64.b64decode(compact, validate=True)
+            size = len(base64.b64decode(compact, validate=True))
         except (ValueError, base64.binascii.Error):
             return ReadResult(error=f"Backend returned invalid binary data for: {path}")
+        if size < file_size:
+            return ReadResult(error=f"File changed while it was being read: {path}. Try again.")
         return ReadResult(base64_content=compact, file_size=file_size, is_binary=True)
 
     def delete_file(self, path: str) -> WriteResult:

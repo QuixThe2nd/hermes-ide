@@ -1069,7 +1069,7 @@ $sidebar
   <div class="splash">
     <span class="splash-mark" aria-hidden="true">#</span>
     <h2 class="splash-title">Mission Control</h2>
-    <p class="splash-sub">Hermes sessions from the last 24 hours, live.
+    <p class="splash-sub">Mesmer sessions from the last 24 hours, live.
       Pick a conversation from the sidebar, or start a new chat.</p>
     <a class="btn-blurple" href="/new">Start a new chat</a>
     <p class="splash-meta">Generated <time id="generated">$generated</time>

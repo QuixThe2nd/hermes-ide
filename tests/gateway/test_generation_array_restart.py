@@ -25,6 +25,7 @@ Covers the array contract end to end:
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 import json
 import os
 import signal
@@ -44,6 +45,17 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 STAND_IN = REPO_ROOT / "tests" / "gateway" / "restart_array_stand_in.py"
 
 _POLL = 0.05
+#: Supervisor identity markers every stand-in child must NOT inherit. A child
+#: carrying them believes it is supervisor-managed and takes the
+#: predecessor-local spawn branch in ``spawn_overlap_successor`` — bypassing
+#: this harness's fake hub spawn and hitting the test-isolation guard that
+#: rightly refuses a real detached gateway spawn.
+_SUPERVISOR_ENV_MARKERS = (
+    "INVOCATION_ID", "NOTIFY_SOCKET", "WATCHDOG_USEC", "WATCHDOG_PID",
+    "XPC_SERVICE_NAME", "HERMES_S6_SUPERVISED_CHILD",
+    "HERMES_GATEWAY_EXTERNAL_SUPERVISOR", "HERMES_SUPERVISED_CHILD",
+    "_HERMES_GATEWAY", "HERMES_GATEWAY", "HERMES_GATEWAY_MODE",
+)
 
 
 class _Child:
@@ -78,13 +90,14 @@ class _Child:
         self.proc.stdin.flush()
 
     async def wait_for(self, event: str, *, timeout: float = 40.0,
-                       since: int = 0) -> dict:
+                       since: int = 0, text: str | None = None) -> dict:
         loop = asyncio.get_event_loop()
         deadline = loop.time() + timeout
         while True:
             with self._lock:
                 for record in self.events[since:]:
-                    if record.get("event") == event:
+                    if record.get("event") == event and (
+                            text is None or record.get("text") == text):
                         return record
             if loop.time() > deadline:
                 with self._lock:
@@ -133,6 +146,11 @@ class ArrayHarness:
         self.tmp_path = tmp_path
         self.children: list[_Child] = []
         self._errfiles: list = []
+        # Attach barrier: when armed, the next fake-spawned successor parks
+        # before its hub attach until release_attach_barrier() touches the
+        # file — the spawned-but-unattached window becomes deterministic.
+        self._armed_attach_barrier: Path | None = None
+        self._active_attach_barrier: Path | None = None
 
         # Fake transport only: the hub-side Discord adapter "connects" and
         # "sends" without a network. Everything downstream — routing,
@@ -141,8 +159,11 @@ class ArrayHarness:
             self._running = True
             return True
 
+        self.sent = []
+
         async def _fake_send(self, chat_id, content, reply_to=None,
                              metadata=None):
+            harness.sent.append((str(chat_id), content))
             return SendResult(success=True, message_id="fake")
 
         async def _fake_send_typing(self, chat_id, metadata=None):
@@ -168,14 +189,15 @@ class ArrayHarness:
             env = served_profile_child_env(target_home=home, inherit_credentials=True)
             env["PYTHONPATH"] = str(REPO_ROOT)
             env["HERMES_HOME"] = home
-            for marker in (
-                "INVOCATION_ID", "NOTIFY_SOCKET", "WATCHDOG_USEC", "WATCHDOG_PID",
-                "XPC_SERVICE_NAME", "_HERMES_GATEWAY", "HERMES_GATEWAY",
-                "HERMES_GATEWAY_MODE",
-            ):
+            for marker in _SUPERVISOR_ENV_MARKERS:
                 env.pop(marker, None)
             env[OVERLAP_SUCCESSOR_ENV] = "1"
             env[OVERLAP_PREDECESSOR_PID_ENV] = str(predecessor_pid)
+            barrier = harness._armed_attach_barrier
+            if barrier is not None:
+                harness._armed_attach_barrier = None
+                harness._active_attach_barrier = barrier
+                env["RESTART_ARRAY_ATTACH_BARRIER"] = str(barrier)
             errfile = open(
                 harness.tmp_path / f"child-of-{predecessor_pid}-stderr.log", "ab")
             harness._errfiles.append(errfile)
@@ -204,7 +226,7 @@ class ArrayHarness:
         env["HERMES_HOME"] = str(self.home)
         env["PYTHONPATH"] = str(REPO_ROOT) + (
             os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-        for marker in ("_HERMES_GATEWAY", "HERMES_GATEWAY", "HERMES_GATEWAY_MODE"):
+        for marker in _SUPERVISOR_ENV_MARKERS:
             env.pop(marker, None)
         errfile = open(self.tmp_path / "child-root-stderr.log", "ab")
         self._errfiles.append(errfile)
@@ -217,6 +239,17 @@ class ArrayHarness:
         child = _Child(proc)
         self.children.append(child)
         return child
+
+    def arm_successor_attach_barrier(self) -> None:
+        """The next spawned successor parks before its hub attach until released."""
+        self._armed_attach_barrier = (
+            self.tmp_path / f"attach-barrier-{len(self.children) + 1}")
+
+    def release_attach_barrier(self) -> None:
+        """Let the parked successor attach; it must have parked already."""
+        barrier = self._active_attach_barrier
+        assert barrier is not None, "no successor is parked behind a barrier"
+        barrier.touch()
 
     async def wait_child(self, count: int, *, timeout: float = 60.0) -> _Child:
         """Wait until the tree holds *count* children; return the newest."""
@@ -323,6 +356,16 @@ async def _wait_probe(child: _Child, predicate, *, timeout: float = 30.0) -> dic
         await asyncio.sleep(0.2)
         probe = await child.probe()
     return probe
+
+
+async def _wait_router(predicate, *, timeout: float = 15.0) -> None:
+    """Wait until the in-process hub router reaches *predicate*."""
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + timeout
+    while not predicate():
+        if loop.time() > deadline:
+            raise AssertionError("timed out waiting for hub router state")
+        await asyncio.sleep(_POLL)
 
 
 async def _build_array(harness: ArrayHarness) -> tuple[_Child, _Child, _Child, str, str]:
@@ -464,11 +507,83 @@ async def test_restart_on_draining_generation_forwards_to_newest(harness):
     assert result["result"]["forwarded_to"] == v3.pid
 
     # The newest generation spawned its own successor — one line, no fork.
-    # (v3 has no active turn here, so by probe time it may already have
-    # finished draining; the successor latch is the durable fact.)
+    # v3 has no live turn when it takes the forwarded restart, so its drain
+    # ends and it exits on its own (the stand-in mirrors the production
+    # drain→stop→exit): probing it afterwards is a race against that exit.
+    # The durable cross-process facts are v4's own claim naming v3 as its
+    # predecessor and v3's self-exit, not a probe of a draining process.
     v4 = await harness.wait_child(4)
+    claimed_v4 = await v4.wait_for("claimed")
+    assert claimed_v4["predecessor"] == v3.pid, "v3 must spawn its own successor"
     await v4.wait_for("attached")
+    await _wait_exit(v3)
     probe_v1 = await v1.probe()
     assert probe_v1["successor_pid"] == v2.pid, "v1 must not spawn its own successor"
-    probe_v3 = await _wait_probe(v3, lambda p: p["successor_pid"] == v4.pid)
     assert _authority_pid(harness.home) == v4.pid
+
+
+async def _wait_exit(child: _Child, *, timeout: float = 60.0) -> None:
+    """A drained predecessor must exit on its own (drain → stop), not be killed."""
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + timeout
+    while child.proc.poll() is None:
+        if loop.time() > deadline:
+            raise AssertionError(f"pid {child.pid} did not exit after its drain")
+        await asyncio.sleep(_POLL)
+
+
+@pytest.mark.spawns_gateway_lookalike
+@pytest.mark.asyncio
+async def test_repeated_restarts_handoff_drain_and_exactly_once(harness):
+    """A fresh DM crosses each attach gap before the old turn finishes."""
+    router = harness.hub.router
+    old = harness.spawn_root()
+    await old.wait_for("attached")
+    expected = Counter()
+    for cycle in (1, 2):
+        before, during, after = (f"{phase}-{cycle}" for phase in ("before", "during", "after"))
+        owner, held = await harness.deliver_to_owner(before, text=before)
+        assert owner is old
+        expected[old.pid, before] += 1
+
+        harness.arm_successor_attach_barrier()
+        result = await old.queue_restart()
+        assert result["result"]["status"] == "restarting"
+        new = await harness.wait_child(cycle + 1)
+        await new.wait_for("attach_barrier")
+        probe = await old.probe()
+        assert probe["draining"] and not probe["successor_ready"]
+        assert await harness.inject(during, text=during)
+        parked = await old.wait_for("handed_off", text=during)
+        assert any(item["session_key"] == parked["session_key"] for item in router.undelivered)
+
+        harness.release_attach_barrier()
+        await new.wait_for("attached")
+        assert await harness.inject(after, text=after)
+        for text in (during, after):
+            receipt = await new.wait_for("received", text=text)
+            key = receipt["session_key"]
+            expected[new.pid, text] += 1
+            await new.end_turn(key)
+            await new.wait_for("finished", text=text)
+            await _wait_router(lambda: key not in router.owners_snapshot())
+
+        claim = await new.wait_for("claimed")
+        assert claim["predecessor"] == old.pid
+        assert _authority_pid(harness.home) == new.pid
+        assert held in (await old.probe())["running"]
+        await old.end_turn(held)
+        await old.wait_for("finished", text=before)
+        await _wait_exit(old)
+        old = new
+
+    assert len(harness.children) == 3
+    assert not router.undelivered
+    assert not [(chat, body) for chat, body in harness.sent if chat != "restart-requester"]
+    for kind in ("received", "finished"):
+        actual = Counter()
+        for child in harness.children:
+            with child._lock:
+                assert not [e for e in child.events if e["event"] == "fatal"]
+                actual.update((child.pid, e["text"]) for e in child.events if e["event"] == kind)
+        assert actual == expected

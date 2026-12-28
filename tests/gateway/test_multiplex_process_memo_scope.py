@@ -65,7 +65,8 @@ def test_aux_codex_auth_reads_routed_profile_auth_json(two_homes, monkeypatch):
     for home, token in ((a, "TOKEN_A"), (b, "TOKEN_B")):
         (home / "auth.json").write_text(json.dumps({
             "version": 1, "active_provider": "openai-codex",
-            "providers": {"openai-codex": {"tokens": {"access_token": token}}},
+            "providers": {"openai-codex": {"tokens": {
+                "access_token": token, "refresh_token": f"{token}_REFRESH"}}},
         }), encoding="utf-8")
     monkeypatch.setattr(aux, "_select_pool_entry", lambda _provider: (False, None))
 

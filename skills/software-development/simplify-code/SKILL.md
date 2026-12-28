@@ -82,9 +82,7 @@ before proceeding.
 ### Phase 2 — Launch four reviewers in parallel
 
 Use `delegate_agent` **batch mode** — pass all four tasks in one `tasks`
-array so they run concurrently. Four is the right fan-out for this pattern;
-it's within the `delegation.max_concurrent_children` budget on any default
-install.
+array so they run concurrently. Four is the right fan-out for this pattern.
 
 **No delegation available?** If you can't call `delegate_agent` in this
 context (you're a leaf subagent, delegation is disabled, or the budget is

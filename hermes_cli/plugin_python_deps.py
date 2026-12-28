@@ -353,7 +353,7 @@ def refuse_conflicting_candidate(plugin_dir: Path, *, home: Path) -> None:
         check_candidate(read_declaration(plugin_dir), home=home, project_root=project_root())
     except DependencyConflict as exc:
         raise DependencyConflict(
-            f"its Python dependencies conflict with Hermes or an enabled plugin:\n{exc}") from exc
+            f"its Python dependencies conflict with Mesmer or an enabled plugin:\n{exc}") from exc
     except DependencyInstallError as exc:
         logger.warning("Dependency pre-check skipped (%s); the install will retry for real", exc)
     except (ValueError, tomllib.TOMLDecodeError, yaml.YAMLError) as exc:
@@ -437,7 +437,7 @@ def reapply_all(*, project_root: Path, disable: Callable[[Path, str], None]) -> 
     report = ReapplyReport(installed=specs, dropped=[])
     for victim in dropped:
         home = next(h for h, decls in per_home if victim in decls)
-        reason = "its Python dependencies no longer resolve against this Hermes"
+        reason = "its Python dependencies no longer resolve against this Mesmer"
         disable(home, victim.name)
         report.dropped.append((victim.name, reason))
     return report

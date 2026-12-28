@@ -303,15 +303,15 @@ def format_status(result: ReconcileResult) -> str:
     if not result.supported:
         if result.inert:
             return (
-                "Hermes drift-watch is inert: no tree configured "
+                "Mesmer drift-watch is inert: no tree configured "
                 "(set drift_watch.tree or HERMES_PROJECT)."
             )
         return (
-            "Hermes drift-watch scheduler is unavailable on this platform "
+            "Mesmer drift-watch scheduler is unavailable on this platform "
             "(requires Linux with a functioning systemd installation)."
         )
     lines = [
-        f"Hermes drift-watch ({home})",
+        f"Mesmer drift-watch ({home})",
         f"  Timer unit: {TIMER_NAME}",
         f"  Service unit: {SERVICE_NAME}",
         f"  Scope: {'system' if result.scope and result.scope.system else 'user'}",

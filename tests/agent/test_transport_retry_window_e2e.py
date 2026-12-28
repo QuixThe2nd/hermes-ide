@@ -69,6 +69,8 @@ def _speed_up_backoffs(monkeypatch, agent):
     agent._retry_max_delay = 0.02
     monkeypatch.setattr(transport_retry, "_TRANSPORT_RETRY_BASE_DELAY", 0.01)
     monkeypatch.setattr(transport_retry, "_TRANSPORT_RETRY_MAX_DELAY", 0.02)
+    monkeypatch.setattr(transport_retry, "_RATE_LIMIT_RETRY_BASE_DELAY", 0.01)
+    monkeypatch.setattr(transport_retry, "_RATE_LIMIT_RETRY_MAX_DELAY", 0.02)
 
 
 def _run_isolated(agent):
@@ -166,6 +168,108 @@ class TestTransportRetryWindowE2E:
             raise TimeoutError("codex stream produced no parsed stream event within 120s")
 
         loop_agent.client.chat.completions.create.side_effect = flaky
+        result = _run_isolated(loop_agent)
+        assert result.get("interrupted") is True, result
+        assert calls["n"] == 3, f"the interrupt must end the extended wait, got {calls['n']} attempts"
+
+
+class _RateLimitError(Exception):
+    status_code = 429
+
+
+def _throttled(calls, *, failures):
+    def _create(*_a, **_k):
+        calls["n"] += 1
+        if calls["n"] <= failures:
+            raise _RateLimitError("HTTP 429: rate limit exceeded")
+        return _mock_response(content="ok", finish_reason="stop")
+    return _create
+
+
+# The window bounds only bite when each extended wait consumes real time;
+# the tests/agent autouse fixture zeroes ``jittered_backoff``, which would
+# let 30+ consults race through a 0.5s window (timing-flaky).
+@pytest.mark.real_retry_backoff
+class TestRateLimitRetryWindowE2E:
+    def test_rate_limited_turn_waits_and_recovers(self, loop_agent, monkeypatch):
+        """429s past api_max_retries with no fallback: the turn keeps waiting
+        inside the rate-limit window and completes when the provider recovers
+        (before the fix it ended with the rate-limit exhaustion message)."""
+        _speed_up_backoffs(monkeypatch, loop_agent)
+        loop_agent._api_max_retries = 2
+        loop_agent._rate_limit_retry_window_seconds = 60.0
+        monkeypatch.setattr(loop_agent, "_try_recover_primary_transport", lambda *a, **k: False)
+
+        calls = {"n": 0}
+        loop_agent.client.chat.completions.create.side_effect = _throttled(calls, failures=5)
+        result = _run_isolated(loop_agent)
+
+        assert result["completed"] is True, result
+        assert result["final_response"] == "ok"
+        # 2 regular attempts + 3 extended (window) attempts + 1 success = 6
+        # creates; turn_stop_gates may add nudge iterations afterwards.
+        assert 6 <= calls["n"] <= 8, f"expected 6 core attempts (+≤2 gate nudges), got {calls['n']}"
+
+    def test_rate_limit_window_expiry_fails_like_today(self, loop_agent, monkeypatch):
+        """Past the rate-limit window the turn fails exactly like the legacy
+        exhaustion path (the user is told the provider is rate-limiting)."""
+        _speed_up_backoffs(monkeypatch, loop_agent)
+        loop_agent._api_max_retries = 2
+        loop_agent._rate_limit_retry_window_seconds = 0.5
+        monkeypatch.setattr(loop_agent, "_try_recover_primary_transport", lambda *a, **k: False)
+
+        calls = {"n": 0}
+
+        def always_throttled(*_a, **_k):
+            calls["n"] += 1
+            raise _RateLimitError("HTTP 429: rate limit exceeded")
+
+        loop_agent.client.chat.completions.create.side_effect = always_throttled
+        result = _run_isolated(loop_agent)
+
+        assert result["failed"] is True, result
+        assert "rate" in result["final_response"].lower()
+        assert calls["n"] >= 2, f"regular retries must run, got {calls['n']}"
+        # Each extended wait sleeps a real slice, so a 0.5s window admits only
+        # a handful of consults; a window that is ignored yields 30+ attempts.
+        assert calls["n"] <= 8, f"the window must bound the extended attempts, got {calls['n']}"
+
+    def test_window_zero_is_the_legacy_fast_fail(self, loop_agent, monkeypatch):
+        """rate_limit_retry_window_seconds = 0 restores the pre-change behaviour:
+        the turn dies at api_max_retries."""
+        _speed_up_backoffs(monkeypatch, loop_agent)
+        loop_agent._api_max_retries = 2
+        loop_agent._rate_limit_retry_window_seconds = 0.0
+        monkeypatch.setattr(loop_agent, "_try_recover_primary_transport", lambda *a, **k: False)
+
+        calls = {"n": 0}
+
+        def always_throttled(*_a, **_k):
+            calls["n"] += 1
+            raise _RateLimitError("HTTP 429: rate limit exceeded")
+
+        loop_agent.client.chat.completions.create.side_effect = always_throttled
+        result = _run_isolated(loop_agent)
+
+        assert result["failed"] is True, result
+        assert calls["n"] == 2, f"a disabled window must stop at api_max_retries, got {calls['n']}"
+
+    def test_interrupt_cancels_the_rate_limit_wait(self, loop_agent, monkeypatch):
+        """/stop arriving during the extended rate-limit wait aborts promptly."""
+        _speed_up_backoffs(monkeypatch, loop_agent)
+        loop_agent._api_max_retries = 2
+        loop_agent._rate_limit_retry_window_seconds = 60.0
+        monkeypatch.setattr(loop_agent, "_try_recover_primary_transport", lambda *a, **k: False)
+
+        calls = {"n": 0}
+
+        def throttled(*_a, **_k):
+            calls["n"] += 1
+            if calls["n"] == 3:
+                loop_agent._interrupt_requested = True
+            raise _RateLimitError("HTTP 429: rate limit exceeded")
+
+        loop_agent.client.chat.completions.create.side_effect = throttled
         result = _run_isolated(loop_agent)
 
         assert result.get("interrupted") is True, result

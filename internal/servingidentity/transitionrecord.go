@@ -2,6 +2,7 @@ package servingidentity
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -382,6 +383,70 @@ func StageServedBy(
 			derefCodeSHA(keptCodeSHA(stored, s))))
 	}
 	return notes, delta, pending
+}
+
+// TurnHome says where a turn runs. Path is the turn's home as the gateway was
+// given it, with no symlink followed; empty means the lookup failed.
+// ProfilesRoot is the directory that holds the named profiles. Both are
+// absolute.
+type TurnHome struct {
+	Path         string
+	ProfilesRoot string
+}
+
+// ProfileGetsServingNotes is the decision twin of
+// gateway.serving_transition.active_profile_gets_serving_notes: the serving
+// notes are for the agent that looks after the gateway, so only the main
+// install's turns get them. A named profile's home sits directly under the
+// profiles root. That is read from the path as given, before a symlinked
+// profile directory is followed, and does not depend on the profile's name.
+// Any other home is a main install, wherever it is. A failed lookup counts as
+// main: losing the notes there is worse than an extra note elsewhere.
+func ProfileGetsServingNotes(turn TurnHome) bool {
+	if turn.Path == "" {
+		return true
+	}
+	home, profilesRoot := filepath.Clean(turn.Path), resolvePath(turn.ProfilesRoot)
+	// Only the parent is resolved at first, so a linked profile keeps its own
+	// name.
+	located := filepath.Join(resolvePath(filepath.Dir(home)), filepath.Base(home))
+	if filepath.Dir(located) != profilesRoot {
+		// A link elsewhere can still lead to a profile.
+		located = resolvePath(home)
+	}
+	return filepath.Dir(located) != profilesRoot || filepath.Base(located) == "default"
+}
+
+// resolvePath follows the symlinks in as much of path as exists and keeps the
+// rest, the way Python's Path.resolve does: a profile's directory may not have
+// been created yet.
+func resolvePath(path string) string {
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		return real
+	}
+	parent := filepath.Dir(path)
+	if parent == path {
+		return path
+	}
+	return filepath.Join(resolvePath(parent), filepath.Base(path))
+}
+
+// StageForProfile is StageServedBy behind the profile gate, the decision twin
+// of the gateway's per-turn wiring. A named profile's turn stages nothing and
+// neither reads nor writes the session's record: recording this process would
+// claim the session was told about a handoff it never saw.
+func StageForProfile(
+	turn TurnHome,
+	sessionID string,
+	s Snapshot,
+	get func(string) string,
+	set func(string, string) error,
+	render DeltaRender,
+) ([]string, string, string) {
+	if !ProfileGetsServingNotes(turn) {
+		return nil, "", ""
+	}
+	return StageServedBy(sessionID, s, get, set, render)
 }
 
 // derefCodeSHA renders a sha pointer as the EncodeRecord string form.

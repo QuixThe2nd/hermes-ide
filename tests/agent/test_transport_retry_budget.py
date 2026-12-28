@@ -7,9 +7,15 @@ Contracts under test:
 - transport/transient verdicts (timeout / server_error / overloaded, retryable) earn
   extra attempts inside a configurable time window with capped exponential backoff
   plus jitter, clamped to the remaining window;
-- non-transient verdicts (401/403 auth, 400 format, context-length, rate limits)
-  keep the current fast-fail behaviour;
+- non-transient verdicts (401/403 auth, 400 format, context-length) keep the
+  current fast-fail behaviour — as do billing/credit verdicts, which are
+  non-retryable and never earn extended waits;
 - once the window closes the turn ends exactly as before (max-retries exhaustion).
+
+Rate-limit verdicts have their own extended window (measured from the first 429
+of the turn): reset-time-first scheduling (uncapped by the regular 600s
+Retry-After clamp), doubling backoff without a reset time, every wait clamped
+to the remaining window, window 0 = legacy fast-fail.
 """
 
 from __future__ import annotations
@@ -91,7 +97,7 @@ def test_waits_use_capped_exponential_backoff_within_the_window(monkeypatch):
 
     # The tests/agent conftest autouse-fixtures jittered_backoff to 0.0; use a
     # deterministic no-jitter schedule to assert the exponential shape.
-    monkeypatch.setattr(transport_retry, "jittered_backoff",
+    monkeypatch.setattr("agent.retry_utils.jittered_backoff",
                         lambda attempt, **kw: _real_backoff(attempt, base_delay=kw["base_delay"],
                                                              max_delay=kw["max_delay"], jitter_ratio=0.0))
     monkeypatch.setattr(transport_retry.time, "monotonic", lambda: 1000.0)
@@ -113,7 +119,7 @@ def test_wait_is_clamped_to_the_remaining_window(monkeypatch):
     from agent import transport_retry
 
     monkeypatch.setattr(transport_retry.time, "monotonic", lambda: 1000.0)
-    monkeypatch.setattr(transport_retry, "jittered_backoff", lambda *a, **k: 10_000.0)
+    monkeypatch.setattr("agent.retry_utils.jittered_backoff", lambda *a, **k: 10_000.0)
     agent, retry = _WindowAgent(), _retry_state()
     wait = transport_retry.next_transport_retry(agent, retry, _classified_stub())
     assert wait == pytest.approx(100.0), "a huge scheduled wait must clamp to the remaining window"
@@ -123,7 +129,7 @@ def test_window_expiry_and_disable_return_none(monkeypatch):
     from agent import transport_retry
 
     monkeypatch.setattr(transport_retry.time, "monotonic", lambda: 1000.0)
-    monkeypatch.setattr(transport_retry, "jittered_backoff", lambda *a, **k: 1.0)
+    monkeypatch.setattr("agent.retry_utils.jittered_backoff", lambda *a, **k: 1.0)
     agent, retry = _WindowAgent(), _retry_state()
     assert transport_retry.next_transport_retry(agent, retry, _classified_stub("auth")) is None
     assert transport_retry.next_transport_retry(agent, retry, _classified_stub()) is not None
@@ -174,6 +180,9 @@ class _LoopAgent:
     _transport_retry_window_seconds = 100.0
     _transport_retry_deadline = None
     _transport_retry_attempts = 0
+    _rate_limit_retry_window_seconds = 100.0
+    _rate_limit_retry_deadline = None
+    _rate_limit_retry_attempts = 0
 
     def _try_recover_primary_transport(self, *a, **kw):
         return False
@@ -226,7 +235,7 @@ def test_transport_error_keeps_retrying_within_the_window(monkeypatch):
     # Deterministic first wait so the extended attempt observably sleeps
     # (the conftest's fast-backoff fixture is opted out below via marker).
     from agent import transport_retry
-    monkeypatch.setattr(transport_retry, "jittered_backoff", lambda *a, **k: 5.0)
+    monkeypatch.setattr("agent.retry_utils.jittered_backoff", lambda *a, **k: 5.0)
 
     def _capture_sleep(*a, **kw):
         sleeps.append(a[1] if len(a) > 1 else kw.get("wait_time"))
@@ -282,6 +291,201 @@ def test_interrupt_during_extended_wait_cancels_the_turn(monkeypatch):
 
     agent, retry = _LoopAgent(), TurnRetryState()
     error, classified = _timeout_error()
+    interrupted_result = {"final_response": "stopped", "interrupted": True, "messages": []}
+
+    def _sleep(agent_, wait_time, _retry, **kw):
+        return interrupted_result
+
+    monkeypatch.setattr(turn_api_error, "interruptible_backoff_sleep", _sleep)
+    verdict = _settle(agent, error, classified, retry, retry_count=4, max_retries=4)
+    assert verdict.action == "return" and verdict.result is interrupted_result
+
+
+# ── Rate-limit extended window ────────────────────────────────────────────
+# A rate-limited turn (429 with no fallback and no credential-pool rotation
+# left) must keep waiting instead of dying at max-retries exhaustion.
+
+
+class _RateLimitWindowAgent:
+    _rate_limit_retry_window_seconds = 604800.0
+    _rate_limit_retry_deadline = None
+    _rate_limit_retry_attempts = 0
+
+
+def _fake_jittered_base(attempt, *, base_delay, max_delay, jitter_ratio=0.5):
+    """Deterministic jittered_backoff: the base exactly (jitter pinned to 0)."""
+    exponent = max(0, attempt - 1)
+    return max_delay if (exponent >= 63 or base_delay <= 0) else min(base_delay * (2 ** exponent), max_delay)
+
+
+def _rate_limit_error():
+    from agent.error_classifier import classify_api_error
+    error = _Http(429, "rate limit exceeded")
+    return error, classify_api_error(error, provider="openrouter", model="m")
+
+
+@pytest.mark.parametrize(("status", "message", "qualifies"), [
+    (429, "rate limit exceeded", True),          # plain 429 → rate_limit
+    (402, "insufficient_quota", False),          # billing: non-retryable, fast-fail
+    (401, "invalid api key", False),             # auth fast-fail
+    (503, "service unavailable", False),         # overloaded belongs to the transport window
+    (400, "unknown parameter: foo", False),      # format fast-fail
+])
+def test_only_rate_limit_verdicts_qualify(status, message, qualifies):
+    from agent.transport_retry import is_rate_limit_retry_classified
+
+    assert is_rate_limit_retry_classified(_classified(status, message)) is qualifies
+
+
+def test_window_is_measured_from_the_first_failure_not_exhaustion(monkeypatch):
+    """note_rate_limit_failure stamps the per-turn deadline once; later
+    failures (regular retries burning Retry-After waits) must not move it."""
+    from agent import transport_retry
+
+    monkeypatch.setattr(transport_retry.time, "monotonic", lambda: 1000.0)
+    agent = _RateLimitWindowAgent()
+    agent._rate_limit_retry_window_seconds = 100.0
+    transport_retry.note_rate_limit_failure(agent)
+    assert agent._rate_limit_retry_deadline == 1100.0
+    monkeypatch.setattr(transport_retry.time, "monotonic", lambda: 1050.0)
+    transport_retry.note_rate_limit_failure(agent)
+    assert agent._rate_limit_retry_deadline == 1100.0
+
+
+def test_rate_limit_extended_wait_emits_a_visible_status_line(monkeypatch):
+    """A multi-minute wait must be watchable while it happens: emitted (not
+    buffered), compact duration, reset named when the provider stated one."""
+    import time as _time
+
+    from agent import turn_api_error, transport_retry
+    from agent.turn_retry_state import TurnRetryState
+
+    class _EmitAgent(_LoopAgent):
+        _rate_limit_retry_window_seconds = 604800.0
+
+        def __init__(self):
+            self.emitted = []
+
+        def _emit_diagnostic_status(self, message):
+            self.emitted.append(str(message))
+
+    monkeypatch.setattr("agent.retry_utils.jittered_backoff", _fake_jittered_base)
+    monkeypatch.setattr(turn_api_error, "interruptible_backoff_sleep", lambda *a, **kw: None)
+    agent = _EmitAgent()
+    error, classified = _rate_limit_error()
+    error.body = {"error": {"type": "rate_limit_error", "resets_at": _time.time() + 3480}}
+    outcome = transport_retry.run_extended_retry(
+        agent, error, TurnRetryState(), classified,
+        messages=[], conversation_history=None, api_call_count=1,
+        status=agent._emit_diagnostic_status,
+    )
+    assert outcome is not None and outcome.kind == "rate_limit"
+    assert outcome.wait == pytest.approx(3480, abs=2)
+    assert agent.emitted == ["Rate limited. Resets in ~58m. Retrying in 58m."]
+
+
+# ── Config surface (rate-limit window) ─────────────────────────────────────
+
+def _make_rl_agent(rate_limit_retry_window_seconds=None):
+    cfg = {"agent": {}}
+    if rate_limit_retry_window_seconds is not None:
+        cfg["agent"]["rate_limit_retry_window_seconds"] = rate_limit_retry_window_seconds
+    with patch("agent.process_bootstrap.OpenAI"), \
+         patch("hermes_cli.config.load_config", return_value=cfg), \
+         patch("hermes_cli.config.load_config_readonly", return_value=cfg):
+        from run_agent import AIAgent
+        return AIAgent(
+            api_key="test-key", base_url="https://openrouter.ai/api/v1", model="test/model",
+            quiet_mode=True, skip_context_files=True, skip_memory=True,
+        )
+
+
+def test_default_rate_limit_retry_window_is_seven_days():
+    assert _make_rl_agent()._rate_limit_retry_window_seconds == 604800.0
+
+
+def test_rate_limit_retry_window_honors_config_override_and_survives_garbage():
+    assert _make_rl_agent(3600)._rate_limit_retry_window_seconds == 3600.0
+    assert _make_rl_agent("not-a-number")._rate_limit_retry_window_seconds == 604800.0
+    assert _make_rl_agent(0)._rate_limit_retry_window_seconds == 0.0
+
+
+def test_gateway_config_loader_carries_the_rate_limit_window_key():
+    """The gateway reads defaults through hermes_cli.config.load_config; the
+    key must exist there, not only in the CLI's private defaults."""
+    from hermes_cli.config import load_config
+
+    cfg = load_config()
+    assert "rate_limit_retry_window_seconds" in cfg["agent"]
+
+
+# ── Retry-loop decision (settle_unrecovered_error, rate limits) ────────────
+
+@pytest.mark.real_retry_backoff
+def test_rate_limit_error_keeps_retrying_within_the_window(monkeypatch):
+    """Retries exhausted + 429 + open rate-limit window → one more attempt,
+    not the rate-limit exhaustion result (the pre-fix behaviour)."""
+    from agent import turn_api_error, transport_retry
+    from agent.turn_retry_state import TurnRetryState
+
+    agent, retry = _LoopAgent(), TurnRetryState()
+    error, classified = _rate_limit_error()
+    sleeps: list = []
+    monkeypatch.setattr("agent.retry_utils.jittered_backoff", lambda *a, **k: 5.0)
+
+    def _capture_sleep(*a, **kw):
+        sleeps.append(a[1] if len(a) > 1 else kw.get("wait_time"))
+
+    monkeypatch.setattr(turn_api_error, "interruptible_backoff_sleep", _capture_sleep)
+    verdict = _settle(agent, error, classified, retry, retry_count=4, max_retries=4)
+
+    assert verdict.action == "continue", f"the rate-limit window must buy another attempt, got {verdict.action}"
+    assert verdict.max_retries == 5, "the extended attempt must raise the loop ceiling by exactly one"
+    assert sleeps == [5.0], "the extended attempt must wait with interruptible backoff"
+
+
+def test_rate_limit_error_gives_up_once_the_window_closes(monkeypatch):
+    from agent import turn_api_error
+    from agent.turn_retry_state import TurnRetryState
+    import time as _time
+
+    agent = _LoopAgent()
+    agent._rate_limit_retry_window_seconds = 0.001
+    agent._rate_limit_retry_deadline = _time.monotonic() - 0.1
+    retry = TurnRetryState()
+    error, classified = _rate_limit_error()
+    monkeypatch.setattr(turn_api_error, "interruptible_backoff_sleep", lambda *a, **kw: None)
+    verdict = _settle(agent, error, classified, retry, retry_count=4, max_retries=4)
+
+    assert verdict.action == "return"
+    assert verdict.result is not None and verdict.result.get("failed") is True
+
+
+def test_billing_verdict_keeps_the_fast_fail(monkeypatch):
+    """402 credit exhaustion is money, not weather: no extended waits."""
+    from agent import turn_api_error
+    from agent.error_classifier import FailoverReason
+    from agent.turn_retry_state import TurnRetryState
+
+    agent, retry = _LoopAgent(), TurnRetryState()
+    error = _Http(402, "insufficient_quota")
+    from agent.error_classifier import classify_api_error
+    classified = classify_api_error(error, provider="openrouter", model="m")
+    assert classified.reason is FailoverReason.billing and not classified.retryable
+    monkeypatch.setattr(turn_api_error, "interruptible_backoff_sleep", lambda *a, **kw: None)
+    verdict = _settle(agent, error, classified, retry, retry_count=4, max_retries=4)
+
+    assert verdict.action == "return"
+    assert verdict.result is not None and verdict.result.get("failed") is True
+
+
+def test_interrupt_during_rate_limit_wait_cancels_the_turn(monkeypatch):
+    """/stop during the extended rate-limit wait must abort promptly, not retry."""
+    from agent import turn_api_error
+    from agent.turn_retry_state import TurnRetryState
+
+    agent, retry = _LoopAgent(), TurnRetryState()
+    error, classified = _rate_limit_error()
     interrupted_result = {"final_response": "stopped", "interrupted": True, "messages": []}
 
     def _sleep(agent_, wait_time, _retry, **kw):

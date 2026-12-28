@@ -10,6 +10,7 @@ from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
 from gateway.run_turn_runner import TurnRunner
 from gateway.session import SessionSource, SessionStore
+from gateway.turn_context import TurnContext
 from hermes_cli.commands import GATEWAY_KNOWN_COMMANDS, resolve_command
 
 
@@ -149,17 +150,7 @@ def test_turn_runner_sets_and_resets_agent_incognito_from_session_metadata(tmp_p
     runner = _runner(store)
     source = _source()
     entry = store.get_or_create_session(source)
-    ctx = SimpleNamespace(
-        session_key=entry.session_key,
-        session_id=entry.session_id,
-        source=source,
-        message="current message",
-        persist_user_display_kind=None,
-        persist_user_display_metadata=None,
-        moa_config=None,
-        inbound_message_id=None,
-        mute_notification_reply=False,
-    )
+    ctx = TurnContext(session_key=entry.session_key, session_id=entry.session_id, source=source, message="current message")
     turn = object.__new__(TurnRunner)
     turn._runner = runner
     turn._ctx = ctx
@@ -175,9 +166,9 @@ def test_turn_runner_sets_and_resets_agent_incognito_from_session_metadata(tmp_p
 
     agent = Agent()
     store.set_session_metadata(entry.session_key, "incognito", True)
-    turn._run_conversation_with_approval(agent, [], None, None, None)
+    turn._run_conversation_with_session(agent, [], None, None, None)
     store.set_session_metadata(entry.session_key, "incognito", False)
-    turn._run_conversation_with_approval(agent, [], None, None, None)
+    turn._run_conversation_with_session(agent, [], None, None, None)
 
     assert agent.seen == [True, False]
 

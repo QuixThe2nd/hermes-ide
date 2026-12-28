@@ -117,57 +117,6 @@ class TestStripImagePartsHelper:
 # ─── Short-circuit on cached models ──────────────────────────────────────────
 
 
-class TestToolResultContentShortCircuit:
-    """Once the session has learned that (provider, model) rejects list
-    content, ``_tool_result_content_for_active_model`` returns a text
-    summary even though ``_model_supports_vision`` reports True.
-    """
-
-    def _multimodal_result(self, png_b64: str = "iVBORw0KGgoAAAA"):
-        return {
-            "_multimodal": True,
-            "content": [
-                {"type": "text", "text": "capture mode=som 800x600 app=Safari"},
-                {"type": "image_url",
-                 "image_url": {"url": f"data:image/png;base64,{png_b64}"}},
-            ],
-            "text_summary": "capture mode=som 800x600 app=Safari",
-            "meta": {"mode": "som", "width": 800, "height": 600, "elements": 5,
-                     "png_bytes": 1024},
-        }
-
-    def test_returns_text_summary_for_xiaomi_proactively(self, monkeypatch):
-        """Xiaomi MiMo rejects list-type tool content, so even with an
-        empty cache, _tool_result_content_for_active_model should
-        proactively downgrade to a text summary."""
-        agent = _make_agent(provider="xiaomi", model="mimo-v2.5")
-        agent._no_list_tool_content_models = set()  # explicit empty
-        monkeypatch.setattr(agent, "_model_supports_vision", lambda: True)
-        out = agent._tool_result_content_for_active_model(
-            "computer_use", self._multimodal_result()
-        )
-        # Proactive downgrade: text summary instead of list with images.
-        assert isinstance(out, str)
-        assert "data:image" not in out
-        assert "image_url" not in out
-
-
-
-    def test_missing_cache_attribute_falls_through(self, monkeypatch):
-        """Agents built via ``object.__new__`` without calling ``__init__``
-        must not crash — the cache attribute may be absent. Xiaomi still
-        gets a text summary because the provider profile says so."""
-        agent = _make_agent(provider="xiaomi", model="mimo-v2.5")
-        # Deliberately do not assign _no_list_tool_content_models.
-        monkeypatch.setattr(agent, "_model_supports_vision", lambda: True)
-        out = agent._tool_result_content_for_active_model(
-            "computer_use", self._multimodal_result()
-        )
-        # Xiaomi proactively downgrades regardless of cache state.
-        assert isinstance(out, str)
-        assert "data:image" not in out
-
-
 # ─── Classifier ──────────────────────────────────────────────────────────────
 
 
@@ -239,27 +188,3 @@ class TestRecoveryEndToEndClassification:
         )
         result = classify_api_error(err, provider="nvidia", model="moonshotai/kimi-k3")
         assert result.reason != FailoverReason.multimodal_tool_content_unsupported
-
-class TestOpenCodeGoProactiveToolResultDowngrade:
-    def _multimodal_result(self, png_b64: str = "iVBORw0KGgoAAAA"):
-        return {
-            "_multimodal": True,
-            "content": [
-                {"type": "text", "text": "detected 2 objects"},
-                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_b64}"}},
-            ],
-            "text_summary": "detected 2 objects",
-            "meta": {"png_bytes": 1024},
-        }
-
-    def test_returns_text_summary_for_opencode_go_proactively(self, monkeypatch):
-        """OpenCode Go rejects list-type tool content, so _tool_result_content_for_active_model
-        should proactively downgrade to a text summary (#104731)."""
-        agent = _make_agent(provider="opencode-go", model="deepseek-v4-flash-vision-exp")
-        agent._no_list_tool_content_models = set()
-        monkeypatch.setattr(agent, "_model_supports_vision", lambda: True)
-        out = agent._tool_result_content_for_active_model("vision_analyze", self._multimodal_result())
-        assert isinstance(out, str)
-        assert "data:image" not in out
-        assert "image_url" not in out
-

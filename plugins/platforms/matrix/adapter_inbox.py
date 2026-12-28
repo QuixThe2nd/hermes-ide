@@ -26,11 +26,11 @@ logger = logging.getLogger(__name__)
 
 _ACCOUNT_DATA_TYPE = "io.hermes.matrix.inbox_chats.v1"
 _NOTICES = {
-    "create": "Hermes could not create a private conversation for this inbox message.",
-    "encryption": "Hermes could not verify encryption for this inbox message, so no room or agent turn was started.",
-    "interrupted": "Hermes could not safely resume an interrupted room creation for this inbox message.",
-    "dispatch": "Hermes created the private conversation but could not start its agent turn.",
-    "state": "Hermes could not durably record this inbox conversation, so no agent turn was started.",
+    "create": "Mesmer could not create a private conversation for this inbox message.",
+    "encryption": "Mesmer could not verify encryption for this inbox message, so no room or agent turn was started.",
+    "interrupted": "Mesmer could not safely resume an interrupted room creation for this inbox message.",
+    "dispatch": "Mesmer created the private conversation but could not start its agent turn.",
+    "state": "Mesmer could not durably record this inbox conversation, so no agent turn was started.",
 }
 
 
@@ -466,7 +466,7 @@ class MatrixInboxRouter:
         if not route.acknowledgement_event_id:
             acknowledgement = f"Opened a private conversation: {_matrix_link(route.child_room_id)}"
             if route.space_link_state == "failed":
-                acknowledgement += "\nThe room was created, but Hermes could not add it to the configured space; check space permissions."
+                acknowledgement += "\nThe room was created, but Mesmer could not add it to the configured space; check space permissions."
             result = await self.adapter.send(room_id, acknowledgement)
             if result.success:
                 try:

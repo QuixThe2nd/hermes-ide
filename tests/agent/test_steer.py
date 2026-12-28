@@ -982,7 +982,7 @@ class TestPreApiSteerDeliveryNotification:
     def _run_turn(self, agent, history):
         from unittest.mock import patch
 
-        from tests.run_agent.test_run_agent import _mock_response
+        from tests.agent.test_run_agent import _mock_response
 
         agent.client.chat.completions.create.side_effect = [
             _mock_response(content="ok", finish_reason="stop"),

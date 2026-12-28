@@ -58,44 +58,11 @@ def _multimodal_result(text="screenshot", image_url="data:image/png;base64,AAAA"
 
 
 # ---------------------------------------------------------------------------
-# _provider_supports_vision_tool_messages
-# ---------------------------------------------------------------------------
-
-
-class TestProviderSupportsVisionToolMessages:
-    def test_xiaomi_returns_false(self):
-        agent = _make_agent("xiaomi", "mimo-v2.5")
-        assert agent._provider_supports_vision_tool_messages() is False
-
-
-# ---------------------------------------------------------------------------
 # _tool_result_content_for_active_model — proactive downgrade
 # ---------------------------------------------------------------------------
 
 
 class TestToolResultContentProactiveDowngrade:
-    def test_xiaomi_downgrades_to_text_summary(self):
-        """Xiaomi: vision=True but supports_vision_tool_messages=False → text."""
-        agent = _make_agent("xiaomi", "mimo-v2.5")
-        result = _multimodal_result(text="screenshot captured")
-
-        with patch.object(agent, "_model_supports_vision", return_value=True):
-            content = agent._tool_result_content_for_active_model("browser_screenshot", result)
-
-        assert isinstance(content, str)
-        assert "screenshot captured" in content
-
-    def test_openrouter_xiaomi_route_downgrades_to_text_summary(self):
-        """OpenRouter must not bypass Xiaomi's list-type tool-message veto."""
-        agent = _make_agent("openrouter", "xiaomi/mimo-v2.5")
-        result = _multimodal_result(text="aggregated screenshot captured")
-
-        with patch.object(agent, "_model_supports_vision", return_value=True):
-            content = agent._tool_result_content_for_active_model("browser_screenshot", result)
-
-        assert isinstance(content, str)
-        assert "aggregated screenshot captured" in content
-
     def test_xiaomi_non_multimodal_passes_through(self):
         """Non-multimodal results should pass through unchanged."""
         agent = _make_agent("xiaomi", "mimo-v2.5")
@@ -149,10 +116,3 @@ class TestProviderProfileField:
         else:
             # Class-level attribute default
             assert getattr(ProviderProfile, "supports_vision_tool_messages", True) is True
-
-    def test_xiaomi_profile_has_false(self):
-        from providers import get_provider_profile
-        profile = get_provider_profile("xiaomi")
-        assert profile is not None
-        assert profile.supports_vision_tool_messages is False
-

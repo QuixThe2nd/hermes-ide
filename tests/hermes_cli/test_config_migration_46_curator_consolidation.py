@@ -12,10 +12,9 @@ def test_consolidation_toggle_is_dropped_and_version_advances(tmp_path):
     from hermes_cli.config import migrate_config
     from hermes_cli.config_defaults import DEFAULT_CONFIG
 
-    previous_version = int(DEFAULT_CONFIG["_config_version"]) - 1
     (tmp_path / "config.yaml").write_text(
         yaml.safe_dump({
-            "_config_version": previous_version,
+            "_config_version": 45,
             "curator": {
                 "enabled": True,
                 "interval_hours": 48,

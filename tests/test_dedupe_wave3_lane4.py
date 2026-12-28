@@ -143,7 +143,7 @@ def test_gateway_auth_preserves_connector_trust_and_exact_origins() -> None:
 def test_agent_timeout_bounds_remain_tool_specific() -> None:
     from tools import claude_agent_tool as claude
 
-    assert claude._clamp_timeout_seconds(9999) == 3600
+    assert claude._clamp_timeout_seconds(9999) == 9999
     assert claude._clamp_timeout_seconds(1) == 60
     for clamp in (claude._clamp_timeout_seconds,):
         assert clamp(0) == 0

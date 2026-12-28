@@ -183,7 +183,7 @@ def _reset_aux_to_auto() -> int:
     """Reset every known aux task (built-in + plugin) back to auto/empty. Returns number reset."""
     from hermes_cli.config import load_config, save_config
     def _clear(entry: dict, auto: str) -> bool:
-        # Only the routing fields; timeout/download_timeout (aux) and max_concurrent_children
+        # Only the routing fields; timeout/download_timeout (aux) and max_iterations
         # etc. (delegation) are user-tuned and preserved. *auto* is the reset provider value
         # ("auto" for aux tasks, "" for delegation); anything else counts as a change.
         changed = False
@@ -214,7 +214,7 @@ def _aux_config_menu() -> None:
         _say("", "  Auxiliary models — side-task routing", "",
              "  Side tasks (vision, compression, web extraction, etc.) default",
              '  to your main chat model.  "auto" means "use my main model" —',
-             "  Hermes only falls back to a lightweight OpenRouter backend",
+             "  Mesmer only falls back to a lightweight OpenRouter backend",
              "  if the main model is unavailable.  Override a task below",
              "  task below if you want it pinned to a specific provider/model.", "")
 
@@ -400,7 +400,7 @@ _DEFAULT_QWEN_PORTAL_MODELS = [
 
 # (mode value, label, description, accepted answers); "" = auto-detect
 _CUSTOM_API_MODES = (
-    ("", "Auto-detect", "Use Hermes URL heuristics; best for standard OpenAI-compatible endpoints.",
+    ("", "Auto-detect", "Use Mesmer URL heuristics; best for standard OpenAI-compatible endpoints.",
      ("1", "auto", "detect", "auto-detect")),
     ("chat_completions", "Chat Completions", "Use /chat/completions for standard OpenAI-compatible servers.",
      ("2", "chat", "chat_completions", "completions")),
@@ -752,7 +752,7 @@ def _run_anthropic_oauth_flow(save_env_value):
             use_anthropic_claude_code_credentials(save_fn=save_env_value)
             print("  ✓ Claude Code credentials linked.")
             from hermes_constants import display_hermes_home as _dhh_fn
-            print(f"    Hermes will use Claude's credential store directly instead of copying a setup-token into {_dhh_fn()}/.env.")
+            print(f"    Mesmer will use Claude's credential store directly instead of copying a setup-token into {_dhh_fn()}/.env.")
             return True
         return False
 

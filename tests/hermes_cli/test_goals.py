@@ -271,6 +271,55 @@ class TestJudgeParseFailureAutoPause:
             assert "errors.log" in d2["message"]
 
 
+class TestJudgeRateLimitFailures:
+    """A rate-limited goal judge fails open without pausing the goal: the
+    provider answered and asked us to wait, so a 429 is not the
+    broken-judge-config signal the transport auto-pause exists for.
+    Auth/DNS/other transport failures keep pausing after 2."""
+
+    @staticmethod
+    def _http_error(status_code, message):
+        class _HttpError(Exception):
+            pass
+
+        err = _HttpError(message)
+        err.status_code = status_code
+        return err
+
+    def test_rate_limited_judge_failures_leave_the_goal_active(self, hermes_home):
+        from hermes_cli.goals import GoalManager
+
+        mgr = GoalManager(session_id="rl-judge-sid-1", default_max_turns=20)
+        mgr.set("do a thing")
+        with patch(
+            "agent.auxiliary_client.call_llm",
+            side_effect=self._http_error(429, "rate limit exceeded"),
+        ):
+            d1 = mgr.evaluate_after_turn("step 1")
+            d2 = mgr.evaluate_after_turn("step 2")
+
+        assert d1["should_continue"] is True
+        assert d2["should_continue"] is True
+        assert mgr.state.status == "active"
+        assert mgr.state.consecutive_transport_failures == 0
+
+    def test_auth_judge_failures_still_pause_the_goal(self, hermes_home):
+        from hermes_cli.goals import GoalManager
+
+        mgr = GoalManager(session_id="auth-judge-sid-1", default_max_turns=20)
+        mgr.set("do a thing")
+        with patch(
+            "agent.auxiliary_client.call_llm",
+            side_effect=self._http_error(401, "invalid api key"),
+        ):
+            d1 = mgr.evaluate_after_turn("step 1")
+            d2 = mgr.evaluate_after_turn("step 2")
+
+        assert d1["should_continue"] is True
+        assert d2["status"] == "paused"
+        assert mgr.state.consecutive_transport_failures == 2
+
+
 
 
 

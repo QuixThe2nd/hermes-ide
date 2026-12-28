@@ -90,12 +90,10 @@ class _Runner:
 async def _post_claim_step():
     # The lazy imports run.py's _on_overlap_authoritative performs after the
     # claim, in order.
-    from gateway.status import clear_runtime_status_released
     from gateway.restart_hub import complete_restart_hub_report
     from gateway.lifecycle_ledger import record_startup
     from gateway.shutdown_flush import recover_pending_to_db
     from gateway.overlap_restart import start_deferred_adapters
-    clear_runtime_status_released()
 
 
 async def _main():

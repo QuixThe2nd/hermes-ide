@@ -292,7 +292,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.helpers import fence_state_after
-from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
+from gateway.edit_rollback import merge_parts
+from gateway.platforms.event import (
+    MessageEvent, MessageType, ProcessingOutcome, awaits_turn, is_pending_edit, settle_finished_event,
+    settle_replay_completion)
 from gateway.warning_notifications import diagnostic_wake_muted
 from gateway.session import SessionSource, build_session_key
 from gateway.session_transcript import TranscriptReadError
@@ -1197,6 +1200,13 @@ def _append_text(existing: Optional[str], new: Optional[str]) -> str:
     return f"{existing}\n{new}" if existing else new
 
 
+def _absorb_parts(existing: MessageEvent, event: MessageEvent) -> None:
+    """Remember which messages a merged text came from; call before the texts are joined."""
+    existing.message_parts = merge_parts(
+        getattr(existing, "message_parts", None) or [], existing.text or "",
+        getattr(event, "message_parts", None) or [], event.text or "")
+
+
 @dataclass
 class _ExtractedResponse:
     """Deliverable parts of a handler response (see ``_extract_response_content``)."""
@@ -1210,8 +1220,8 @@ class _ExtractedResponse:
 
 _PLAINTEXT_GATEWAY_RESTART_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^(?:please\s+)?restart\s+(?:the\s+)?gateway[.!?\s]*$", re.IGNORECASE),
-    re.compile(r"^(?:please\s+)?restart\s+(?:the\s+)?hermes\s+gateway[.!?\s]*$", re.IGNORECASE),
-    re.compile(r"^(?:please\s+)?restart\s+hermes[.!?\s]*$", re.IGNORECASE))
+    re.compile(r"^(?:please\s+)?restart\s+(?:the\s+)?(?:hermes|mesmer)\s+gateway[.!?\s]*$", re.IGNORECASE),
+    re.compile(r"^(?:please\s+)?restart\s+(?:hermes|mesmer)[.!?\s]*$", re.IGNORECASE))
 
 
 def coerce_plaintext_gateway_command(event: "MessageEvent") -> None:
@@ -1368,6 +1378,7 @@ def merge_pending_message_event(pending_messages: Dict[str, MessageEvent], sessi
         # A photo burst always absorbs; otherwise merge only when media is involved on either
         # side. Captions merge in every absorbing case.
         if both_photo or existing.media_urls or incoming_has_media:
+            _absorb_parts(existing, event)
             if both_photo or incoming_has_media:
                 existing.media_urls.extend(event.media_urls)
                 existing.media_types.extend(event.media_types)
@@ -1381,6 +1392,7 @@ def merge_pending_message_event(pending_messages: Dict[str, MessageEvent], sessi
             return transfer_replay_completion(existing, event)
         both_text = existing_type == MessageType.TEXT and event.message_type == MessageType.TEXT
         if merge_text and both_text:
+            _absorb_parts(existing, event)
             if event.text:
                 existing.text = _append_text(existing.text, event.text)
             return transfer_replay_completion(existing, event)
@@ -2009,6 +2021,7 @@ class BasePlatformAdapter(ABC):
         if existing is None:
             existing = self._pending_text_batches[key] = event
         else:
+            _absorb_parts(existing, event)
             if event.text:
                 existing.text = _append_text(existing.text, event.text)
             if event.media_urls:
@@ -3236,7 +3249,7 @@ class BasePlatformAdapter(ABC):
         logger.warning("[%s] Healing stale session lock for %s (owner task is done/absent)",
                        self.name, session_key)
         self._active_sessions.pop(session_key, None)
-        self._pending_messages.pop(session_key, None)
+        settle_replay_completion(self._pending_messages.pop(session_key, None), ProcessingOutcome.DEFERRED)
         self._session_tasks.pop(session_key, None)
         return True
 
@@ -3247,6 +3260,7 @@ class BasePlatformAdapter(ABC):
         (False)."""
         guard = interrupt_event or asyncio.Event()
         self._active_sessions[session_key] = guard
+        guard.event = event  # what this session is answering, before its turn has claimed the slot
         task = asyncio.create_task(self._process_message_background(event, session_key))
         if not self._track_session_task(session_key, task):
             self._session_tasks.pop(session_key, None)
@@ -3290,7 +3304,7 @@ class BasePlatformAdapter(ABC):
                 logger.debug("[%s] Session cancellation raised while unwinding %s", self.name,
                              session_key, exc_info=True)
         if discard_pending:
-            self._pending_messages.pop(session_key, None)
+            settle_replay_completion(self._pending_messages.pop(session_key, None), ProcessingOutcome.DEFERRED)
         if release_guard:
             self._release_session_guard(session_key)
 
@@ -3311,6 +3325,10 @@ class BasePlatformAdapter(ABC):
         current_guard = self._active_sessions.get(session_key)
         command_guard = asyncio.Event()
         self._active_sessions[session_key] = command_guard
+        if current_guard is not None:
+            current_guard.taken_over = True  # an edit being applied must give way, see gateway/edit_rollback.py
+        if (waiting := self._pending_messages.get(session_key)) is not None:
+            waiting._gateway_queue_head = True  # it runs next, ahead of the messages queued behind it
         try:
             # Send BEFORE cancelling so cancellation side effects can't drop the "/new"
             # confirmation.
@@ -3321,8 +3339,9 @@ class BasePlatformAdapter(ABC):
             if self._active_sessions.get(session_key) is command_guard:
                 if session_key in self._session_tasks and current_guard is not None:
                     self._active_sessions[session_key] = current_guard
+                    current_guard.taken_over = False
                 else:
-                    self._release_session_guard(session_key, guard=command_guard)
+                    await self._drain_pending_after_session_command(session_key, command_guard)
             raise
         await self._drain_pending_after_session_command(session_key, command_guard)
 
@@ -3353,6 +3372,10 @@ class BasePlatformAdapter(ABC):
         if expected_session_key and session_key != expected_session_key:
             logger.warning("Dropping internally routed event: expected session=%s derived=%s",
                            expected_session_key, session_key)
+            return
+        if is_pending_edit(event):  # runs beside the session it rolls back: a guard would make it wait for itself
+            event._gateway_accepted = True
+            await self._message_handler(event)
             return
         # On-entry self-heal: clear a guard whose owner task already exited.
         if session_key in self._active_sessions:
@@ -3389,7 +3412,7 @@ class BasePlatformAdapter(ABC):
         # Clarify bypass: while blocked on clarify_tool the next message must reach the
         # text-intercept so numeric/exact/"Other" answers resolve it and unblock the agent.
         # Otherwise it lands in _pending_messages as a follow-up turn and the answer is discarded.
-        if not cmd and event.allow_gateway_control:
+        if not cmd and event.answers_prompts():
             try:
                 from tools import clarify_gateway as _clarify_mod
                 _has_text_clarify = _clarify_mod.get_pending_for_session(
@@ -3705,14 +3728,15 @@ class BasePlatformAdapter(ABC):
 
     def _finish_session_task(self, session_key: str, interrupt_event: asyncio.Event) -> None:
         """End-of-task guard/ownership reconciliation. A late ``_pending_messages`` arrival must not
-        drop: re-queue it if another task already owns the session (drain handoff), else spawn the
-        drain task and leave it the guard. Nothing pending: release the guard only if we still own
-        it."""
+        drop: re-queue it if somebody else already owns the session, else spawn the drain task and
+        leave it the guard. Nothing pending: release the guard only if we still own it."""
         late_pending = self._pending_messages.pop(session_key, None)
         current_task = asyncio.current_task()
         if late_pending is not None:
-            existing_task = self._session_tasks.get(session_key)
-            if existing_task is not None and existing_task is not current_task:
+            existing_task, guard = self._session_tasks.get(session_key), self._active_sessions.get(session_key)
+            # No owner, but another guard: what cancelled this task (/stop, an edit) drains when it is done.
+            taken_over = guard not in (None, interrupt_event) if existing_task is None else existing_task is not current_task
+            if taken_over:
                 # The in-band drain (or an earlier late-arrival drain) already spawned a follow-up task that
                 # owns this session. Re-queue the late-arrival event so that task picks it up — avoids
                 # spawning two concurrent _process_message_background tasks for the same key (#17758
@@ -3737,30 +3761,19 @@ class BasePlatformAdapter(ABC):
                 delivery_attempted = True
                 delivery_succeeded = delivery_succeeded or bool(getattr(result, "success", False))
 
-        def _complete_replay(outcome):
-            callback = getattr(event, "_gateway_replay_completion", None)
-            if not callable(callback):
-                return
-            try:
-                callback(outcome)
-            except Exception:
-                # Settlement failure must not replace the turn's real outcome; the
-                # claim remains durable and is resumed by a later replay pass.
-                logger.error("[%s] Drain replay completion failed", self.name, exc_info=True)
         # Reuse the interrupt event handle_message() installed; new Event only if removed externally.
         interrupt_event = self._active_sessions.get(session_key) or asyncio.Event()
         self._active_sessions[session_key] = interrupt_event
         _thread_metadata = _thread_metadata_for_event(event)
-        # A new turn starts: stop any post-turn delegation typing supervisor
-        # left running for this session before per-turn typing takes over.
-        await self._stop_delegation_typing(
-            session_key,
-            event.source.chat_id,
-            metadata=_thread_metadata,
-        )
-        typing_task = self._start_typing_refresh(event, interrupt_event, _thread_metadata)
+        typing_task = None
         try:
+            # A new turn starts: stop any post-turn delegation typing supervisor
+            # left running for this session before per-turn typing takes over.
+            await self._stop_delegation_typing(session_key, event.source.chat_id, metadata=_thread_metadata)
+            typing_task = self._start_typing_refresh(event, interrupt_event, _thread_metadata)
             await self._run_processing_hook("on_processing_start", event)
+            if getattr(event, "_gateway_replay_completion", None):
+                event._gateway_processing_deferred = False  # from an earlier queueing; set again if this pass requeues
             response = await self._message_handler(event)
             # A muted diagnostic wake ran for the session; its reply is not presented. The
             # policy read binds the routed profile; delivery itself stays in the launch scope.
@@ -3768,10 +3781,9 @@ class BasePlatformAdapter(ABC):
                 if diagnostic_wake_muted(event):
                     response = None
             is_ephemeral_response = isinstance(response, EphemeralReply)
-            is_deferred_response = (
-                isinstance(response, DeferredReply)
-                or getattr(event, "_gateway_processing_deferred", False)
-            )
+            requeued = getattr(event, "_gateway_processing_deferred", False)
+            refused = isinstance(response, DeferredReply) or (awaits_turn(event) and not requeued)
+            is_deferred_response = refused or requeued
             # Unwrap EphemeralReply for downstream text processing; TTL applies after send.
             response, _ephemeral_ttl = self._unwrap_ephemeral(response)
             # None/empty is normal (streamed/queued). Suppress a stale response after an interrupt.
@@ -3804,7 +3816,8 @@ class BasePlatformAdapter(ABC):
                 else ProcessingOutcome.FAILURE
             )
             await self._run_processing_hook("on_processing_complete", event, outcome)
-            _complete_replay(outcome)
+            if refused or not is_deferred_response:  # a requeued event settles with its own turn
+                settle_finished_event(event, outcome)
             # Clear the Event BEFORE the stop-typing await so concurrent inbound sees a live guard.
             if session_key in self._pending_messages:
                 pending_event = self._pending_messages.pop(session_key)
@@ -3817,13 +3830,14 @@ class BasePlatformAdapter(ABC):
             expected = asyncio.current_task() in self._expected_cancelled_tasks
             outcome = ProcessingOutcome.CANCELLED if expected else ProcessingOutcome.FAILURE
             await self._run_processing_hook("on_processing_complete", event, outcome)
-            _complete_replay(outcome)
+            settle_replay_completion(event, outcome)
             raise
         except BaseException as e:
             await self._run_processing_hook("on_processing_complete", event, ProcessingOutcome.FAILURE)
-            _complete_replay(ProcessingOutcome.FAILURE)
+            settle_replay_completion(event, ProcessingOutcome.FAILURE)
             logger.error("[%s] Error handling message: %s", self.name, e, exc_info=True)
-            _thread_metadata = (await self._notify_turn_error(event, e)) or _thread_metadata
+            if not (event.internal and event._gateway_replay_returned):  # a returned result is offered again
+                _thread_metadata = (await self._notify_turn_error(event, e)) or _thread_metadata
             # SystemExit/KeyboardInterrupt propagate; other BaseExceptions are contained.
             if isinstance(e, (SystemExit, KeyboardInterrupt)):
                 raise
@@ -3831,6 +3845,9 @@ class BasePlatformAdapter(ABC):
             # Stop typing BEFORE the post-delivery callback: a stuck callback must not keep it
             # alive.
             await self._stop_typing_refresh(event.source.chat_id, typing_task, metadata=_thread_metadata)
+            if event.edit_applied and getattr(interrupt_event, "taken_over", False):
+                # A command stopped the edited message; recovery runs those that nobody answered.
+                await self._run_processing_hook("settle_messages", [event.message_id])
             await self._fire_post_delivery_callback(session_key, interrupt_event)
             # Callback work or a late refresh may have recreated typing — one final bounded stop.
             await self._stop_typing_refresh(
@@ -3851,7 +3868,10 @@ class BasePlatformAdapter(ABC):
         """Hand the session to a fresh task for a queued follow-up — never recurse (chained
         follow-ups grew the C stack to SIGSEGV). Clearing (not deleting) the Event keeps the guard
         live for concurrent inbound; ownership moves so stale-lock detection works."""
+        pending_event._gateway_queue_head = True
         self._clear_session_guard(session_key)
+        if (guard := self._active_sessions.get(session_key)) is not None:
+            guard.event = pending_event
         self._track_session_task(
             session_key,
             asyncio.create_task(self._process_message_background(pending_event, session_key)))

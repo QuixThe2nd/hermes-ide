@@ -2090,33 +2090,26 @@ class TestMatrixReactions:
             "processing complete",
         )
 
-
     @pytest.mark.asyncio
-    async def test_approval_reaction_cleanup_is_delayed(self):
-        """Bot approval reaction redactions should not run inline."""
+    async def test_on_processing_complete_leaves_a_deferred_message_unmarked(self):
+        """DEFERRED means another process or a later replay answers: neither tick nor cross."""
+        from gateway.platforms.event import MessageEvent, ProcessingOutcome
 
-        self.adapter._reaction_redaction_delay_seconds = 0.01
+        self.adapter._reactions_enabled = True
+        self.adapter._reaction_redaction_delay_seconds = 0
+        self.adapter._pending_reactions = {("!room:ex", "$msg1"): "$eyes_reaction_123"}
         self.adapter._redact_reaction = AsyncMock(return_value=True)
-        prompt = MagicMock()
-        prompt.bot_reaction_events = {
-            "\u2705": "$allow_reaction",
-            "\u274e": "$deny_reaction",
-        }
+        self.adapter._send_reaction = AsyncMock(return_value="$reaction_456")
 
-        await self.adapter._redact_bot_approval_reactions("!room:ex", prompt)
+        source = MagicMock()
+        source.chat_id = "!room:ex"
+        event = MessageEvent(text="hello", source=source, message_id="$msg1")
+        await self.adapter.on_processing_complete(event, ProcessingOutcome.DEFERRED)
+        await asyncio.gather(*self.adapter._reaction_redaction_tasks)
 
-        self.adapter._redact_reaction.assert_not_awaited()
-        await asyncio.sleep(0.03)
-        self.adapter._redact_reaction.assert_any_await(
-            "!room:ex",
-            "$allow_reaction",
-            "approval resolved",
-        )
-        self.adapter._redact_reaction.assert_any_await(
-            "!room:ex",
-            "$deny_reaction",
-            "approval resolved",
-        )
+        self.adapter._send_reaction.assert_not_awaited()
+        self.adapter._redact_reaction.assert_awaited_once_with(
+            "!room:ex", "$eyes_reaction_123", "processing complete")
 
 
 # ---------------------------------------------------------------------------

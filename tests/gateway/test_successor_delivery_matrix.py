@@ -8,6 +8,7 @@ durable drain snapshot stays as the crash-only fallback for a hub that
 refuses every handoff past the successor-attach deadline.
 """
 
+import asyncio
 import json
 from datetime import datetime
 from types import SimpleNamespace
@@ -100,6 +101,7 @@ def _hub_adapter(*, successor_ready: bool, router=None):
                 params["session_key"], adapter._generation_id,
                 int(params["version"]), params["record"],
                 target_pid=params.get("target_pid"),
+                event_version=params.get("event_version"),
             )
         return True
 
@@ -183,6 +185,134 @@ async def test_pre_attach_message_parks_at_hub_and_reaches_the_successor():
     assert len(successor_received) == 1
     assert successor_received[0][0] == session_key
     assert successor_received[0][1]["event"]["text"] == "parked during the pre-attach window"
+
+@pytest.mark.asyncio
+async def test_stale_predecessor_handoff_reaches_successor_without_retry_storm():
+    """Matrix twin of the Discord stale-version incident: the successor owns
+    and advanced the hub session version, so the draining predecessor's
+    cached version is stale. Fenced on each event's own delivery version
+    (``event._hub_version``), every unserved follow-up routes to the
+    successor exactly once — no refusal, no endless retry. The Matrix hub
+    shares the DiscordSessionRouter class, so this exercises the same
+    ownership mechanism through the Matrix client seam."""
+    from plugins.platforms.discord.hub import DiscordSessionRouter
+
+    router = DiscordSessionRouter(version_field="_matrix_hub_version")
+    predecessor_received = []
+    successor_received = []
+
+    adapter, handoffs = _hub_adapter(successor_ready=True, router=router)
+    router.attach(adapter._generation_id, lambda key, record: _record(
+        predecessor_received, key, record))
+    adapter.set_message_handler(AsyncMock())
+    handler = adapter._message_handler
+    runner = _make_gate_runner(adapter)
+    runner._draining = True
+    runner._restart_requested = True
+    runner._busy_input_mode = "queue"
+    probe = _make_event("probe")
+    session_key = runner._session_key_for_source(probe.source)
+
+    assert await router.route(session_key, {
+        "session_key": session_key, "event": {"text": "original delivery"},
+    }) == adapter._generation_id
+    router.attach("successor-gen", lambda key, record: _record(
+        successor_received, key, record))
+    assert await router.route(session_key, {
+        "session_key": session_key, "event": {"text": "second"},
+    }) == adapter._generation_id
+    assert await router.route(session_key, {
+        "session_key": session_key, "event": {"text": "third"},
+    }) == adapter._generation_id
+    adapter._session_versions[session_key] = 3
+
+    second = _make_event("second")
+    second._hub_version = 2  # stamped by the hub on delivery
+    third = _make_event("third")
+    third._hub_version = 3
+
+    # Bounded: before the fix the stale second handoff retries forever
+    # against a ready successor.
+    assert await asyncio.wait_for(runner._handle_message(second), 5) is None
+    assert await asyncio.wait_for(runner._handle_message(third), 5) is None
+
+    assert [record["event"]["text"] for _, record in successor_received] == [
+        "second", "third",
+    ]
+    assert [params["event_version"] for params in handoffs] == [2, 3]
+    assert len(handoffs) == 2  # no retry storm after the version advanced
+    handler.assert_not_called()
+    assert not adapter._pending_messages
+    assert not drain_queue_path().exists()
+    assert len(predecessor_received) == 3  # handoffs never re-delivered to it
+
+
+@pytest.mark.asyncio
+async def test_handoff_still_routes_after_successor_session_cleanup():
+    """Matrix twin of the Discord successor-cleanup wedge: the successor's
+    normal idle-session unregister must not make the draining predecessor's
+    later handoff refuse forever. The Matrix hub shares the
+    DiscordSessionRouter ownership mechanism; this exercises it through the
+    Matrix client seam."""
+    from plugins.platforms.discord.hub import DiscordSessionRouter
+
+    router = DiscordSessionRouter(version_field="_matrix_hub_version")
+    predecessor_received = []
+    successor_received = []
+
+    adapter, handoffs = _hub_adapter(successor_ready=True, router=router)
+    router.attach(adapter._generation_id, lambda key, record: _record(
+        predecessor_received, key, record))
+    adapter.set_message_handler(AsyncMock())
+    handler = adapter._message_handler
+    runner = _make_gate_runner(adapter)
+    runner._draining = True
+    runner._restart_requested = True
+    runner._busy_input_mode = "queue"
+    probe = _make_event("probe")
+    session_key = runner._session_key_for_source(probe.source)
+
+    assert await router.route(session_key, {
+        "session_key": session_key, "event": {"text": "original delivery"},
+    }) == adapter._generation_id
+    router.attach("successor-gen", lambda key, record: _record(
+        successor_received, key, record))
+    assert await router.route(session_key, {
+        "session_key": session_key, "event": {"text": "second"},
+    }) == adapter._generation_id
+    assert await router.route(session_key, {
+        "session_key": session_key, "event": {"text": "third"},
+    }) == adapter._generation_id
+    adapter._session_versions[session_key] = 3
+
+    second = _make_event("second")
+    second._hub_version = 2
+    third = _make_event("third")
+    third._hub_version = 3
+
+    assert await asyncio.wait_for(runner._handle_message(second), 5) is None
+    assert router.owner_for(session_key) == "successor-gen"
+
+    assert router.unregister(session_key, "successor-gen", 4) is True
+    assert await router.route(session_key, {
+        "session_key": session_key, "event": {"text": "fourth"},
+    }) == "successor-gen"
+    assert router.unregister(
+        session_key, "successor-gen",
+        successor_received[-1][1]["_matrix_hub_version"]) is True
+
+    # Bounded: before the repair this retries forever against a ready
+    # successor — the cleanup deleted the version the fence needs.
+    assert await asyncio.wait_for(runner._handle_message(third), 5) is None
+
+    assert [record["event"]["text"] for _, record in successor_received] == [
+        "second", "fourth", "third",
+    ]
+    assert len(handoffs) == 2
+    handler.assert_not_called()
+    assert not adapter._pending_messages
+    assert not drain_queue_path().exists()
+    assert len(predecessor_received) == 3
 
 
 @pytest.mark.asyncio

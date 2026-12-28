@@ -298,6 +298,8 @@ def summarize_shell_command(command: str) -> str:
 
 
 def _read_file_line_label(args: dict) -> str:
+    if isinstance(args.get("char_offset"), int):
+        return f"from char {args['char_offset']:,}"
     offset, limit = args.get("offset"), args.get("limit")
     if not isinstance(offset, int) or offset <= 0:
         return ""
@@ -1186,8 +1188,8 @@ _DESCRIBE_SUBJECT_BUILDERS.update({
     "delegate_assistant": _describe_delegate_assistant_phrase,
     "delegate_research": _describe_delegate_research_phrase,
     "dispatch_agent": _describe_dispatch_agent_phrase,
-    "moa_ask": _describe_fixed("Asking advisor models"),
-    "moa_debate": _describe_fixed("Running an advisor debate"),
+    "delegate_moe_answerers": _describe_fixed("Asking MoE expert models"),
+    "delegate_moe_debaters": _describe_fixed("Running an MoE expert debate"),
     "restart": _describe_fixed("Restarting the agent"),
     "papercuts": _describe_papercuts_phrase,
     "start_conversation": _describe_start_conversation_phrase,
@@ -1325,7 +1327,7 @@ def describe_tool_call(tool_name: str, args: dict | None, max_len: int = DESCRIB
     normalised; uncapped by default, capped only when a positive *max_len* is
     given. Command/code/content payloads stay hidden, except for the terminal
     fallback's redacted command summary; unknown tools fall back to a short
-    verb or the bare tool name.
+    verb, ``Using <server>: <tool>`` for MCP tools, or the bare tool name.
     """
     if isinstance(args, dict):
         derived = _describe_subject_phrase(tool_name, args)
@@ -1346,7 +1348,8 @@ def describe_tool_call(tool_name: str, args: dict | None, max_len: int = DESCRIB
         neutral = _CRON_NEUTRAL_TOOL_PHRASES.get(tool_name)
         if neutral:
             return _describe_cap(neutral, max_len)
-    verb = get_tool_verb(tool_name)
+    from tools.mcp_tool_schema import mcp_tool_label
+    verb = get_tool_verb(tool_name) or mcp_tool_label(tool_name)
     return _describe_cap(verb or tool_name or "working", max_len)
 
 
@@ -1359,8 +1362,10 @@ def build_status_phrase(tool_name: str, args: dict | None, max_len: int = 49) ->
     """
     if not tool_name or tool_name == "_thinking" or not _friendly_tool_labels:
         return None
+    from tools.mcp_tool_schema import mcp_tool_label
     verb = _delegate_mode_verb(tool_name, args) or _TOOL_VERBS.get(tool_name)
-    phrase = f"is {verb[0].lower()}{verb[1:]}" if verb else f"is using {tool_name}"
+    label = verb or mcp_tool_label(tool_name) or f"using {tool_name}"
+    phrase = f"is {label[0].lower()}{label[1:]}"
     with_preview = args and verb and tool_name not in _TOOL_VERBS_NO_PREVIEW
     preview = build_tool_preview(tool_name, args, max_len=None) if with_preview else None
     if preview:  # previews can contain newlines (terminal commands); keep the first line

@@ -31,7 +31,7 @@ _BACKEND_LABELS = (
 def _backend_label(record: Dict[str, Any]) -> str:
     """Human backend label from the record's tool/result_kind provenance."""
     from tools.async_delegation import (
-        RESULT_KIND_CLI_AGENT, RESULT_KIND_MISSION,
+        RESULT_KIND_CLI_AGENT, RESULT_KIND_LANE, RESULT_KIND_MISSION,
         RESULT_KIND_SUBAGENT,
     )
 
@@ -44,6 +44,11 @@ def _backend_label(record: Dict[str, Any]) -> str:
         return "cli agent"
     if kind == RESULT_KIND_MISSION:
         return "external mission"
+    if kind == RESULT_KIND_LANE:
+        # The tool name carries the lane ("delegate_backend_dev" → the
+        # backend_dev lane); fall back to the generic label when absent.
+        lane = tool[len("delegate_"):] if tool.startswith("delegate_") else ""
+        return f"{lane} lane" if lane else "delegation lane"
     if kind == RESULT_KIND_SUBAGENT:
         return "native subagent"
     return tool or "delegation"

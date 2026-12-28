@@ -54,7 +54,7 @@ async def test_agents_command_marks_stalling_delegation(monkeypatch):
 
     res = ad.dispatch_async_delegation(
         goal="wedged child", context=None, toolsets=None, role="leaf",
-        model="m", session_key="agent:main:test:dm:1", max_async_children=1,
+        model="m", session_key="agent:main:test:dm:1",
         runner=lambda: {} if gate.wait(timeout=10) else {},
         progress_fn=lambda: ((0, None), False),
     )

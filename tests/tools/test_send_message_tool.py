@@ -311,7 +311,7 @@ class TestMatrixMediaLiveAdapterReuse:
                     SimpleNamespace(enabled=True, token="tok", extra={}),
                     "!room:example.com",
                     "here is an image",
-                    media_files=[(str(img_path), False)],
+                    media_files=[str(img_path)],
                 )
             )
 
@@ -360,7 +360,7 @@ class TestMatrixMediaLiveAdapterReuse:
                     SimpleNamespace(enabled=True, token="tok", extra={}),
                     "!room:example.com",
                     "report attached",
-                    media_files=[(str(doc_path), False)],
+                    media_files=[str(doc_path)],
                 )
             )
 
@@ -585,7 +585,7 @@ class TestSendDiscordMedia:
         mock_session, _ = self._build_mock(200, {"id": "msg999"})
         with patch("aiohttp.ClientSession", return_value=mock_session):
             result = asyncio.run(
-                _send_discord("tok", "111", "hello", media_files=[(str(img), False)])
+                _send_discord("tok", "111", "hello", media_files=[str(img)])
             )
 
         assert result["success"] is True
@@ -826,7 +826,7 @@ class TestSendDiscordForumMedia:
 
         with patch("aiohttp.ClientSession", return_value=session):
             result = asyncio.run(
-                _send_discord("tok", "forum_ch", "Thread title\nbody", media_files=[(str(img), False)])
+                _send_discord("tok", "forum_ch", "Thread title\nbody", media_files=[str(img)])
             )
 
         assert result["success"] is True
@@ -855,7 +855,7 @@ class TestSendDiscordForumMedia:
             result = asyncio.run(
                 _send_discord(
                     "tok", "forum_ch", "hi",
-                    media_files=[("/nonexistent/does-not-exist.png", False)],
+                    media_files=["/nonexistent/does-not-exist.png"],
                 )
             )
 

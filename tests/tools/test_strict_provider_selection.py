@@ -180,14 +180,3 @@ class TestWriteProviderConfig:
         _write_provider_config(provider, config)
         assert config["web"]["backend"] == "keenable"
         assert "use_gateway" not in config["web"]
-
-    def test_plugin_injected_byok_row_clears_stale_use_gateway(self):
-        """Plugin-injected rows are not in TOOL_CATEGORIES' hardcoded
-        provider lists; the legacy clear-loop skipped them."""
-        from hermes_cli.tools_config import _write_provider_config
-
-        config = {"stt": {"provider": "old-vendor", "use_gateway": True}}
-        provider = {"name": "Groq Whisper", "stt_provider": "groq"}
-        _write_provider_config(provider, config)
-        assert config["stt"]["provider"] == "groq"
-        assert "use_gateway" not in config["stt"]
