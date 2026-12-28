@@ -168,13 +168,6 @@ class TurnRunner(_TurnRunnerCore):
         # name-correlated text events would duplicate cards and mispair concurrent same-tool calls.
         if ctx._native_slack_task_cards and event_type in {"tool.started", "tool.completed"}:
             return
-        # Structured MoA stage embeds (Discord): send_tool_stage_embeds already
-        # renders exactly one self-editing card per
-        # delegate_moe_answerers/delegate_moe_debaters invocation, so the
-        # ordinary plain-text bubble for the same invocation's start would
-        # be a duplicate status message. Skip only the bubble; the stage card
-        # pipeline itself is untouched. Adapters without the stage-embed
-        # capability (every non-card platform) fall through to normal progress.
         # tool_progress off → only _thinking passes (above). Only tool.started renders. clarify:
         # send_clarify IS the user-facing rendering (a bubble would duplicate it, and verbose mode
         # would dump the raw args JSON right under the prompt). Post-`stop`: N parallel tool calls
@@ -211,6 +204,13 @@ class TurnRunner(_TurnRunnerCore):
 
     def _shown_elsewhere(self, tool_name) -> bool:
         """True when a call of *tool_name* has a rendering of its own instead of a row."""
+        # Structured MoA stage embeds (Discord): send_tool_stage_embeds already
+        # renders exactly one self-editing card per
+        # delegate_moe_answerers/delegate_moe_debaters invocation, so the
+        # ordinary plain-text bubble for the same invocation's start would
+        # be a duplicate status message. Skip only the bubble; the stage card
+        # pipeline itself is untouched. Adapters without the stage-embed
+        # capability (every non-card platform) fall through to normal progress.
         staged = tool_name in ("delegate_moe_answerers", "delegate_moe_debaters")
         return tool_name == "clarify" or (staged and self._ctx._stage_embed_adapter is not None)
 
