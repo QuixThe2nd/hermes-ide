@@ -1337,6 +1337,8 @@ class TurnRunner(_TurnRunnerCore):
             # per iteration so remaining sends/edits/typing ride the current transport.
             st.adapter = self._runner._delivery_adapter_for(ctx.source) or st.adapter
             try:
+                if st.sends_end is not None:  # the turn ended during a send: that cancel is raised here, before
+                    await asyncio.sleep(0)  # the next item leaves the queue, so the drain still delivers it
                 if failed:  # pause here, not in the handler below: a cancel must still reach the drain
                     failed = False
                     await asyncio.sleep(1)

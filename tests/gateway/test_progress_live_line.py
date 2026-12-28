@@ -16,6 +16,7 @@ import pytest
 
 from gateway import progress_live_line
 from gateway.platforms.base import SendResult
+from gateway.run import _agent_status_queue_marker
 from gateway.run_turn_runner import TurnRunner
 from run_agent import AIAgent
 from tests.gateway.test_progress_codebox_lanes import FENCED_ROW, FakeAdapter, StubRunner, _progress_context
@@ -46,6 +47,7 @@ class WireAdapter(FakeAdapter):
         self.in_flight, self.answered = asyncio.Event(), asyncio.Event()
 
     async def send(self, chat_id, content, reply_to=None, metadata=None):
+        await asyncio.sleep(0)  # a real send waits before the platform has the message
         result = await super().send(chat_id, content)
         late, self.late = self.late, None
         if len(self.sent) == self.failed_send or late in ("fail", "raise"):
@@ -143,6 +145,9 @@ async def play(steps, limit=1936, grouping="accumulate", edit_error=None, failed
             ctx.agent_holder[0] = SimpleNamespace(is_interrupted=True)
         elif verb == "replaced":
             ctx._run_still_current = lambda: False
+        elif verb == "notice":
+            ctx._status_adapter = adapter
+            put(_agent_status_queue_marker("agent.status", arg))
         elif verb == "hold":
             release = asyncio.Event()
             put(("__hold__", release))
@@ -338,6 +343,12 @@ async def test_slow_sends_hold_up_the_end_of_the_turn_only_until_the_total(steps
     assert adapter.turn_end < 3
     assert len([r for r in caplog.records if r.name == "gateway.run" and r.levelname == "WARNING"]) == 1
     assert asyncio.all_tasks() == {asyncio.current_task()}
+
+
+@pytest.mark.asyncio
+async def test_a_notice_behind_a_send_in_flight_still_arrives_when_the_turn_ends():
+    adapter, _ = await play([*REFUSED[:3], "late accept", "row T1", "reset", "notice N", "sending"])
+    assert list(adapter.bubbles.values()) == [box("T0"), box("T1"), "N"]
 
 
 @pytest.mark.asyncio
