@@ -420,6 +420,13 @@
       "open": [["Checking the upload", "T1", "T2"]],
       "closed": [["Checking the upload", "T1", "T2"]],
       "max_calls": 1
+    },
+    {
+      "name": "a live line still unsent when a refused card closes is not sent",
+      "steps": ["row T1", "flush", "refuse", "row T2", "flush", "llm 1", "reset", "row T3", "flush"],
+      "open": [["T1"], ["T2"], ["T3"]],
+      "closed": [["T1"], ["T2"], ["T3"]],
+      "max_calls": 5
     }
   ],
   "headers": [

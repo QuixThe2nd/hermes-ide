@@ -1058,6 +1058,9 @@ class TurnRunner(_TurnRunnerCore):
     async def _close_progress_bubble(self, st) -> None:
         """Last write to the open bubble: other output lands below it, or the turn ends."""
         st.live_line = None
+        if self._ctx.progress_grouping != "separate":  # a refused card keeps its live line among the rows
+            owed = st.progress_lines[st._delivered_rows:]
+            st.progress_lines[st._delivered_rows:] = [line for line in owed if not isinstance(line, LiveLine)]
         try:
             if not st.can_edit:
                 await self._send_pending_rows(st)
