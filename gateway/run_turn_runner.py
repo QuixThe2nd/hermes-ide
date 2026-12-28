@@ -29,7 +29,7 @@ from gateway.progress_live_line import (
     GAP, HeaderLine, LiveLine, ServedLine, batch_header, card_lines, freeze_card, open_row, owed_headers, place_header,
     place_live, rename_live, settle_header, split_card_lines)
 from gateway.runtime_footer import turn_metrics
-from gateway.platforms.base import BasePlatformAdapter
+from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import ProcessingOutcome, settle_replay_completion
 from gateway.turn_context import TurnContext
 from hermes_cli.config import cfg_get
@@ -75,6 +75,9 @@ class TurnRunner(_TurnRunnerCore):
     # consumer): the pump continues after this many seconds. Named so tests
     # can shrink it; not user-facing config.
     _PROGRESS_HOLD_TIMEOUT_S = 60.0
+    # How long the end of the turn waits for the answer to one progress send. Cleanup awaits the pump
+    # without a limit of its own, and gives the final reply 5 s on the same delivery lock.
+    _PROGRESS_SEND_TIMEOUT_S = 3.0
 
 
     # ── shared thread→loop plumbing ─────────────────────────────────────────────────────────
@@ -750,6 +753,8 @@ class TurnRunner(_TurnRunnerCore):
         live_line: Any = None
         new_batch: bool = False
         header: Any = None  # accepted batch header, waiting for its first row
+        shown: Any = None  # text of the open bubble, None while a write to it is unconfirmed
+        publication_suppressed: bool = False  # a send was never answered (see _settled_send)
 
     def _progress_edit_state(self, adapter) -> "TurnRunner._ProgressEditState":
         ctx = self._ctx
@@ -846,22 +851,52 @@ class TurnRunner(_TurnRunnerCore):
 
     async def _send_progress_text(self, st, text: str):
         ctx = self._ctx
-        result = await ctx.deliver_visible(lambda: st.adapter.send(
+        if st.publication_suppressed:
+            return SendResult(success=False, error="an earlier progress send was never answered")
+        result = await ctx.deliver_visible(lambda: self._settled_send(st, st.adapter.send(
             chat_id=ctx.source.chat_id, content=text, reply_to=ctx._progress_reply_to, metadata=ctx._progress_metadata,
-        ))
+        )))
         self._track_progress_result(result)
         return result
+
+    async def _settled_send(self, st, send):
+        """The outcome of *send*, also when the turn ends while it is in flight: the platform may show the
+        message already, and a drain that does not know sends it again. The cancel is raised at the caller's
+        next wait, once the outcome is recorded. Without an answer in time nothing more is sent this turn."""
+        task, send, cancelled = asyncio.current_task(), asyncio.ensure_future(send), False
+        send.add_done_callback(lambda sent: sent.cancelled() or sent.exception())  # always retrieved
+        st.publication_suppressed = True  # until the outcome is known, also if a second cancel ends the wait
+        try:
+            await asyncio.wait({send}, timeout=self._PROGRESS_SEND_TIMEOUT_S if task.cancelling() else None)
+        except asyncio.CancelledError:
+            cancelled = True
+            await asyncio.wait({send}, timeout=self._PROGRESS_SEND_TIMEOUT_S)
+        finally:
+            answered = send.done() and not send.cancelled()
+            send.cancel()
+        if cancelled:
+            task.uncancel()  # keeps the count right for an enclosing asyncio.timeout
+            task.cancel()
+        if not answered:
+            logger.warning("Progress send never answered; sending no more progress this turn")
+            return SendResult(success=False, error="unanswered")
+        st.publication_suppressed = False
+        if task.cancelling() and send.exception():
+            return SendResult(success=False, error=str(send.exception()))
+        return send.result()
 
     async def _write_progress_bubble(self, st, lines: list) -> Any:
         """Show *lines*, the first ones of the buffer, in the open bubble or else in a new one. An edit
         refused for good freezes the card and sends what it lacks below it."""
         text, editing = self._progress_text(st, lines), st.progress_msg_id is not None
+        st.shown = None
         if editing:
             result = await self._edit_progress_message(st, st.progress_msg_id, text)
         else:
             result = await self._send_progress_text(st, text)
             st.progress_msg_id = result.message_id if result.success else None
         if result.success:
+            st.shown = text
             self._mark_rows_delivered(st, min(len(lines), len(st.progress_lines)))
         elif editing and not getattr(result, "retryable", False) and not self._flood_controlled(result):
             freeze_card(st)
@@ -1123,6 +1158,15 @@ class TurnRunner(_TurnRunnerCore):
             return slices[-1]
         return self._append_progress_row(st, raw)
 
+    def _drain_owes_write(self, st) -> bool:
+        """Whether the end of the turn still has to write the card: its bubble is out of date (rows only if
+        editing works), or no message shows a header, which was said to the user and exists nowhere else."""
+        if owed_headers(st) and self._ctx._run_still_current():
+            return True
+        if not (st.can_edit and st.progress_msg_id):
+            return False
+        return self._progress_text(st, st.progress_lines) != st.shown or getattr(st.adapter, "REQUIRES_EDIT_FINALIZE", False)
+
     async def _drain_progress_on_cancel(self, st) -> None:
         from gateway.run import _is_agent_status_queue_marker
         from gateway.run_claude_progress import is_claude_delegation_start_marker
@@ -1161,22 +1205,19 @@ class TurnRunner(_TurnRunnerCore):
                         self._reset_progress_bubble(st)
                     continue
                 if self._is_reset_marker(raw):
-                    if st.can_edit and st.progress_msg_id:
+                    if self._drain_owes_write(st):
                         await self._close_progress_bubble(st)
                     self._reset_progress_bubble(st)
                 else:
                     self._progress_absorb(st, raw)
                     st.live_line = None
                     await self._roll_progress_overflow_if_needed(st)
-        # Final edit with all remaining tools (only if editing works and the turn is live). A header no
-        # message shows yet still goes out: it was said to the user and exists nowhere else.
         settle_header(st)
-        owed = owed_headers(st) if ctx._run_still_current() else []
         if self._agent_interrupted():
-            st.progress_lines, st._delivered_rows = owed, 0
+            st.progress_lines, st._delivered_rows = owed_headers(st) if ctx._run_still_current() else [], 0
             with suppress(Exception):
                 await self._send_owed_lines(st)
-        elif owed or (st.can_edit and st.progress_msg_id):
+        elif self._drain_owes_write(st):
             await self._close_progress_bubble(st)
 
     async def _progress_restore_typing(self, st) -> None:

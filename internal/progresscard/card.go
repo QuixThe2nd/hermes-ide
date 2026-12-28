@@ -164,11 +164,15 @@ func (c *Card) Close() {
 }
 
 // Cancel is the end-of-turn drain: a last edit of the open bubble without the
-// live line. It never opens a bubble for undelivered rows, except to deliver a
-// header: its text was said to the user and exists nowhere else.
+// live line, unless the bubble already shows just that. It never opens a bubble
+// for undelivered rows, except to deliver a header: its text was said to the
+// user and exists nowhere else.
 func (c *Card) Cancel() {
 	c.DropLive()
 	c.settleHeader()
+	if c.open && slices.Equal(c.Rows, c.Bubbles[len(c.Bubbles)-1]) {
+		return
+	}
 	if len(c.Rows) > 0 && (c.open || len(c.headers) > 0) {
 		c.Deliver()
 	}

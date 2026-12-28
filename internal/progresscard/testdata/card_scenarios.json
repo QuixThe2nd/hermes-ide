@@ -11,6 +11,7 @@
     "open = bubbles before the turn's cancel drain, closed = after it.",
     "max_calls = sends + edits the pump made for the same steps before the live line existed (ceiling, never a target);",
     "with headers it is the count for the same steps without them, plus one where a header is the only reason to write.",
+    "The cancel drain writes only what changes a card: a scenario whose card is complete before it counts no final edit.",
     "A 'served' step that corrects a delivered line may add one edit, any other 'served' step adds none.",
     "headers: which response text heads its batch on which surface; a null header keeps the old delivery.",
     "messages: responses whose text stays one message of its own on the gateway; turn = the turn's settings. Only the pump test reads them."
@@ -412,6 +413,13 @@
       "open": [["T0"]],
       "closed": [["T0"], ["Checking the upload", "T1", "T2"]],
       "max_calls": 4
+    },
+    {
+      "name": "a card that is up to date is not written again at the end of the turn",
+      "steps": ["header Checking the upload", "row T1", "row T2", "idle"],
+      "open": [["Checking the upload", "T1", "T2"]],
+      "closed": [["Checking the upload", "T1", "T2"]],
+      "max_calls": 1
     }
   ],
   "headers": [

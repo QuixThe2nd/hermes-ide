@@ -35,19 +35,27 @@ def box(*rows):
 class WireAdapter(FakeAdapter):
     """Current text per message, every frame, and optional delivery failures."""
 
-    edit_error = failed_send = None
+    edit_error = failed_send = late = None
 
     def __init__(self, limit=1936):
         super().__init__()
         self.MAX_MESSAGE_LENGTH = limit + 64
         self.bubbles, self.frames = {}, []
+        self.in_flight, self.answered = asyncio.Event(), asyncio.Event()
 
     async def send(self, chat_id, content, reply_to=None, metadata=None):
         result = await super().send(chat_id, content)
-        if len(self.sent) == self.failed_send:
-            return SendResult(success=False, error="boom")
-        self.bubbles[result.message_id] = content
-        self.frames.append(content)
+        late, self.late = self.late, None
+        if len(self.sent) == self.failed_send or late in ("fail", "raise"):
+            result = SendResult(success=False, error="boom")
+        else:
+            self.bubbles[result.message_id] = content
+            self.frames.append(content)
+        if late:
+            self.in_flight.set()
+            await self.answered.wait()
+        if late == "raise":
+            raise ConnectionError("boom")
         return result
 
     async def edit_message(self, chat_id, message_id, content, **kwargs):
@@ -116,6 +124,12 @@ async def play(steps, limit=1936, grouping="accumulate", edit_error=None, failed
             put(("__reset__",))
         elif verb == "refuse":
             adapter.edit_error = "forbidden"
+        elif verb == "late":  # the next send is answered (arg) only after the turn has ended
+            adapter.late = arg
+        elif verb == "sending":
+            await asyncio.wait_for(adapter.in_flight.wait(), timeout=5)
+        elif verb == "stop":
+            ctx.agent_holder[0] = SimpleNamespace(is_interrupted=True)
         elif verb == "hold":
             release = asyncio.Event()
             put(("__hold__", release))
@@ -123,7 +137,9 @@ async def play(steps, limit=1936, grouping="accumulate", edit_error=None, failed
             release.set()
     before = list(adapter.bubbles.values())
     task.cancel()
-    await asyncio.gather(task, return_exceptions=True)
+    if "late never" not in steps:
+        asyncio.get_running_loop().call_later(0.05, adapter.answered.set)
+    await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5)
     return adapter, before
 
 
@@ -217,6 +233,36 @@ async def test_rows_still_deliver_after_a_permanent_edit_failure(steps, failed_s
 async def test_every_row_is_shown_once(steps, options, rows):
     adapter, _ = await play(steps, **options)
     assert list(adapter.bubbles.values()) == [box(*bubble) for bubble in rows]
+
+
+CARD = ["header Head", "row T1", "row T2", "sending"]
+LONG = [letter * 70 for letter in "ABC"]
+
+
+@pytest.mark.parametrize("steps, options, cards", [
+    (["late accept", *CARD], {}, [["Head", "T1", "T2"]]),
+    (["late accept", *CARD, "row T3"], {}, [["Head", "T1", "T2", "T3"]]),
+    (["late fail", *CARD, "row T3"], {}, [["Head", "T1", "T2", "T3"]]),
+    (["late raise", *CARD], {}, [["Head", "T1", "T2"]]),
+    (["late fail", *CARD, "reset", "row T3"], {}, [["Head", "T1", "T2"]]),
+    (["late never", *CARD, "row T3", "header More"], {}, [["Head", "T1", "T2"]]),
+    (["late accept", *CARD, "stop"], {}, [["Head", "T1", "T2"]]),
+    (["late fail", *CARD, "stop"], {}, [["Head"]]),
+    # Overflow: the send in flight opens the next bubble, or the first of several.
+    ([f"row {LONG[0]}", "flush", "late accept", "header Head", f"row {LONG[1]}", "sending"], {"limit": 136},
+     [[LONG[0]], ["Head", LONG[1]]]),
+    (["late accept", *(f"row {row}" for row in LONG), "sending"], {"limit": 136}, [[row] for row in LONG]),
+    # The card's edit is refused, so what it lacks is sent below it.
+    (["row T0", "flush", "refuse", "late accept", *CARD], {}, [["T0"], ["Head", "T1", "T2"]]),
+    (["row T0", "flush", "refuse", "late never", *CARD], {}, [["T0"], ["Head", "T1", "T2"]]),
+])
+@pytest.mark.asyncio
+async def test_a_send_in_flight_when_the_turn_ends_is_neither_repeated_nor_lost(steps, options, cards, monkeypatch):
+    monkeypatch.setattr(TurnRunner, "_PROGRESS_SEND_TIMEOUT_S", 0.3)
+    adapter, _ = await play(steps, **options)
+    assert list(adapter.bubbles.values()) == [box(*rows) for rows in cards]
+    assert adapter.frames[-2:-1] != adapter.frames[-1:]  # the last write changed something
+    assert asyncio.all_tasks() == {asyncio.current_task()}
 
 
 @pytest.mark.asyncio

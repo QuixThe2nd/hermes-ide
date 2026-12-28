@@ -232,7 +232,11 @@ func TestRandomTurnsKeepEveryLineInOrder(t *testing.T) {
 			}
 		}
 		tn.play(t, "flush")
+		shown, writes := cloneBubbles(tn.card.Bubbles), tn.card.Writes
 		tn.card.Cancel()
+		if !tn.card.refused && tn.card.Writes > writes && reflect.DeepEqual(tn.card.Bubbles, shown) {
+			t.Fatalf("seed %d: the end of the turn wrote what the card already shows\nsteps %q", seed, steps)
+		}
 		var got []string
 		for _, bubble := range tn.card.Bubbles {
 			for i, line := range bubble {
