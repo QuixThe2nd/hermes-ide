@@ -119,7 +119,7 @@ def split_card_lines(lines: list, fits) -> list[list]:
 
 
 def freeze_card(st) -> None:
-    """Editing failed for good: from here each buffered line is its own message."""
+    """Editing failed for good: from here until the turn ends each buffered line is its own message."""
     settle_header(st)
     lines = card_lines(st)
     if st.live_line and st.live_line.correction:
@@ -127,3 +127,13 @@ def freeze_card(st) -> None:
     elif st.live_line:
         st._row_tail, st._row_slices = False, 0
     st.progress_lines, st.can_edit, st.live_line, st.new_batch = lines, False, None, False
+
+
+def drop_live_rows(st) -> None:
+    """A refused card keeps its live line among the rows. On close only the gap of the batch it opened stays."""
+    lines, owed = st.progress_lines[:st._delivered_rows], st.progress_lines[st._delivered_rows:]
+    for line in owed:
+        line = GAP if isinstance(line, LiveLine) else line
+        if line != GAP or lines[-1:] != [GAP]:
+            lines.append(line)
+    st.progress_lines = lines

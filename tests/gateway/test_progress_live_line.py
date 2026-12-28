@@ -8,6 +8,7 @@ permanent edit failure, "separate" grouping, fenced rows and response text.
 
 import asyncio
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -36,6 +37,7 @@ class WireAdapter(FakeAdapter):
     """Current text per message, every frame, and optional delivery failures."""
 
     edit_error = failed_send = late = None
+    send_takes = edit_takes = turn_end = 0
 
     def __init__(self, limit=1936):
         super().__init__()
@@ -51,6 +53,8 @@ class WireAdapter(FakeAdapter):
         else:
             self.bubbles[result.message_id] = content
             self.frames.append(content)
+        if self.send_takes:
+            await asyncio.sleep(self.send_takes)
         if late:
             self.in_flight.set()
             await self.answered.wait()
@@ -60,6 +64,8 @@ class WireAdapter(FakeAdapter):
 
     async def edit_message(self, chat_id, message_id, content, **kwargs):
         self.frames.append(content)
+        if self.edit_takes:
+            await asyncio.sleep(self.edit_takes)
         if self.edit_error:
             return SendResult(success=False, error=self.edit_error)
         self.bubbles[message_id] = content
@@ -128,6 +134,8 @@ async def play(steps, limit=1936, grouping="accumulate", edit_error=None, failed
             adapter.late = arg
         elif verb == "sending":
             await asyncio.wait_for(adapter.in_flight.wait(), timeout=5)
+        elif verb in ("send_takes", "edit_takes"):  # seconds until each send or edit from here on is answered
+            setattr(adapter, verb, float(arg))
         elif verb == "answer":  # answered before the turn ends, which then comes right after it
             adapter.answered.set()
             await asyncio.sleep(0.2)
@@ -141,10 +149,12 @@ async def play(steps, limit=1936, grouping="accumulate", edit_error=None, failed
             await flush(ctx)  # serviced while the pump is parked on the hold
             release.set()
     before = list(adapter.bubbles.values())
+    began = time.monotonic()
     task.cancel()
     if "late never" not in steps:
         asyncio.get_running_loop().call_later(0.05, adapter.answered.set)
     await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5)
+    adapter.turn_end = time.monotonic() - began
     return adapter, before
 
 
@@ -246,6 +256,8 @@ async def test_every_row_is_shown_once(steps, options, rows):
 CARD = ["header Head", "row T1", "row T2", "sending"]
 LONG = [letter * 70 for letter in "ABCDE"]
 LATE = ["row T1", "row T2", "sending"]
+REFUSED = ["row T0", "flush", "refuse", "row T1", "flush"]
+WAITING = ["row T2", "row T3", "llm 1", "row T4", "sending"]
 
 
 @pytest.mark.parametrize("steps, options, cards", [
@@ -271,7 +283,15 @@ LATE = ["row T1", "row T2", "sending"]
     (["header Head", *(f"row {row}" for row in LONG[:2]), "flush", "late fail", *(f"row {row}" for row in LONG[2:]), "sending"],
      {"limit": 236}, [["Head", *LONG[:3]], LONG[3:]]),
     (["late fail", *LATE], {}, [["T1", "T2"]]),
-    (["row T0", "flush", "refuse", "late raise", *LATE], {}, [["T0"], ["T1"], ["T2"]]),
+    (["row T0", "flush", "refuse", "late raise", *LATE], {}, [["T0"], ["T1", "T2"]]),
+    # A card that already refused an edit: the send in flight carries one row, the end of the turn sends the rest.
+    ([*REFUSED, "late accept", *WAITING], {}, [["T0"], ["T1"], ["T2"], ["T3", "", "T4"]]),
+    ([*REFUSED, "late fail", *WAITING], {}, [["T0"], ["T1"], ["T2", "T3", "", "T4"]]),
+    ([*REFUSED, "late never", *WAITING], {}, [["T0"], ["T1"], ["T2"]]),
+    ([*REFUSED, "late accept", *WAITING, "stop"], {}, [["T0"], ["T1"], ["T2"]]),
+    ([*REFUSED, "late accept", *WAITING, "replaced"], {}, [["T0"], ["T1"], ["T2"]]),
+    # "separate" keeps one message per row, also at the end of the turn.
+    (["row T0", "flush", "late accept", *LATE], {"grouping": "separate"}, [["T0"], ["T1"], ["T2"]]),
     # But not after an unanswered send, by a replaced run or as separate messages.
     ([f"row {LONG[0]}", "flush", "late never", "header Head", f"row {LONG[1]}", "sending", "row T3"], {"limit": 136},
      [[LONG[0]], ["Head", LONG[1]]]),
@@ -284,6 +304,39 @@ async def test_a_send_in_flight_when_the_turn_ends_is_neither_repeated_nor_lost(
     adapter, _ = await play(steps, **options)
     assert list(adapter.bubbles.values()) == [box(*rows) for rows in cards]
     assert adapter.frames[-2:-1] != adapter.frames[-1:]  # the last write changed something
+    assert asyncio.all_tasks() == {asyncio.current_task()}
+
+
+MANY = [f"{n:02d}" + "x" * 68 for n in range(12)]
+
+
+@pytest.mark.parametrize("steps, options, cards", [
+    ([f"row {row}" for row in MANY], {"limit": 136}, [[row] for row in MANY]),
+    ([*REFUSED, *(f"row {row}" for row in MANY[:8])], {}, [["T0"], ["T1"], MANY[:8]]),
+    ([f"row {MANY[0]}", "flush", "refuse", f"row {MANY[1]}", "row T2", "row T3"], {"limit": 136}, [[MANY[0]], [MANY[1], "T2", "T3"]]),
+    ([*REFUSED, f"row {BIG}", "row T2"], {"limit": 136}, [["T0"], ["T1"], [BIG[:128]], [BIG[128:256]], [BIG[256:], "T2"]]),
+], ids=["overflow", "refused card", "overflow of a card not yet refused", "oversized row of a refused card"])
+@pytest.mark.asyncio
+async def test_the_end_of_the_turn_delivers_every_waiting_row_once(steps, options, cards):
+    adapter, _ = await play(steps, **options)
+    assert list(adapter.bubbles.values()) == [box(*rows) for rows in cards]
+
+
+@pytest.mark.parametrize("steps, sends", [
+    # Every answer comes in time, but there are far more of them than the total has room for.
+    (["send_takes 0.3", *(f"row {row}" for row in MANY)], range(1, 12)),
+    # The total is gone before the send starts, here because the edit it follows is refused too late.
+    ([f"row {MANY[0]}", "flush", "refuse", "edit_takes 1.1", *(f"row {row}" for row in MANY[1:3])], [1]),
+], ids=["slow sends", "no time left for the first send"])
+@pytest.mark.asyncio
+async def test_slow_sends_hold_up_the_end_of_the_turn_only_until_the_total(steps, sends, monkeypatch, caplog):
+    monkeypatch.setattr(TurnRunner, "_PROGRESS_SEND_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(TurnRunner, "_PROGRESS_SENDS_TOTAL_S", 1.0)
+    adapter, _ = await play(steps, limit=136)
+    assert len(adapter.sent) in sends
+    assert adapter.sent == [box(row) for row in MANY[:len(adapter.sent)]]  # in order, none repeated
+    assert adapter.turn_end < 3
+    assert len([r for r in caplog.records if r.name == "gateway.run" and r.levelname == "WARNING"]) == 1
     assert asyncio.all_tasks() == {asyncio.current_task()}
 
 

@@ -436,10 +436,10 @@
       "max_calls": 3
     },
     {
-      "name": "a row still unsent on a refused card is delivered at the end of the turn, a live line is not",
-      "steps": ["row T1", "flush", "refuse", "row T2", "flush", "row T3", "llm 1"],
+      "name": "rows still unsent on a refused card go out together at the end of the turn, a live line does not",
+      "steps": ["row T1", "flush", "refuse", "row T2", "flush", "row T3", "row T4", "llm 1", "row T5", "llm 1"],
       "open": [["T1"], ["T2"]],
-      "closed": [["T1"], ["T2"], ["T3"]],
+      "closed": [["T1"], ["T2"], ["T3", "T4", "", "T5"]],
       "max_calls": 5
     }
   ],

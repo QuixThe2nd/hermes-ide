@@ -12,6 +12,7 @@ import dataclasses
 import inspect
 import json
 import logging
+import math
 import queue
 import re
 import threading
@@ -26,8 +27,8 @@ from agent.replay_cleanup import canonicalize_replay_history
 from gateway.config import Platform
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.progress_live_line import (
-    GAP, HeaderLine, LiveLine, ServedLine, batch_header, card_lines, freeze_card, open_row, owed_headers, place_header,
-    place_live, rename_live, settle_header, split_card_lines)
+    GAP, HeaderLine, LiveLine, ServedLine, batch_header, card_lines, drop_live_rows, freeze_card, open_row, owed_headers,
+    place_header, place_live, rename_live, settle_header, split_card_lines)
 from gateway.runtime_footer import turn_metrics
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import ProcessingOutcome, settle_replay_completion
@@ -75,9 +76,11 @@ class TurnRunner(_TurnRunnerCore):
     # consumer): the pump continues after this many seconds. Named so tests
     # can shrink it; not user-facing config.
     _PROGRESS_HOLD_TIMEOUT_S = 60.0
-    # How long the end of the turn waits for the answer to one progress send. Cleanup awaits the pump
-    # without a limit of its own, and gives the final reply 5 s on the same delivery lock.
+    # How long the end of the turn waits for the answer to one progress send, and for all of them together,
+    # counted from its cancel. Cleanup awaits the pump without a limit of its own, and gives the final reply
+    # 5 s on the same delivery lock.
     _PROGRESS_SEND_TIMEOUT_S = 3.0
+    _PROGRESS_SENDS_TOTAL_S = 5.0
 
 
     # ── shared thread→loop plumbing ─────────────────────────────────────────────────────────
@@ -521,6 +524,7 @@ class TurnRunner(_TurnRunnerCore):
         # cannot host a card (no thread anchor). Declared rather than set
         # dynamically so the state is visible where it lives.
         publication_suppressed: bool = False
+        sends_end: float = math.inf  # the fallback text keeps only the limit of each send
         anonymous_seq: int = 0
 
         @staticmethod
@@ -754,7 +758,8 @@ class TurnRunner(_TurnRunnerCore):
         new_batch: bool = False
         header: Any = None  # accepted batch header, waiting for its first row
         shown: Any = None  # text of the open bubble, None while a write to it is unconfirmed
-        publication_suppressed: bool = False  # a send was never answered (see _settled_send)
+        publication_suppressed: bool = False  # a send was never answered, or the total ran out (see _settled_send)
+        sends_end: Optional[float] = None  # when the total for sends runs out; None until the pump is cancelled
 
     def _progress_edit_state(self, adapter) -> "TurnRunner._ProgressEditState":
         ctx = self._ctx
@@ -815,8 +820,11 @@ class TurnRunner(_TurnRunnerCore):
         return result
 
     async def _send_pending_rows(self, st) -> None:
-        """Send each row no message shows yet as its own message; the first failure keeps the rest."""
+        """Send each row no message shows yet as its own message; the first failure keeps the rest. Once the
+        turn is over a card's rest is left to _close_progress_bubble, which sends it together."""
         while st._delivered_rows < len(st.progress_lines):
+            if st.sends_end is not None and self._ctx.progress_grouping != "separate":
+                return
             row = st.progress_lines[st._delivered_rows]
             # A gap only separates rows that share a message.
             if row != GAP and not (await self._send_progress_row(st, row)).success:
@@ -853,24 +861,37 @@ class TurnRunner(_TurnRunnerCore):
         ctx = self._ctx
         if st.publication_suppressed:
             return SendResult(success=False, error="an earlier progress send was never answered")
-        result = await ctx.deliver_visible(lambda: self._settled_send(st, st.adapter.send(
+        result = await ctx.deliver_visible(lambda: self._settled_send(st, lambda: st.adapter.send(
             chat_id=ctx.source.chat_id, content=text, reply_to=ctx._progress_reply_to, metadata=ctx._progress_metadata,
         )))
         self._track_progress_result(result)
         return result
 
-    async def _settled_send(self, st, send):
-        """The outcome of *send*, also when the turn ends while it is in flight: the platform may show the
-        message already, and a drain that does not know sends it again. The cancel is raised at the caller's
-        next wait, once the outcome is recorded. Without an answer in time nothing more is sent this turn."""
-        task, send, cancelled = asyncio.current_task(), asyncio.ensure_future(send), False
+    def _send_time_left(self, st) -> float:
+        """Seconds a send may still take now that the pump is cancelled. The first call starts the total."""
+        now = time.monotonic()
+        if st.sends_end is None:
+            st.sends_end = now + self._PROGRESS_SENDS_TOTAL_S
+        return min(self._PROGRESS_SEND_TIMEOUT_S, st.sends_end - now)
+
+    async def _settled_send(self, st, start):
+        """The outcome of the send *start* makes, also when the turn ends while it is in flight: the platform may
+        show the message already, and a drain that does not know sends it again. The cancel is raised at the
+        caller's next wait, once the outcome is recorded. Without an answer in time nothing more is sent this turn."""
+        task, cancelled = asyncio.current_task(), False
+        left = self._send_time_left(st) if task.cancelling() else None
+        if left is not None and left <= 0:
+            st.publication_suppressed = True
+            logger.warning("No time left for progress sends at the end of the turn; sending no more")
+            return SendResult(success=False, error="out of time")
+        send = asyncio.ensure_future(start())
         send.add_done_callback(lambda sent: sent.cancelled() or sent.exception())  # always retrieved
         st.publication_suppressed = True  # until the outcome is known, also if a second cancel ends the wait
         try:
-            await asyncio.wait({send}, timeout=self._PROGRESS_SEND_TIMEOUT_S if task.cancelling() else None)
+            await asyncio.wait({send}, timeout=left)
         except asyncio.CancelledError:
             cancelled = True
-            await asyncio.wait({send}, timeout=self._PROGRESS_SEND_TIMEOUT_S)
+            await asyncio.wait({send}, timeout=self._send_time_left(st))
         finally:
             answered = send.done() and not send.cancelled()
             send.cancel()
@@ -887,7 +908,7 @@ class TurnRunner(_TurnRunnerCore):
 
     async def _write_progress_bubble(self, st, lines: list) -> Any:
         """Show *lines*, the first ones of the buffer, in the open bubble or else in a new one. An edit
-        refused for good freezes the card and sends what it lacks below it."""
+        refused for good freezes the card and sends what it lacks below it, at the end of the turn on close."""
         text, editing = self._progress_text(st, lines), st.progress_msg_id is not None
         st.shown = None
         if editing:
@@ -900,7 +921,8 @@ class TurnRunner(_TurnRunnerCore):
             self._mark_rows_delivered(st, min(len(lines), len(st.progress_lines)))
         elif editing and not getattr(result, "retryable", False) and not self._flood_controlled(result):
             freeze_card(st)
-            await self._send_owed_lines(st)
+            if st.sends_end is None:
+                await self._send_owed_lines(st)
         return result
 
     @staticmethod
@@ -990,6 +1012,7 @@ class TurnRunner(_TurnRunnerCore):
             await asyncio.wait_for(_released(), timeout=self._PROGRESS_HOLD_TIMEOUT_S)
         except Exception:
             logger.warning("progress hold marker never released; continuing")
+            st.sends_end = None  # the hold was cancelled, not the turn
 
     @staticmethod
     def _partition_parked_flush_markers(items) -> tuple:
@@ -1057,13 +1080,19 @@ class TurnRunner(_TurnRunnerCore):
 
     async def _close_progress_bubble(self, st) -> None:
         """Last write to the open bubble: other output lands below it, or the turn ends."""
+        from gateway.display_config import chunk_oversized_progress_row
+
         st.live_line = None
-        if self._ctx.progress_grouping != "separate":  # a refused card keeps its live line among the rows
-            owed = st.progress_lines[st._delivered_rows:]
-            st.progress_lines[st._delivered_rows:] = [line for line in owed if not isinstance(line, LiveLine)]
+        if self._ctx.progress_grouping != "separate":
+            drop_live_rows(st)
         try:
             if not st.can_edit:
                 await self._send_pending_rows(st)
+                if st.sends_end is not None and self._drain_owes_write(st):  # the turn is over: the rest in one go
+                    st.progress_lines[st._delivered_rows:] = [
+                        part for line in st.progress_lines[st._delivered_rows:]
+                        for part in chunk_oversized_progress_row(line, st._PROGRESS_TEXT_LIMIT, st._progress_len_fn)]
+                    await self._send_owed_lines(st)
             elif st.progress_lines:
                 if not await self._roll_progress_overflow_if_needed(st):
                     await self._write_progress_bubble(st, st.progress_lines)
@@ -1175,6 +1204,7 @@ class TurnRunner(_TurnRunnerCore):
         from gateway.run import _is_agent_status_queue_marker
         from gateway.run_claude_progress import is_claude_delegation_start_marker
 
+        self._send_time_left(st)  # the total also starts when the cancel hits no send
         ctx = self._ctx
         st.adapter = self._runner._delivery_adapter_for(ctx.source) or st.adapter
         claude_delivery = self._claude_progress_delivery(st)

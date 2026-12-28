@@ -65,7 +65,8 @@ type Card struct {
 	limit   int
 	open    bool // the last bubble is ours to edit
 	refused bool // the platform turns every edit down
-	frozen  bool // one was turned down: each new line is a message of its own
+	frozen  bool // one was turned down: until the turn ends each new line is a message of its own
+	ended   bool // the turn is over: what is left goes out together
 }
 
 // NewCard returns a card whose bubbles hold at most limit characters each.
@@ -109,7 +110,8 @@ func (c *Card) Deliver() {
 // Refuse makes the platform turn down every edit from here on. The bubble keeps
 // what it shows, so only the lines it lacks still have to go out, each once:
 // together below it when its edit is turned down, later ones each in a message
-// of their own. The live line says what happens now, so it always goes out.
+// of their own, and what is left when the turn ends together again. The live
+// line says what happens now, so it always goes out.
 func (c *Card) Refuse() {
 	c.refused = true
 }
@@ -120,6 +122,8 @@ func (c *Card) deliverOwed() {
 	if c.open {
 		c.Writes++ // the edit that was turned down
 		c.keepLast(len(c.Rows) - c.shown)
+	}
+	if c.open || c.ended {
 		owed = Split(c.Lines(), c.limit, c.headers...)
 	} else {
 		for _, line := range c.Lines() {
@@ -163,11 +167,12 @@ func (c *Card) Close() {
 	c.Buffer, c.open = Buffer{header: c.header}, false
 }
 
-// Cancel is the end-of-turn drain: it delivers every line no message shows yet
-// and brings the open bubble up to date, both without the live line. A card
-// that is up to date is not written again. What a stopped or replaced turn
-// still delivers is the pump's call.
+// Cancel is the end-of-turn drain: it delivers every line no message shows yet,
+// in as few messages as fit, and brings the open bubble up to date, both
+// without the live line. A card that is up to date is not written again. What a
+// stopped or replaced turn still delivers is the pump's call.
 func (c *Card) Cancel() {
+	c.ended = true
 	c.DropLive()
 	c.settleHeader()
 	if c.open && slices.Equal(c.Rows, c.Bubbles[len(c.Bubbles)-1]) {
