@@ -697,6 +697,7 @@ class TurnRunner(_TurnRunnerCore):
         st = self._TaskCardState(adapter)
         try:
             while ctx._run_still_current():
+                await self._raise_turn_end()
                 try:
                     raw = ctx.progress_queue.get_nowait()
                 except queue.Empty:
@@ -906,6 +907,14 @@ class TurnRunner(_TurnRunnerCore):
             return SendResult(success=False, error=str(send.exception()))
         return send.result()
 
+    @staticmethod
+    async def _raise_turn_end() -> None:
+        """Raise the cancel that ended the turn if a wait held it back: _settled_send hands it to the next wait, and
+        ``asyncio.wait_for`` can drop it before Python 3.12. Never call it in the drain, where the task stays cancelled."""
+        if asyncio.current_task().cancelling():
+            await asyncio.sleep(0)  # raises a cancel still pending, which would otherwise hit the drain
+            raise asyncio.CancelledError
+
     async def _write_progress_bubble(self, st, lines: list) -> Any:
         """Show *lines*, the first ones of the buffer, in the open bubble or else in a new one. An edit
         refused for good freezes the card and sends what it lacks below it, at the end of the turn on close."""
@@ -999,6 +1008,7 @@ class TurnRunner(_TurnRunnerCore):
 
         async def _released():
             while not evt.is_set():
+                await self._raise_turn_end()
                 # A context-card flush marker parked BEHIND this hold must not
                 # starve: the narration send that releases this hold is itself
                 # gated on that flush (cards land above the reply that used
@@ -1008,6 +1018,7 @@ class TurnRunner(_TurnRunnerCore):
                 if not await self._service_parked_flush_markers(st):
                     await asyncio.sleep(0.02)
 
+        await self._raise_turn_end()  # before the wait below starts anything new
         try:
             await asyncio.wait_for(_released(), timeout=self._PROGRESS_HOLD_TIMEOUT_S)
         except Exception:
@@ -1256,6 +1267,7 @@ class TurnRunner(_TurnRunnerCore):
 
     async def _progress_restore_typing(self, st) -> None:
         ctx = self._ctx
+        await self._raise_turn_end()
         await asyncio.sleep(0.3)
         if ctx._run_still_current():
             await st.adapter.send_typing(ctx.source.chat_id, metadata=ctx._progress_metadata)
@@ -1337,8 +1349,7 @@ class TurnRunner(_TurnRunnerCore):
             # per iteration so remaining sends/edits/typing ride the current transport.
             st.adapter = self._runner._delivery_adapter_for(ctx.source) or st.adapter
             try:
-                if st.sends_end is not None:  # the turn ended during a send: that cancel is raised here, before
-                    await asyncio.sleep(0)  # the next item leaves the queue, so the drain still delivers it
+                await self._raise_turn_end()  # before the next item leaves the queue: the drain delivers it
                 if failed:  # pause here, not in the handler below: a cancel must still reach the drain
                     failed = False
                     await asyncio.sleep(1)

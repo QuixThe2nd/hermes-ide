@@ -8,9 +8,11 @@ permanent edit failure, "separate" grouping, fenced rows and response text.
 
 import asyncio
 import json
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -153,6 +155,10 @@ async def play(steps, limit=1936, grouping="accumulate", edit_error=None, failed
             put(("__hold__", release))
             await flush(ctx)  # serviced while the pump is parked on the hold
             release.set()
+        elif verb == "released":  # the narration of this hold or gate has landed before the pump gets to it
+            release = (asyncio if arg == "hold" else threading).Event()
+            release.set()
+            put((f"__{arg}__", release))
     before = list(adapter.bubbles.values())
     began = time.monotonic()
     task.cancel()
@@ -349,6 +355,66 @@ async def test_slow_sends_hold_up_the_end_of_the_turn_only_until_the_total(steps
 async def test_a_notice_behind_a_send_in_flight_still_arrives_when_the_turn_ends():
     adapter, _ = await play([*REFUSED[:3], "late accept", "row T1", "reset", "notice N", "sending"])
     assert list(adapter.bubbles.values()) == [box("T0"), box("T1"), "N"]
+
+
+@pytest.mark.parametrize("marker", ["hold", "gate"])
+@pytest.mark.parametrize("steps, options, first", [
+    (["row T1", "idle", "late accept"], {"failed_send": 1}, []),
+    ([*REFUSED[:3], "late accept", "row T1"], {}, [["T0"]]),
+], ids=["failed first send", "refused edit"])
+@pytest.mark.asyncio
+async def test_the_pump_ends_with_a_turn_that_ends_during_the_send_before_a_released_hold(steps, options, first, marker):
+    adapter, _ = await play([*steps, f"released {marker}", "row T2", "notice N", "sending"], **options)
+    assert list(adapter.bubbles.values()) == [*(box(*rows) for rows in [*first, ["T1"], ["T2"]]), "N"]
+    assert adapter.turn_end < 2
+    assert asyncio.all_tasks() == {asyncio.current_task()}
+
+
+def tool_event(kind):
+    return {"type": f"tool.{kind}", "tool_call_id": "1", "tool_name": "terminal"}
+
+
+@pytest.mark.parametrize("call, first, last, states", [
+    ("edit_message", ["T1", ("__flush__", asyncio.Event())], "T2", [box("T1"), box("T1", "T2")]),
+    ("send_native_task_card_progress", [tool_event("started")], tool_event("completed"), ["in_progress", "complete"]),
+], ids=["card", "native task card"])
+@pytest.mark.asyncio
+async def test_the_pump_ends_with_a_turn_that_ends_just_as_an_answer_arrives(call, first, last, states):
+    """Before Python 3.12 the adapter's own ``asyncio.wait_for`` returns that answer and drops the cancel."""
+    adapter, ctx = WireAdapter(), _progress_context("accumulate")
+    asked, answer, shown = asyncio.Event(), asyncio.get_running_loop().create_future(), []
+
+    async def transport(content=None, tasks=None, **_):
+        shown.append(tasks[0]["status"] if tasks else content)
+        asked.set()
+        return await asyncio.wait_for(answer, timeout=5)
+
+    setattr(adapter, call, transport)
+    ctx._native_slack_task_cards = call != "edit_message"
+    task = asyncio.create_task(TurnRunner(Runner(adapter), ctx).send_progress_messages())
+    for item in first:
+        ctx.progress_queue.put(item)
+    await asyncio.wait_for(asked.wait(), timeout=5)
+    ctx.progress_queue.put(last)
+    answer.set_result(SendResult(success=True, message_id="m1"))
+    task.cancel()
+    await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=2)
+    assert shown == states
+
+
+@pytest.mark.asyncio
+async def test_a_task_card_ends_on_its_last_state_when_the_turn_ends_during_its_fallback_send():
+    adapter, ctx = WireAdapter(), _progress_context("accumulate")
+    adapter.send_native_task_card_progress = AsyncMock(return_value=SendResult(success=False, error="boom"))
+    adapter.late, adapter.edit_takes, ctx._native_slack_task_cards = "accept", 0.01, True
+    task = asyncio.create_task(TurnRunner(Runner(adapter), ctx).send_progress_messages())
+    ctx.progress_queue.put(tool_event("started"))
+    await asyncio.wait_for(adapter.in_flight.wait(), timeout=5)
+    ctx.progress_queue.put(tool_event("completed"))
+    task.cancel()
+    asyncio.get_running_loop().call_later(0.05, adapter.answered.set)
+    await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=2)
+    assert list(adapter.bubbles.values()) == ["Mesmer is working\n- terminal - complete"]
 
 
 @pytest.mark.asyncio
