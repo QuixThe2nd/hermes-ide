@@ -202,6 +202,33 @@ func TestDispatchKimiQuota(t *testing.T) {
 	}
 }
 
+// The adapter's reorder mode: rows and guild channels in, the moves out. No
+// moves is an empty list, which the adapter tells apart from no reply, and
+// Discord's null parent is a channel outside every category.
+func TestDispatchWallMoves(t *testing.T) {
+	const channels = `"channels": [{"id": "11", "parent_id": "9", "position": 0, "name": "Codex"},
+		{"id": "12", "parent_id": "9", "position": 0}, {"id": "9", "parent_id": null, "position": 0}]`
+	for _, tc := range []struct {
+		request string
+		code    int
+		want    string
+	}{
+		{`{"category_id": "9", "rows": [{"id": "11", "rank": -0.5}, {"id": "12", "rank": -1.5}], ` + channels + `}`, 0,
+			`{"moves":[{"id":"11","position":1}]}` + "\n"},
+		{`{"category_id": "9", "rows": [{"id": "11", "rank": 1}, {"id": "12", "rank": 1}], ` + channels + `}`, 0,
+			`{"moves":[]}` + "\n"},
+		{`{"category_id": "9", "rows": [{"id": "13", "rank": 1}], ` + channels + `}`, 0,
+			`{"error":"expected 1 quota voice channels in guild, found 0"}` + "\n"},
+		{`{nope`, 2, ""},
+	} {
+		var stdout, stderr bytes.Buffer
+		code := dispatch([]string{"-wall-moves"}, strings.NewReader(tc.request), &stdout, &stderr)
+		if code != tc.code || stdout.String() != tc.want {
+			t.Errorf("%s: exit = %d, stdout = %q, want %d and %q", tc.request, code, stdout.String(), tc.code, tc.want)
+		}
+	}
+}
+
 // Any other argv falls through to the bridge.
 func TestDispatchFallsThroughToBridge(t *testing.T) {
 	raw, _ := json.Marshal(modelaccounts.Inputs{Env: map[string]string{}})
@@ -216,8 +243,8 @@ func TestDispatchFallsThroughToBridge(t *testing.T) {
 	}
 }
 
-// The Python adapter consumes display_order to keep one provider's rows
-// contiguous in label-number order; the bridge must emit it over the wire.
+// The Python adapter settles equal ranks by display_order; the bridge must
+// emit it over the wire.
 func TestBridgeVerdictEmitsDisplayOrder(t *testing.T) {
 	request := modelaccounts.Inputs{
 		AuthStore: map[string]any{

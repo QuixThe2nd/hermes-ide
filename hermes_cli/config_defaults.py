@@ -941,6 +941,9 @@ DEFAULT_CONFIG = {
         # External memory provider plugin (empty = built-in only). The only
         # built-in external provider is "hindsight". Unknown names fail closed.
         "provider": "",
+        # Once per existing profile, after updating to Mesmer, an agent run replaces the old product
+        # name and repository address in this profile's memories. false = never start that run.
+        "rename_update": True,
     },
 
     # Subagent delegation — override the provider:model used by delegate_agent

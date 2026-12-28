@@ -1087,10 +1087,9 @@ func TestRegistryEnvVars(t *testing.T) {
 
 // --- display order ----------------------------------------------------------
 
-// The bridge's DisplayOrder is the wall's within-group order: provider
-// groups contiguous in provider-sorted order, rows within a group in
-// label-number order, hidden/superseded rows absent. The adapter reorders
-// the GROUPS by quota rank; it never re-sorts inside a group.
+// The bridge's DisplayOrder settles equal quota ranks on the wall: providers
+// in sorted order, one provider's rows in label-number order, hidden and
+// superseded rows absent.
 func TestDisplayOrderGroupsRenderedRowsInLabelNumberOrder(t *testing.T) {
 	nativeKimiKey := "kimi:" + keyHash("pool:kimi:k-dead")
 	routeKey := routeAccountKey("kimi", hostFamily("https://api.kimi.com/coding/v1"), "kimi-deploy-1")

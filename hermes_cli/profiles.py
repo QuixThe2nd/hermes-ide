@@ -104,6 +104,7 @@ DEFAULT_EXPORT_EXCLUDE_ROOT: frozenset[str] = frozenset({
     "auth.lock", "active_profile", ".update_check",
     "errors.log",
     ".hermes_history",
+    "mesmer_rename",        # this home's rename-update record (names local backup paths)
     # Caches (regenerated on use)
     "image_cache", "audio_cache", "document_cache",
     "browser_screenshots", "checkpoints",
@@ -185,6 +186,7 @@ _DEFAULT_EXPORT_INCLUDE_ROOT = frozenset({
     "skills", "cron", "scripts", "sessions",
     # Plugin / memory surfaces (per-profile overrides live here)
     "plugins", "memories", "knowledge", "preferences",
+    "mesmer_rename",  # keeps a finished rename update finished when the archive is imported
 })
 
 # Names that cannot be used as profile aliases
@@ -1131,6 +1133,8 @@ def create_profile(
             stripped = strip_channel_settings(staging, include_state=clone_all, source_dir=source_dir)
             if stripped:
                 logger.info("profile %s: cloned without messaging channels %s", canon, stripped)
+        from hermes_cli.rename_memory import carry_to_clone, mark_fresh
+        carry_to_clone(source_dir, staging) if source_dir else mark_fresh(staging)
         _finish_profile_layout(staging, no_skills=no_skills, clone_all=clone_all, description=description)
         os.rename(staging, profile_dir)
     except BaseException:
