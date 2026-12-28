@@ -359,36 +359,6 @@ def _migrate_to_29(results: Dict[str, Any], quiet: bool) -> None:
 
 
 
-def _migrate_to_33(results: Dict[str, Any], quiet: bool) -> None:
-    # 32 → 33: max_async_children is deprecated; fold a raised value into max_concurrent_children
-    # (take the max so nobody loses headroom), then drop it.
-    config = read_raw_config()
-    raw_deleg = config.get("delegation")
-    if not (isinstance(raw_deleg, dict) and "max_async_children" in raw_deleg):
-        return
-    old_async = raw_deleg.pop("max_async_children")
-    try:
-        old_async_i = int(old_async)
-    except (TypeError, ValueError):
-        old_async_i = None
-    if old_async_i is not None and old_async_i > 3:
-        try:
-            cur_children = int(raw_deleg.get("max_concurrent_children", 3))
-        except (TypeError, ValueError):
-            cur_children = 3
-        if old_async_i > cur_children:
-            raw_deleg["max_concurrent_children"] = old_async_i
-            results["config_added"].append(
-                f"delegation.max_concurrent_children={old_async_i} "
-                f"(folded from deprecated max_async_children)")
-    config["delegation"] = raw_deleg
-    _commit(
-        config, results, quiet, None,
-        "  ✓ Removed deprecated delegation.max_async_children — "
-        "delegation.max_concurrent_children now caps background "
-        "delegations too.")
-
-
 def _migrate_to_34(results: Dict[str, Any], quiet: bool) -> None:
     # 33 → 34: one-time personality reset. Persistence used to be split (TUI/desktop wrote the
     # NAME to display.personality, CLI/gateway wrote rendered TEXT to agent.system_prompt), so
@@ -1110,6 +1080,21 @@ def _migrate_to_46(results: Dict[str, Any], quiet: bool) -> None:
         "removed curator.consolidate (consolidation is always enabled)",
         "  ✓ Removed curator.consolidate — the LLM consolidation pass now runs on every curator review.")
 
+
+def _migrate_to_47(results: Dict[str, Any], quiet: bool) -> None:
+    # 46 → 47: delegations are not capped by count any more; drop the cap and its older spelling.
+    config = read_raw_config()
+    delegation = _dict_at(config, "delegation")
+    retired = [key for key in ("max_concurrent_children", "max_async_children") if key in delegation]
+    if not retired:
+        return
+    for key in retired:
+        del delegation[key]
+    names = ", ".join(f"delegation.{key}" for key in retired)
+    _commit(
+        config, results, quiet, f"removed {names} (delegations are not capped)",
+        f"  ✓ Removed {names} — every delegation now starts at once, however many are running.")
+
 #: Registry of (target_version, migration_fn), strictly ascending. The driver
 #: applies every entry whose target version is greater than the on-disk
 #: observe earlier steps' writes via read_raw_config() (filesystem state).
@@ -1149,7 +1134,6 @@ MIGRATIONS: Tuple[Tuple[int, Callable[[Dict[str, Any], bool], None]], ...] = (
             "true. Set it to true again to re-enable, or \"auto\" for the "
             "legacy surface-aware behavior."),
         extra_guard=lambda raw: raw.get("verify_on_stop") is True)),
-    (33, _migrate_to_33),
     (34, _migrate_to_34),
     # 34 → 35: background_process_notifications 'all' (old implicit default, rarely chosen on
     # purpose) → 'concise'. Explicit result/error/off choices are preserved.
@@ -1172,15 +1156,6 @@ MIGRATIONS: Tuple[Tuple[int, Callable[[Dict[str, Any], bool], None]], ...] = (
             "now get a larger per-child tool-call budget so delegated work "
             "finishes instead of truncating. Set delegation.max_iterations "
             "back to 50 to restore the old cap."))),
-    # 36 → 37: delegation concurrency 3 → 10 (stays at/below the high-cost warning threshold).
-    (37, _rewrite_stale_default(
-        section="delegation", key="max_concurrent_children", old=3, new=10,
-        added="delegation.max_concurrent_children=10 (was: 3)",
-        message=(
-            "  ✓ Raised delegation.max_concurrent_children from 3 to 10 — "
-            "independent delegated children now fan out wider in parallel. "
-            "Each child consumes API tokens independently; set "
-            "delegation.max_concurrent_children back to 3 to restore the old cap."))),
     (38, _migrate_to_38),
     (39, _migrate_to_39),
     (40, _migrate_to_40),
@@ -1229,6 +1204,8 @@ MIGRATIONS: Tuple[Tuple[int, Callable[[Dict[str, Any], bool], None]], ...] = (
     (45, _migrate_to_45),
     # 45 → 46: remove the retired curator.consolidate opt-out.
     (46, _migrate_to_46),
+    # 46 → 47: remove the retired delegation concurrency cap.
+    (47, _migrate_to_47),
 )
 
 

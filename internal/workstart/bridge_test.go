@@ -57,7 +57,7 @@ func TestDecideLaneOutcomeAttachesAcceptanceNote(t *testing.T) {
 
 	reply = DecideLaneOutcome(LaneRequest{
 		Session:  session,
-		Dispatch: DispatchResult{Status: "rejected", Error: "pool at capacity"},
+		Dispatch: DispatchResult{Status: "rejected", Error: "can't start new thread"},
 	})
 	if reply.Mode != LaneModeError {
 		t.Fatalf("rejected outcome mode = %q, want %q", reply.Mode, LaneModeError)
@@ -71,10 +71,8 @@ func TestDecideLaneOutcomeAttachesAcceptanceNote(t *testing.T) {
 }
 
 func TestFormatCoversEveryOwnedString(t *testing.T) {
-	reason := "pool at capacity"
+	reason := "can't start new thread"
 	wants := map[FormatKind]string{
-		FormatCapacityError:         CapacityError(3),
-		FormatBatchCapacityError:    BatchCapacityError(3),
 		FormatLaneRejection:         LaneRejectionError(reason),
 		FormatClaudeRejection:       ClaudeRejectionError(reason),
 		FormatMissionRejection:      MissionRejectionError(reason),
@@ -83,7 +81,7 @@ func TestFormatCoversEveryOwnedString(t *testing.T) {
 		FormatMissionAcceptanceNote: MissionAcceptanceNote,
 	}
 	for kind, want := range wants {
-		got, err := Format(FormatRequest{Kind: kind, Running: 3, Reason: reason})
+		got, err := Format(FormatRequest{Kind: kind, Reason: reason})
 		if err != nil {
 			t.Fatalf("Format(%q): %v", kind, err)
 		}
@@ -91,8 +89,10 @@ func TestFormatCoversEveryOwnedString(t *testing.T) {
 			t.Errorf("Format(%q) = %q, want %q", kind, got, want)
 		}
 	}
-	if _, err := Format(FormatRequest{Kind: "nonsense"}); err == nil {
-		t.Fatal("unknown format kind must error, not silently produce a string")
+	for _, kind := range []FormatKind{"nonsense", "capacity_error", "batch_capacity_error"} {
+		if got, err := Format(FormatRequest{Kind: kind, Reason: reason}); err == nil {
+			t.Errorf("Format(%q) = %q, want an error, not a silently produced string", kind, got)
+		}
 	}
 }
 
@@ -136,8 +136,6 @@ func TestBridgeSurfaceConsistentWithReplayAcrossSharedTable(t *testing.T) {
 						got.Mode, got.WorkStarted, got.Error,
 						want.Mode, *want.WorkStarted, want.Error)
 				}
-			case "capacity_message":
-				assertFormatMatchesReplay(t, c, FormatRequest{Kind: FormatCapacityError, Running: c.Running})
 			case "claude_rejection":
 				assertFormatMatchesReplay(t, c, FormatRequest{Kind: FormatClaudeRejection, Reason: c.Reason})
 			case "mission_rejection":
@@ -193,10 +191,10 @@ func TestDecideExplicitCoercionSpellings(t *testing.T) {
 	}
 }
 
-// TestFormatEmptyReasonDefaultsToPoolReason pins the rejection default: a
+// TestFormatEmptyReasonSaysNoReasonWasGiven pins the rejection default: a
 // rejection carrying no reason still produces an actionable refusal that
-// names the pool rather than a blank.
-func TestFormatEmptyReasonDefaultsToPoolReason(t *testing.T) {
+// admits it rather than a blank or an invented cause.
+func TestFormatEmptyReasonSaysNoReasonWasGiven(t *testing.T) {
 	for _, kind := range []FormatKind{
 		FormatLaneRejection, FormatClaudeRejection,
 	} {
@@ -204,8 +202,8 @@ func TestFormatEmptyReasonDefaultsToPoolReason(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Format(%q): %v", kind, err)
 		}
-		if !strings.Contains(got, "pool is at capacity") {
-			t.Errorf("Format(%q) without reason = %q, want pool-capacity default", kind, got)
+		if !strings.Contains(got, unknownReason) {
+			t.Errorf("Format(%q) without reason = %q, want it to contain %q", kind, got, unknownReason)
 		}
 	}
 	got, err := Format(FormatRequest{Kind: FormatMissionRejection})
@@ -287,11 +285,11 @@ func TestWireContractFieldNames(t *testing.T) {
 		}
 	}
 
-	formatJSON, err := json.Marshal(FormatRequest{Kind: FormatCapacityError, Running: 2, Reason: "r"})
+	formatJSON, err := json.Marshal(FormatRequest{Kind: FormatLaneRejection, Reason: "r"})
 	if err != nil {
 		t.Fatalf("marshal format request: %v", err)
 	}
-	for _, want := range []string{`"kind"`, `"running"`, `"reason"`} {
+	for _, want := range []string{`"kind"`, `"reason"`} {
 		if !strings.Contains(string(formatJSON), want) {
 			t.Errorf("FormatRequest wire format lost %s: %s", want, formatJSON)
 		}

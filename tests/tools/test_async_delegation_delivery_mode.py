@@ -420,7 +420,7 @@ def test_interrupt_all_sets_runner_thread_interrupt_bit():
 
     res = ad.dispatch_async_delegation(
         goal="g", context=None, toolsets=None, role="leaf", model="m",
-        session_key="", runner=runner, max_async_children=3,
+        session_key="", runner=runner,
     )
     assert res["status"] == "dispatched"
 
@@ -453,29 +453,6 @@ def test_dispatch_background_delegation_returns_envelope_or_rejection():
     assert payload["tool"] == "delegate_claude_agent"
     assert payload["result_kind"] == "cli_agent"
     assert _drain_one()["delegation_id"] == payload["delegation_id"]
-
-
-def test_dispatch_background_delegation_at_capacity_starts_nothing():
-    gate = threading.Event()
-    held = ad.dispatch_async_delegation(
-        goal="hold", context=None, toolsets=None, role="leaf", model="m",
-        session_key="", runner=lambda: gate.wait(30) or {"status": "completed"},
-        max_async_children=1,
-    )
-    assert held["status"] == "dispatched"
-
-    rejected = ad.dispatch_background_delegation(
-        tool="delegate_claude_agent",
-        result_kind=ad.RESULT_KIND_CLI_AGENT,
-        goal="second",
-        runner=lambda: {"status": "completed"},
-        max_async_children=1,
-    )
-    gate.set()
-    assert _drain_one() is not None
-    assert rejected["status"] == "rejected"
-    assert "capacity" in rejected["error"]
-    assert "delegation_id" not in rejected
 
 
 def test_register_background_delegation_makes_completion_durable(tmp_path, monkeypatch):

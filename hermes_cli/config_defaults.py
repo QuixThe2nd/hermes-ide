@@ -941,6 +941,9 @@ DEFAULT_CONFIG = {
         # External memory provider plugin (empty = built-in only). The only
         # built-in external provider is "hindsight". Unknown names fail closed.
         "provider": "",
+        # Once per existing profile, after updating to Mesmer, an agent run replaces the old product
+        # name and repository address in this profile's memories. false = never start that run.
+        "rename_update": True,
     },
 
     # Subagent delegation — override the provider:model used by delegate_agent
@@ -1010,9 +1013,6 @@ DEFAULT_CONFIG = {
         # Subagent effort: "ultra" | "max" | "xhigh" | "high" | "medium" | "low" | "minimal" |
         # "none" (empty = inherit)
         "reasoning_effort": "",
-        # Max parallel children per batch AND max concurrent background delegation units; async
-        # dispatches beyond it run synchronously. Floor 1, no ceiling.
-        "max_concurrent_children": 10,
         # Background fan-outs return as ONE message when the whole call finishes. true = each task
         # (or `group`) returns on its own as it finishes — more new turns for the orchestrator.
         "independent_completions": False,
@@ -2015,7 +2015,7 @@ DEFAULT_CONFIG = {
         # Extra ports detection probes for an external llama-server (besides 8080).
         "detect_ports": [],
     },
-    "_config_version": 46,  # Config schema version - bump this when adding new required fields
+    "_config_version": 47,  # Config schema version - bump this when adding new required fields
 }
 
 

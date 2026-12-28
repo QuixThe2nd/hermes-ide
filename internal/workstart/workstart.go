@@ -44,15 +44,13 @@
 //     actionable error naming the reason and the retry action; it never
 //     blocks the interactive turn on an inline run and never executes the
 //     lane (a retry would double-run it).
-//   - Every user/model-visible string (unsupported reason, capacity refusal,
-//     per-tool rejection wrappers) is owned here so the two implementations
-//     cannot drift.
+//   - Every user/model-visible string (unsupported reason, per-tool rejection
+//     wrappers) is owned here so the two implementations cannot drift.
+//   - No count of running delegations is a reason to refuse: a rejection
+//     names the failure that stopped the worker from starting.
 package workstart
 
-import (
-	"fmt"
-	"strings"
-)
+import "strings"
 
 // ---------------------------------------------------------------------------
 // Truthy coercion — mirrors utils.is_truthy_value(value, default=False).
@@ -199,53 +197,43 @@ func ResolveInternalBackground(explicit any, hasExplicit bool, s Session) bool {
 // Dispatch refusal messages (owned strings).
 // ---------------------------------------------------------------------------
 
-// CapacityError mirrors the capacity refusal dispatch_async_delegation
-// stamps on a rejected handle when the async pool is full.
-func CapacityError(running int) string {
-	return fmt.Sprintf(
-		"Async delegation capacity reached (%d running). Wait for one to "+
-			"finish (its result will re-enter the chat), then retry. Raise "+
-			"delegation.max_concurrent_children in config.yaml to allow more "+
-			"concurrent background subagents.", running)
-}
+// unknownReason stands in when a dispatch failed without saying why.
+const unknownReason = "the dispatcher gave no reason"
 
-// defaultPoolReason is the fallback reason when a rejection carries none.
-const defaultPoolReason = "the background delegation pool is at capacity"
+// reasonSentence renders a dispatch error as the end of a sentence with
+// exactly one period.
+func reasonSentence(dispatchError, fallback string) string {
+	reason := strings.TrimRight(strings.TrimSpace(dispatchError), ".")
+	if reason == "" {
+		reason = fallback
+	}
+	return reason + "."
+}
 
 // LaneRejectionError mirrors tools/delegate_lane_tool._dispatch_lane_background:
 // a rejected lane dispatch fails CLEARLY — no work started, no inline
 // fallback, no double execution on retry — with an actionable message.
 func LaneRejectionError(dispatchError string) string {
-	if dispatchError == "" {
-		dispatchError = defaultPoolReason
-	}
 	return "The background dispatch was rejected and NO WORK WAS STARTED: " +
-		dispatchError +
-		" Wait for a running delegation to finish (its result re-enters the " +
-		"chat), then retry the lane call — do not poll or re-run immediately."
+		reasonSentence(dispatchError, unknownReason) +
+		" Fix the reported cause, then retry the lane call — do not re-run it in a loop."
 }
 
 // ClaudeRejectionError mirrors
 // tools/claude_agent_tool._dispatch_claude_background's refusal.
 func ClaudeRejectionError(dispatchError string) string {
-	if dispatchError == "" {
-		dispatchError = defaultPoolReason
-	}
 	return "The background dispatch was rejected and NO WORK WAS STARTED: " +
-		dispatchError +
-		" Wait for a running delegation to finish, then retry."
+		reasonSentence(dispatchError, unknownReason) +
+		" Fix the reported cause, then retry."
 }
 
 // MissionRejectionError mirrors plugins/missions._register_background_mission's
 // background_rejected message (the mission was rolled back).
 func MissionRejectionError(registrationError string) string {
-	if registrationError == "" {
-		registrationError = "registration refused"
-	}
 	return "The background registration was rejected and the mission was " +
 		"rolled back — nothing is running and the chat is untouched. Reason: " +
-		registrationError +
-		". Wait for a running delegation to finish, then retry."
+		reasonSentence(registrationError, "registration refused") +
+		" Fix the reported cause, then retry."
 }
 
 // LaneAcceptanceNote is the `note` field the lane acceptance envelope
@@ -267,17 +255,6 @@ const MissionAcceptanceNote = "The assistant mission is underway in the " +
 	"background. You and the user can keep working; the outcome re-enters " +
 	"the conversation as a new message when the mission completes or is " +
 	"cancelled. Do not wait or poll — just continue."
-
-// BatchCapacityError mirrors
-// tools/async_delegation.dispatch_async_delegation_batch's refusal — same
-// capacity condition, units wording.
-func BatchCapacityError(running int) string {
-	return fmt.Sprintf(
-		"Async delegation capacity reached (%d running). Wait for one to "+
-			"finish (its result will re-enter the chat), or raise "+
-			"delegation.max_concurrent_children in config.yaml to allow more "+
-			"concurrent background units.", running)
-}
 
 // ---------------------------------------------------------------------------
 // Lane dispatch outcome.
@@ -317,8 +294,8 @@ type DispatchResult struct {
 // DecideLane mirrors delegate_lane's mode switch: the session-derived
 // work-start gate picks detach vs inline; only a detached attempt consults
 // the dispatch verdict, and a rejection is an error — never an inline run
-// (the finite-session inline fallback is keyed on the SESSION, never on
-// pool pressure).
+// (the finite-session inline fallback is keyed on the SESSION, never on a
+// rejection).
 func DecideLane(s Session, dispatch DispatchResult) LaneOutcome {
 	if !WorkStartBackground(s) {
 		return LaneOutcome{Mode: LaneModeInline, WorkStarted: true}

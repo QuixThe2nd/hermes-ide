@@ -14,13 +14,8 @@ logger = logging.getLogger("tools.delegate_tool")  # log-record parity with the 
 # match hermes_cli.runtime_provider.RUNTIME_PROVIDER_TYPE_CUSTOM.
 _RUNTIME_PROVIDER_CUSTOM = "custom"
 
-_DEFAULT_MAX_CONCURRENT_CHILDREN = 10
-# One-shot guard: _get_max_concurrent_children() runs on every get_definitions()
-# schema rebuild, so the >10 cost advisory would otherwise log on every turn.
-_HIGH_CONCURRENCY_WARNED = False
 MAX_DEPTH = 1  # flat by default: parent (0) -> child (1); deeper needs max_spawn_depth
 _MIN_SPAWN_DEPTH = 1  # floor for the configurable cap; MAX_DEPTH stays the default
-_LEGACY_MAX_ASYNC_WARNED = False
 # No default wall-clock cap on children: legitimate heavy work (deep reviews, research fan-outs, slow reasoning
 # models) was being killed mid-task. Stuck-child detection is the heartbeat staleness monitor;
 # delegation.child_timeout_seconds opts back in.
@@ -51,36 +46,12 @@ def _knob(key: str, env_var: Optional[str], parse, default, invalid_msg: str):
             pass
     return default
 
-def _warn_once(flag_name: str, message: str, *args: Any) -> None:
-    """Module-global one-shot warning (``flag_name`` is the ``_*_WARNED`` global)."""
-    if not globals()[flag_name]:
-        globals()[flag_name] = True
-        logger.warning(message, *args)
-
 def _get_oneshot_max_children() -> int:
     """delegation.oneshot_max_children (total children per finite one-shot session; 0 = unlimited)."""
     return _knob(
         "oneshot_max_children", None, lambda v: max(0, int(v)), 2,
         "delegation.oneshot_max_children=%r is not a valid integer; using default 2",
     )
-
-
-def _get_max_concurrent_children() -> int:
-    """delegation.max_concurrent_children > DELEGATION_MAX_CONCURRENT_CHILDREN env > 10.
-
-    Floor of 1 is the only bound enforced; there is no ceiling.
-    """
-    result = _knob(
-        "max_concurrent_children", "DELEGATION_MAX_CONCURRENT_CHILDREN", lambda v: max(1, int(v)),
-        _DEFAULT_MAX_CONCURRENT_CHILDREN,
-        f"delegation.max_concurrent_children=%r is not a valid integer; using default {_DEFAULT_MAX_CONCURRENT_CHILDREN}",
-    )
-    if result > 10 and _cfg().get("max_concurrent_children") is not None:
-        _warn_once(
-            "_HIGH_CONCURRENCY_WARNED", "delegation.max_concurrent_children=%d: each child consumes API tokens "
-            "independently. High values multiply cost linearly.", result,
-        )
-    return result
 
 def _get_independent_completions() -> bool:
     """delegation.independent_completions (bool, default False): split a background call into per-task / per-group
@@ -99,19 +70,6 @@ def _get_worktree_isolation() -> bool:
     git worktree off the parent's HEAD so parallel children never contend for one
     working copy. Git-only and local-backend-only; otherwise silently ignored."""
     return bool(_cfg().get("worktree_isolation", False))
-
-def _get_max_async_children() -> int:
-    """Concurrency cap for background delegations == delegation.max_concurrent_children. At capacity a new async
-    dispatch is REJECTED (not queued) so a runaway model can't pile up unbounded background work; the caller then
-    runs synchronously. A leftover ``delegation.max_async_children`` key is ignored with a one-time warning."""
-    from tools.delegate_tool import _get_max_concurrent_children
-    if _cfg().get("max_async_children") is not None:
-        _warn_once(
-            "_LEGACY_MAX_ASYNC_WARNED", "delegation.max_async_children is deprecated and ignored; "
-            "delegation.max_concurrent_children now caps background "
-            "delegations too. Remove the stale key from config.yaml.",
-        )
-    return _get_max_concurrent_children()
 
 def _parse_timeout(raw: Any) -> Optional[float]:
     """Seconds → None (<= 0 disables) or max(30, value). Raises on non-numeric."""

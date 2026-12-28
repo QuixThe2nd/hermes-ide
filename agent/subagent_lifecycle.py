@@ -20,6 +20,7 @@ from concurrent.futures import Future, TimeoutError
 from typing import Any, Callable, Mapping, Optional
 
 from agent.interrupt_compat import request_hard_interrupt
+from tools.daemon_pool import spawn_daemon
 
 PUBLIC_CONTRACT_VERSION = 1
 _MAX_GOAL_CHARS = 16_000
@@ -155,8 +156,6 @@ class _Registry:
 
 
 _REGISTRY = _Registry()
-from tools.daemon_pool import DaemonThreadPoolExecutor as _DaemonExecutor  # daemon: a wedged child never blocks exit
-_EXECUTOR = _DaemonExecutor(max_workers=8, thread_name_prefix="hermes-lifecycle")
 _SECRET = secrets.token_bytes(32)
 _ACTIVE_PARENT_AGENT: contextvars.ContextVar[Any] = contextvars.ContextVar("hermes_subagent_lifecycle_parent", default=None)
 
@@ -276,7 +275,17 @@ class SubagentLifecycleService:
             _REGISTRY.records[subagent_id] = record
             if request.correlation_id:
                 _REGISTRY.correlations[correlation_key] = subagent_id
-        record.future = _EXECUTOR.submit(self._run, record, request.goal, parent)
+        try:
+            record.future = spawn_daemon(self._run, record, request.goal, parent, name=f"hermes-lifecycle-{subagent_id}")
+        except RuntimeError as exc:  # the OS refused the thread: the child never runs, so nobody else cleans it up
+            from tools.delegate_tool_child_run import _close_child, _detach_child
+            with _REGISTRY.lock:
+                _REGISTRY.records.pop(subagent_id, None)
+                if request.correlation_id:
+                    _REGISTRY.correlations.pop(correlation_key, None)
+            _detach_child(parent, child)
+            _close_child(child, "Failed to close a subagent that could not start")
+            raise SubagentLifecycleError(f"Could not start the subagent: {exc}") from exc
         return handle
 
     def status(self, handle: SubagentHandle) -> SubagentStatus:

@@ -35,7 +35,7 @@ func TestRunRejectsMalformedInput(t *testing.T) {
 func TestRunLaneRejectionTranscript(t *testing.T) {
 	in := `{"name":"rejected","kind":"lane_outcome","session":{` +
 		`"context_available":true,"async_delivery_supported":true},` +
-		`"dispatch":{"status":"rejected","error":"pool at capacity"},"want":{}}`
+		`"dispatch":{"status":"rejected","error":"can't start new thread"},"want":{}}`
 	var out bytes.Buffer
 	if err := runReplay(strings.NewReader(in), &out); err != nil {
 		t.Fatalf("runReplay: %v", err)
@@ -87,7 +87,7 @@ func TestLaneOutcomeCommand(t *testing.T) {
 }
 
 func TestFormatCommand(t *testing.T) {
-	in := `{"kind":"lane_rejection","reason":"pool at capacity"}`
+	in := `{"kind":"lane_rejection","reason":"can't start new thread"}`
 	var out bytes.Buffer
 	if err := runFormat(strings.NewReader(in), &out); err != nil {
 		t.Fatalf("runFormat: %v", err)
@@ -98,7 +98,7 @@ func TestFormatCommand(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &payload); err != nil {
 		t.Fatalf("format payload is not JSON: %v (%q)", err, out.String())
 	}
-	if payload.Text != workstart.LaneRejectionError("pool at capacity") {
+	if payload.Text != workstart.LaneRejectionError("can't start new thread") {
 		t.Fatalf("formatted text = %q", payload.Text)
 	}
 }

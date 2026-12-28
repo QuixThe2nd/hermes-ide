@@ -3,7 +3,7 @@
 ``internal/workstart`` (Go) owns the decisions and the user/model-visible
 strings; the Python runtime — ``tools/async_delegation.py``
 (``resolve_background_arg`` / ``resolve_work_start_background`` /
-``background_delivery_supported`` / the dispatch capacity refusal),
+``background_delivery_supported``),
 ``tools/delegate_lane_tool._dispatch_lane_background``,
 ``tools/claude_agent_tool._dispatch_claude_background`` and
 ``plugins/missions._register_background_mission`` — routes every one of them
@@ -104,24 +104,6 @@ def _replay_delivery_gate(monkeypatch, case) -> dict:
     _bind_session(monkeypatch, case.get("session") or {"context_available": False})
     supported, reason = ad.background_delivery_supported()
     return _transcript(supported=supported, reason=reason)
-
-
-def _replay_capacity_message(case) -> dict:
-    """The capacity refusal text, taken from a REAL rejected dispatch."""
-    dispatch = ad.dispatch_async_delegation(
-        goal="probe",
-        context=None,
-        toolsets=None,
-        role="",
-        model=None,
-        session_key="",
-        runner=lambda: {"status": "completed"},
-        max_async_children=case["running"],  # full pool: refuses before any work
-        tool="delegate_agent",
-        result_kind=ad.RESULT_KIND_SUBAGENT,
-    )
-    assert dispatch["status"] == "rejected", dispatch
-    return _transcript(error=dispatch["error"])
 
 
 def _lane_spec() -> dict:
@@ -227,8 +209,6 @@ def _replay_python(monkeypatch, tmp_path, case) -> dict:
         return _replay_work_start(monkeypatch, case)
     if kind == "delivery_gate":
         return _replay_delivery_gate(monkeypatch, case)
-    if kind == "capacity_message":
-        return _replay_capacity_message(case)
     if kind == "lane_outcome":
         return _replay_lane_outcome(monkeypatch, tmp_path, case)
     if kind == "claude_rejection":
@@ -261,12 +241,6 @@ def _replay_bridge(case) -> dict:
         return _transcript(
             supported=verdict["delivery_supported"],
             reason=verdict.get("unsupported_reason") or "",
-        )
-    if kind == "capacity_message":
-        return _transcript(
-            error=workstart_bridge.format_string(
-                "capacity_error", running=case["running"]
-            )
         )
     if kind == "lane_outcome":
         dispatch = case.get("dispatch") or {}

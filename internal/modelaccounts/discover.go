@@ -21,7 +21,7 @@ const (
 )
 
 // Discover unions native and LiteLLM accounts into the stable, de-duplicated
-// row set for the Models wall.
+// row set for the Providers wall.
 //
 // Merge order:
 //  1. cross-source: same (provider, secret fingerprint) in both surfaces →
@@ -353,12 +353,11 @@ func assignLabels(accounts []Account, ordinals map[string]int) {
 	}
 }
 
-// displayOrder lists the rendered rows' account keys in within-group wall
-// order: provider groups contiguous in the (provider-sorted) account
-// order, rows within a group in label-number order — the same ordinal
-// order assignLabels numbers in. Hidden and superseded rows render
-// nothing, so they take no slot. The adapter reorders the GROUPS by quota
-// rank; the order inside a group is final here.
+// displayOrder lists the rendered rows' account keys in provider order, one
+// provider's rows in label-number order: the same ordinal order assignLabels
+// numbers in. Hidden and superseded rows render nothing, so they take no
+// slot. The adapter sorts the rows by quota rank; this order settles equal
+// ranks.
 func displayOrder(accounts []Account, ordinals map[string]int) []string {
 	groups := []string{}
 	byProvider := map[string][]int{}

@@ -46,6 +46,7 @@ We keep the parts that work until their replacement is ready. We don't need a fu
 - **Discord first.** Discord is the operator surface, not just another adapter. Your home server is mission control. Mentions arrive as readable names — `@Alice (<@111>)`, not a raw `<@111>` token or a hole where the bot itself was named — and auto-thread titles read the same way, so the agent always knows who was mentioned and can ping them back. When one message mentions several Mesmer bots, the losers of Discord's one-thread-per-message race adopt the winner's thread and answer there instead of dropping the request. In your home server's `#outbox` you just write: no mention needed, and each message gets its own thread. Edit a message you already sent and the conversation rolls back to that point and answers the new text.
 - **Tool calls say what they're for.** Progress lines show the agent's own short description, for MCP tools as well as built-in ones: `Counting Gmail messages by sender`, not `mcp__browse__execute`. Text Mesmer adds for this is never sent to the MCP server.
 - **Code is delegated, not written in chat.** Coding lanes (Claude Code and friends) do the work; the agent plans, verifies, and publishes.
+- **Background work starts right away.** There is no limit on how many delegated jobs run at once, so none is refused or queued because others are running.
 - **Delegated coding agents own the codebase.** They merge duplicates, fix related bugs, and keep adjacent cleanups in separate tested commits.
 - **Quiet checks stay quiet.** A no-change cron reply is still suppressed when the sign-off emoji shares the marker's line; a report that merely ends in the token still delivers.
 - **Turns wait out the weather.** A provider rate-limit storm no longer kills the turn: once regular retries end on a 429, the turn keeps waiting inside a week-scale rate-limit window (`agent.rate_limit_retry_window_seconds`) — provider reset-time first, one visible status line per wait, `/stop` still aborts instantly — and a rate-limited goal judge fails open instead of pausing the goal. `0` restores the legacy fast-fail.
@@ -59,6 +60,8 @@ curl -fsSL https://raw.githubusercontent.com/QuixThe2nd/mesmer/main/scripts/inst
 ```
 
 Then `mesmer setup`, make a Discord server for you and your bot, and run `/sethomeserver`. `hermes` runs the same program.
+
+Updating from Hermes IDE? Each existing profile's agent corrects the old name and repository address in its own memories once, after a backup. Set `memory.rename_update: false` in `config.yaml` before updating to skip it.
 
 Slash commands are shared across the CLI and every messaging platform: `/model` with no
 arguments lists the active model and what you can switch to; `/model <name>` switches to it

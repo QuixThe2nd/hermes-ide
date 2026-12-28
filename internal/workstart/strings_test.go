@@ -22,38 +22,19 @@ func TestUnsupportedReasonVerbatim(t *testing.T) {
 	}
 }
 
-func TestCapacityErrorVerbatim(t *testing.T) {
-	const want = "Async delegation capacity reached (0 running). Wait for " +
-		"one to finish (its result will re-enter the chat), then retry. " +
-		"Raise delegation.max_concurrent_children in config.yaml to allow " +
-		"more concurrent background subagents."
-	if got := CapacityError(0); got != want {
-		t.Errorf("CapacityError(0) drifted:\n got: %q\nwant: %q", got, want)
-	}
-	const want7 = "Async delegation capacity reached (7 running). Wait for " +
-		"one to finish (its result will re-enter the chat), then retry. " +
-		"Raise delegation.max_concurrent_children in config.yaml to allow " +
-		"more concurrent background subagents."
-	if got := CapacityError(7); got != want7 {
-		t.Errorf("CapacityError(7) drifted:\n got: %q\nwant: %q", got, want7)
-	}
-}
-
 func TestLaneRejectionErrorVerbatim(t *testing.T) {
 	const want = "The background dispatch was rejected and NO WORK WAS " +
-		"STARTED: pool at capacity Wait for a running delegation to " +
-		"finish (its result re-enters the chat), then retry the lane " +
-		"call — do not poll or re-run immediately."
-	if got := LaneRejectionError("pool at capacity"); got != want {
+		"STARTED: can't start new thread. Fix the reported cause, then " +
+		"retry the lane call — do not re-run it in a loop."
+	if got := LaneRejectionError("can't start new thread"); got != want {
 		t.Errorf("LaneRejectionError drifted:\n got: %q\nwant: %q", got, want)
 	}
 }
 
 func TestClaudeRejectionErrorVerbatim(t *testing.T) {
 	const want = "The background dispatch was rejected and NO WORK WAS " +
-		"STARTED: pool at capacity Wait for a running delegation to " +
-		"finish, then retry."
-	if got := ClaudeRejectionError("pool at capacity"); got != want {
+		"STARTED: can't start new thread. Fix the reported cause, then retry."
+	if got := ClaudeRejectionError("can't start new thread"); got != want {
 		t.Errorf("ClaudeRejectionError drifted:\n got: %q\nwant: %q", got, want)
 	}
 }
@@ -61,9 +42,9 @@ func TestClaudeRejectionErrorVerbatim(t *testing.T) {
 func TestMissionRejectionErrorVerbatim(t *testing.T) {
 	const want = "The background registration was rejected and the " +
 		"mission was rolled back — nothing is running and the chat is " +
-		"untouched. Reason: capacity reached. Wait for a running " +
-		"delegation to finish, then retry."
-	if got := MissionRejectionError("capacity reached"); got != want {
+		"untouched. Reason: the ledger is locked. Fix the reported " +
+		"cause, then retry."
+	if got := MissionRejectionError("the ledger is locked"); got != want {
 		t.Errorf("MissionRejectionError drifted:\n got: %q\nwant: %q", got, want)
 	}
 }
@@ -85,11 +66,59 @@ func TestRejectionStringsNeverAdviseInline(t *testing.T) {
 		LaneRejectionError("x"),
 		ClaudeRejectionError("x"),
 		MissionRejectionError("x"),
-		CapacityError(1),
 	}
 	for _, msg := range rejections {
 		if strings.Contains(msg, "in the foreground") {
 			t.Errorf("rejection advises a foreground retry (the old blocking contract): %q", msg)
+		}
+	}
+}
+
+// TestRejectionsNeverBlameRunningDelegations pins the uncapped contract: how
+// many delegations run is never a reason to refuse, so no owned text may
+// report a full pool, point at a limit to raise, or tell the model to wait
+// for other work before it retries.
+func TestRejectionsNeverBlameRunningDelegations(t *testing.T) {
+	kinds := []FormatKind{FormatLaneRejection, FormatClaudeRejection, FormatMissionRejection}
+	for _, reason := range []string{"", "can't start new thread"} {
+		for _, kind := range kinds {
+			text, err := Format(FormatRequest{Kind: kind, Reason: reason})
+			if err != nil {
+				t.Fatalf("Format(%q): %v", kind, err)
+			}
+			for _, banned := range []string{
+				"capacity", "pool", "concurrent", "config.yaml", "running delegation", "Wait for",
+			} {
+				if strings.Contains(text, banned) {
+					t.Errorf("Format(%q, reason %q) mentions %q: %q", kind, reason, banned, text)
+				}
+			}
+		}
+	}
+}
+
+// TestRejectionReasonIsOneSentence: dispatch errors arrive with and without
+// a final period, padded, or empty. Each must read as one finished sentence
+// before the recovery advice.
+func TestRejectionReasonIsOneSentence(t *testing.T) {
+	builders := map[string]func(string) string{
+		"lane": LaneRejectionError, "claude": ClaudeRejectionError, "mission": MissionRejectionError,
+	}
+	for name, build := range builders {
+		want := build("the disk is full")
+		if !strings.Contains(want, ": the disk is full. Fix the reported cause, then retry") {
+			t.Errorf("%s: reason is not its own sentence: %q", name, want)
+		}
+		for _, reason := range []string{"the disk is full.", " the disk is full \n", "the disk is full..."} {
+			if got := build(reason); got != want {
+				t.Errorf("%s(%q) = %q, want %q", name, reason, got, want)
+			}
+		}
+		blank := build("")
+		for _, reason := range []string{" ", ".", "\n"} {
+			if got := build(reason); got != blank {
+				t.Errorf("%s(%q) = %q, want the no-reason text %q", name, reason, got, blank)
+			}
 		}
 	}
 }
@@ -128,7 +157,7 @@ func allSessions() []Session {
 func TestDecideLaneModePartition(t *testing.T) {
 	dispatches := []DispatchResult{
 		{Status: "dispatched"},
-		{Status: "rejected", Error: "pool at capacity"},
+		{Status: "rejected", Error: "can't start new thread"},
 		{Status: "rejected"},
 	}
 	for _, s := range allSessions() {

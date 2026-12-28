@@ -1,23 +1,40 @@
-"""Shared daemon-thread ThreadPoolExecutor.
+"""Daemon threads for work that must never hold the process open.
 
-Stdlib workers are non-daemon AND registered in ``_threads_queues``, whose atexit
+Stdlib pool workers are non-daemon AND registered in ``_threads_queues``, whose atexit
 hook joins every worker even after ``shutdown(wait=False)`` — one wedged worker
 (tool blocked on network I/O, hung provider, stuck subagent) blocks interpreter
-exit forever. This variant spawns daemon workers and skips that registration.
-Use it for best-effort/interruptible work that must never hold the process open;
-NOT for work that must complete before exit (durable writes belong on foreground
-threads with explicit bounded joins).
+exit forever. ``DaemonThreadPoolExecutor`` spawns daemon workers and skips that
+registration; ``spawn_daemon`` runs one job on its own thread, so it never queues.
+Use them for best-effort/interruptible work, NOT for work that must complete before
+exit (durable writes belong on foreground threads with explicit bounded joins).
 """
 
 from __future__ import annotations
 
 import threading
 import weakref
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures.thread import _worker
 from contextvars import copy_context
 
-__all__ = ["DaemonThreadPoolExecutor"]
+__all__ = ["DaemonThreadPoolExecutor", "spawn_daemon"]
+
+
+def spawn_daemon(fn, /, *args, name=None) -> Future:
+    """Run ``fn(*args)`` now on its own daemon thread, with the caller's contextvars. If the OS refuses the
+    thread this raises and ``fn`` never runs, whereas a pool keeps the refused job queued for its next worker."""
+    future, ctx = Future(), copy_context()
+    future.set_running_or_notify_cancel()
+
+    def _run():
+        try:
+            result = ctx.run(fn, *args)
+        except BaseException as exc:  # noqa: BLE001 — carried to whoever reads the future
+            future.set_exception(exc)
+        else:
+            future.set_result(result)
+    threading.Thread(target=_run, name=name, daemon=True).start()
+    return future
 
 
 class DaemonThreadPoolExecutor(ThreadPoolExecutor):

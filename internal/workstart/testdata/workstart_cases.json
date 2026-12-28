@@ -169,14 +169,6 @@
       }
     },
     {
-      "name": "capacity_message/zero-max-pool-refuses-before-work",
-      "kind": "capacity_message",
-      "running": 0,
-      "want": {
-        "error": "Async delegation capacity reached (0 running). Wait for one to finish (its result will re-enter the chat), then retry. Raise delegation.max_concurrent_children in config.yaml to allow more concurrent background subagents."
-      }
-    },
-    {
       "name": "lane_outcome/capable-session-detaches-to-envelope",
       "kind": "lane_outcome",
       "session": {"context_available": true, "async_delivery_supported": true},
@@ -187,29 +179,29 @@
       "name": "lane_outcome/capable-session-rejection-errors-without-work",
       "kind": "lane_outcome",
       "session": {"context_available": true, "async_delivery_supported": true},
-      "dispatch": {"status": "rejected", "error": "pool at capacity"},
+      "dispatch": {"status": "rejected", "error": "can't start new thread"},
       "want": {
         "mode": "error",
         "work_started": false,
-        "error": "The background dispatch was rejected and NO WORK WAS STARTED: pool at capacity Wait for a running delegation to finish (its result re-enters the chat), then retry the lane call — do not poll or re-run immediately."
+        "error": "The background dispatch was rejected and NO WORK WAS STARTED: can't start new thread. Fix the reported cause, then retry the lane call — do not re-run it in a loop."
       }
     },
     {
-      "name": "lane_outcome/rejection-without-reason-uses-pool-default",
+      "name": "lane_outcome/rejection-without-reason-says-so",
       "kind": "lane_outcome",
       "session": {"context_available": true, "async_delivery_supported": true},
       "dispatch": {"status": "rejected"},
       "want": {
         "mode": "error",
         "work_started": false,
-        "error": "The background dispatch was rejected and NO WORK WAS STARTED: the background delegation pool is at capacity Wait for a running delegation to finish (its result re-enters the chat), then retry the lane call — do not poll or re-run immediately."
+        "error": "The background dispatch was rejected and NO WORK WAS STARTED: the dispatcher gave no reason. Fix the reported cause, then retry the lane call — do not re-run it in a loop."
       }
     },
     {
-      "name": "lane_outcome/finite-session-runs-inline-pool-never-consulted",
+      "name": "lane_outcome/finite-session-runs-inline-dispatch-never-consulted",
       "kind": "lane_outcome",
       "session": {"context_available": true, "async_delivery_supported": false},
-      "dispatch": {"status": "rejected", "error": "pool at capacity"},
+      "dispatch": {"status": "rejected", "error": "can't start new thread"},
       "want": {"mode": "inline", "work_started": true}
     },
     {
@@ -222,25 +214,25 @@
     {
       "name": "claude_rejection/named-reason",
       "kind": "claude_rejection",
-      "reason": "pool at capacity",
+      "reason": "can't start new thread",
       "want": {
-        "error": "The background dispatch was rejected and NO WORK WAS STARTED: pool at capacity Wait for a running delegation to finish, then retry."
+        "error": "The background dispatch was rejected and NO WORK WAS STARTED: can't start new thread. Fix the reported cause, then retry."
       }
     },
     {
-      "name": "claude_rejection/empty-reason-uses-pool-default",
+      "name": "claude_rejection/empty-reason-says-so",
       "kind": "claude_rejection",
       "reason": "",
       "want": {
-        "error": "The background dispatch was rejected and NO WORK WAS STARTED: the background delegation pool is at capacity Wait for a running delegation to finish, then retry."
+        "error": "The background dispatch was rejected and NO WORK WAS STARTED: the dispatcher gave no reason. Fix the reported cause, then retry."
       }
     },
     {
-      "name": "mission_rejection/named-reason",
+      "name": "mission_rejection/reason-ending-in-a-period",
       "kind": "mission_rejection",
-      "reason": "capacity reached (3 running)",
+      "reason": "the ledger is locked.",
       "want": {
-        "error": "The background registration was rejected and the mission was rolled back — nothing is running and the chat is untouched. Reason: capacity reached (3 running). Wait for a running delegation to finish, then retry."
+        "error": "The background registration was rejected and the mission was rolled back — nothing is running and the chat is untouched. Reason: the ledger is locked. Fix the reported cause, then retry."
       }
     },
     {
@@ -248,7 +240,7 @@
       "kind": "mission_rejection",
       "reason": "",
       "want": {
-        "error": "The background registration was rejected and the mission was rolled back — nothing is running and the chat is untouched. Reason: registration refused. Wait for a running delegation to finish, then retry."
+        "error": "The background registration was rejected and the mission was rolled back — nothing is running and the chat is untouched. Reason: registration refused. Fix the reported cause, then retry."
       }
     }
   ]
