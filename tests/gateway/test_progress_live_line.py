@@ -133,6 +133,8 @@ async def play(steps, limit=1936, grouping="accumulate", edit_error=None, failed
             await asyncio.sleep(0.2)
         elif verb == "stop":
             ctx.agent_holder[0] = SimpleNamespace(is_interrupted=True)
+        elif verb == "replaced":
+            ctx._run_still_current = lambda: False
         elif verb == "hold":
             release = asyncio.Event()
             put(("__hold__", release))
@@ -231,7 +233,10 @@ async def test_rows_still_deliver_after_a_permanent_edit_failure(steps, failed_s
      [[BIG[:70]], [BIG[-70:], "T3"]]),
     (["row T1", "row T2", "idle"], {"grouping": "separate"}, [["T1"], ["T2"]]),
     (["row T1", "row T2", "hold", "row T3", "flush"], {"grouping": "separate"}, [["T1"], ["T2"], ["T3"]]),
-], ids=["failed overflow send", "throttled separate row", "separate row before a hold"])
+    (["row T1", "row T2", "idle"], {"failed_send": 1}, [["T1", "T2"]]),
+    ([f"row {BIG[:70]}", "flush", f"row {BIG[-70:]}", "idle"], {"limit": 136, "failed_send": 2}, [[BIG[:70]], [BIG[-70:]]]),
+], ids=["failed overflow send", "throttled separate row", "separate row before a hold",
+        "failed first send, then idle to the end", "failed overflow send, then idle to the end"])
 @pytest.mark.asyncio
 async def test_every_row_is_shown_once(steps, options, rows):
     adapter, _ = await play(steps, **options)
@@ -239,7 +244,8 @@ async def test_every_row_is_shown_once(steps, options, rows):
 
 
 CARD = ["header Head", "row T1", "row T2", "sending"]
-LONG = [letter * 70 for letter in "ABC"]
+LONG = [letter * 70 for letter in "ABCDE"]
+LATE = ["row T1", "row T2", "sending"]
 
 
 @pytest.mark.parametrize("steps, options, cards", [
@@ -248,7 +254,7 @@ LONG = [letter * 70 for letter in "ABC"]
     (["late fail", *CARD, "row T3"], {}, [["Head", "T1", "T2", "T3"]]),
     (["late raise", *CARD], {}, [["Head", "T1", "T2"]]),
     (["late raise", *CARD, "answer"], {}, [["Head", "T1", "T2"]]),
-    (["late fail", *CARD, "reset", "row T3"], {}, [["Head", "T1", "T2"]]),
+    (["late fail", *CARD, "reset", "row T3"], {}, [["Head", "T1", "T2"], ["T3"]]),
     (["late never", *CARD, "row T3", "header More"], {}, [["Head", "T1", "T2"]]),
     (["late accept", *CARD, "stop"], {}, [["Head", "T1", "T2"]]),
     (["late fail", *CARD, "stop"], {}, [["Head"]]),
@@ -259,6 +265,18 @@ LONG = [letter * 70 for letter in "ABC"]
     # The card's edit is refused, so what it lacks is sent below it.
     (["row T0", "flush", "refuse", "late accept", *CARD], {}, [["T0"], ["Head", "T1", "T2"]]),
     (["row T0", "flush", "refuse", "late never", *CARD], {}, [["T0"], ["Head", "T1", "T2"]]),
+    # Rows are owed like a header: after an overflow, on a first card and below a refused one.
+    ([f"row {LONG[0]}", "flush", "late fail", f"row {LONG[1]}", "sending"], {"limit": 136}, [[LONG[0]], [LONG[1]]]),
+    ([f"row {LONG[0]}", "flush", "late raise", f"row {LONG[1]}", "sending"], {"limit": 136}, [[LONG[0]], [LONG[1]]]),
+    (["header Head", *(f"row {row}" for row in LONG[:2]), "flush", "late fail", *(f"row {row}" for row in LONG[2:]), "sending"],
+     {"limit": 236}, [["Head", *LONG[:3]], LONG[3:]]),
+    (["late fail", *LATE], {}, [["T1", "T2"]]),
+    (["row T0", "flush", "refuse", "late raise", *LATE], {}, [["T0"], ["T1"], ["T2"]]),
+    # But not after an unanswered send, by a replaced run or as separate messages.
+    ([f"row {LONG[0]}", "flush", "late never", "header Head", f"row {LONG[1]}", "sending", "row T3"], {"limit": 136},
+     [[LONG[0]], ["Head", LONG[1]]]),
+    (["row T0", "flush", "refuse", "late fail", *LATE, "replaced"], {}, [["T0"]]),
+    (["row T0", "flush", "late fail", *LATE], {"grouping": "separate"}, [["T0"]]),
 ])
 @pytest.mark.asyncio
 async def test_a_send_in_flight_when_the_turn_ends_is_neither_repeated_nor_lost(steps, options, cards, monkeypatch):

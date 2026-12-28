@@ -163,17 +163,17 @@ func (c *Card) Close() {
 	c.Buffer, c.open = Buffer{header: c.header}, false
 }
 
-// Cancel is the end-of-turn drain: a last edit of the open bubble without the
-// live line, unless the bubble already shows just that. It never opens a bubble
-// for undelivered rows, except to deliver a header: its text was said to the
-// user and exists nowhere else.
+// Cancel is the end-of-turn drain: it delivers every line no message shows yet
+// and brings the open bubble up to date, both without the live line. A card
+// that is up to date is not written again. What a stopped or replaced turn
+// still delivers is the pump's call.
 func (c *Card) Cancel() {
 	c.DropLive()
 	c.settleHeader()
 	if c.open && slices.Equal(c.Rows, c.Bubbles[len(c.Bubbles)-1]) {
 		return
 	}
-	if len(c.Rows) > 0 && (c.open || len(c.headers) > 0) {
+	if len(c.Rows) > 0 { // without an open bubble none of them was sent
 		c.Deliver()
 	}
 }

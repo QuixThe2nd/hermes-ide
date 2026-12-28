@@ -199,7 +199,7 @@ func (tn *turn) randomStep(rng *rand.Rand, i int) string {
 // play), shows every line exactly once, keeps lines in order and never parts a
 // header from the first row of its batch when one bubble can hold both. When
 // the platform starts to refuse edits at some point, as in half the turns, all
-// but the last still holds.
+// but the last still holds. Half the turns end with rows no message shows yet.
 func TestRandomTurnsKeepEveryLineInOrder(t *testing.T) {
 	tbl := loadTable(t)
 	pairs := 0
@@ -231,7 +231,9 @@ func TestRandomTurnsKeepEveryLineInOrder(t *testing.T) {
 				header = ""
 			}
 		}
-		tn.play(t, "flush")
+		if seed%2 == 0 {
+			tn.play(t, "flush")
+		}
 		shown, writes := cloneBubbles(tn.card.Bubbles), tn.card.Writes
 		tn.card.Cancel()
 		if !tn.card.refused && tn.card.Writes > writes && reflect.DeepEqual(tn.card.Bubbles, shown) {

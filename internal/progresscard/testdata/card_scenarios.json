@@ -10,7 +10,7 @@
     "Expected bubbles are lists of lines; '' is a batch gap; '<llm>' / '<retry>' are the live line, '<served>' / '<served retry>' the corrected one.",
     "open = bubbles before the turn's cancel drain, closed = after it.",
     "max_calls = sends + edits the pump made for the same steps before the live line existed (ceiling, never a target);",
-    "with headers it is the count for the same steps without them, plus one where a header is the only reason to write.",
+    "with headers it is the count for the same steps without them, plus one where an unsent header or row is the only reason to write.",
     "The cancel drain writes only what changes a card: a scenario whose card is complete before it counts no final edit.",
     "A 'served' step that corrects a delivered line may add one edit, any other 'served' step adds none.",
     "headers: which response text heads its batch on which surface; a null header keeps the old delivery.",
@@ -425,6 +425,20 @@
       "name": "a live line still unsent when a refused card closes is not sent",
       "steps": ["row T1", "flush", "refuse", "row T2", "flush", "llm 1", "reset", "row T3", "flush"],
       "open": [["T1"], ["T2"], ["T3"]],
+      "closed": [["T1"], ["T2"], ["T3"]],
+      "max_calls": 5
+    },
+    {
+      "name": "an unsent card is delivered at the end of the turn",
+      "steps": ["row T0", "flush", "reset", "row T1", "row T2"],
+      "open": [["T0"]],
+      "closed": [["T0"], ["T1", "T2"]],
+      "max_calls": 3
+    },
+    {
+      "name": "a row still unsent on a refused card is delivered at the end of the turn, a live line is not",
+      "steps": ["row T1", "flush", "refuse", "row T2", "flush", "row T3", "llm 1"],
+      "open": [["T1"], ["T2"]],
       "closed": [["T1"], ["T2"], ["T3"]],
       "max_calls": 5
     }

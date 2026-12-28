@@ -1162,9 +1162,10 @@ class TurnRunner(_TurnRunnerCore):
         return self._append_progress_row(st, raw)
 
     def _drain_owes_write(self, st) -> bool:
-        """Whether the end of the turn still has to write the card: its bubble is out of date (rows only if
-        editing works), or no message shows a header, which was said to the user and exists nowhere else."""
-        if owed_headers(st) and self._ctx._run_still_current():
+        """Whether the end of the turn still has to write the card: a line is on no message yet, or the open
+        bubble is out of date. A replaced run starts nothing new, and "separate" rows are not a card."""
+        ctx = self._ctx
+        if st._delivered_rows < len(st.progress_lines) and ctx._run_still_current() and ctx.progress_grouping != "separate":
             return True
         if not (st.can_edit and st.progress_msg_id):
             return False
