@@ -1125,7 +1125,7 @@ class TurnRunner(_TurnRunnerCore):
         # (describe mode re-renders the same phrase) re-render as a second plain
         # row instead of collapsing into (×N).
 
-    def _claude_progress_delivery(self, st):
+    def _claude_progress_delivery(self, st, close=None):
         """Bind the shared Claude/viewer delivery rail to this bubble state."""
         from gateway.run_claude_progress import ClaudeDelegationDelivery
 
@@ -1133,7 +1133,7 @@ class TurnRunner(_TurnRunnerCore):
             ctx=self._ctx,
             adapter=st.adapter,
             deliver_status_marker=self._deliver_agent_status_marker,
-            flush_before_status=lambda: self._close_progress_bubble(st),
+            flush_before_status=close or (lambda: self._close_progress_bubble(st)),
             reset_bubble=lambda: self._reset_progress_bubble(st),
             agent_interrupted=self._agent_interrupted,
         )
@@ -1324,7 +1324,16 @@ class TurnRunner(_TurnRunnerCore):
                     self._release_hold_marker(raw)
             return
         st = self._card = self._progress_edit_state(adapter)
-        claude_delivery = self._claude_progress_delivery(st)
+
+        async def _close_before_notice() -> None:
+            """The notice in hand goes below the card. If the turn ends first, the drain sends the notice."""
+            nonlocal pending
+            pending = raw
+            await self._close_progress_bubble(st)
+            await self._raise_turn_end()
+            pending = None
+
+        claude_delivery = self._claude_progress_delivery(st, _close_before_notice)
         last_edit_ts = 0.0
         EDIT_INTERVAL = 1.5  # Minimum seconds between edits (platform flood control)
         pending = None

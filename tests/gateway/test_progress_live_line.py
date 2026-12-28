@@ -351,9 +351,10 @@ async def test_slow_sends_hold_up_the_end_of_the_turn_only_until_the_total(steps
     assert asyncio.all_tasks() == {asyncio.current_task()}
 
 
+@pytest.mark.parametrize("behind", [["reset", "notice N"], ["notice N"]], ids=["queued", "taken off the queue"])
 @pytest.mark.asyncio
-async def test_a_notice_behind_a_send_in_flight_still_arrives_when_the_turn_ends():
-    adapter, _ = await play([*REFUSED[:3], "late accept", "row T1", "reset", "notice N", "sending"])
+async def test_a_notice_behind_a_send_in_flight_still_arrives_when_the_turn_ends(behind):
+    adapter, _ = await play([*REFUSED[:3], "late accept", "row T1", *behind, "sending"])
     assert list(adapter.bubbles.values()) == [box("T0"), box("T1"), "N"]
 
 
