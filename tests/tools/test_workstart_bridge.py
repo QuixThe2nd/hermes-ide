@@ -83,22 +83,19 @@ def test_lane_outcome_note_consistency():
 @helper_required
 def test_lane_outcome_rejection_is_actionable():
     reply = workstart_bridge.lane_outcome(
-        "rejected", "pool at capacity", facts=_INTERACTIVE
+        "rejected", "can't start new thread", facts=_INTERACTIVE
     )
     assert reply["mode"] == "error"
     assert reply["work_started"] is False
     assert "NO WORK WAS STARTED" in reply["error"]
-    assert "pool at capacity" in reply["error"]
+    assert "can't start new thread" in reply["error"]
     assert reply.get("note") in (None, ""), "a rejection must not promise a receipt"
 
 
 @helper_required
 def test_format_string_delegates_to_owner():
-    assert "3 running" in workstart_bridge.format_string("capacity_error", running=3)
     text = workstart_bridge.format_string("mission_rejection", reason="cap")
     assert "rolled back" in text and "cap" in text
-    batch = workstart_bridge.format_string("batch_capacity_error", running=3)
-    assert "3 running" in batch and "units" in batch
 
 
 @helper_required
@@ -137,7 +134,6 @@ def test_absent_helper_explicit_arg_uses_truthy_fallback(no_helper):
 
 
 def test_absent_helper_strings_stay_actionable(no_helper):
-    assert "3 running" in workstart_bridge.capacity_error(3)
     assert "NO WORK WAS STARTED" in workstart_bridge.lane_rejection_error("cap")
     assert "cap" in workstart_bridge.lane_rejection_error("cap")
     assert "NO WORK WAS STARTED" in workstart_bridge.claude_rejection_error()
@@ -147,7 +143,6 @@ def test_absent_helper_strings_stay_actionable(no_helper):
     assert "receipt" in note and "poll" in note
     assert "Claude Code" in workstart_bridge.claude_acceptance_note()
     assert "mission" in workstart_bridge.mission_acceptance_note()
-    assert "2 running" in workstart_bridge.batch_capacity_error(2)
 
 
 def test_absent_helper_lane_runs_inline_end_to_end(no_helper, monkeypatch, tmp_path):

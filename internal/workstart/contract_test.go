@@ -73,7 +73,7 @@ func TestSharedTableCoversEveryKind(t *testing.T) {
 		seen[c.Kind]++
 	}
 	for _, kind := range []string{
-		"resolve", "work_start", "delivery_gate", "capacity_message",
+		"resolve", "work_start", "delivery_gate",
 		"lane_outcome", "claude_rejection", "mission_rejection",
 	} {
 		if seen[kind] == 0 {

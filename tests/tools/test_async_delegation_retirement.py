@@ -39,6 +39,7 @@ def test_async_delegations_hold_busy_accounting_through_finalization(tmp_path, m
         assert fence.prepare() == {"ok": False, "idle": False}
     finally:
         release.set()
-        if async_delegation._executor is not None:
-            async_delegation._executor.shutdown(wait=True)
+        for thread in threading.enumerate():
+            if thread.name.startswith("async-delegate-deleg"):
+                thread.join(10)
     assert fence.prepare()["ok"] is True

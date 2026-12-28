@@ -45,18 +45,13 @@ _UNSET = object()
 
 # Degraded strings for the absent-helper posture — deliberately short and
 # generic; the owned, actionable phrasing lives in internal/workstart.
-_FALLBACK_CAPACITY = (
-    "Async delegation capacity reached ({running} running). "
-    "Wait for one to finish, then retry."
-)
 _FALLBACK_REJECTION = (
     "The background dispatch was rejected and NO WORK WAS STARTED. "
-    "Wait for a running delegation to finish, then retry."
+    "Fix the cause, then retry."
 )
 _FALLBACK_MISSION_REJECTION = (
     "The background registration was rejected and the mission was rolled "
-    "back — nothing is running. Wait for a running delegation to finish, "
-    "then retry."
+    "back — nothing is running. Fix the cause, then retry."
 )
 _FALLBACK_ACCEPTANCE_NOTE = (
     "The lane run is underway in the background; its receipt re-enters the "
@@ -226,28 +221,18 @@ def lane_outcome(
     )
 
 
-def format_string(kind: str, *, running: int = 0, reason: str = "") -> Optional[str]:
+def format_string(kind: str, *, reason: str = "") -> Optional[str]:
     """One owned user/model-visible string. None = helper absent."""
-    out = _invoke("format", {"kind": kind, "running": running, "reason": reason})
+    out = _invoke("format", {"kind": kind, "reason": reason})
     if not out:
         return None
     text = out.get("text")
     return text if isinstance(text, str) and text else None
 
 
-def capacity_error(running: int) -> str:
-    text = format_string("capacity_error", running=running)
-    if text:
-        return text
-    return _FALLBACK_CAPACITY.format(running=running)
-
-
 def _rejection_fallback(reason: str, *, mission: bool = False) -> str:
-    if mission:
-        base = _FALLBACK_MISSION_REJECTION
-        return base if not reason else f"{base[:-1]} — reason: {reason}."
-    base = _FALLBACK_REJECTION
-    return base if not reason else f"{base[:-1]} — reason: {reason}."
+    base = _FALLBACK_MISSION_REJECTION if mission else _FALLBACK_REJECTION
+    return base if not reason else f"{base[:-1]} — reason: {reason.rstrip('.')}."
 
 
 def lane_rejection_error(reason: str = "") -> str:
@@ -282,10 +267,3 @@ def mission_acceptance_note() -> str:
     return format_string("mission_acceptance_note") or _FALLBACK_ACCEPTANCE_NOTES[
         "mission_acceptance_note"
     ]
-
-
-def batch_capacity_error(running: int) -> str:
-    text = format_string("batch_capacity_error", running=running)
-    if text:
-        return text
-    return _FALLBACK_CAPACITY.format(running=running)

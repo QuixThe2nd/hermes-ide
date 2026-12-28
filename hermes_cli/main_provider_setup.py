@@ -183,7 +183,7 @@ def _reset_aux_to_auto() -> int:
     """Reset every known aux task (built-in + plugin) back to auto/empty. Returns number reset."""
     from hermes_cli.config import load_config, save_config
     def _clear(entry: dict, auto: str) -> bool:
-        # Only the routing fields; timeout/download_timeout (aux) and max_concurrent_children
+        # Only the routing fields; timeout/download_timeout (aux) and max_iterations
         # etc. (delegation) are user-tuned and preserved. *auto* is the reset provider value
         # ("auto" for aux tasks, "" for delegation); anything else counts as a change.
         changed = False
