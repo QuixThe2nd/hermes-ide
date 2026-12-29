@@ -12,6 +12,7 @@ whole turns and compare the requests that actually leave the agent with what was
 import copy
 import json
 import re
+import sqlite3
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -263,6 +264,75 @@ def test_noted_tool_result_redacts_both_copies_in_json_snapshot(jobs, db, monkey
     live = next(m for m in result["messages"] if m["role"] == "tool")
     assert live["content"] == output and secret in live["api_content"]
     assert live["api_content"] == next(_text(m) for m in requests[-1] if m["role"] == "tool")
+
+
+@pytest.mark.parametrize("action", ["ABORT", "IGNORE"], ids=["exception", "zero_rows"])
+def test_noted_tool_result_defers_until_backfill_succeeds(jobs, db, action):
+    jobs.add()
+    # Fail only the sidecar write, leaving the first real tool row readable on reload.
+    reject = "ABORT, 'fixture: backfill failed'" if action == "ABORT" else "IGNORE"
+    with sqlite3.connect(db.db_path) as conn:
+        conn.execute(f"""CREATE TRIGGER reject_note BEFORE UPDATE OF api_content ON messages
+            WHEN OLD.tool_call_id = 'first-0' BEGIN SELECT RAISE({reject}); END""")
+
+    output = '{"output": "ok", "exit_code": 0}'
+    before, result = _run_turn(_make_agent(db, tool="terminal"), jobs, "first", [None],
+                               tool="terminal", output=output)
+    assert _stored(db) == [output]
+    replayed = _reload(db)
+    assert not any(m.get("api_content") for m in replayed if m["role"] == "tool")
+    assert not any(m.get("api_content") for m in result["messages"] if m["role"] == "tool")
+    assert [_text(m) for m in before[-1] if m["role"] == "tool"] == [output]
+
+    after, _ = _run_turn(_make_agent(db, tool="terminal"), jobs, "second", [None, None],
+                          history=replayed, tool="terminal", output=output)
+    reloaded, _ = _run_turn(_make_agent(db, tool="terminal"), jobs, "third", [], history=_reload(db))
+    assert _stored(db) == [output] * 3
+    assert _reports(reloaded[-1]) == [[], [("deleg_1", "running")], []]
+    _assert_append_only(before + after + reloaded)
+
+
+@pytest.mark.parametrize("mode", ["pending", "disabled", "no_db"])
+def test_note_preserves_unflushed_and_nonpersistent_results(jobs, db, mode):
+    jobs.add()
+    agent = _make_agent(None if mode == "no_db" else db)
+    agent._persist_disabled = mode == "disabled"
+    row = {"role": "tool", "content": RAW_RESULT, "tool_call_id": "fresh"}
+
+    delegation_runtime_note.attach_delegation_note(agent, [row], [row], [RAW_RESULT])
+
+    assert "- deleg_1: running" in row["api_content"]
+    assert _stored(db) == []
+    agent._flush_messages_to_session_db([row])
+    persisted = [m for m in db.get_messages_as_conversation(SESSION) if m["role"] == "tool"]
+    if mode == "pending":
+        assert [(m["content"], m["api_content"]) for m in persisted] == [(RAW_RESULT, row["api_content"])]
+    else:
+        assert persisted == []
+
+
+def test_unaddressable_persisted_result_keeps_its_previous_sidecar(jobs, db):
+    jobs.add()
+    agent = _make_agent(db)
+    row = {"role": "tool", "content": RAW_RESULT, "tool_call_id": "fresh", "api_content": "already sent"}
+    agent._flush_messages_to_session_db([row])
+    del row["_row_id"]
+
+    delegation_runtime_note.attach_delegation_note(agent, [row], [row], [RAW_RESULT])
+
+    assert row["api_content"] == "already sent"
+    assert next(m["api_content"] for m in _reload(db) if m["role"] == "tool") == "already sent"
+
+
+def test_tool_free_turn_defers_progress_without_rewriting_history(jobs, db):
+    before, _ = _run_turn(_make_agent(db), jobs, "first", [None])
+    jobs.add()
+    quiet, _ = _run_turn(_make_agent(db), jobs, "second", [], history=_reload(db))
+    after, _ = _run_turn(_make_agent(db), jobs, "third", [None, None], history=_reload(db))
+
+    _assert_append_only(before + quiet + after)
+    assert not any("deleg_1" in _text(m) for m in quiet[-1])
+    assert _reports(after[-1]) == [[], [("deleg_1", "running")], []]
 
 
 def test_retry_resends_the_same_bytes(jobs, db):

@@ -149,6 +149,12 @@ idle paths, TUI `session.interrupt`, ACP `cancel`, CLI `/stop` via `interrupt_al
 (`_model_background_value`), so the stop recurses through the child's own `_active_children` fan-out; an
 interrupted entry's `summary` is the child's last real assistant text (`_build_result_entry`). API: see the subagent-lifecycle developer guide.
 
+Live delegation progress is best effort: changes ride the `api_content` sidecar of a fresh text
+tool result. Tool-free turns, all-block batches, and failed sidecar backfills leave the state
+unreported until the next eligible result, if the worker is still active. Do not edit sent rows,
+add a synthetic turn, or use the gateway's user-turn notes as a fallback. Terminal completion
+still uses the async-delegation completion queue, independently of progress.
+
 ## Tests
 
 `tests/tools/`. Test the handler through the registry (real dispatch), not the bare function only;

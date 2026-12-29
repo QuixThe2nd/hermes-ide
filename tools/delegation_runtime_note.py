@@ -309,9 +309,8 @@ def attach_delegation_note(
     A tool result is the one new row that carries no user authority and leaves role order
     alone. The note goes into the row's ``api_content`` sidecar, after the finished content
     and outside any untrusted-data wrapper, so whoever reads the result back gets exactly
-    what the tool returned. A result made of blocks has no sidecar; without another result
-    to use, the state stays untold and rides the next batch. So does the state of a batch
-    with an interrupted result, which a reload rewrites or drops.
+    what the tool returned. With no text result, an interrupted batch, or a failed backfill,
+    the state stays untold until the next eligible batch.
 
     Owners are ``agent.session_id`` plus its compression-lineage ancestors, so a rotated
     session keeps seeing its pre-rotation workers. Fail-open: the result is never lost or
@@ -342,7 +341,6 @@ def attach_delegation_note(
         note = build_delegation_runtime_note(
             owners, owner_home_key=str(hermes_home_key() or ""), told=_told_states(messages))
         if note:
-            row["api_content"] = f"{row['content']}\n\n{note}"
-            store_late_api_content(agent, row, stored_content)
+            store_late_api_content(agent, row, stored_content, f"{row['content']}\n\n{note}")
     except Exception:
         logger.debug("delegation runtime-state note failed", exc_info=True)
