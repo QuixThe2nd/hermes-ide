@@ -134,6 +134,11 @@ over, so code that only asks opens the goal with `GoalManager(..., read_only=Tru
 owes the chat its completion turn is left to that turn, for at most 30 minutes. Without a Go toolchain
 parked goals wait for the next message.
 
+A wake is only for an idle chat (`needs_idle_chat`). It is never queued, merged with another event or
+handed to another gateway, where a veto would take a user message or a background result with it or come
+too late. A chat that is busy at any point before the launch refuses the wake, the goal stays parked and a
+later pass offers it again.
+
 ## Fleet version verification
 
 Gateways stamp `code_sha`/`code_version` into `gateway_state.json` (`status.py`) so the updater can

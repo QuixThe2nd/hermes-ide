@@ -216,6 +216,12 @@ def awaits_turn(event: Optional[MessageEvent]) -> bool:
     return getattr(getattr(event, "_gateway_replay_completion", None), "needs_turn", None) is True
 
 
+def needs_idle_chat(event: Optional[MessageEvent]) -> bool:
+    """Whether the event may only start a turn in an idle chat. Its owner offers it again later, so it
+    is never queued, merged or handed to another gateway, where a refusal could not stop its turn."""
+    return getattr(getattr(event, "_gateway_replay_completion", None), "idle_only", None) is True
+
+
 def is_pending_edit(event: MessageEvent) -> bool:
     """Whether the event asks for a rollback; it must never run as a message before that has happened."""
     return isinstance(getattr(event, "edit_id", None), str) and event.edit_applied is not True

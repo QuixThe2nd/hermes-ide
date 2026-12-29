@@ -16,7 +16,8 @@ from typing import Any, Dict, Optional
 from gateway.config import Platform, PlatformConfig
 from gateway.overlap_restart import overlap_attachment
 from gateway.platforms.base import SendResult
-from gateway.platforms.event import MessageEvent, ProcessingOutcome, awaits_turn, settle_replay_completion
+from gateway.platforms.event import (
+    MessageEvent, ProcessingOutcome, awaits_turn, needs_idle_chat, settle_replay_completion)
 from hermes_constants import get_hermes_home
 from plugins.platforms.discord.hub import default_socket_path
 from plugins.platforms.discord.hub_client import (
@@ -265,7 +266,9 @@ class MatrixHubClientAdapter(HubControlClientMixin, MatrixAdapter):
             owner = registration.get("owner")
             if owner != self._generation_id:
                 # A background result goes only from a stopping gateway to its successor, never back.
-                if owner and (not awaits_turn(event) or getattr(self.gateway_runner, "_draining", False)):
+                # The wake of a parked goal goes nowhere: the gateway that answers the chat wakes it.
+                if owner and not needs_idle_chat(event) and (
+                        not awaits_turn(event) or getattr(self.gateway_runner, "_draining", False)):
                     record = serialize_drain_event(session_key, event)
                     generation = await self._call("route", {
                         "session_key": session_key,

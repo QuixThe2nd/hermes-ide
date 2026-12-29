@@ -41,7 +41,7 @@ class _Wait:
     memory: Dict[str, float]
     # The agent thread settles outside the profile scope.
     scope: contextvars.Context = dataclasses.field(default_factory=contextvars.copy_context)
-    needs_turn = True
+    needs_turn = idle_only = True
 
     def busy(self, runner) -> bool:
         return self.key in runner._running_agents or self.key in self.adapter._active_sessions

@@ -1,16 +1,21 @@
 """A refused wake never reaches the agent, and whatever else waits in its chat still gets a turn."""
 import asyncio
 import threading
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from gateway import goal_wake
+from gateway.config import PlatformConfig
 from gateway.platforms.base import SendResult
 from gateway.platforms.event import MessageEvent
 from hermes_cli import goals
+from plugins.platforms.discord.hub_client import DiscordHubClientAdapter
+from plugins.platforms.matrix.hub_client import MatrixHubClientAdapter
 from tests.gateway.test_completion_admission import pending
 from tests.gateway.test_goal_wake import Gateway, env, park, thread_source  # noqa: F401
+from tests.gateway.test_overlap_handoff_outcome import SOURCE, world  # noqa: F401
 from tests.gateway.test_queued_followup_processing_hooks import _install_fake_agent
 
 ARRIVALS = [("user",), ("result",), ("user", "result"), ("result", "user")]
@@ -101,3 +106,72 @@ async def test_what_arrives_while_a_wake_launches_gets_its_turn(chat, monkeypatc
     interrupted = {*arrivals} - {"result"}
     assert sorted(chat.turns) == sorted([*["wake"] * (not refused and not interrupted), *arrivals])
     assert chat.bot.send.await_count == len(chat.turns)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refused", [False, True])
+@pytest.mark.parametrize("busy", ["adapter", "runner"])
+@pytest.mark.parametrize("arrivals", ARRIVALS, ids="+".join)
+async def test_chat_that_gets_busy_first_is_offered_the_wake_again(chat, monkeypatch, arrivals, busy, refused):
+    async def first_arrives(*_args):
+        await chat.arrive(arrivals[0])
+        await chat.until(lambda: chat.turns)
+        if busy == "runner":  # a reconnect replaced the adapter under the live turn
+            chat.bot._active_sessions.clear()
+
+    async def runner_has_answered():  # to a later message it answers only while the turn is live
+        if busy == "runner":
+            await chat.until(lambda: not chat.bot._active_sessions)
+
+    chat.started.set()
+    with monkeypatch.context() as patch:
+        patch.setattr(chat.runner.async_session_store, "get_session_metadata", first_arrives)
+        await chat.tick(drain=False)
+    await runner_has_answered()
+    assert chat.parked() and not chat.runner._queue_depth(chat.key, adapter=chat.bot)
+    for kind in arrivals[1:]:
+        await chat.arrive(kind)
+        if kind == "user":
+            await runner_has_answered()
+    if refused:
+        chat.manager.clear()
+    await chat.finish()
+    assert chat.turns == [*arrivals]
+    chat.clock.ahead += 60
+    await chat.tick(drain=False)
+    await chat.finish()
+    assert chat.turns == [*arrivals, *["wake"] * (not refused)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client", [DiscordHubClientAdapter, MatrixHubClientAdapter])
+async def test_wake_for_a_chat_of_the_next_gateway_is_not_sent_there(client):
+    adapter, event = client(PlatformConfig(token="fake")), MessageEvent(text="wake", source=SOURCE, internal=True)
+    adapter.gateway_runner = SimpleNamespace(_draining=True)
+    adapter._call = AsyncMock(return_value={"owner": "next", "version": 1})
+    event._gateway_replay_completion = goal_wake._Wait("s", "", goals.GoalState("ship it"), "", SOURCE, adapter, {})
+    await adapter.handle_message(event)
+    assert not event._gateway_accepted and [call.args[0] for call in adapter._call.await_args_list] == ["register"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleared", [False, True])
+async def test_wake_that_meets_a_restart_is_left_to_the_next_gateway(env, world, cleared):  # noqa: F811
+    """Passed on as a message, it would run whatever became of the goal meanwhile."""
+    old = world.generation("old").attach()
+    manager = goals.GoalManager(old.runner.session_store.get_or_create_session(SOURCE).session_id)
+    manager.set("ship it")
+    park(manager, "timer", env)()
+    await goal_wake.wake_ended_goals(old.runner, None)
+    assert old.adapter._active_sessions
+    old.drain()
+    new = world.generation("new").attach()
+    old.adapter.mark_overlap_successor_ready()
+    if cleared:
+        manager.clear()
+    await old.settle()
+    await new.settle()
+    assert world.turns == []
+    await goal_wake.wake_ended_goals(new.runner, None)
+    await new.settle()
+    assert [turn.by for turn in world.turns] == ["new"] * (not cleared)
