@@ -614,12 +614,13 @@ def goal_blocks_loop_tick(session_id: str) -> bool:
     """True when an ACTIVE, non-parked /goal should defer this session's /loop tick.
 
     Both features inject synthetic turns at idle boundaries; interleaving them would burn the
-    goal's turn budget. Parked (waiting), paused, or done goals do NOT block the loop.
+    goal's turn budget. Parked (waiting), paused, or done goals do NOT block the loop. A goal whose
+    wait is over does, and keeps its wait: whoever resumes the goal still has to find it.
     """
     try:
         from hermes_cli.goals import GoalManager
 
-        mgr = GoalManager(session_id=session_id)
+        mgr = GoalManager(session_id=session_id, read_only=True)
         return mgr.is_active() and not mgr.is_waiting()
     except Exception:
         return False

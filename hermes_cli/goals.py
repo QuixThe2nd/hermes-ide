@@ -1059,9 +1059,12 @@ class GoalManager:
     canonical user-role message to feed back into ``run_conversation``.
     """
 
-    def __init__(self, session_id: str, *, default_max_turns: int = DEFAULT_MAX_TURNS):
+    def __init__(self, session_id: str, *, default_max_turns: int = DEFAULT_MAX_TURNS, read_only: bool = False):
+        """A ``read_only`` manager answers questions about the goal and never stores what it finds:
+        ``is_waiting`` normally clears a wait that is over, which only whoever resumes the goal may do."""
         self.session_id = session_id
         self.default_max_turns = int(default_max_turns or DEFAULT_MAX_TURNS)
+        self._read_only = read_only
         self._state: Optional[GoalState] = load_goal(session_id)
 
     # --- introspection ------------------------------------------------
@@ -1108,7 +1111,8 @@ class GoalManager:
     # --- mutation -----------------------------------------------------
 
     def _save(self) -> Optional[GoalState]:
-        save_goal(self.session_id, self._state)
+        if not self._read_only:
+            save_goal(self.session_id, self._state)
         return self._state
 
     def _require_goal(self) -> GoalState:

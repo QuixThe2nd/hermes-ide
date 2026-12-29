@@ -602,6 +602,18 @@ class TestGoalMixing:
         gm.wait_for_seconds(3600, reason="waiting on CI")
         assert goal_blocks_loop_tick("g4") is False
 
+    def test_asking_does_not_use_up_a_wait_that_has_ended(self, hermes_home):
+        """The goal owns the boundary again, and whoever resumes it must still find the wait."""
+        from hermes_cli.goals import GoalManager, load_goal
+        from hermes_cli.loops import goal_blocks_loop_tick
+
+        gm = GoalManager(session_id="g5")
+        gm.set("finish it")
+        gm.wait_for_seconds(1)
+        with patch.object(time, "time", return_value=time.time() + 5):
+            assert goal_blocks_loop_tick("g5") is True
+            assert load_goal("g5") == gm.state
+
 
 # ──────────────────────────────────────────────────────────────────────
 # dispatch_loop_command (shared slash handler)
