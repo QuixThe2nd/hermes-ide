@@ -1,0 +1,103 @@
+"""A refused wake never reaches the agent, and whatever else waits in its chat still gets a turn."""
+import asyncio
+import threading
+from unittest.mock import AsyncMock
+
+import pytest
+
+from gateway import goal_wake
+from gateway.platforms.base import SendResult
+from gateway.platforms.event import MessageEvent
+from hermes_cli import goals
+from tests.gateway.test_completion_admission import pending
+from tests.gateway.test_goal_wake import Gateway, env, park, thread_source  # noqa: F401
+from tests.gateway.test_queued_followup_processing_hooks import _install_fake_agent
+
+ARRIVALS = [("user",), ("result",), ("user", "result"), ("result", "user")]
+
+
+class Agent:
+    """Like the real one, it ends a turn at once that starts with an interrupt pending."""
+    tools, _interrupt_message = [], None
+
+    def __init__(self, **_kwargs):
+        self.clear_interrupt = self.interrupt
+
+    def interrupt(self, message=None, **_kwargs):
+        self._interrupt_message = message
+
+    def run_conversation(self, message, **_kwargs):
+        if not self._interrupt_message:
+            self.chat.receives(message)
+            self.chat.gate.wait(20)
+        text, self._interrupt_message = self._interrupt_message, None
+        return {"final_response": "ok", "messages": [], "api_calls": 1, "interrupted": bool(text), "interrupt_message": text}
+
+
+class Chat(Gateway):
+    """The gateway's own path from its adapter to the agent, and a goal in the chat whose wait is over."""
+
+    def __init__(self, clock):
+        super().__init__()
+        self.clock, self.gate, self.started, self.bot = clock, threading.Event(), asyncio.Event(), self.adapters[0]
+        self.bot.set_message_handler(self.runner._handle_message)
+        self.bot.set_busy_session_handler(self.runner._handle_active_session_busy_message)
+        self.bot.on_processing_start = lambda _event: self.started.wait()
+        self.bot.send = AsyncMock(return_value=SendResult(success=True, message_id="9"))
+        self.runner._is_user_authorized, self.runner._run_post_turn_hooks = lambda _source: True, AsyncMock()
+        self.key = self.runner.session_store.get_or_create_session(thread_source()).session_key
+        self.manager = self.goal()
+        park(self.manager, "timer", clock)()
+
+    def receives(self, text):
+        self.turns.append("wake" if "ship it" in text else "result" if "ASYNC DELEGATION" in text else text)
+
+    async def arrive(self, kind):
+        event = MessageEvent(text=kind, source=thread_source(), message_id="2")
+        if kind == "result":
+            assert await self.runner._deliver_async_delegation_group([pending(self.key, "result")])
+        else:  # a live turn whose adapter was replaced by a reconnect hears of a message from the runner
+            await (self.bot.handle_message if kind == "user" else self.runner._handle_message)(event)
+
+    async def until(self, condition):
+        async with asyncio.timeout(20):
+            while not condition():
+                await asyncio.sleep(0.01)
+
+    async def finish(self):
+        self.started.set()
+        self.gate.set()
+        await self.until(lambda: not (self.bot._active_sessions or self.runner._running_agents))
+
+    def parked(self):
+        return goals.load_goal(self.manager.session_id) == self.manager.state
+
+
+@pytest.fixture
+def chat(env, monkeypatch, tmp_path):  # noqa: F811
+    _install_fake_agent(monkeypatch, tmp_path, Agent)
+    monkeypatch.setattr("hermes_cli.goal_intent.evaluate_goal_intent", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(Agent, "chat", chat := Chat(env), raising=False)
+    yield chat
+    chat.gate.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refused", [False, True])
+@pytest.mark.parametrize("arrivals", [("user after a reconnect",), (), *ARRIVALS])
+async def test_what_arrives_while_a_wake_launches_gets_its_turn(chat, monkeypatch, arrivals, refused):
+    # until the last moment before the agent gets the text
+    chat.started.set()
+    replace = goal_wake.replace_goal
+    monkeypatch.setattr(goal_wake, "replace_goal", lambda *args: chat.gate.wait(20) and replace(*args))
+    await chat.tick(drain=False)
+    await chat.until(lambda: isinstance(chat.runner._running_agents.get(chat.key), Agent))
+    for kind in arrivals:
+        await chat.arrive(kind)
+    if refused:
+        goals.GoalManager(chat.manager.session_id).clear()
+    chat.bot.send.reset_mock()  # the notice that a message waits
+    await chat.finish()
+    interrupted = {*arrivals} - {"result"}
+    assert sorted(chat.turns) == sorted([*["wake"] * (not refused and not interrupted), *arrivals])
+    assert chat.bot.send.await_count == len(chat.turns)

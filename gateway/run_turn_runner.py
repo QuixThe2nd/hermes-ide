@@ -58,6 +58,15 @@ _CARD_DESTINATION_REFUSALS = {
 _CLARIFY_EXPIRED_NOTICE = "⏳ This prompt expired — please send a new request."
 
 
+def withdrawn_turn_result(agent: Any = None) -> Dict[str, Any]:
+    """The silent result of a turn its owner took back, with any text that interrupted *agent* before it ran."""
+    text = getattr(agent, "_interrupt_message", None)
+    if text:
+        agent.clear_interrupt()
+    return {"final_response": None, "messages": [], "completed": False, "interrupted": True,
+            "turn_withdrawn": True, "interrupt_message": text}
+
+
 
 class _TurnRunnerCore:
     """Sole owner of the live TurnRunner constructor."""
@@ -2342,8 +2351,7 @@ class TurnRunner(_TurnRunnerCore):
                 with notification_turn(agent, muted=ctx.mute_notification_reply, session_id=ctx.session_id or ""):
                     # The agent has the text from here on: this delivers a background result.
                     if not settle_replay_completion(ctx.turn_event, ProcessingOutcome.SUCCESS):
-                        return {"final_response": None, "messages": [], "completed": False, "interrupted": True,
-                                "turn_withdrawn": True}
+                        return withdrawn_turn_result(agent)
                     return agent.run_conversation(api_message, **kwargs)
         finally:
             # Cancel pending clarify entries so blocked agent threads don't hang past the end of the
