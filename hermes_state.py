@@ -930,9 +930,9 @@ def _default_db_path() -> Path:
 # real home so the conftest session sandbox is skipped) silently fell
 # through to the real database.
 #
-# This guard is the single choke point: EVERY ``SessionDB`` construction
-# resolves its path here, so under pytest a resolution that lands on a
-# production state.db fails hard instead of corrupting live data.  It is
+# This guard is the single choke point: EVERY ``SessionDB`` construction and
+# the ledgers that open state.db directly pass their path here, so under
+# pytest a production state.db fails hard instead of corrupting live data.  It is
 # env-based (``PYTEST_CURRENT_TEST`` / ``PYTEST_VERSION`` are set by pytest
 # and inherited by subprocess children), so it also protects children that
 # never import the test conftest.

@@ -624,8 +624,8 @@ def _neutralize_macos_keychain_creds(request, monkeypatch):
 
 
 # ── Live state.db write guard ───────────────────────────────────────────────
-# ``hermes_state._ensure_test_isolation`` (the single choke point every
-# ``SessionDB()`` construction goes through) refuses, under pytest, any DB
+# ``hermes_state._ensure_test_isolation`` (the single choke point for every
+# ``SessionDB()`` and direct state.db ledger open) refuses, under pytest, any DB
 # path that resolves inside the REAL Hermes root. This fixture wires the
 # test-side knobs:
 #   • honors ``@pytest.mark.live_system_guard_bypass`` (the established
