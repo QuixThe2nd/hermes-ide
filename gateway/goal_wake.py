@@ -42,18 +42,27 @@ class _Wait:
     # The agent thread settles outside the profile scope.
     scope: contextvars.Context = dataclasses.field(default_factory=contextvars.copy_context)
     needs_turn = idle_only = True
+    claimed = False
 
     def busy(self, runner) -> bool:
         return self.key in runner._running_agents or self.key in self.adapter._active_sessions
 
+    def _swap(self, seen: str, state: GoalState) -> bool:
+        try:
+            return self.scope.run(replace_goal, self.session_id, seen, state)
+        except Exception:
+            logger.warning("goal wake: could not store the goal of %s", self.session_id, exc_info=True)
+            return False
+
+    def claim(self) -> bool:
+        self.claimed = self._swap(self.row, self.state)
+        return self.claimed
+
     def __call__(self, outcome: ProcessingOutcome) -> bool:
-        won = False
-        if outcome is ProcessingOutcome.SUCCESS:
-            try:
-                won = self.scope.run(replace_goal, self.session_id, self.row, self.state)
-            except Exception:
-                logger.warning("goal wake: could not end the wait of %s", self.session_id, exc_info=True)
+        won = outcome is ProcessingOutcome.SUCCESS and (self.claimed or self.claim())
         if not won:
+            if self.claimed:  # but no agent took the turn, so the goal waits again
+                self._swap(self.state.to_json(), GoalState.from_json(self.row, session_id=self.session_id))
             self.memory["refused_at"] = time.time()
         return won
 

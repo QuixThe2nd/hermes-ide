@@ -211,6 +211,16 @@ def settle_replay_completion(event: Optional[MessageEvent], outcome: ProcessingO
         return True
 
 
+def claim_turn(event: Optional[MessageEvent]) -> bool:
+    """Ask whether the event may still run before its text leaves for an agent that can turn it down.
+    False is a refusal, as from ``settle_replay_completion``, which still has to report the outcome."""
+    callback = getattr(event, "_gateway_replay_completion", None)
+    if callback is None:
+        return not getattr(event, "_gateway_replay_returned", False)
+    claim = getattr(callback, "claim", None)
+    return claim() if callable(claim) else True
+
+
 def awaits_turn(event: Optional[MessageEvent]) -> bool:
     """Whether the event carries a background result that no turn has received yet."""
     return getattr(getattr(event, "_gateway_replay_completion", None), "needs_turn", None) is True

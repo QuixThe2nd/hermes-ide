@@ -137,7 +137,8 @@ parked goals wait for the next message.
 A wake is only for an idle chat (`needs_idle_chat`). It is never queued, merged with another event or
 handed to another gateway, where a veto would take a user message or a background result with it or come
 too late. A chat that is busy at any point before the launch refuses the wake, the goal stays parked and a
-later pass offers it again.
+later pass offers it again. A proxied turn has no launch, so `claim_turn` ends the wait before the request,
+and the wait is restored if the proxy does not accept it.
 
 ## Fleet version verification
 

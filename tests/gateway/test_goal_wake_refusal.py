@@ -1,6 +1,7 @@
 """A refused wake never reaches the agent, and whatever else waits in its chat still gets a turn."""
 import asyncio
 import threading
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -16,7 +17,10 @@ from plugins.platforms.matrix.hub_client import MatrixHubClientAdapter
 from tests.gateway.test_completion_admission import pending
 from tests.gateway.test_goal_wake import Gateway, env, park, thread_source  # noqa: F401
 from tests.gateway.test_overlap_handoff_outcome import SOURCE, world  # noqa: F401
+from tests.gateway.test_proxy_mode import _FakeSession, _FakeSSEResponse
 from tests.gateway.test_queued_followup_processing_hooks import _install_fake_agent
+from tests.gateway.test_restart_background_accounting import _watch
+from tools import process_registry
 
 ARRIVALS = [("user",), ("result",), ("user", "result"), ("result", "user")]
 
@@ -87,23 +91,40 @@ def chat(env, monkeypatch, tmp_path):  # noqa: F811
     chat.gate.set()
 
 
+@pytest.fixture
+def proxy(chat, monkeypatch):
+    class Remote(_FakeSession):
+        def post(self, _url, json, **_kwargs):
+            chat.receives(json["messages"][-1]["content"])
+            return _FakeSSEResponse(self.status, ['data: {"choices": [{"delta": {"content": "ok"}}]}\n', "data: [DONE]\n"])
+
+    monkeypatch.setenv("GATEWAY_PROXY_URL", "http://proxy.invalid")
+    monkeypatch.setattr("aiohttp.ClientSession", lambda **_kwargs: Remote(None))
+    Remote.status = 200
+    return Remote
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("refused", [False, True])
-@pytest.mark.parametrize("arrivals", [("user after a reconnect",), (), *ARRIVALS])
-async def test_what_arrives_while_a_wake_launches_gets_its_turn(chat, monkeypatch, arrivals, refused):
-    # until the last moment before the agent gets the text
-    chat.started.set()
-    replace = goal_wake.replace_goal
-    monkeypatch.setattr(goal_wake, "replace_goal", lambda *args: chat.gate.wait(20) and replace(*args))
-    await chat.tick(drain=False)
-    await chat.until(lambda: isinstance(chat.runner._running_agents.get(chat.key), Agent))
+@pytest.mark.parametrize("runs, arrivals", [
+    ("agent", ("user after a reconnect",)), *product(["agent"], [(), *ARRIVALS]), ("proxy", ())])
+async def test_what_arrives_while_a_wake_launches_gets_its_turn(chat, monkeypatch, request, runs, arrivals, refused):
+    if runs == "proxy":
+        request.getfixturevalue("proxy")
+        await chat.tick(drain=False)
+    else:  # until the last moment before the agent gets the text
+        chat.started.set()
+        replace = goal_wake.replace_goal
+        monkeypatch.setattr(goal_wake, "replace_goal", lambda *args: chat.gate.wait(20) and replace(*args))
+        await chat.tick(drain=False)
+        await chat.until(lambda: isinstance(chat.runner._running_agents.get(chat.key), Agent))
     for kind in arrivals:
         await chat.arrive(kind)
     if refused:
         goals.GoalManager(chat.manager.session_id).clear()
     chat.bot.send.reset_mock()  # the notice that a message waits
     await chat.finish()
-    interrupted = {*arrivals} - {"result"}
+    interrupted = runs == "agent" and {*arrivals} - {"result"}
     assert sorted(chat.turns) == sorted([*["wake"] * (not refused and not interrupted), *arrivals])
     assert chat.bot.send.await_count == len(chat.turns)
 
@@ -141,6 +162,22 @@ async def test_chat_that_gets_busy_first_is_offered_the_wake_again(chat, monkeyp
     await chat.tick(drain=False)
     await chat.finish()
     assert chat.turns == [*arrivals, *["wake"] * (not refused)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["wake", "result"])
+async def test_what_the_proxy_does_not_accept_is_offered_again(chat, proxy, kind):
+    if kind == "result":
+        process_registry.process_registry.completion_queue.put(pending(chat.key, "result"))
+    for proxy.status, asked, replies in [(503, 1, 0), (200, 2, 1)]:
+        if kind == "wake":
+            await chat.tick(drain=False)
+        chat.started.set()
+        await _watch(chat.runner, until=lambda asked=asked: len(chat.turns) == asked)
+        await chat.finish()
+        assert (chat.turns, chat.bot.send.await_count) == ([kind] * asked, replies)
+        assert chat.parked() == (kind == "result" or not replies)
+        chat.clock.ahead += 60
 
 
 @pytest.mark.asyncio

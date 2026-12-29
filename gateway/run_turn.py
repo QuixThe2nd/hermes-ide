@@ -24,7 +24,8 @@ from gateway.config import Platform
 from gateway.context_injection_labels import tag_turn_note
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome
-from gateway.platforms.event import MessageEvent, awaits_turn, settle_finished_event, settle_replay_completion
+from gateway.platforms.event import (
+    MessageEvent, awaits_turn, claim_turn, settle_finished_event, settle_replay_completion)
 from gateway.response_filters import display_kind_for_event, is_machinery_display_kind
 from gateway.run_message_edit import message_metadata
 from gateway.warning_notifications import diagnostic_metadata, diagnostic_turn_muted, diagnostic_wake_muted
@@ -5457,6 +5458,11 @@ class GatewayTurnMixin:
                 proxy_key = os.getenv("GATEWAY_PROXY_KEY", "").strip()
         except Exception:
             proxy_key = os.getenv("GATEWAY_PROXY_KEY", "").strip()
+
+        # The proxy has the text as soon as it is asked, so the event's owner is asked first.
+        if not claim_turn(turn_event):
+            from gateway.run_turn_runner import withdrawn_turn_result
+            return withdrawn_turn_result()
 
         _run_still_current = self._run_still_current_fn(session_key, run_generation)
 
