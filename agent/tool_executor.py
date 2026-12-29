@@ -49,6 +49,7 @@ from agent.turn_control import (
     arm_gateway_restart_control,
     is_gateway_restart_armed,
 )
+from tools.delegation_runtime_note import attach_delegation_note
 from tools.terminal_tool_lifecycle import get_active_env
 from tools.thread_context import propagate_context_to_thread
 from tools.tool_result_storage import (
@@ -1052,6 +1053,7 @@ def _commit_tool_result(
     # string-safe fallback so a rejected image result never poisons history.
     _tool_content = agent._tool_result_content_for_active_model(function_name, persisted_result)
     tool_message = make_tool_result_message(function_name, _tool_content, tool_call_id, effect_disposition=effect_disposition)
+    attach_delegation_note(agent, messages, tool_message)
     messages.append(tool_message)
     if not _flush_session_db_after_tool_progress(agent, messages, stage=f"tool result {function_name}"):
         return None

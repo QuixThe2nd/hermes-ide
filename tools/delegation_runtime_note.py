@@ -1,27 +1,41 @@
-"""Parent-facing delegated-worker runtime snapshot (topical sibling of
+"""Parent-facing delegated-worker runtime state (topical sibling of
 ``tools.async_delegation``).
 
 A dispatch receipt is ACCEPTANCE, not proof that anything started. This module
 turns the registry's own runtime facts — owned by ``tools/async_delegation`` —
-into a compact, owner-scoped note the parent's PER-REQUEST assembly appends to
-the outgoing request's latest legal user/tool-result content: handle, backend,
-observed lifecycle state, observed activity, freshness. No raw logs, secrets,
-PIDs, full task prompts, or task/goal fragments at all; the total is bounded
-and omissions are disclosed truthfully. Nothing here is a second registry or a
-heartbeat — it READS the records the registry already owns and terminal
-outcomes still travel the completion rail exclusively.
+into a compact, owner-scoped note: handle, backend, observed lifecycle state,
+observed activity, freshness. No raw logs, secrets, PIDs, full task prompts, or
+task/goal fragments at all; the total is bounded and omissions are disclosed
+truthfully. Nothing here is a second registry or a heartbeat — it READS the
+records the registry already owns and terminal outcomes still travel the
+completion rail exclusively.
+
+The note is transcript content, not request decoration: it is written once, into
+a tool result that has not been sent yet, and only for workers whose state
+differs from what the transcript already told the model. Sent bytes therefore
+never change, which is what lets a provider's prompt cache keep growing.
 """
 
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 _RUNTIME_NOTE_MAX_ENTRIES = 6
 _RUNTIME_NOTE_MAX_CHARS = 2000
 # A single entry line's budget: keeps one hostile/oversized worker from eating
 # the whole note before the omission math can react.
 _RUNTIME_NOTE_MAX_LINE_CHARS = 220
+
+# States that say no more than the dispatch receipt already in the transcript.
+_RECEIPT_STATES = frozenset({"accepted", "started", "underway"})
+# Results Hermes itself reads back from the transcript (exact text or whole-string JSON).
+_HARNESS_PARSED_TOOLS = frozenset({
+    "todo", "todo_list", "image_generate", "memory", "skill_manage", "restart",
+})
 
 _BACKEND_LABELS = (
     ("delegate_claude_agent", "claude-code cli"),
@@ -155,11 +169,16 @@ def _runtime_lifecycle(record: Dict[str, Any], activity: Optional[Dict[str, Any]
     return str(status or "unknown"), ""
 
 
+def _state_line(delegation_id: str, state: str) -> str:
+    """How a note states one worker's state; ``_told_states`` looks for exactly this text."""
+    return f"- {delegation_id}: {state}"
+
+
 def build_delegation_runtime_note(
-    parent_session_ids: Any = (), *, now: Optional[float] = None,
-    owner_home_key: str = "",
-) -> str:
-    """Compact current snapshot of the live delegations owned by *parent_session_ids*.
+    parent_session_ids: Any, *, owner_home_key: str, told: Dict[str, str],
+) -> tuple:
+    """``(note, {delegation_id: state})`` for the live delegations owned by
+    *parent_session_ids* whose state differs from *told*; ``("", {})`` when none does.
 
     Owner scoping is by DURABLE session identity only (the spawner's
     ``parent_session_id`` plus its compression lineage — the caller resolves
@@ -178,19 +197,19 @@ def build_delegation_runtime_note(
     lock. Any sampler/poll failure degrades to an honest unknown. Bounded:
     at most ``_RUNTIME_NOTE_MAX_ENTRIES`` entry lines and
     ``_RUNTIME_NOTE_MAX_CHARS`` total INCLUDING the framing and the omission
-    disclosure; the disclosed omitted count is the true count. Terminal
-    outcomes are NOT duplicated here — they arrive exclusively through the
-    completion rail."""
+    disclosure; the disclosed omitted count is the true count, and an omitted
+    worker is absent from the returned states so the next note carries it.
+    Terminal outcomes are NOT duplicated here — they arrive exclusively through
+    the completion rail."""
     from tools.async_delegation import (
         _ACTIVE_STATES, _LIVE_STATES, _children_activity_from_token, _records, _records_lock,
     )
 
     ids = {str(s) for s in (parent_session_ids or ()) if str(s or "")}
-    if not ids or not str(owner_home_key or ""):
+    if not ids or not owner_home_key:
         # Unknown ownership → no snapshot at all, never an unfiltered view.
-        return ""
-    home_key = str(owner_home_key)
-    now = time.time() if now is None else now
+        return "", {}
+    now = time.time()
     # Single lock hold: scalar projection + references for post-lock sampling.
     projections: List[Dict[str, Any]] = []
     with _records_lock:
@@ -201,7 +220,7 @@ def build_delegation_runtime_note(
                  # process-global while each conversation belongs to one home;
                  # records with a missing/failed producer identity ("") are
                  # excluded, not admitted.
-                 and str(r.get("owner_home_key") or "") == home_key]
+                 and str(r.get("owner_home_key") or "") == owner_home_key]
         owned.sort(key=lambda r: r.get("dispatched_at") or 0)
         for r in owned:
             projections.append({
@@ -215,12 +234,9 @@ def build_delegation_runtime_note(
                                 if r.get("status") in _ACTIVE_STATES and callable(r.get("progress_fn"))
                                 else None),
             })
-    if not projections:
-        return ""
-    shown, omitted = projections[:_RUNTIME_NOTE_MAX_ENTRIES], max(
-        0, len(projections) - _RUNTIME_NOTE_MAX_ENTRIES)
 
-    def _line(entry: Dict[str, Any]) -> str:
+    def _observe(entry: Dict[str, Any]) -> tuple:
+        """``(delegation_id, state, line)``."""
         activity = None
         fn = entry.get("progress_fn")
         if fn is not None:
@@ -242,30 +258,93 @@ def build_delegation_runtime_note(
                     }
             except Exception:
                 activity = None
+        delegation_id = _clean_note_text(entry.get("delegation_id"), 64)
         state, detail = _runtime_lifecycle(entry, activity, now)
         age = max(0, round(now - (entry.get("dispatched_at") or now)))
-        line = f"- {entry.get('delegation_id')} [{_backend_label(entry)}] {state}"
+        line = f"{_state_line(delegation_id, state)} [{_backend_label(entry)}]"
         if detail:
             line += f" ({detail})"
         line += f" — dispatched {age}s ago"
-        return _clean_note_text(line, _RUNTIME_NOTE_MAX_LINE_CHARS)
+        return delegation_id, state, _clean_note_text(line, _RUNTIME_NOTE_MAX_LINE_CHARS)
 
-    def _compose(entries: List[Dict[str, Any]], om: int) -> str:
-        header = time.strftime("%H:%M:%S", time.localtime(now))
-        body = [f"[delegated workers: current runtime state as of {header} "
-                "— observed by the harness, not a heartbeat]"]
-        body.extend(_line(e) for e in entries)
-        if om:
-            body.append(f"({om} more active worker(s) omitted)")
+    changed = [seen for seen in map(_observe, projections)
+               if seen[1] not in _RECEIPT_STATES and told.get(seen[0]) != seen[1]]
+
+    def _compose(shown: List[tuple]) -> str:
+        clock = time.strftime("%H:%M:%S", time.localtime(now))
+        body = [f"[delegated workers: runtime state as of {clock}, observed by the harness; "
+                "reported again only when it changes]"]
+        body.extend(line for _id, _state, line in shown)
+        if len(changed) > len(shown):
+            body.append(f"({len(changed) - len(shown)} more changed; reported with the next tool result)")
         return "\n".join(body)
 
     # Cap applied AFTER framing+disclosure, on the whole note: drop whole
     # entries (folding each into the TRUE omitted count) until it fits.
-    note = _compose(list(shown), omitted)
-    while shown and len(note) > _RUNTIME_NOTE_MAX_CHARS:
+    shown = changed[:_RUNTIME_NOTE_MAX_ENTRIES]
+    while shown and len(_compose(shown)) > _RUNTIME_NOTE_MAX_CHARS:
         shown.pop()
-        omitted += 1
-        note = _compose(list(shown), omitted)
-    if len(note) > _RUNTIME_NOTE_MAX_CHARS:  # pathological: header alone too big
-        note = _compose([], omitted)
-    return note
+    if not shown:
+        return "", {}
+    return _compose(shown), {delegation_id: state for delegation_id, state, _line in shown}
+
+
+def _told_states(messages: List[Dict[str, Any]]) -> Dict[str, str]:
+    """The last state of each worker the transcript still tells the model.
+
+    Read from the rows themselves, so a new agent on a reloaded session agrees with
+    the one that wrote them. The metadata proves the harness wrote the note (tool
+    output may quote one); the text proves the model can still see it (compaction and
+    result budgets replace content but keep the row)."""
+    from agent.message_content import flatten_message_text
+
+    told: Dict[str, str] = {}
+    for message in messages:
+        metadata = message.get("display_metadata")
+        states = metadata.get("delegation_states") if isinstance(metadata, dict) else None
+        if isinstance(states, dict):
+            text = flatten_message_text(message.get("content"))
+            told.update({job: state for job, state in states.items() if _state_line(job, state) in text})
+    return told
+
+
+def attach_delegation_note(agent: Any, messages: List[Dict[str, Any]], tool_message: Dict[str, Any]) -> None:
+    """Report this conversation's changed worker states on *tool_message*, a result about to
+    be appended to *messages* and therefore not sent to any provider yet.
+
+    A tool result is the one new row that carries no user authority and leaves role order
+    alone. The note follows the finished content, outside any untrusted-data wrapper.
+    Rows whose content Hermes parses back are left alone; the state stays untold and rides
+    the next result.
+
+    Owners are ``agent.session_id`` plus its compression-lineage ancestors, so a rotated
+    session keeps seeing its pre-rotation workers. Fail-open: the result is never lost or
+    altered because state could not be read."""
+    try:
+        from agent.replay_cleanup import is_interrupted_tool_result
+        from hermes_constants import hermes_home_key
+        from tools.async_delegation import active_count
+
+        content = tool_message.get("content")
+        session_id = str(getattr(agent, "session_id", "") or "")
+        if (not session_id or not active_count() or not isinstance(content, (str, list))
+                or tool_message.get("name") in _HARNESS_PARSED_TOOLS or is_interrupted_tool_result(content)):
+            return
+        owners = {session_id}
+        db = getattr(agent, "_session_db", None)
+        if db is not None:
+            try:
+                lineage = db.get_compression_lineage(session_id)
+            except Exception:
+                lineage = None
+            if isinstance(lineage, (list, tuple)):
+                owners.update(x for x in lineage if isinstance(x, str) and x)
+        note, states = build_delegation_runtime_note(
+            owners, owner_home_key=str(hermes_home_key() or ""), told=_told_states(messages))
+        if not note:
+            return
+        tool_message["content"] = (
+            f"{content}\n\n{note}" if isinstance(content, str) else [*content, {"type": "text", "text": note}])
+        tool_message["display_metadata"] = {"delegation_states": states}
+    except Exception:
+        logger.debug("delegation runtime-state note failed", exc_info=True)
