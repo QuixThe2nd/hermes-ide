@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable, Dict, List, Optional
 
-from hermes_cli.goals import GoalManager, _decision, _get_session_db
+from hermes_cli.goals import GoalManager, _decision, _get_session_db, gather_background_processes
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +91,16 @@ def _stop(mgr: GoalManager, reason: str, error: Optional[str]) -> Dict[str, Any]
 _APPLY: Dict[str, Callable[[GoalManager, str, Optional[str]], Dict[str, Any]]] = {
     "done": _done, "continue": _continue, "wait": _wait, "pause": _pause, "stop": _stop,
 }
+
+
+def loop_reply_beside_job(mgr: GoalManager) -> bool:
+    """True when a /loop tick just ran while the goal waits for a job that will still report. The turn
+    of that report is checked: the tick's reply is not about the goal and must not use up its forced turn."""
+    from hermes_cli.loops import load_loop
+
+    loop = load_loop(mgr.session_id) if mgr.state.last_verdict == "wait" else None
+    return loop is not None and loop.awaiting_response and any(
+        job.get("notify_on_complete") for job in gather_background_processes(owner_task_id=mgr.session_id))
 
 
 def evaluate_delivery(

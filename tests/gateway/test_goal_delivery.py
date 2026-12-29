@@ -29,7 +29,7 @@ from hermes_cli.goals import GoalManager
 from hermes_cli.init_command import build_init_prompt
 from hermes_cli.loops import LoopManager
 from tests.gateway.test_goal_auto import SESSION_KEY, SID, _decision, _event, _source, hermes_home, runner  # noqa: F401
-from tools import async_delegation
+from tools import async_delegation, process_registry
 from tools.process_registry_notifications import format_process_notification
 
 pytestmark = pytest.mark.skipif(go_formatter_binary() is None, reason="needs the Go toolchain or a cached binary")
@@ -193,6 +193,30 @@ async def test_due_loop_wakes_the_chat_only_while_the_goal_waits_for_background_
     [wakeup] = [call.args[0] for call in bot.handle_message.await_args_list]
     assert "check the deploy" in wakeup.text and wakeup.source.chat_id == "chat-1"
     assert chat.db.get_meta(f"goal:{SID}") == waiting  # asking changed nothing, so nothing wakes the goal
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("job_running", [True, False])
+async def test_loop_reply_is_checked_only_once_no_job_is_left_to_report(chat, monkeypatch, job_running):
+    job = process_registry.ProcessSession(
+        id="proc_build", command="make", owner_task_id=SID, notify_on_complete=True, exited=not job_running)
+    registry = process_registry.ProcessRegistry()
+    registry._running[job.id] = job
+    monkeypatch.setattr(process_registry, "process_registry", registry)
+    chat.jev.answers = WAIT_BG
+    await chat.turn("run the build", "The build is running.", label="task")
+    GoalManager(session_id=SID).add_gate("exit 1")
+    LoopManager(SID).set("check the deploy", interval_seconds=300)
+    asked, waiting = len(chat.jev.requests), chat.db.get_meta(f"goal:{SID}")
+
+    chat.jev.answers = UNFINISHED
+    forced = await chat.turn(LoopManager(SID).fire_tick(), "The deploy is healthy.", kind="internal_notification")
+    assert not LoopManager(SID).state.awaiting_response
+    if job_running:
+        # The build's own result still starts a turn, and the forced turn is kept for that one.
+        assert (forced, len(chat.jev.requests), chat.db.get_meta(f"goal:{SID}")) == (None, asked, waiting)
+        forced = await chat.job_turn()
+    assert forced and _state().forced_turns == 1
 
 
 @pytest.mark.asyncio

@@ -1562,6 +1562,10 @@ class GoalManager:
             if delegation_events:
                 self._hold_for_delegations(state, active_delegations, delegation_events, explicit=True)
             return self._waiting_decision(state)
+        if state.is_automatic:
+            from hermes_cli.goal_delivery import evaluate_delivery, loop_reply_beside_job
+
+            defer = defer or loop_reply_beside_job(self)
         if self._hold_for_delegations(state, active_delegations, delegation_events) or defer:
             return _decision("active", False, None, "waiting", "delegations", "")
 
@@ -1572,8 +1576,6 @@ class GoalManager:
         # so the judge is skipped and the gate's output drives the next turn (same turn budget).
         gate_decision = self._check_gates()
         if state.is_automatic:
-            from hermes_cli.goal_delivery import evaluate_delivery
-
             return evaluate_delivery(self, last_response, gate_decision)
         if gate_decision is not None:
             if gate_decision.get("should_continue") and state.turns_used >= state.max_turns:
