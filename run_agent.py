@@ -2265,17 +2265,13 @@ class AIAgent(
                 # internal retry state, never durable transcript content.
                 if _is_ephemeral_scaffolding(msg):
                     continue
+                msg = dict(msg)
                 if msg.get("role") == "assistant" and msg.get("content"):
-                    msg = dict(msg)
                     msg["content"] = self._clean_session_content(msg["content"])
-                # Defence-in-depth: redact credentials from every message
-                # content before persistence. Catches PATs / API keys / Bearer
-                # tokens that may have leaked into assistant responses, tool
-                # output, or user paste. Respects HERMES_REDACT_SECRETS via
-                # redact_sensitive_text — no-op when disabled. (#19798, #19845)
-                if "content" in msg:
-                    msg = dict(msg)
-                    msg["content"] = self._redact_message_content(msg.get("content"))
+                # Scrub both transcript and replay text in the snapshot, never live history.
+                for field in ("content", "api_content"):
+                    if field in msg:
+                        msg[field] = self._redact_message_content(msg[field])
                 cleaned.append(msg)
 
             # Guard: never overwrite a larger session log with fewer messages.

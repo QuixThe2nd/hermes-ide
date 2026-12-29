@@ -129,6 +129,25 @@ def _persist_lock(agent):
     return nullcontext() if lock is None else lock
 
 
+def store_late_api_content(agent, row: Dict[str, Any], stored_content: Any, api_content: str) -> None:
+    """Publish sent text only after backfilling a materialized row.
+
+    Hold the flush lock across the row lookup and stamp so a pending insert cannot miss the sidecar.
+    """
+    with _persist_lock(agent):
+        db, row_id = getattr(agent, "_session_db", None), row.get("_row_id")
+        if db is not None and not getattr(agent, "_persist_disabled", False):
+            if row_id is not None:
+                try:
+                    if db.set_message_api_content(agent.session_id, row_id, stored_content, api_content) != 1:
+                        return
+                except Exception:
+                    logger.warning("api_content backfill failed for session=%s", agent.session_id or "none", exc_info=True)
+                    return
+            elif row.get(_DB_PERSISTED_MARKER):
+                return  # Already durable, but not addressable; never guess from the flush cursor.
+        row["api_content"] = api_content
+
 # --- flush phases (module-level so the flush also works bound onto duck-typed agents) ---
 
 def _db_flush_seed_ids(agent) -> set:

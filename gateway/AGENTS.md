@@ -116,6 +116,10 @@ not acceptance. Refused admission refunds every claimed batch sibling without sp
 actual delivery errors keep their bounded retry policy. Recognized raw API routes resolve after
 persisted messaging origins and defer quietly when unavailable; malformed routes still warn.
 
+Responses history caps apply to the stored replay copy, not to the agent transcript. When
+`history_tool_output_max_chars` rewrites a tool result, the copy drops its `api_content` sidecar
+so `previous_response_id` cannot replay the uncapped text. Unchanged rows retain exact replay text.
+
 Cron execution has its own session. Eligible continuable deliveries may mirror or seed the
 reply-facing conversation: origin, origin-less home fallback, user-written bare-platform home,
 or opted-in explicit targets. `all` expansions do not gain home mirror eligibility. Mirrored
