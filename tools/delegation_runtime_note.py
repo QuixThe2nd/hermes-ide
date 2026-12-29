@@ -10,17 +10,22 @@ truthfully. Nothing here is a second registry or a heartbeat — it READS the
 records the registry already owns and terminal outcomes still travel the
 completion rail exclusively.
 
-The note is transcript content, not request decoration: it is written once, into
-a tool result that has not been sent yet, and only for workers whose state
-differs from what the transcript already told the model. Sent bytes therefore
-never change, which is what lets a provider's prompt cache keep growing.
+The note is sent text, not stored tool output: it is written once, into the
+``api_content`` sidecar of a tool result that has not been sent yet, and only for
+workers whose state differs from what the transcript already told the model. The
+result's ``content`` stays what the tool returned, and sent bytes never change,
+which is what lets a provider's prompt cache keep growing.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 import time
+from collections import Counter
 from typing import Any, Dict, List, Optional
+
+from agent.message_metadata import wire_sidecar
 
 logger = logging.getLogger(__name__)
 
@@ -32,10 +37,8 @@ _RUNTIME_NOTE_MAX_LINE_CHARS = 220
 
 # States that say no more than the dispatch receipt already in the transcript.
 _RECEIPT_STATES = frozenset({"accepted", "started", "underway"})
-# Results Hermes itself reads back from the transcript (exact text or whole-string JSON).
-_HARNESS_PARSED_TOOLS = frozenset({
-    "todo", "todo_list", "image_generate", "memory", "skill_manage", "restart",
-})
+# One worker's entry in a note, as ``build_delegation_runtime_note`` writes it.
+_STATE_LINE = re.compile(r"^- (\S+): (\S+) \[", re.MULTILINE)
 
 _BACKEND_LABELS = (
     ("delegate_claude_agent", "claude-code cli"),
@@ -169,16 +172,11 @@ def _runtime_lifecycle(record: Dict[str, Any], activity: Optional[Dict[str, Any]
     return str(status or "unknown"), ""
 
 
-def _state_line(delegation_id: str, state: str) -> str:
-    """How a note states one worker's state; ``_told_states`` looks for exactly this text."""
-    return f"- {delegation_id}: {state}"
-
-
 def build_delegation_runtime_note(
     parent_session_ids: Any, *, owner_home_key: str, told: Dict[str, str],
-) -> tuple:
-    """``(note, {delegation_id: state})`` for the live delegations owned by
-    *parent_session_ids* whose state differs from *told*; ``("", {})`` when none does.
+) -> str:
+    """The note for the live delegations owned by *parent_session_ids* whose state
+    differs from *told*; ``""`` when none does.
 
     Owner scoping is by DURABLE session identity only (the spawner's
     ``parent_session_id`` plus its compression lineage — the caller resolves
@@ -198,7 +196,7 @@ def build_delegation_runtime_note(
     at most ``_RUNTIME_NOTE_MAX_ENTRIES`` entry lines and
     ``_RUNTIME_NOTE_MAX_CHARS`` total INCLUDING the framing and the omission
     disclosure; the disclosed omitted count is the true count, and an omitted
-    worker is absent from the returned states so the next note carries it.
+    worker stays untold, so the next note carries it.
     Terminal outcomes are NOT duplicated here — they arrive exclusively through
     the completion rail."""
     from tools.async_delegation import (
@@ -208,7 +206,7 @@ def build_delegation_runtime_note(
     ids = {str(s) for s in (parent_session_ids or ()) if str(s or "")}
     if not ids or not owner_home_key:
         # Unknown ownership → no snapshot at all, never an unfiltered view.
-        return "", {}
+        return ""
     now = time.time()
     # Single lock hold: scalar projection + references for post-lock sampling.
     projections: List[Dict[str, Any]] = []
@@ -261,20 +259,19 @@ def build_delegation_runtime_note(
         delegation_id = _clean_note_text(entry.get("delegation_id"), 64)
         state, detail = _runtime_lifecycle(entry, activity, now)
         age = max(0, round(now - (entry.get("dispatched_at") or now)))
-        line = f"{_state_line(delegation_id, state)} [{_backend_label(entry)}]"
+        line = f"- {delegation_id}: {state} [{_backend_label(entry)}]"
         if detail:
             line += f" ({detail})"
         line += f" — dispatched {age}s ago"
         return delegation_id, state, _clean_note_text(line, _RUNTIME_NOTE_MAX_LINE_CHARS)
 
-    changed = [seen for seen in map(_observe, projections)
-               if seen[1] not in _RECEIPT_STATES and told.get(seen[0]) != seen[1]]
+    changed = [line for delegation_id, state, line in map(_observe, projections)
+               if state not in _RECEIPT_STATES and told.get(delegation_id) != state]
 
-    def _compose(shown: List[tuple]) -> str:
+    def _compose(shown: List[str]) -> str:
         clock = time.strftime("%H:%M:%S", time.localtime(now))
         body = [f"[delegated workers: runtime state as of {clock}, observed by the harness; "
-                "reported again only when it changes]"]
-        body.extend(line for _id, _state, line in shown)
+                "reported again only when it changes]", *shown]
         if len(changed) > len(shown):
             body.append(f"({len(changed) - len(shown)} more changed; reported with the next tool result)")
         return "\n".join(body)
@@ -284,51 +281,54 @@ def build_delegation_runtime_note(
     shown = changed[:_RUNTIME_NOTE_MAX_ENTRIES]
     while shown and len(_compose(shown)) > _RUNTIME_NOTE_MAX_CHARS:
         shown.pop()
-    if not shown:
-        return "", {}
-    return _compose(shown), {delegation_id: state for delegation_id, state, _line in shown}
+    return _compose(shown) if shown else ""
 
 
 def _told_states(messages: List[Dict[str, Any]]) -> Dict[str, str]:
     """The last state of each worker the transcript still tells the model.
 
-    Read from the rows themselves, so a new agent on a reloaded session agrees with
-    the one that wrote them. The metadata proves the harness wrote the note (tool
-    output may quote one); the text proves the model can still see it (compaction and
-    result budgets replace content but keep the row)."""
-    from agent.message_content import flatten_message_text
-
+    Read from the sent text itself, so a new agent on a reloaded session agrees with the
+    one that wrote it and a pruned note counts as untold. Only text that is in the sidecar
+    and not in the result counts: tool output may quote an old note."""
     told: Dict[str, str] = {}
     for message in messages:
-        metadata = message.get("display_metadata")
-        states = metadata.get("delegation_states") if isinstance(metadata, dict) else None
-        if isinstance(states, dict):
-            text = flatten_message_text(message.get("content"))
-            told.update({job: state for job, state in states.items() if _state_line(job, state) in text})
+        sent = wire_sidecar(message) if message.get("role") == "tool" else None
+        if sent is not None:
+            added = Counter(_STATE_LINE.findall(sent)) - Counter(_STATE_LINE.findall(message["content"]))
+            told.update(added.keys())
     return told
 
 
-def attach_delegation_note(agent: Any, messages: List[Dict[str, Any]], tool_message: Dict[str, Any]) -> None:
-    """Report this conversation's changed worker states on *tool_message*, a result about to
-    be appended to *messages* and therefore not sent to any provider yet.
+def attach_delegation_note(
+    agent: Any, messages: List[Dict[str, Any]], batch: List[Dict[str, Any]], stored: List[Any],
+) -> None:
+    """Report this conversation's changed worker states on *batch*, the finished tool results
+    at the end of *messages* that no provider has been sent yet. *stored* is each result's
+    content as it was flushed to the session DB.
 
     A tool result is the one new row that carries no user authority and leaves role order
-    alone. The note follows the finished content, outside any untrusted-data wrapper.
-    Rows whose content Hermes parses back are left alone; the state stays untold and rides
-    the next result.
+    alone. The note goes into the row's ``api_content`` sidecar, after the finished content
+    and outside any untrusted-data wrapper, so whoever reads the result back gets exactly
+    what the tool returned. A result made of blocks has no sidecar; without another result
+    to use, the state stays untold and rides the next batch. So does the state of a batch
+    with an interrupted result, which a reload rewrites or drops.
 
     Owners are ``agent.session_id`` plus its compression-lineage ancestors, so a rotated
     session keeps seeing its pre-rotation workers. Fail-open: the result is never lost or
     altered because state could not be read."""
     try:
         from agent.replay_cleanup import is_interrupted_tool_result
+        from agent.session_persistence import store_late_api_content
         from hermes_constants import hermes_home_key
         from tools.async_delegation import active_count
 
-        content = tool_message.get("content")
         session_id = str(getattr(agent, "session_id", "") or "")
-        if (not session_id or not active_count() or not isinstance(content, (str, list))
-                or tool_message.get("name") in _HARNESS_PARSED_TOOLS or is_interrupted_tool_result(content)):
+        if not session_id or not active_count() or any(map(is_interrupted_tool_result, stored)):
+            return
+        row, stored_content = next(
+            ((row, content) for row, content in zip(reversed(batch), reversed(stored))
+             if row.get("role") == "tool" and isinstance(row.get("content"), str)), (None, None))
+        if row is None:
             return
         owners = {session_id}
         db = getattr(agent, "_session_db", None)
@@ -339,12 +339,10 @@ def attach_delegation_note(agent: Any, messages: List[Dict[str, Any]], tool_mess
                 lineage = None
             if isinstance(lineage, (list, tuple)):
                 owners.update(x for x in lineage if isinstance(x, str) and x)
-        note, states = build_delegation_runtime_note(
+        note = build_delegation_runtime_note(
             owners, owner_home_key=str(hermes_home_key() or ""), told=_told_states(messages))
-        if not note:
-            return
-        tool_message["content"] = (
-            f"{content}\n\n{note}" if isinstance(content, str) else [*content, {"type": "text", "text": note}])
-        tool_message["display_metadata"] = {"delegation_states": states}
+        if note:
+            row["api_content"] = f"{row['content']}\n\n{note}"
+            store_late_api_content(agent, row, stored_content)
     except Exception:
         logger.debug("delegation runtime-state note failed", exc_info=True)

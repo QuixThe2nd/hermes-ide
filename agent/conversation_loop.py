@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional
 
 from agent.codex_responses_adapter import _summarize_user_message_for_log
 from agent.fast_mode import begin_turn as begin_fast_mode_turn
-from agent.message_metadata import append_message
+from agent.message_metadata import append_message, append_tool_result_text, wire_sidecar
 from agent.turn_context import (
     PreflightCompressionTimedOut,
     _compression_warrants_another_preflight_pass,
@@ -202,14 +202,8 @@ def _maybe_inject_run_budget_wrapup(agent: Any, messages: List[Dict[str, Any]]) 
             # cached (same contract as _maybe_inject_iteration_budget_warning).
             if msg.get(_DB_PERSISTED_MARKER):
                 return False
-            existing = msg.get("content", "")
-            if isinstance(existing, str):
-                msg["content"] = existing + f"\n\n{RUN_BUDGET_WRAPUP_NOTICE}"
-            else:  # multimodal content blocks — append a text block
-                try:
-                    msg["content"] = [*(existing or []), {"type": "text", "text": RUN_BUDGET_WRAPUP_NOTICE}]
-                except Exception:
-                    return False
+            if not append_tool_result_text(msg, RUN_BUDGET_WRAPUP_NOTICE, separator="\n\n"):
+                return False
             agent._run_budget_wrapup_injected = True
             logger.info(
                 "Run budget wrap-up notice injected (budget=%.0fs, elapsed=%.0fs)",
@@ -2068,19 +2062,7 @@ def _run_conversation_inlined(
                 _sm = messages[_si]
                 if isinstance(_sm, dict) and _sm.get("role") == "tool":
                     from agent.prompt_builder import format_steer_marker
-                    marker = format_steer_marker(_pre_api_steer)
-                    existing = _sm.get("content", "")
-                    if isinstance(existing, str):
-                        _sm["content"] = existing + marker
-                    else:
-                        # Multimodal content blocks — append text block
-                        try:
-                            blocks = list(existing) if existing else []
-                            blocks.append({"type": "text", "text": marker})
-                            _sm["content"] = blocks
-                        except Exception:
-                            pass
-                    _injected = True
+                    _injected = append_tool_result_text(_sm, format_steer_marker(_pre_api_steer))
                     logger.debug(
                         "Pre-API-call steer drain: injected into tool msg at index %d",
                         _si,
@@ -2249,21 +2231,17 @@ def _run_conversation_inlined(
                     )
                     if _composed is not None:
                         api_msg["content"] = _composed
-            elif (
-                isinstance(_api_content, str)
-                and _api_content
-                and msg.get("role") in ("user", "assistant")
-            ):
+            elif (_sidecar := wire_sidecar(msg)) is not None:
                 # Historical message: replay the exact bytes sent when it was
                 # live, so the provider prompt-cache prefix stays byte-stable
                 # instead of diverging at the injection point and
                 # re-prefilling everything after it. User rows carry the
-                # prefetch/plugin injection sidecar; user AND assistant rows
-                # can carry a sanitize-divergence sidecar (content that
-                # ``get_messages_as_conversation``'s sanitize_context/strip
-                # would rewrite on reload — see the capture in
-                # ``_flush_messages_to_session_db``).
-                api_msg["content"] = _api_content
+                # prefetch/plugin injection sidecar and tool rows the runtime
+                # note; user AND assistant rows can carry a sanitize-divergence
+                # sidecar (content that ``get_messages_as_conversation``'s
+                # sanitize_context/strip would rewrite on reload — see the
+                # capture in ``_flush_messages_to_session_db``).
+                api_msg["content"] = _sidecar
 
             # For ALL assistant messages, pass reasoning back to the API
             # This ensures multi-turn reasoning context is preserved

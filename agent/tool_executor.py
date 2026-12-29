@@ -1053,7 +1053,6 @@ def _commit_tool_result(
     # string-safe fallback so a rejected image result never poisons history.
     _tool_content = agent._tool_result_content_for_active_model(function_name, persisted_result)
     tool_message = make_tool_result_message(function_name, _tool_content, tool_call_id, effect_disposition=effect_disposition)
-    attach_delegation_note(agent, messages, tool_message)
     messages.append(tool_message)
     if not _flush_session_db_after_tool_progress(agent, messages, stage=f"tool result {function_name}"):
         return None
@@ -1099,11 +1098,14 @@ def _persist_multimodal_text_parts(result: dict, tool_name: str, tool_call_id: s
 
 
 def _finalize_tool_batch(agent, messages: list, effective_task_id: str, num_tools: int, budget: BudgetConfig) -> None:
-    """Per-turn aggregate budget enforcement, then /steer injection — in that order, so the
-    steer marker is never truncated/discarded when enforcement replaces a result."""
+    """Per-turn aggregate budget enforcement, then the delegation note, then /steer injection — in
+    that order, so enforcement can replace neither the note nor the steer marker."""
     if num_tools <= 0:
         return
-    enforce_turn_budget(messages[-num_tools:], env=get_active_env(effective_task_id), config=budget)
+    batch = messages[-num_tools:]
+    stored = [row.get("content") for row in batch]  # already flushed: enforcement trims only the live rows
+    enforce_turn_budget(batch, env=get_active_env(effective_task_id), config=budget)
+    attach_delegation_note(agent, messages, batch, stored)
     agent._apply_pending_steer_to_tool_results(messages, num_tools)
 
 

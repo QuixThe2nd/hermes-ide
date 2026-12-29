@@ -72,6 +72,10 @@ class TestSetMessageApiContent:
             assert db.set_message_api_content("s1", row_id + 999, "hello", "x") == 0
             assert db.get_messages("s1")[0]["api_content"] is None
 
+            # An assistant row's sidecar is only ever written with the row itself.
+            db.append_message("s1", "assistant", content="hello")
+            assert db.set_message_api_content("s1", db.get_messages("s1")[1]["id"], "hello", "x") == 0
+
             # Archived by compaction: active = 0, so the row is off limits.
             db.archive_and_compact("s1", [{"role": "user", "content": "hello"}])
             assert db.set_message_api_content("s1", row_id, "hello", "x") == 0

@@ -14,6 +14,8 @@ import re
 from functools import partial
 from typing import Any, Callable
 
+from agent.message_metadata import with_sent_tool_text
+
 logger = logging.getLogger(__name__)
 
 # Lone surrogates are invalid UTF-8 and crash json.dumps in the OpenAI SDK; also used for
@@ -261,6 +263,7 @@ def serialized_messages_bytes(messages: list) -> int:
     ``str()`` so a malformed message can never crash recovery."""
     if not isinstance(messages, list) or not messages:
         return 0
+    messages = with_sent_tool_text(messages)
     try:
         return len(json.dumps(messages, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8"))
     except (TypeError, ValueError):

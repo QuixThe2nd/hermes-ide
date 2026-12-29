@@ -22,7 +22,7 @@ from agent.conversation_compression import recover_rotated_compression_session
 from agent.iteration_budget import IterationBudget
 from agent.memory_manager import build_memory_context_block, dedup_memory_context_lines
 from agent.memory_provider import is_trivial_prompt
-from agent.message_metadata import append_message, stamp_message_timestamp
+from agent.message_metadata import append_message, stamp_message_timestamp, wire_sidecar
 from agent.model_metadata import estimate_messages_tokens_rough, estimate_request_tokens_rough
 from agent.image_token_cost import bind_image_token_cost
 from agent.usage_anchor import anchored_context_tokens, restore_usage_anchor
@@ -109,10 +109,11 @@ def compose_user_api_content(
 def substitute_api_content(api_msg: Dict[str, Any]) -> Optional[str]:
     """Pop the ``api_content`` sidecar and substitute it into ``content`` (keeps the
     prompt-cache prefix byte-stable). Returns the popped sidecar, or ``None``."""
-    sidecar = api_msg.pop("api_content", None)
-    if isinstance(sidecar, str) and sidecar and api_msg.get("role") in ("user", "assistant"):
+    sidecar = wire_sidecar(api_msg)
+    popped = api_msg.pop("api_content", None)
+    if sidecar is not None:
         api_msg["content"] = sidecar
-    return sidecar
+    return popped
 
 
 def drop_stale_api_content(msg: Dict[str, Any]) -> None:
@@ -1608,14 +1609,11 @@ def build_api_messages(
                 )
                 if _composed is not None:
                     api_msg["content"] = _composed
-        elif (
-            isinstance(_api_content, str) and _api_content
-            and msg.get("role") in ("user", "assistant")
-        ):
+        elif (sidecar := wire_sidecar(msg)) is not None:
             # Historical row: replay the exact bytes sent live so the prompt-cache
-            # prefix stays byte-stable. User rows carry the injection sidecar; user
-            # and assistant rows may carry a sanitize-divergence sidecar.
-            api_msg["content"] = _api_content
+            # prefix stays byte-stable. User rows carry the injection sidecar, tool rows
+            # the runtime note; user and assistant rows may carry a sanitize-divergence one.
+            api_msg["content"] = sidecar
 
         # Pass reasoning back to the API for ALL assistant messages so multi-turn
         # reasoning context is preserved.

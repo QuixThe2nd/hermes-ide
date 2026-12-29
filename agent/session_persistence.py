@@ -129,6 +129,22 @@ def _persist_lock(agent):
     return nullcontext() if lock is None else lock
 
 
+def store_late_api_content(agent, row: Dict[str, Any], stored_content: Any) -> None:
+    """Add the sidecar stamped on *row* to its durable row when a flush already wrote that one.
+
+    ``_row_id`` is read under the lock for the reason given in
+    ``turn_context._persist_turn_user_api_content``. Without one, the insert still to come
+    carries the sidecar."""
+    with _persist_lock(agent):
+        db, row_id = getattr(agent, "_session_db", None), row.get("_row_id")
+        if db is None or not isinstance(row_id, int) or getattr(agent, "_persist_disabled", False):
+            return
+        try:
+            db.set_message_api_content(agent.session_id, row_id, stored_content, row["api_content"])
+        except Exception:
+            logger.warning("api_content backfill failed for session=%s", agent.session_id or "none", exc_info=True)
+
+
 # --- flush phases (module-level so the flush also works bound onto duck-typed agents) ---
 
 def _db_flush_seed_ids(agent) -> set:
