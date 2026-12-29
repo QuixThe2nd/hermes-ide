@@ -16,6 +16,8 @@ import uuid
 from contextlib import suppress
 from typing import Any, Dict, List, Optional
 
+from agent.turn_context import drop_stale_api_content
+
 try:
     from aiohttp import web
 except ImportError:  # pragma: no cover - mirrors api_server's optional import
@@ -133,6 +135,7 @@ def _cap_history_tool_outputs(history: List[Dict[str, Any]], max_chars: int) -> 
         content = msg.get("content")
         if msg.get("role") == "tool" and isinstance(content, str) and len(content) > max_chars:
             msg = {**msg, "content": _cap_text(content, max_chars)}
+            drop_stale_api_content(msg)
         tool_calls = msg.get("tool_calls")
         if msg.get("role") == "assistant" and isinstance(tool_calls, list):
             capped_calls = []
