@@ -122,6 +122,29 @@ or opted-in explicit targets. `all` expansions do not gain home mirror eligibili
 briefs are labelled user turns appended at a turn boundary, preserving role alternation
 (`cron/AGENTS.md`).
 
+## Parked goals
+
+`_loop_wakeup_watcher` (`run_goals.py`, every 15 s, each served profile's store in its own scope) also
+resumes a `/goal` whose wait has ended (`goal_wake.py`; the decision table is `internal/goalwake`). The
+goal stays parked while the turn is only scheduled. The launch of the agent run ends the wait through
+`replace_goal`, a compare-and-swap on the stored row, so a goal that was cleared, paused, replaced or
+already resumed by an overlapping gateway vetoes the turn, which then ends without a word in the chat
+(`turn_withdrawn`): any text would be judged as the goal's reply. `is_waiting()` clears a wait that is
+over, so code that only asks opens the goal with `GoalManager(..., read_only=True)`. A process that still
+owes the chat its completion turn is left to that turn, for at most 30 minutes; so is one that an older
+or newer gateway of this home may own. Without a Go toolchain parked goals wait for the next message.
+
+Go attaches an idle-only, local-only plan to each wake. The adapter and runner check live chat
+ownership; a busy chat refuses the wake without queueing it or merging independent inputs. The
+hub can register session ownership, but never receives the wake payload or its callback.
+
+For proxy turns, the plan claims the goal by compare-and-swap immediately before POST, without
+following redirects. A failed claim sends nothing. Only the native pre-launch drain or concurrency
+error can restore the wait, and only if the released row is still current. A bare status or lost
+connection proves nothing; do not replay a possibly accepted wake or send a synthetic goal reply.
+Independent results use their own settlement. This is not exactly-once delivery: a crash between
+claim and send (or between definite rejection and restore) can leave an unparked goal with no turn.
+
 ## Fleet version verification
 
 Gateways stamp `code_sha`/`code_version` into `gateway_state.json` (`status.py`) so the updater can

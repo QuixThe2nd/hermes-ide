@@ -41,10 +41,11 @@ def _gate(profile_home: Path, store_has_work: Callable[[Any], bool]) -> bool:
         return True
 
 
-def profile_has_active_loop(profile_home: Path) -> bool:
+def profile_has_wakeup_work(profile_home: Path) -> bool:
+    from hermes_cli.goals import list_parked_goals
     from hermes_cli.loops import store_has_active_loop
 
-    return _gate(profile_home, store_has_active_loop)
+    return _gate(profile_home, lambda db: store_has_active_loop(db) or bool(list_parked_goals(db)))
 
 
 def profile_has_pending_handoff(profile_home: Path) -> bool:

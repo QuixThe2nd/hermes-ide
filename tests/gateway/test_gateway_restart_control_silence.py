@@ -241,6 +241,16 @@ def test_ordinary_empty_turn_still_gets_normalized_prose():
     assert not result.get("gateway_restart_queued")
 
 
+def test_turn_whose_result_was_taken_back_stays_silent():
+    """No agent ran. A notice would reach the chat and be judged as the reply of a goal's turn."""
+    ctx = _make_ctx(_RestartStubAgent)
+    ctx.turn_event = SimpleNamespace(_gateway_replay_completion=lambda _outcome: False)
+    result = TurnRunner(_gateway_runner(_RecordingStore()), ctx).run_sync()
+
+    assert result["final_response"] == ""
+    assert _normalize_empty_agent_response(result, "") == ""  # the outer boundary asks again
+
+
 # ---------------------------------------------------------------------------
 # Outer handler: _hmwa_shape_agent_response must honor the typed bit too
 # ---------------------------------------------------------------------------

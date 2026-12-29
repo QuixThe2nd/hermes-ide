@@ -115,6 +115,8 @@ class MessageEvent:
     _gateway_replay_completion: Any = field(default=None, init=False, repr=False, compare=False)
     # The owner took its record back, so another turn will carry it: this event must not run.
     _gateway_replay_returned: bool = field(default=False, init=False, repr=False, compare=False)
+    # Process-local admission constraints, supplied by the event producer's planner.
+    _gateway_turn_plan: Optional[Dict[str, Any]] = field(default=None, init=False, repr=False, compare=False)
     # Original durable inbound ids absorbed by replay dedup/media merges. These move
     # with the completion callback so platform hooks can settle every accepted row.
     _gateway_replay_message_ids: List[str] = field(default_factory=list, init=False, repr=False, compare=False)
@@ -214,6 +216,11 @@ def settle_replay_completion(event: Optional[MessageEvent], outcome: ProcessingO
 def awaits_turn(event: Optional[MessageEvent]) -> bool:
     """Whether the event carries a background result that no turn has received yet."""
     return getattr(getattr(event, "_gateway_replay_completion", None), "needs_turn", None) is True
+
+
+def turn_constraint(event: Optional[MessageEvent], name: str) -> bool:
+    plan = getattr(event, "_gateway_turn_plan", None)
+    return isinstance(plan, dict) and plan.get(name) is True
 
 
 def is_pending_edit(event: MessageEvent) -> bool:

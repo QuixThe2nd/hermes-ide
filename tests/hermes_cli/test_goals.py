@@ -711,6 +711,46 @@ class TestJudgeDrivenWait:
             proc.wait(timeout=10)
 
 
+    @pytest.mark.parametrize("change", ["clear", "pause", "replace"])
+    @pytest.mark.parametrize("slow", ["judge", "gate"])
+    def test_user_control_during_evaluation_wins(self, hermes_home, change, slow):
+        """The judge or a gate runs for seconds to minutes; its result must not revive the goal."""
+        from hermes_cli import goals
+
+        mgr = goals.GoalManager(session_id="jw-race")
+        mgr.set("ship")
+        if slow == "gate":
+            mgr.add_gate("make test")
+
+        def control(*_args, **_kwargs):
+            user = goals.GoalManager(session_id="jw-race")
+            {"clear": user.clear, "pause": user.pause, "replace": lambda: user.set("other")}[change]()
+            control.saved = goals.load_goal("jw-race")
+            return ("wait", "CI", False, {"seconds": 60}, False) if slow == "judge" else (False, 1, "red")
+
+        with patch.object(goals, "judge_goal", control), patch.object(goals, "run_gate", control):
+            decision = mgr.evaluate_after_turn("pushed")
+        assert decision["should_continue"] is False and decision["message"] == ""
+        assert goals.load_goal("jw-race") == control.saved == mgr.state
+
+    def test_criteria_added_during_evaluation_are_kept(self, hermes_home):
+        from hermes_cli import goals
+
+        mgr = goals.GoalManager(session_id="jw-criteria")
+        mgr.set("ship")
+
+        def judge(*_args, **_kwargs):
+            user = goals.GoalManager(session_id="jw-criteria")
+            user.add_subgoal("update the docs")
+            user.add_gate("make lint")
+            return "continue", "not yet", False, None, False
+
+        with patch.object(goals, "judge_goal", judge):
+            decision = mgr.evaluate_after_turn("pushed")
+        stored = goals.load_goal("jw-criteria")
+        assert stored.subgoals == ["update the docs"] and [g.command for g in stored.gates] == ["make lint"]
+        assert stored.turns_used == 1 and "update the docs" in decision["continuation_prompt"]
+
     def test_time_barrier_clears_after_deadline(self, hermes_home):
         from hermes_cli.goals import GoalManager
 
