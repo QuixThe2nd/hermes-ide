@@ -1,5 +1,6 @@
 """A parked /goal resumes in its gateway chat once its wait ends, without a user message."""
 import asyncio
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -8,14 +9,16 @@ from types import SimpleNamespace
 import pytest
 
 from agent.secret_scope import set_multiplex_active
-from gateway import run_goals
+from gateway import run_goals, status
 from gateway.config import GatewayConfig, Platform, PlatformConfig
+from gateway.overlap_registry import OverlapSuccessorRegistry
 from gateway.platforms.event import MessageEvent, ProcessingOutcome, settle_replay_completion
 from gateway.run import GatewayRunner, _profile_runtime_scope
 from gateway.session import SessionSource
 from hermes_cli import goals
 from hermes_constants import get_hermes_home
 from plugins.platforms.discord.adapter import DiscordAdapter
+from plugins.platforms.discord.hub import default_socket_path
 from tools import async_delegation, process_registry
 
 
@@ -217,6 +220,26 @@ async def test_refused_turn_keeps_the_wait_and_is_offered_again_later(env):
     assert goals.load_goal(manager.session_id) == manager.state
     gateway.outcome = ProcessingOutcome.SUCCESS
     env.ahead += 60
+    await gateway.tick()
+    assert len(gateway.turns) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runs, turns", [("older", 0), ("newer", 0), ("of another home", 1)])
+async def test_goal_waits_for_a_process_that_another_gateway_may_own(env, monkeypatch, tmp_path, runs, turns):
+    """In a restart the older gateway keeps its background processes, which the newer one does not know."""
+    other, me = subprocess.Popen(["sleep", "60"]), os.getpid()
+    monkeypatch.setattr(status, "_looks_like_gateway_process", lambda pid: pid == other.pid and other.poll() is None)
+    successor, home, predecessor = {"older": (me, tmp_path, other.pid), "newer": (other.pid, tmp_path, me),
+                                    "of another home": (other.pid, tmp_path / "other", 1)}[runs]
+    hub_file = default_socket_path().parent / "hub-overlap-successors.json"
+    OverlapSuccessorRegistry(state_path=hub_file).record_spawn(successor, str(home), predecessor)
+    gateway = Gateway()
+    gateway.goal().wait_on_session("proc_of_the_other")
+    await gateway.tick()
+    assert len(gateway.turns) == turns
+    other.kill()
+    other.wait()
     await gateway.tick()
     assert len(gateway.turns) == 1
 

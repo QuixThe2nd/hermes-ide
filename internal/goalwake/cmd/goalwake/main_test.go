@@ -39,8 +39,12 @@ func pass(t *testing.T, at int, facts, stored, goal string) answer {
 }
 
 const (
-	quiet = `"other_gateway":false,"queued":[null],"processes":[]`
+	quiet = `"gateways":` + alone + `,"queued":[null],"processes":[]`
 	idle  = `"busy":false,"pid_alive":false,"workers":{},"memory":{}`
+	// A gateway without another one, and one whose predecessor has not ended.
+	alone     = `{"me":7,"home":"/home/a","recorded":7,"predecessor":0,"successors":[],"confirmed":[]}`
+	restarted = `{"me":8,"home":"/home/a","recorded":0,"predecessor":0,"confirmed":[7],"successors":[` +
+		`{"pid":8,"start_time":1,"gateway_home":"/home/a","predecessor_pid":7,"state":"attached"}]}`
 )
 
 // The gateway stamps refused_at into the memory object itself and returns the
@@ -80,20 +84,20 @@ func TestRunNamesEveryFieldOfTheNextWait(t *testing.T) {
 }
 
 func TestRunReadsProcessFacts(t *testing.T) {
-	registry := func(otherGateway bool, process string) string {
-		return fmt.Sprintf(`"other_gateway":%v,"queued":[],"processes":[%s]`, otherGateway, process)
+	registry := func(gateways, process string) string {
+		return fmt.Sprintf(`"gateways":%s,"queued":[],"processes":[%s]`, gateways, process)
 	}
 	facts := func(status, more string) string {
 		return fmt.Sprintf(`{"session_id":"proc_ci","pid":7,"command":"make","status":%q%s}`, status, more)
 	}
 	const owed = `,"notify_on_complete":true,"result_read":%v,"result_delivered":%v`
 	for _, tc := range []struct{ facts, want string }{
-		{registry(false, facts("exited", fmt.Sprintf(owed, false, false))), "wait"},
-		{registry(false, facts("exited", fmt.Sprintf(owed, true, false))), "wake"},
-		{registry(false, facts("exited", fmt.Sprintf(owed, false, true))), "wake"},
-		{registry(true, facts("exited", "")), "wake"},
-		{registry(false, `{"session_id":"proc_other","pid":null,"status":"running"}`), "wake"},
-		{registry(true, ""), "wait"},
+		{registry(alone, facts("exited", fmt.Sprintf(owed, false, false))), "wait"},
+		{registry(alone, facts("exited", fmt.Sprintf(owed, true, false))), "wake"},
+		{registry(alone, facts("exited", fmt.Sprintf(owed, false, true))), "wake"},
+		{registry(restarted, facts("exited", "")), "wake"},
+		{registry(alone, `{"session_id":"proc_other","pid":null,"status":"running"}`), "wake"},
+		{registry(restarted, ""), "wait"},
 	} {
 		for _, stored := range []string{session, pid} {
 			if got := pass(t, 100, tc.facts, stored, idle); got.Action != tc.want {
@@ -102,7 +106,7 @@ func TestRunReadsProcessFacts(t *testing.T) {
 		}
 	}
 	for watchHit, want := range map[bool]string{false: "wait", true: "wake"} {
-		running := registry(false, facts("running", fmt.Sprintf(`,"watch_hit":%v`, watchHit)))
+		running := registry(alone, facts("running", fmt.Sprintf(`,"watch_hit":%v`, watchHit)))
 		if got := pass(t, 100, running, session, idle); got.Action != want {
 			t.Errorf("running with watch hit %v: got %q, want %q", watchHit, got.Action, want)
 		}

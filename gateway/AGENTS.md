@@ -131,8 +131,8 @@ goal stays parked while the turn is only scheduled. The launch of the agent run 
 already resumed by an overlapping gateway vetoes the turn, which then ends without a word in the chat
 (`turn_withdrawn`): any text would be judged as the goal's reply. `is_waiting()` clears a wait that is
 over, so code that only asks opens the goal with `GoalManager(..., read_only=True)`. A process that still
-owes the chat its completion turn is left to that turn, for at most 30 minutes. Without a Go toolchain
-parked goals wait for the next message.
+owes the chat its completion turn is left to that turn, for at most 30 minutes; so is one that an older
+or newer gateway of this home may own. Without a Go toolchain parked goals wait for the next message.
 
 A wake is only for an idle chat (`needs_idle_chat`). It is never queued, merged with another event or
 handed to another gateway, where a veto would take a user message or a background result with it or come

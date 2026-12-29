@@ -63,10 +63,8 @@ type Request struct {
 	// MaxHoldSeconds bounds every wait that has no end of its own: for a
 	// process, for a worker, and for a turn or a gateway that should resume the
 	// goal, so a lost one cannot strand it.
-	MaxHoldSeconds float64 `json:"max_hold_seconds"`
-	// OtherGateway: an older or newer gateway process of this install is
-	// running, as during a restart.
-	OtherGateway bool `json:"other_gateway"`
+	MaxHoldSeconds float64  `json:"max_hold_seconds"`
+	Gateways       Gateways `json:"gateways"`
 	// Queued has the chat key of every background result that waits in the
 	// queue.
 	Queued    []string  `json:"queued"`
@@ -156,7 +154,7 @@ func (req Request) resumedElsewhere(goal Goal, process *Process) string {
 		return "a background result is about to start a turn"
 	case process.startsTurn():
 		return "the finished process is about to start a turn"
-	case process == nil && goal.Stored.onProcess() && req.OtherGateway:
+	case process == nil && goal.Stored.onProcess() && req.Gateways.another():
 		return "another gateway may own the process"
 	}
 	return ""

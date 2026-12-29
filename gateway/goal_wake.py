@@ -8,22 +8,27 @@ refused turn loses nothing and an overlapping gateway cannot resume the same goa
 import contextvars
 import dataclasses
 import logging
+import os
 import time
 from typing import Any, Dict, List, Optional
 
+from gateway import status
 from gateway.gobuild import HelperBinary, ask
-from gateway.overlap_restart import can_dispatch_cron, newest_live_other_pid
+from gateway.overlap_registry import _home_key, read_live_rows
+from gateway.overlap_restart import can_dispatch_cron, overlap_predecessor_pid
 from gateway.platforms.event import ProcessingOutcome
 from gateway.session_identity import replace_source
 from gateway.wake import adapter_supports_push, admit_internal_event
 from hermes_cli.goals import (
     _MAX_BARRIER_WAIT_S, GoalManager, GoalState, _live_delegation_progress, _pid_alive, list_parked_goals, replace_goal)
+from hermes_constants import get_process_hermes_home
 
 logger = logging.getLogger("gateway.run")
 
 _HELPER = HelperBinary(
-    module="goalwake", sources=("goalwake.go", "barrier.go", "cmd/goalwake/main.go", "../workstart/goal_hold.go"),
-    build_target="./cmd/goalwake", cache_dir="goalwake", binary_stem="goalwake", label="goal wake helper",
+    module="goalwake", build_target="./cmd/goalwake", cache_dir="goalwake", binary_stem="goalwake",
+    sources=("goalwake.go", "barrier.go", "gateways.go", "cmd/goalwake/main.go", "../workstart/goal_hold.go"),
+    label="goal wake helper",
     failure_hint="parked goals wait for the next message until a Go toolchain is available",
 )
 
@@ -101,6 +106,15 @@ def _processes(runner) -> List[dict]:
     return processes
 
 
+def _gateways() -> dict:
+    """The gateway processes around this one. An older one keeps its background processes until it has drained."""
+    successors, predecessor = read_live_rows(), overlap_predecessor_pid() or 0
+    named = {predecessor, *(row["predecessor_pid"] for row in successors)} - {0}
+    return {"me": os.getpid(), "home": _home_key(get_process_hermes_home()), "predecessor": predecessor,
+            "recorded": status.get_running_pid(cleanup_stale=False) or 0, "successors": successors,
+            "confirmed": [pid for pid in named if status._looks_like_gateway_process(pid)]}
+
+
 def _decide(runner, waits: List[_Wait]) -> List[_Wait]:
     """Ask the helper about every goal, park those whose workers still run, return those to resume."""
     from tools.process_registry import process_registry
@@ -113,7 +127,7 @@ def _decide(runner, waits: List[_Wait]) -> List[_Wait]:
               "pid_alive": _pid_alive(wait.state.waiting_on_pid), "memory": wait.memory,
               "workers": _live_delegation_progress(wait.session_id, wait.state)} for wait in waits]
     answers = ask(binary, {"now": time.time(), "max_hold_seconds": _MAX_BARRIER_WAIT_S,
-                           "other_gateway": newest_live_other_pid() is not None, "queued": queued,
+                           "gateways": _gateways(), "queued": queued,
                            "processes": _processes(runner), "goals": goals})["goals"]
     for wait, answer in zip(waits, answers):
         logger.debug("goal wake: %s: %s (%s)", wait.session_id, answer["action"], answer["reason"])

@@ -25,6 +25,9 @@ func decide(t *testing.T, req Request, goal Goal) Decision {
 	return resp.Goals[0]
 }
 
+// beside is what a gateway sees without and with an older one beside it.
+var beside = map[bool]Gateways{false: {Me: 1, Recorded: 1}, true: {Me: 1, Recorded: 2}}
+
 func TestTimedWait(t *testing.T) {
 	live := map[string]float64{"worker": now - 5}
 	cases := []struct {
@@ -46,7 +49,7 @@ func TestTimedWait(t *testing.T) {
 			// A gateway restart does not matter to a wait for the clock.
 			tc.goal.Stored = onClock(now)
 			for _, other := range []bool{false, true} {
-				got := decide(t, Request{Now: now, OtherGateway: other, Queued: tc.queued}, tc.goal)
+				got := decide(t, Request{Now: now, Gateways: beside[other], Queued: tc.queued}, tc.goal)
 				if got.Action != tc.want {
 					t.Fatalf("other gateway %v: got %q (%s), want %q", other, got.Action, got.Reason, tc.want)
 				}
@@ -77,7 +80,7 @@ func TestProcessWait(t *testing.T) {
 		for by, stored := range map[string]StoredGoal{"session": onSession("ci", now), "pid": onPID(7, now)} {
 			for other, want := range map[bool]Action{false: tc.alone, true: tc.other} {
 				t.Run(fmt.Sprintf("%s/by %s/other gateway %v", tc.name, by, other), func(t *testing.T) {
-					req := Request{Now: now, OtherGateway: other, Processes: tc.registry}
+					req := Request{Now: now, Gateways: beside[other], Processes: tc.registry}
 					got := decide(t, req, Goal{Stored: stored})
 					if got.Action != want {
 						t.Fatalf("got %q (%s), want %q", got.Action, got.Reason, want)
