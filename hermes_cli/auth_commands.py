@@ -14,7 +14,7 @@ import uuid
 
 from agent.credential_pool import (
     AUTH_TYPE_API_KEY, AUTH_TYPE_OAUTH, CUSTOM_POOL_PREFIX, SOURCE_MANUAL,
-    SOURCE_MANUAL_DEVICE_CODE, STATUS_EXHAUSTED, STRATEGY_FILL_FIRST, STRATEGY_ROUND_ROBIN,
+    SOURCE_MANUAL_DEVICE_CODE, STATUS_DEAD, STATUS_EXHAUSTED, STRATEGY_FILL_FIRST, STRATEGY_ROUND_ROBIN,
     STRATEGY_RANDOM, STRATEGY_LEAST_USED, PooledCredential, REFRESHABLE_OAUTH_PROVIDERS, _codex_principal_identity,
     _exhausted_until, _normalize_custom_pool_name, get_pool_strategy, label_from_token, list_custom_pool_providers,
     load_pool)
@@ -209,12 +209,14 @@ def _classify_exhausted_status(entry) -> tuple[str, bool]:
 
 
 def _format_exhausted_status(entry) -> str:
-    if entry.last_status != STATUS_EXHAUSTED:
+    if entry.last_status not in (STATUS_EXHAUSTED, STATUS_DEAD):
         return ""
-    label, show_retry_window = _classify_exhausted_status(entry)
     reason = getattr(entry, "last_error_reason", None)
     reason_text = f" {reason}" if isinstance(reason, str) and reason.strip() else ""
     code = f" ({entry.last_error_code})" if entry.last_error_code else ""
+    if entry.last_status == STATUS_DEAD:
+        return f" dead{reason_text}{code} (new sign-in needed)"
+    label, show_retry_window = _classify_exhausted_status(entry)
     head = f" {label}{reason_text}{code}"
     if not show_retry_window:
         return f"{head} (re-auth may be required)"

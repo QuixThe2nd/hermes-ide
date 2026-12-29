@@ -368,7 +368,7 @@ def _resolve_api_key_provider_secret(provider_id: str, pconfig: ProviderConfig) 
     # selection (peek) but try the rest too so one malformed entry doesn't block a valid one.
     pool_source = f"credential_pool:{provider_id}"
     try:
-        from agent.credential_pool import load_pool
+        from agent.credential_pool import STATUS_DEAD, load_pool
         pool = load_pool(provider_id)
         if pool and pool.has_credentials():
             entry = pool.peek()
@@ -380,6 +380,8 @@ def _resolve_api_key_provider_secret(provider_id: str, pconfig: ProviderConfig) 
             except Exception:
                 pass
             for entry in candidates:
+                if getattr(entry, "last_status", None) == STATUS_DEAD:
+                    continue  # permanently rejected: only a new sign-in revives it
                 key = getattr(entry, "access_token", "") or getattr(entry, "runtime_api_key", "")
                 val = _usable_declared_secret(provider_id, key, pool_source)
                 if val:
@@ -1510,6 +1512,24 @@ def _provider_env_base_url(pconfig: ProviderConfig) -> str:
     return os.getenv(pconfig.base_url_env_var, "").strip() if pconfig.base_url_env_var else ""
 
 
+def _dead_pool_login_error(provider_id: str) -> str:
+    """Why a saved sign-in no longer counts, or ``""`` when the pool holds no dead row. Quotes the
+    reason code only: ``last_error_message`` is raw provider text and can echo token material."""
+    from agent.credential_pool import STATUS_DEAD
+    from agent.turn_failure_copy import relogin_command_hint
+
+    try:
+        rows = read_credential_pool(provider_id)
+    except OSError:  # unreadable store: already logged, and a status snapshot must still render
+        return ""
+    dead = next((r for r in rows if isinstance(r, dict) and r.get("last_status") == STATUS_DEAD), None)
+    if dead is None:
+        return ""
+    reason = f": {dead['last_error_reason']}" if dead.get("last_error_reason") else ""
+    return (f"saved sign-in is no longer valid{reason}; "
+            f"run `{relogin_command_hint(provider_id)}` to sign in again")
+
+
 def get_api_key_provider_status(provider_id: str) -> Dict[str, Any]:
     """Status snapshot for API-key providers (z.ai, Kimi, MiniMax)."""
     pconfig = PROVIDER_REGISTRY.get(provider_id)
@@ -1526,10 +1546,13 @@ def get_api_key_provider_status(provider_id: str) -> Dict[str, Any]:
         base_url = normalize_actual_base_url(base_url)
         actual_local_noauth = not api_key and is_actual_local_base_url(base_url)
     configured = bool(api_key) or actual_local_noauth
-    return {  # logged_in mirrors configured for compat with the OAuth status shape
+    status = {  # logged_in mirrors configured for compat with the OAuth status shape
         "configured": configured, "provider": provider_id, "name": pconfig.name,
         "key_source": key_source or ("local-offline" if actual_local_noauth else ""),
         "base_url": base_url, "logged_in": configured}
+    if not configured and (error := _dead_pool_login_error(provider_id)):
+        status["error"] = error
+    return status
 
 
 def _external_process_auth_evidence(provider_id: str) -> tuple[bool, Optional[str]]:
