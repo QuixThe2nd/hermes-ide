@@ -53,7 +53,9 @@ func TestRunPlansOnlyAdmittedWakes(t *testing.T) {
 		IdleOnly  bool `json:"idle_only"`
 		LocalOnly bool `json:"local_only"`
 		Proxy     struct {
-			RestoreOn map[string]string `json:"restore_on"`
+			FollowRedirects     *bool             `json:"follow_redirects"`
+			SilentWithoutOutput bool              `json:"silent_without_output"`
+			RestoreOn           map[string]string `json:"restore_on"`
 		}
 	}
 	if err := json.Unmarshal(wake.Turn, &turn); err != nil || !turn.IdleOnly || !turn.LocalOnly {
@@ -62,11 +64,34 @@ func TestRunPlansOnlyAdmittedWakes(t *testing.T) {
 	if turn.Proxy.RestoreOn["503"] != "gateway_draining" || turn.Proxy.RestoreOn["429"] != "rate_limit_exceeded" || len(turn.Proxy.RestoreOn) != 2 {
 		t.Fatalf("proxy must restore only on native admission refusals: %v", turn.Proxy.RestoreOn)
 	}
+	if turn.Proxy.FollowRedirects == nil || *turn.Proxy.FollowRedirects || !turn.Proxy.SilentWithoutOutput {
+		t.Fatalf("a proxy wake must not redirect or invent output: %s", wake.Turn)
+	}
 	busy := strings.Replace(idle, `"busy":false`, `"busy":true`, 1)
 	for _, goal := range []string{busy, strings.Replace(idle, `"workers":{}`, `"workers":{"worker":0}`, 1)} {
 		if got := pass(t, 100, quiet, timed, goal); got.Action == "wake" || got.Turn != nil {
 			t.Fatalf("%s must not start a turn: %+v", goal, got)
 		}
+	}
+}
+
+func TestRunKeepsQueuedResultAndIdleWakeSeparate(t *testing.T) {
+	const request = `{"now":100,"max_hold_seconds":1800,"queued":["result"],"goals":[` +
+		`{"key":"result","stored":` + timed + `},` +
+		`{"key":"idle","stored":` + timed + `}]}`
+	var out bytes.Buffer
+	if err := run(strings.NewReader(request), &out); err != nil {
+		t.Fatal(err)
+	}
+	var response struct{ Goals []answer }
+	if err := json.Unmarshal(out.Bytes(), &response); err != nil || len(response.Goals) != 2 {
+		t.Fatalf("response %q: %v", &out, err)
+	}
+	if held := response.Goals[0]; held.Key != "result" || held.Action != "wait" || held.Turn != nil || held.Next != nil {
+		t.Errorf("queued result owns its chat: %+v", held)
+	}
+	if idle := response.Goals[1]; idle.Key != "idle" || idle.Action != "wake" || idle.Turn == nil || idle.Next == nil {
+		t.Errorf("idle chat must wake independently: %+v", idle)
 	}
 }
 

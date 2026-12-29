@@ -15,19 +15,22 @@ type TurnPlan struct {
 // Only the listed pre-launch API errors allow the gateway to undo the claim.
 // An HTTP status alone, including an intermediary's 503, is not evidence.
 type ProxyPlan struct {
-	RestoreOn map[int]string `json:"restore_on"`
+	// Do not forward a second POST on a redirect: only the first response
+	// can tell us whether the first gateway admitted the wake.
+	FollowRedirects bool `json:"follow_redirects"`
+	// An empty or broken response is not goal output. Keep actual remote
+	// text if it arrived before a stream failure.
+	SilentWithoutOutput bool           `json:"silent_without_output"`
+	RestoreOn           map[int]string `json:"restore_on"`
 }
 
 func wakeTurnPlan() *TurnPlan {
 	return &TurnPlan{IdleOnly: true, LocalOnly: true, Proxy: &ProxyPlan{
-		RestoreOn: proxyRejections,
+		FollowRedirects:     false,
+		SilentWithoutOutput: true,
+		RestoreOn: map[int]string{
+			http.StatusServiceUnavailable: "gateway_draining",
+			http.StatusTooManyRequests:    "rate_limit_exceeded",
+		},
 	}}
-}
-
-// These Hermes OpenAI-route errors are emitted by the drain and concurrency
-// admission guards, before _spawn_stream_agent. Treat everything else as
-// possibly admitted, including a malformed or missing error envelope.
-var proxyRejections = map[int]string{
-	http.StatusServiceUnavailable: "gateway_draining",
-	http.StatusTooManyRequests:    "rate_limit_exceeded",
 }
