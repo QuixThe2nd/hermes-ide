@@ -22,7 +22,7 @@ from agent.context_compressor import _summarize_tool_result
 from agent.replay_cleanup import is_interrupted_tool_result
 from batch_runner import _tool_call_succeeded
 from gateway.media_repair import repair_explicit_computer_use_media_paths
-from hermes_constants import hermes_home_key
+from hermes_constants import get_hermes_home, hermes_home_key
 from hermes_state import SessionDB
 from run_agent import AIAgent
 from tools import async_delegation, delegation_runtime_note
@@ -76,6 +76,7 @@ def jobs(monkeypatch):
 
 @pytest.fixture
 def db(tmp_path):
+    assert get_hermes_home().resolve() == tmp_path / "hermes_test"
     database = SessionDB(db_path=tmp_path / "state.db")
     database.create_session(session_id=SESSION, source="cli", model="test/model")
     yield database
@@ -241,6 +242,27 @@ def test_new_agent_on_a_reloaded_session_keeps_the_sent_prefix(jobs, db):
 
     _assert_append_only(before + after)
     assert _reports(after[-1]) == [[("deleg_1", "running")], [], [], [("deleg_1", "stalling")], []]
+
+
+def test_noted_tool_result_redacts_both_copies_in_json_snapshot(jobs, db, monkeypatch):
+    jobs.add()
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+    secret = "sk-snapshot-fixture-9081726354"
+    output = json.dumps({"output": f"OPENAI_API_KEY={secret}", "exit_code": 0})
+    agent = _make_agent(db, tool="terminal")
+    assert agent.logs_dir.resolve() == get_hermes_home() / "sessions"
+    agent._session_json_enabled = True  # The legacy writer's internal opt-in.
+
+    requests, result = _run_turn(agent, jobs, "go", [None], tool="terminal", output=output)
+
+    snapshot = (agent.logs_dir / f"session_{SESSION}.json").read_text(encoding="utf-8")
+    saved = next(m for m in json.loads(snapshot)["messages"] if m["role"] == "tool")
+    assert secret not in snapshot
+    assert "OPENAI_API_KEY=" in saved["content"] and "OPENAI_API_KEY=" in saved["api_content"]
+    assert "- deleg_1: running" in saved["api_content"]
+    live = next(m for m in result["messages"] if m["role"] == "tool")
+    assert live["content"] == output and secret in live["api_content"]
+    assert live["api_content"] == next(_text(m) for m in requests[-1] if m["role"] == "tool")
 
 
 def test_retry_resends_the_same_bytes(jobs, db):

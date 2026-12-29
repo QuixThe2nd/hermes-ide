@@ -64,6 +64,9 @@ Adding one: register in that table (no `if name == ...` chain); `tools/todo_tool
   after a tool result (`assistant(tool_calls) → tool → user` is legal on every provider path) —
   never smeared onto the already-persisted tool row, which append-only persistence would leave
   divergent from the live request. Cron deliveries live in their own session for this reason.
+- **JSON snapshots are not replay storage.** If the legacy snapshot writer is explicitly enabled,
+  it applies the same text redaction policy to `content` and `api_content` on the snapshot copy.
+  This does not redact the canonical SQLite transcript or change the model's replay bytes.
 - **Context files** (`agent/prompt_builder.py`) load from the CWD only at startup and are capped
   (`CONTEXT_FILE_MAX_CHARS` / dynamic cap from the context window / `context_file_max_chars`).
   Never load an install-tree `AGENTS.md` as project context (PR #64611); subdirectory hints reject
