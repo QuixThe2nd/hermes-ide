@@ -40,7 +40,8 @@ PURPOSE_REACTION_GATE = "reaction-gate"
 
 _BINARY_SOURCES = (
     "notice.go", "switch.go", "decisions.go", "retrospective.go", "friction.go",
-    "friction_evidence.go", "friction_draft.go", "cmd/jevnotice/main.go",
+    "friction_evidence.go", "friction_draft.go", "goal_delivery.go", "typed_text.go",
+    "cmd/jevnotice/main.go",
 )
 
 _bridge_lock = threading.Lock()
