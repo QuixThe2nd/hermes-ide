@@ -157,7 +157,8 @@ class GatewayGoalAutoMixin:
         if draft.is_empty():
             draft = self._auto_goal_draft((headline or message).strip(), decision)
         merged = goals.GoalContract(
-            **{field: (getattr(inline, field) or getattr(draft, field)) for field in goals._CONTRACT_FIELDS}
+            **{field: (getattr(inline, field) or getattr(draft, field)) for field in goals._CONTRACT_FIELDS},
+            user_fields=inline.user_fields,
         )
         override = goals.extract_done_when(message)
         if override:

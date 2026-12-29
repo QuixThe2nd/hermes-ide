@@ -868,6 +868,19 @@ class TestGoalContractSerialization:
         assert state.contract.is_empty()
         assert not state.has_contract()
 
+    def test_origin_of_fields_survives_storage(self):
+        from hermes_cli.goals import GoalState, parse_contract
+
+        _, contract = parse_contract("ship it\nverify: tests pass")
+        assert GoalState.from_json(GoalState("ship it", contract=contract).to_json()).contract == contract
+
+    def test_drafter_cannot_claim_a_field_is_the_users(self):
+        from hermes_cli import goals
+
+        reply = '{"stop_when": "approval is needed", "user_fields": ["stop_when"]}'
+        with patch.object(goals, "_call_goal_judge_llm", return_value=reply):
+            assert goals.draft_contract("ship it").user_fields == []
+
     def test_render_block_omits_empty_fields(self):
         from hermes_cli.goals import GoalContract
 
