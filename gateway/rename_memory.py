@@ -7,13 +7,11 @@ creates the one-shot cron job it asks for.
 """
 from __future__ import annotations
 
-import json
 import logging
-import subprocess
 from pathlib import Path
 from typing import Any, Callable, Dict
 
-from gateway.gobuild import HelperBinary
+from gateway.gobuild import HelperBinary, ask
 from hermes_cli.rename_memory import is_settled, read_record
 
 logger = logging.getLogger(__name__)
@@ -87,14 +85,14 @@ def _advance(binary: str, profile: str, home: Path) -> bool:
     request = {"home": str(home), "profile": profile, "deliver": _report_target(),
                "toolsets": [name for name in _TOOLSETS if name in allowed],
                "run": _run_facts(read_record(home))}
-    verdict = _ask(binary, request)
+    verdict = ask(binary, request)
     if verdict.get("notice"):
         logger.warning("Mesmer rename: memory update for profile '%s': %s", profile, verdict["notice"])
     if verdict.get("job"):
         job = create_job_with_scheduler_registration(**verdict["job"])
         logger.info("Mesmer rename: memory update for profile '%s' scheduled as job %s", profile, job["id"])
         # Record the id now, so deleting the job before it runs counts as a "no".
-        _ask(binary, {**request, "run": _run_facts(read_record(home))})
+        ask(binary, {**request, "run": _run_facts(read_record(home))})
     return verdict["settled"]
 
 
@@ -134,10 +132,3 @@ def _report_target() -> str:
                                pass_unresolved_references=True)[:2] == wanted:
             return target
     return "local"
-
-
-def _ask(binary: str, request: Dict[str, Any]) -> Dict[str, Any]:
-    done = subprocess.run([binary], input=json.dumps(request), capture_output=True, text=True, timeout=60)
-    if done.returncode != 0:
-        raise RuntimeError(done.stderr.strip() or f"helper exited {done.returncode}")
-    return json.loads(done.stdout)

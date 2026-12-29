@@ -16,13 +16,11 @@ raises.
 
 from __future__ import annotations
 
-import json
 import logging
 import shutil
-import subprocess
 from typing import Any, Dict, Optional, Tuple
 
-from gateway.gobuild import HelperBinary
+from gateway.gobuild import HelperBinary, ask
 
 logger = logging.getLogger(__name__)
 
@@ -121,32 +119,9 @@ def _invoke(command: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if binary is None:
         return None
     try:
-        proc = subprocess.run(
-            [binary, command],
-            input=json.dumps(payload),
-            capture_output=True,
-            text=True,
-            timeout=_HELPER_TIMEOUT_SECONDS,
-        )
+        out = ask(binary, payload, command, timeout=_HELPER_TIMEOUT_SECONDS)
     except Exception:
-        logger.debug(
-            "workstart helper %s invocation failed", command, exc_info=True
-        )
-        return None
-    if proc.returncode != 0:
-        logger.debug(
-            "workstart helper %s exited %s: %s",
-            command,
-            proc.returncode,
-            proc.stderr.strip(),
-        )
-        return None
-    try:
-        out = json.loads(proc.stdout)
-    except ValueError:
-        logger.debug(
-            "workstart helper %s returned non-JSON: %.200r", command, proc.stdout
-        )
+        logger.debug("workstart helper %s failed", command, exc_info=True)
         return None
     return out if isinstance(out, dict) else None
 
