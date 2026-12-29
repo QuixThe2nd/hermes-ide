@@ -1,11 +1,13 @@
 """Auto-goal: apply a Jev decision at the turn boundary.
 
 The decision is classified off-path at message arrival
-(``gateway/run_goal_intent.py``) and applied here, at turn end, BEFORE the goal
-judge runs — a freshly created goal is judged against the finished turn and
-continues only through the existing continuation path in ``run_goals.py``.
-The 🎯 line is an outbound chat message (the same deferred status-notice lane
-the judge verdict uses), never model context.
+(``gateway/run_goal_intent.py``) and applied here, at turn end, BEFORE the
+delivery check runs (``hermes_cli/goal_delivery.py``) — a freshly created goal
+is checked against the finished turn and continues only through the existing
+continuation path in ``run_goals.py``. The goal keeps the user's own words; no
+model rewrites them. The 🎯 line repeats an outcome the user typed. It is an
+outbound chat message (the same deferred status-notice lane the goal status
+uses), never model context.
 """
 
 from __future__ import annotations
@@ -103,15 +105,15 @@ class GatewayGoalAutoMixin:
 
             if label == "task":
                 return await self._run_in_executor_with_context(
-                    self._auto_goal_start_or_append, sid, message, decision
+                    self._auto_goal_start_or_append, sid, message
                 )
             if label == "approval":
                 return await self._run_in_executor_with_context(
-                    self._auto_goal_approval, sid, message, decision
+                    self._auto_goal_approval, sid, message
                 )
             if label == "chase":
                 return await self._run_in_executor_with_context(
-                    self._auto_goal_chase, sid, message, decision
+                    self._auto_goal_chase, sid, message
                 )
             return None  # chat (and anything else): never acted on
         except Exception as exc:
@@ -144,78 +146,24 @@ class GatewayGoalAutoMixin:
 
             return DEFAULT_MAX_TURNS
 
-    def _auto_goal_contract(self, message: str, decision: Dict[str, Any]):
-        """Merged completion contract for a goal start: inline user fields win
-        over the classifier's draft; an explicit ``done when:`` line overrides
-        the outcome verbatim. A start with no classifier draft (any non-task
-        label, or a failed draft) drafts one here — a goal started from ANY
-        label gets a contract."""
-        from hermes_cli import goals
-
-        headline, inline = goals.parse_contract(message)
-        draft = goals.GoalContract.from_dict(decision.get("contract_draft"))
-        if draft.is_empty():
-            draft = self._auto_goal_draft((headline or message).strip(), decision)
-        merged = goals.GoalContract(
-            **{field: (getattr(inline, field) or getattr(draft, field)) for field in goals._CONTRACT_FIELDS}
-        )
-        override = goals.extract_done_when(message)
-        if override:
-            merged.outcome = override
-        return (headline or message).strip(), merged
-
-    def _auto_goal_draft(self, objective: str, decision: Dict[str, Any]):
-        """Draft a completion contract at goal-start time when the classifier
-        carried none, over the objective plus the assistant's last reply as
-        context when the decision has one the objective does not already
-        quote. Best-effort: an unavailable drafter yields an empty contract
-        and never blocks the goal."""
-        from hermes_cli import goals
-
-        context = str(decision.get("last_assistant") or "").strip()
-        if context and context not in objective:
-            objective = f"{objective}\nAssistant's last reply, for context: {context}"
-        try:
-            return goals.draft_contract(objective=objective) or goals.GoalContract()
-        except Exception:
-            return goals.GoalContract()
-
-    def _auto_goal_set_from_text(self: "GatewayRunner", mgr, goal_text: str, contract) -> str:
-        """Set a fresh goal; returns the 🎯 finish line: the contract's drafted
-        outcome, plus a stop-and-ask clause when the contract has one. Empty
-        when no outcome exists — the raw message is never echoed as a
-        done-condition."""
-        from hermes_cli import goals
-
-        state = mgr.set(goal_text, contract=contract)
-        settled = getattr(state, "contract", None) or goals.GoalContract()
-        outcome = settled.outcome.strip()
-        if not outcome:
-            return ""
-        stop_when = settled.stop_when.strip()
-        if stop_when:
-            return f"🎯 Done when: {outcome} — stop and ask when: {stop_when}"
-        return f"🎯 Done when: {outcome}"
-
-    def _auto_goal_start_or_append(
-        self: "GatewayRunner", sid: str, message: str, decision: Dict[str, Any]
-    ) -> Optional[str]:
-        """task + confidence: append to an active goal, else create one (draft contract,
-        ``done when:`` override, one 🎯 line carrying the drafted outcome)."""
-        from hermes_cli.goals import GoalManager
+    def _auto_goal_start_or_append(self: "GatewayRunner", sid: str, message: str) -> Optional[str]:
+        """task + confidence: append to an active goal, else create one from the user's own words.
+        Returns the 🎯 line when they typed an outcome."""
+        from hermes_cli.goals import GoalManager, parse_contract
 
         mgr = GoalManager(session_id=sid, default_max_turns=self._goal_max_turns())
         if mgr.is_active():
-            mgr.add_subgoal(message)  # never a second goal
+            mgr.add_subgoal(message, new_request=True)  # never a second goal
             return None
-        goal_text, contract = self._auto_goal_contract(message, decision)
-        notice = self._auto_goal_set_from_text(mgr, goal_text, contract)
+        headline, contract = parse_contract(message)
+        mgr.set(headline or message, contract=contract, origin="automatic")
         logger.info("auto-goal: created goal for session %s", sid)
-        return notice or None
+        if not contract.outcome:
+            return None
+        ask = f" — stop and ask when: {contract.stop_when}" if contract.stop_when else ""
+        return f"🎯 Done when: {contract.outcome}{ask}"
 
-    def _auto_goal_approval(
-        self: "GatewayRunner", sid: str, message: str, decision: Dict[str, Any]
-    ) -> Optional[str]:
+    def _auto_goal_approval(self: "GatewayRunner", sid: str, message: str) -> Optional[str]:
         """approval + confidence: resume a paused goal (no papercut); otherwise treat as task."""
         from hermes_cli.goals import GoalManager
 
@@ -225,11 +173,9 @@ class GatewayGoalAutoMixin:
             mgr.resume()
             logger.info("auto-goal: approval resumed paused goal for session %s", sid)
             return None
-        return self._auto_goal_start_or_append(sid, message, decision)
+        return self._auto_goal_start_or_append(sid, message)
 
-    def _auto_goal_chase(
-        self: "GatewayRunner", sid: str, message: str, decision: Dict[str, Any]
-    ) -> Optional[str]:
+    def _auto_goal_chase(self: "GatewayRunner", sid: str, message: str) -> Optional[str]:
         """chase + confidence: reopen a done/paused goal inside the dedupe window and
         append the not-done note; append to an active goal; otherwise nothing —
         a chase never starts a goal (the ordinary reply answers it). The
@@ -250,10 +196,17 @@ class GatewayGoalAutoMixin:
                 logger.info("auto-goal: chase reopened goal for session %s", sid)
                 return None
         if mgr.is_active():
-            mgr.add_subgoal(note)
+            mgr.add_subgoal(note, new_request=True)
             return None
         logger.info("auto-goal: chase had no goal to resume for session %s", sid)
         return None
+
+    def _human_message_queued(self: "GatewayRunner", source: Any) -> bool:
+        """A typed message already waits for this session, so its own turn gets the check."""
+        key = self._session_key_for_source(source) if source is not None else None
+        adapter = self._adapter_for_source(source) if key else None
+        queued = (getattr(adapter, "_pending_messages", None) or {}).get(key)
+        return queued is not None and not getattr(queued, "internal", False)
 
     # ── 'stop' pause (message arrival) ──────────────────────────────────
 

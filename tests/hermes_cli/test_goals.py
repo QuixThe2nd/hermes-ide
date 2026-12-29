@@ -173,21 +173,13 @@ def test_goal_command_not_user_facing():
 def test_goal_machinery_remains_importable():
     """The goal loop and dispatch machinery survive the /goal registry removal."""
     from hermes_cli.goal_command import dispatch_goal_command  # noqa: F401
-    from hermes_cli.goals import GoalManager, extract_done_when  # noqa: F401
+    from hermes_cli.goals import GoalManager  # noqa: F401
     from hermes_cli.commands import COMMANDS, COMMANDS_BY_CATEGORY
 
     assert "/goal" not in COMMANDS
     assert "/goal" not in COMMANDS_BY_CATEGORY.get("Session", {})
     assert "/subgoal" in COMMANDS  # sibling command remains registered
 
-
-def test_extract_done_when_takes_first_line_verbatim():
-    from hermes_cli.goals import extract_done_when
-
-    assert extract_done_when("fix the cert\nDone when: cert valid AND reloaded") == "cert valid AND reloaded"
-    assert extract_done_when("DONE WHEN: zero public routes") == "zero public routes"
-    assert extract_done_when("done when:") == ""
-    assert extract_done_when("nothing to see here") == ""
 
 # ──────────────────────────────────────────────────────────────────────
 # Auto-pause on consecutive judge parse failures

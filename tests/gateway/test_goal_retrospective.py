@@ -236,7 +236,7 @@ async def _run_turn(
     verdict: Mock | None = None,
 ) -> dict:
     """Drive the real turn boundary; stub only the retrospective Go bridge and judge."""
-    from hermes_cli.goals import GoalContract, GoalManager
+    from hermes_cli.goals import GoalManager
 
     event = event or _event()
     source = event.source
@@ -246,7 +246,6 @@ async def _run_turn(
     initial = {
         "label": initial_label,
         "confidence": initial_confidence,
-        "contract_draft": None,
         "message": event.text,
         "session_id": entry.session_id,
         "last_assistant": "",
@@ -266,10 +265,6 @@ async def _run_turn(
 
     with (
         patch.dict(sys.modules, {"gateway.jev_retrospective": bridge}),
-        patch(
-            "hermes_cli.goals.draft_contract",
-            return_value=GoalContract(outcome="proxy fixed"),
-        ),
         patch.object(GoalManager, "evaluate_after_turn", _judge),
         patch.object(runner, "_defer_goal_status_notice_after_delivery", deferred),
         patch.object(runner, "_post_turn_loop_completion", AsyncMock()),
@@ -359,7 +354,6 @@ async def test_recovered_decision_is_never_applied(runner, hermes_home):
     initial_decision = {
         "label": "chat",
         "confidence": 0.9,
-        "contract_draft": None,
         "message": "anything i gotta do?",
         "session_id": "session-1",
         "last_assistant": "",

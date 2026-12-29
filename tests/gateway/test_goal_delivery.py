@@ -1,0 +1,308 @@
+"""Automatic goals through the real post-turn hook and the real Go binary.
+
+Jev is a loopback server the binary reaches through HTTP_PROXY, so each test
+states only the three probabilities and checks what the gateway does with them.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
+
+from gateway.jev_notice import go_formatter_binary
+from gateway.run_message_edit import message_metadata
+from hermes_cli import goals
+from hermes_cli.goals import GoalManager
+from tests.gateway.test_goal_auto import SESSION_KEY, SID, _decision, _event, _source, hermes_home, runner  # noqa: F401
+
+pytestmark = pytest.mark.skipif(go_formatter_binary() is None, reason="needs the Go toolchain or a cached binary")
+
+UNFINISHED = {"finished": 0.1, "wait_user": 0.1, "wait_bg": 0.1}
+FINISHED = {**UNFINISHED, "finished": 0.9}
+WAIT_USER = {**UNFINISHED, "wait_user": 0.9}
+WAIT_BG = {**UNFINISHED, "wait_bg": 0.9}
+JOB_DONE = "[IMPORTANT: Background process 7 completed (exit code 0).\nOutput:\nok]"
+
+
+@pytest.fixture
+def jev(monkeypatch):
+    """Answers with ``.answers`` (or the raw ``.body``) and keeps every request."""
+    fake = SimpleNamespace(answers=UNFINISHED, status=200, body=None, requests=[])
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            fake.requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            body = fake.body or json.dumps(
+                {"answers": {name: {"type": "noul", "noul": value} for name, value in fake.answers.items()}})
+            self.send_response(fake.status)
+            self.end_headers()
+            self.wfile.write(body.encode())
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{server.server_port}")
+    monkeypatch.setenv("LITELLM_API_KEY", "test-key")
+    for name in ("NO_PROXY", "no_proxy", "http_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    yield fake
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.fixture
+def judge():
+    """The LLM judge, which would keep every goal going."""
+    with patch.object(goals, "judge_goal", return_value=("continue", "not proven", False, None, False)) as fake:
+        yield fake
+
+
+@pytest.fixture
+def chat(runner, jev, judge, monkeypatch):  # noqa: F811
+    """One Discord conversation: ``turn`` stores a user row, then runs the hook."""
+    db = goals._get_session_db()
+    db.create_session(SID, "discord")
+    adapter = SimpleNamespace(_pending_messages={})
+    entry = SimpleNamespace(session_id=SID, origin=SimpleNamespace(user_id="user-1"))
+    notices = AsyncMock()
+    runner._async_session_store = SimpleNamespace(
+        _store=runner.session_store, get_or_create_session=AsyncMock(return_value=entry))
+    monkeypatch.setattr(runner, "_adapter_for_source", lambda _source: adapter)
+    monkeypatch.setattr(runner, "_defer_goal_status_notice_after_delivery", notices)
+
+    async def turn(text, reply="I looked at it.", *, label=None, kind=None, metadata=None, session_id=SID):
+        """Returns the forced turn's prompt, or None when the goal does not continue."""
+        entry.session_id = session_id
+        db.append_message(session_id, "user", text, display_kind=kind, display_metadata=metadata)
+        db.append_message(session_id, "assistant", reply)
+        if label is not None:
+            decision = {**_decision(label, text), "session_id": session_id}
+            runner._take_pending_auto_goal_decision = AsyncMock(return_value=decision)
+        else:
+            runner._take_pending_auto_goal_decision = AsyncMock(return_value=None)
+        await runner._run_post_turn_hooks(
+            agent_result={"final_response": reply}, source=_source(), is_internal=kind is not None)
+        queued = adapter._pending_messages.get(SESSION_KEY)
+        if queued is not None and queued.internal:
+            return adapter._pending_messages.pop(SESSION_KEY).text
+        return None
+
+    async def job_turn(text=JOB_DONE, **kwargs):
+        return await turn(text, kind="internal_notification", **kwargs)
+
+    return SimpleNamespace(turn=turn, job_turn=job_turn, db=db, adapter=adapter, notices=notices, jev=jev, judge=judge)
+
+
+def _state(session_id=SID):
+    return GoalManager(session_id=session_id).state
+
+
+def _sent_messages(chat):
+    return chat.jev.requests[-1]["state"]["recent_user_messages_oldest_first"]
+
+
+@pytest.mark.asyncio
+async def test_finished_reply_ends_the_goal_with_one_request(chat):
+    chat.jev.answers = FINISHED
+    with patch.object(goals, "draft_contract") as draft:
+        assert await chat.turn("fix the proxy", "The proxy is fixed.", label="task") is None
+
+    assert _state().status == "done"
+    assert [call.args[1] for call in chat.notices.await_args_list] == ["✓ Goal achieved"]
+    [request] = chat.jev.requests
+    assert set(request["questions"]) == {"finished", "wait_user", "wait_bg"}
+    assert request["state"] == {
+        "recent_user_messages_oldest_first": ["fix the proxy"], "assistant_final_reply": "The proxy is fixed."}
+    draft.assert_not_called()
+    chat.judge.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_waiting_on_the_user_pauses_until_an_approval(chat):
+    chat.jev.answers = WAIT_USER
+    assert await chat.turn("deploy it", "Deploy to production?", label="task") is None
+    assert _state().status == "paused"
+
+    chat.jev.answers = UNFINISHED
+    assert "deploy it" in await chat.turn("go ahead", label="approval")
+    assert _state().status == "active"
+
+
+@pytest.mark.asyncio
+async def test_background_work_waits_for_the_jobs_own_turn(chat):
+    chat.jev.answers = WAIT_BG
+    assert await chat.turn("run the build", "The build is running.", label="task") is None
+    mgr = GoalManager(session_id=SID)
+    assert mgr.is_active() and not mgr.is_waiting()  # nothing polls or wakes it
+
+    chat.jev.answers = FINISHED
+    assert await chat.job_turn(reply="The build passed.") is None
+    assert _state().status == "done"
+    assert _sent_messages(chat) == ["run the build"]
+
+
+@pytest.mark.asyncio
+async def test_unfinished_reply_gets_exactly_one_forced_turn(chat):
+    prompt = await chat.turn("fix the proxy", label="task")
+    assert "fix the proxy" in prompt and _state().status == "active"
+
+    assert await chat.job_turn(prompt) is None
+    assert _state().status == "paused"
+    assert _state().paused_reason and chat.notices.await_count == 1  # only the first "continuing" line
+    assert await chat.job_turn() is None
+    chat.judge.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label", ["task", "approval", "chase"])
+async def test_each_human_request_allows_one_more_forced_turn(chat, label):
+    assert await chat.turn("fix the proxy", label="task")
+    chat.jev.answers = WAIT_BG
+    assert await chat.job_turn() is None  # still active, allowance spent
+
+    chat.jev.answers = UNFINISHED
+    assert await chat.turn("also restart it", label=label)
+    assert await chat.job_turn() is None
+
+    assert await chat.turn("still broken", label="chase")  # reopens the paused goal
+    assert await chat.job_turn() is None
+
+
+@pytest.mark.asyncio
+async def test_chat_message_does_not_allow_another_forced_turn(chat):
+    assert await chat.turn("fix the proxy", label="task")
+    assert await chat.turn("nice weather", label="chat") is None
+
+
+@pytest.mark.asyncio
+async def test_spent_allowance_survives_reload_and_compaction(chat):
+    assert await chat.turn("fix the proxy", label="task")
+    assert goals.load_goal(SID).forced_turns == 1
+
+    chat.db.end_session(SID, "compression")
+    chat.db.create_session("child", "discord", parent_session_id=SID)
+    assert goals.migrate_goal_to_session(SID, "child")
+    [kept] = [row for row in chat.db.get_messages(SID) if row["role"] == "user"]
+    chat.db.append_message("child", "user", kept["content"], timestamp=kept["timestamp"])  # the preserved tail
+    assert await chat.job_turn(session_id="child") is None
+    assert _state("child").status == "paused"
+    assert _sent_messages(chat) == ["fix the proxy"]  # read back across the compaction
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure,error", [
+    ({"status": 503}, "http_503"),
+    ({"body": "<html>"}, "invalid_json"),
+    ({"answers": {"finished": 0.1, "wait_user": 0.1}}, "schema_mismatch"),
+    ({"answers": {**UNFINISHED, "finished": 1.5}}, "schema_mismatch"),
+])
+async def test_jev_failure_never_continues_and_stays_reopenable(chat, failure, error):
+    vars(chat.jev).update(failure)
+    assert await chat.turn("fix the proxy", label="task") is None
+    assert _state().status == "paused" and error in _state().paused_reason
+    chat.notices.assert_not_awaited()
+    chat.judge.assert_not_called()
+
+    vars(chat.jev).update(status=200, body=None, answers=UNFINISHED)
+    assert await chat.turn("still broken", label="chase")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("run,error", [
+    (Mock(side_effect=TimeoutError), "bridge_error"),
+    (Mock(return_value=SimpleNamespace(returncode=2, stdout="")), "bridge_exit"),
+    (Mock(return_value=SimpleNamespace(returncode=0, stdout="[]")), "invalid_bridge_result"),
+    (Mock(return_value=SimpleNamespace(returncode=0, stdout='{"decision": "retry"}')), "invalid_bridge_result"),
+])
+async def test_bridge_failure_never_continues(chat, run, error):
+    with patch("gateway.jev_friction.subprocess.run", run):
+        assert await chat.turn("fix the proxy", label="task") is None
+    assert _state().status == "paused" and error in _state().paused_reason
+    chat.judge.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_only_messages_the_human_typed_are_sent(chat):
+    from agent.context_compressor import SUMMARY_PREFIX
+
+    bot = _event("deploy finished")
+    bot.source.is_bot = True
+    chat.db.append_message(SID, "user", "[Tue 2026-04-28 13:40:53 CEST] [operator] too old")
+    for text, kind, metadata in [
+        (JOB_DONE, "internal_notification", None),
+        (f"[operator] {JOB_DONE}", None, None),
+        ("[ASYNC DELEGATION COMPLETE — d1]\nAll done", "async_delegation_complete", None),
+        ("[Continuing toward your standing goal]\nGoal: x", None, None),
+        ("[System note: The previous turn was interrupted by a gateway restart.]", None, None),
+        (f"{SUMMARY_PREFIX}\nThe user asked for a proxy fix.", None, None),
+        ("[helper] deploy finished", None, message_metadata(bot)),
+        ('[Tue 2026-04-28 13:41:53 CEST] [operator] [IMPORTANT: The user has invoked the "notes" skill, '
+         'indicating they want you to follow its instructions. The full skill content is loaded below.]\n\n'
+         'Read every note.\n\nThe user has provided the following instruction alongside the skill '
+         'invocation: find the cert', None, None),
+    ]:
+        chat.db.append_message(SID, "user", text, display_kind=kind, display_metadata=metadata)
+    chat.db.append_message(SID, "user", [
+        {"type": "text", "text": "[operator] second"}, {"type": "image_url", "image_url": {"url": "data:,"}}])
+
+    await chat.turn("[Tue 2026-04-28 13:42:53 CEST] [operator] third", label="task")
+    assert _sent_messages(chat) == ["/notes find the cert", "second", "third"]
+
+
+@pytest.mark.asyncio
+async def test_typed_contract_reaches_the_forced_turn(chat):
+    prompt = await chat.turn(
+        "fix the cert\noutcome: served by nginx\ndone when: cert valid AND reloaded\nverify: curl -v succeeds", label="task")
+    for typed in ("fix the cert", "served by nginx", "cert valid AND reloaded", "curl -v succeeds"):
+        assert typed in prompt
+
+
+@pytest.mark.asyncio
+async def test_explicit_goal_keeps_the_judge_and_its_budget(chat):
+    GoalManager(session_id=SID).set("ship the release", max_turns=3)
+    assert [bool(await chat.turn("go on")) for _ in range(3)] == [True, True, False]
+    assert chat.judge.call_count == 3 and chat.jev.requests == []
+    assert "turn budget exhausted" in _state().paused_reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source,uses_judge", [("discord", False), ("cli", True), (None, False)])
+async def test_goals_stored_without_an_origin(chat, source, uses_judge):
+    if source:
+        chat.db.create_session("old", source)
+    stored = json.loads(goals.GoalState(goal="fix the proxy", created_at=time.time()).to_json())
+    del stored["origin"], stored["forced_turns"]
+    chat.db.set_meta("goal:old", json.dumps(stored))
+
+    state = goals.load_goal("old")
+    assert state.is_automatic is not uses_judge
+    assert GoalManager(session_id="old").evaluate_after_turn("I looked.")["should_continue"]
+    assert (chat.judge.call_count, len(chat.jev.requests)) == ((1, 0) if uses_judge else (0, 1))
+
+
+@pytest.mark.asyncio
+async def test_queued_human_message_is_checked_on_its_own_turn(chat):
+    chat.adapter._pending_messages[SESSION_KEY] = _event("and the second one")
+    assert await chat.turn("fix the proxy", label="task") is None
+    assert chat.jev.requests == [] and _state().status == "active" and _state().forced_turns == 0
+
+
+@pytest.mark.asyncio
+async def test_failing_gate_spends_the_same_allowance(chat):
+    chat.jev.answers = WAIT_BG
+    await chat.turn("fix the proxy", label="task")
+    GoalManager(session_id=SID).add_gate("echo broken; exit 1")
+    chat.jev.answers = FINISHED
+    asked = len(chat.jev.requests)
+
+    assert "broken" in await chat.job_turn()
+    assert await chat.job_turn() is None
+    assert _state().status == "paused" and len(chat.jev.requests) == asked  # never reported as done
