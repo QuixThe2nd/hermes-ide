@@ -69,6 +69,14 @@ class TestCLIQuickCommands:
         printed = self._printed_plain(cli.console.print.call_args[0][0])
         assert printed == "overridden"
 
+    def test_quick_command_takes_priority_over_prompt_rewrite_builtin(self):
+        """`/s` ships as a prompt-rewrite builtin, but a user's own `s` quick command
+        keeps the name (same precedence as the gateway)."""
+        cli = self._make_cli({"s": {"type": "exec", "command": "echo status-shortcut"}})
+        assert cli.process_command("/s") is True
+        printed = self._printed_plain(cli.console.print.call_args[0][0])
+        assert printed == "status-shortcut"
+
 
 
 

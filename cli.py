@@ -3156,10 +3156,15 @@ class HermesCLI(CLIProcessNotificationsMixin, CLIAgentSetupMixin, CLICommandsMix
         cmd_original = command.strip()
 
         # Aliases resolve via the central registry (hermes_cli/commands.py).
-        from hermes_cli.commands import resolve_command as _resolve_cmd
+        from hermes_cli.commands import PROMPT_REWRITE_COMMANDS, resolve_command as _resolve_cmd
         _base_word = cmd_lower.split()[0].lstrip("/")
         _cmd_def = _resolve_cmd(_base_word)
         canonical = _cmd_def.name if _cmd_def else _base_word
+
+        # A user quick command keeps a prompt-rewrite builtin's name (/reframe, /sharpen, /s only
+        # enrich the next turn, and "s" is a common status alias). Same precedence as the gateway.
+        if canonical in PROMPT_REWRITE_COMMANDS and _base_word in (self.config.get("quick_commands") or {}):
+            return self._process_unregistered_slash(cmd_original, cmd_lower)
 
         # Observer-only pre_command plugin hook (return values ignored; never raises).
         if _cmd_def is not None:
