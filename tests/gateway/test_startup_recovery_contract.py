@@ -60,3 +60,17 @@ async def test_python_decides_the_shared_table(case, tmp_path, monkeypatch):
     assert ("recover" if entry.resume_pending else "discard") == case["expect_mode"]
     assert entry.active_turn_token is None
     assert not marker.exists()
+
+
+_CLAIM_TABLE = Path(__file__).resolve().parents[2] / "internal" / "startuprecovery" / "testdata" / "claim_cases.json"
+
+
+def _claim_cases():
+    return json.loads(_CLAIM_TABLE.read_text(encoding="utf-8"))["cases"]
+
+
+@pytest.mark.parametrize("case", _claim_cases(), ids=lambda c: c["name"])
+def test_should_retry_claim_matches_go(case):
+    from gateway import run_turn_recovery
+
+    assert run_turn_recovery.should_retry_claim(case["claim"]) == case["expect_retry"]
