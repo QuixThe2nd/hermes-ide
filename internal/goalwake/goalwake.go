@@ -80,7 +80,8 @@ type Decision struct {
 	Memory Memory `json:"memory"`
 	// Next replaces the stored wait: at once to park the goal, or when its turn
 	// launches to wake it.
-	Next *Barrier `json:"next,omitempty"`
+	Next *Barrier  `json:"next,omitempty"`
+	Turn *TurnPlan `json:"turn,omitempty"`
 }
 
 // Response holds one decision per requested goal, in order.
@@ -144,7 +145,8 @@ func (req Request) decide(goal Goal) (Decision, error) {
 	if req.Now < memory.CountedRefusal+retryDelay(memory.Refusals) {
 		return answer(Wait, "the last turn was refused", nil)
 	}
-	return answer(Wake, "the wait ended", wait.released())
+	return Decision{Key: goal.Key, Action: Wake, Reason: "the wait ended", Memory: memory,
+		Next: wait.released(), Turn: wakeTurnPlan()}, nil
 }
 
 // resumedElsewhere names what will resume the goal without a wake, or "".

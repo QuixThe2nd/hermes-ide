@@ -9,8 +9,8 @@ import (
 )
 
 type answer struct {
-	Key, Action  string
-	Memory, Next json.RawMessage
+	Key, Action        string
+	Memory, Next, Turn json.RawMessage
 }
 
 // Stored goals as hermes_cli/goals.py writes them, with fields the decision
@@ -46,6 +46,29 @@ const (
 	restarted = `{"me":8,"home":"/home/a","recorded":0,"predecessor":0,"confirmed":[7],"successors":[` +
 		`{"pid":8,"start_time":1,"gateway_home":"/home/a","predecessor_pid":7,"state":"attached"}]}`
 )
+
+func TestRunPlansOnlyAdmittedWakes(t *testing.T) {
+	wake := pass(t, 100, quiet, timed, idle)
+	var turn struct {
+		IdleOnly  bool `json:"idle_only"`
+		LocalOnly bool `json:"local_only"`
+		Proxy     struct {
+			RestoreOn map[string]string `json:"restore_on"`
+		}
+	}
+	if err := json.Unmarshal(wake.Turn, &turn); err != nil || !turn.IdleOnly || !turn.LocalOnly {
+		t.Fatalf("wake cannot safely be admitted: %s (%v)", wake.Turn, err)
+	}
+	if turn.Proxy.RestoreOn["503"] != "gateway_draining" || turn.Proxy.RestoreOn["429"] != "rate_limit_exceeded" || len(turn.Proxy.RestoreOn) != 2 {
+		t.Fatalf("proxy must restore only on native admission refusals: %v", turn.Proxy.RestoreOn)
+	}
+	busy := strings.Replace(idle, `"busy":false`, `"busy":true`, 1)
+	for _, goal := range []string{busy, strings.Replace(idle, `"workers":{}`, `"workers":{"worker":0}`, 1)} {
+		if got := pass(t, 100, quiet, timed, goal); got.Action == "wake" || got.Turn != nil {
+			t.Fatalf("%s must not start a turn: %+v", goal, got)
+		}
+	}
+}
 
 // The gateway stamps refused_at into the memory object itself and returns the
 // rest unread, so the wire names are a contract with gateway/goal_wake.py.

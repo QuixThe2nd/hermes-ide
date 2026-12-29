@@ -134,11 +134,16 @@ over, so code that only asks opens the goal with `GoalManager(..., read_only=Tru
 owes the chat its completion turn is left to that turn, for at most 30 minutes; so is one that an older
 or newer gateway of this home may own. Without a Go toolchain parked goals wait for the next message.
 
-A wake is only for an idle chat (`needs_idle_chat`). It is never queued, merged with another event or
-handed to another gateway, where a veto would take a user message or a background result with it or come
-too late. A chat that is busy at any point before the launch refuses the wake, the goal stays parked and a
-later pass offers it again. A proxied turn has no launch, so `claim_turn` ends the wait before the request,
-and the wait is restored if the proxy does not accept it.
+Go attaches an idle-only, local-only plan to each wake. The adapter and runner check live chat
+ownership; a busy chat refuses the wake without queueing it or merging independent inputs. The
+hub can register session ownership, but never receives the wake payload or its callback.
+
+For proxy turns, the plan claims the goal by compare-and-swap immediately before POST, without
+following redirects. A failed claim sends nothing. Only the native pre-launch drain or concurrency
+error can restore the wait, and only if the released row is still current. A bare status or lost
+connection proves nothing; do not replay a possibly accepted wake or send a synthetic goal reply.
+Independent results use their own settlement. This is not exactly-once delivery: a crash between
+claim and send (or between definite rejection and restore) can leave an unparked goal with no turn.
 
 ## Fleet version verification
 

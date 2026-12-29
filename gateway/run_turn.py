@@ -25,7 +25,7 @@ from gateway.context_injection_labels import tag_turn_note
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome
 from gateway.platforms.event import (
-    MessageEvent, awaits_turn, claim_turn, settle_finished_event, settle_replay_completion)
+    MessageEvent, awaits_turn, settle_finished_event, settle_replay_completion)
 from gateway.response_filters import display_kind_for_event, is_machinery_display_kind
 from gateway.run_message_edit import message_metadata
 from gateway.warning_notifications import diagnostic_metadata, diagnostic_turn_muted, diagnostic_wake_muted
@@ -5437,13 +5437,23 @@ class GatewayTurnMixin:
         from gateway.run import logger
 
         from gateway.run import _GATEWAY_PROXY_SSE_BUFFER_MAX_CHARS
+        from gateway.run_turn_proxy import reserve_proxy_turn, restore_proxy_refusal
+        from gateway.run_turn_runner import withdrawn_turn_result
+
+        proxy_plan = (getattr(turn_event, "_gateway_turn_plan", None) or {}).get("proxy")
+        if getattr(turn_event, "_gateway_replay_returned", False):
+            return withdrawn_turn_result()
         try:
             from aiohttp import ClientSession as _AioClientSession, ClientTimeout
         except ImportError:
+            if proxy_plan:
+                return withdrawn_turn_result()
             return self._proxy_error_result("⚠️ Proxy mode requires aiohttp. Install with: pip install aiohttp")
 
         proxy_url = self._get_proxy_url()
         if not proxy_url:
+            if proxy_plan:
+                return withdrawn_turn_result()
             return self._proxy_error_result("⚠️ Proxy URL not configured (GATEWAY_PROXY_URL or gateway.proxy_url)")
 
         # The proxy key is a per-profile credential: honor the installed secret scope under multiplex.
@@ -5458,11 +5468,6 @@ class GatewayTurnMixin:
                 proxy_key = os.getenv("GATEWAY_PROXY_KEY", "").strip()
         except Exception:
             proxy_key = os.getenv("GATEWAY_PROXY_KEY", "").strip()
-
-        # The proxy has the text as soon as it is asked, so the event's owner is asked first.
-        if not claim_turn(turn_event):
-            from gateway.run_turn_runner import withdrawn_turn_result
-            return withdrawn_turn_result()
 
         _run_still_current = self._run_still_current_fn(session_key, run_generation)
 
@@ -5536,12 +5541,21 @@ class GatewayTurnMixin:
             # (DNS fail, firewall, remote down) fails fast instead of hanging on the OS default.
             _timeout = ClientTimeout(total=0, sock_read=1800, sock_connect=30)
             async with _AioClientSession(timeout=_timeout) as session:
-                async with session.post(f"{proxy_url}/v1/chat/completions", json=body, headers=headers) as resp:
+                restore = None
+                if proxy_plan:
+                    if not _run_still_current() or (restore := reserve_proxy_turn(turn_event)) is None:
+                        return withdrawn_turn_result()
+                options = {"allow_redirects": False} if proxy_plan else {}
+                async with session.post(f"{proxy_url}/v1/chat/completions", json=body, headers=headers, **options) as resp:
                     if resp.status != 200:
                         error_text = await resp.text()
                         logger.warning("Proxy error (%d) from %s: %s", resp.status, proxy_url, error_text[:500])
+                        if restore is not None:
+                            restore_proxy_refusal(restore, proxy_plan["restore_on"], resp.status, error_text)
+                            return withdrawn_turn_result()
                         return self._proxy_error_result(f"⚠️ Proxy error ({resp.status}): {error_text[:300]}")
-                    settle_replay_completion(turn_event, ProcessingOutcome.SUCCESS)
+                    if restore is None:
+                        settle_replay_completion(turn_event, ProcessingOutcome.SUCCESS)
 
                     buffer = ""
                     async for chunk in resp.content.iter_any():
@@ -5572,6 +5586,8 @@ class GatewayTurnMixin:
                             "(%d chars received)", proxy_url, len(full_response),
                         )
                         if not full_response:
+                            if proxy_plan:
+                                return withdrawn_turn_result()
                             return self._proxy_error_result(
                                 "⚠️ Proxy connection closed before the response completed")
         except asyncio.CancelledError:
@@ -5579,6 +5595,8 @@ class GatewayTurnMixin:
         except Exception as e:
             logger.error("Proxy connection error to %s: %s", proxy_url, e)
             if not full_response:
+                if proxy_plan:
+                    return withdrawn_turn_result()
                 return self._proxy_error_result(f"⚠️ Proxy connection error: {e}")
             # Partial response — return what we got
         finally:
@@ -5593,6 +5611,8 @@ class GatewayTurnMixin:
         _elapsed = time.time() - _start
         if not _run_still_current():
             return _stale_result("result")
+        if proxy_plan and not full_response:
+            return withdrawn_turn_result()
         logger.info(
             "proxy response: url=%s session=%s time=%.1fs response=%d chars",
             proxy_url, (session_id or "")[:20], _elapsed, len(full_response),

@@ -21,6 +21,7 @@ from tests.gateway.test_proxy_mode import _FakeSession, _FakeSSEResponse
 from tests.gateway.test_queued_followup_processing_hooks import _install_fake_agent
 from tests.gateway.test_restart_background_accounting import _watch
 from tools import process_registry
+from tools.async_delegation import get_durable_delegation
 
 ARRIVALS = [("user",), ("result",), ("user", "result"), ("result", "user")]
 
@@ -96,7 +97,8 @@ def proxy(chat, monkeypatch):
     class Remote(_FakeSession):
         def post(self, _url, json, **_kwargs):
             chat.receives(json["messages"][-1]["content"])
-            return _FakeSSEResponse(self.status, ['data: {"choices": [{"delta": {"content": "ok"}}]}\n', "data: [DONE]\n"])
+            return _FakeSSEResponse(self.status, ['data: {"choices": [{"delta": {"content": "ok"}}]}\n', "data: [DONE]\n"],
+                                    error_text='{"error":{"code":"gateway_draining"}}' if self.status == 503 else "")
 
     monkeypatch.setenv("GATEWAY_PROXY_URL", "http://proxy.invalid")
     monkeypatch.setattr("aiohttp.ClientSession", lambda **_kwargs: Remote(None))
@@ -181,14 +183,63 @@ async def test_what_the_proxy_does_not_accept_is_offered_again(chat, proxy, kind
 
 
 @pytest.mark.asyncio
+async def test_result_queued_behind_rejected_proxy_wake_retries_independently(chat, proxy):
+    proxy.status = 503
+    await chat.tick(drain=False)
+    await chat.arrive("result")
+    await chat.finish()
+    assert chat.turns == ["wake", "result"]
+    assert chat.parked()
+    assert get_durable_delegation("result")["delivery_state"] == "pending"
+
+    proxy.status = 200
+    await _watch(chat.runner, until=lambda: len(chat.turns) == 3)
+    await chat.finish()
+    await _watch(chat.runner)
+    assert chat.turns == ["wake", "result", "result"]
+    assert get_durable_delegation("result")["delivery_state"] == "delivered"
+    assert chat.bot.send.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["before-headers", "after-headers", "unmarked-503"])
+async def test_unconfirmed_proxy_wake_is_not_replayed(chat, proxy, monkeypatch, failure):
+    from aiohttp import ServerDisconnectedError
+
+    class Disconnect(_FakeSSEResponse):
+        async def __aenter__(self):
+            if failure == "before-headers":
+                raise ServerDisconnectedError()
+            return self
+
+        async def iter_any(self):
+            raise ServerDisconnectedError()
+            yield  # aiohttp's body iterator is an async generator
+
+    def post(_self, _url, json, **_kwargs):
+        chat.receives(json["messages"][-1]["content"])
+        return Disconnect(503 if failure == "unmarked-503" else 200)
+
+    monkeypatch.setattr(proxy, "post", post)
+    await chat.tick(drain=False)
+    await chat.finish()
+    assert not chat.parked()
+    chat.bot.send.assert_not_awaited()
+    chat.clock.ahead += 60
+    await chat.tick(drain=False)
+    await chat.finish()
+    assert chat.turns == ["wake"]
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("client", [DiscordHubClientAdapter, MatrixHubClientAdapter])
 async def test_wake_for_a_chat_of_the_next_gateway_is_not_sent_there(client):
     adapter, event = client(PlatformConfig(token="fake")), MessageEvent(text="wake", source=SOURCE, internal=True)
     adapter.gateway_runner = SimpleNamespace(_draining=True)
     adapter._call = AsyncMock(return_value={"owner": "next", "version": 1})
-    event._gateway_replay_completion = goal_wake._Wait("s", "", goals.GoalState("ship it"), "", SOURCE, adapter, {})
+    event._gateway_turn_plan = {"local_only": True}
     await adapter.handle_message(event)
     assert not event._gateway_accepted and [call.args[0] for call in adapter._call.await_args_list] == ["register"]
+    assert set(adapter._call.await_args.args[1]) == {"session_key"}
 
 
 @pytest.mark.asyncio

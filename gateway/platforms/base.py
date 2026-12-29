@@ -294,8 +294,8 @@ from gateway.config import Platform, PlatformConfig
 from gateway.platforms.helpers import fence_state_after
 from gateway.edit_rollback import merge_parts
 from gateway.platforms.event import (
-    MessageEvent, MessageType, ProcessingOutcome, awaits_turn, is_pending_edit, needs_idle_chat,
-    settle_finished_event, settle_replay_completion)
+    MessageEvent, MessageType, ProcessingOutcome, awaits_turn, is_pending_edit,
+    settle_finished_event, settle_replay_completion, turn_constraint)
 from gateway.warning_notifications import diagnostic_wake_muted
 from gateway.session import SessionSource, build_session_key
 from gateway.session_transcript import TranscriptReadError
@@ -3381,7 +3381,7 @@ class BasePlatformAdapter(ABC):
         if session_key in self._active_sessions:
             self._heal_stale_session_lock(session_key)
         if session_key in self._active_sessions:
-            if not needs_idle_chat(event):
+            if not turn_constraint(event, "idle_only"):
                 await self._handle_message_while_active(event, session_key)
             return
         # Guard installed synchronously BEFORE the task spawns so a second message can't race in.

@@ -27,7 +27,7 @@ logger = logging.getLogger("gateway.run")
 
 _HELPER = HelperBinary(
     module="goalwake", build_target="./cmd/goalwake", cache_dir="goalwake", binary_stem="goalwake",
-    sources=("goalwake.go", "barrier.go", "gateways.go", "cmd/goalwake/main.go", "../workstart/goal_hold.go"),
+    sources=("goalwake.go", "barrier.go", "gateways.go", "turn.go", "cmd/goalwake/main.go", "../workstart/goal_hold.go"),
     label="goal wake helper",
     failure_hint="parked goals wait for the next message until a Go toolchain is available",
 )
@@ -46,8 +46,8 @@ class _Wait:
     memory: Dict[str, float]
     # The agent thread settles outside the profile scope.
     scope: contextvars.Context = dataclasses.field(default_factory=contextvars.copy_context)
-    needs_turn = idle_only = True
-    claimed = False
+    turn: Optional[dict] = None
+    needs_turn = True
 
     def busy(self, runner) -> bool:
         return self.key in runner._running_agents or self.key in self.adapter._active_sessions
@@ -59,17 +59,15 @@ class _Wait:
             logger.warning("goal wake: could not store the goal of %s", self.session_id, exc_info=True)
             return False
 
-    def claim(self) -> bool:
-        self.claimed = self._swap(self.row, self.state)
-        return self.claimed
-
     def __call__(self, outcome: ProcessingOutcome) -> bool:
-        won = outcome is ProcessingOutcome.SUCCESS and (self.claimed or self.claim())
-        if not won:
-            if self.claimed:  # but no agent took the turn, so the goal waits again
-                self._swap(self.state.to_json(), GoalState.from_json(self.row, session_id=self.session_id))
-            self.memory["refused_at"] = time.time()
-        return won
+        if outcome is ProcessingOutcome.SUCCESS and self._swap(self.row, self.state):
+            return True
+        self.memory["refused_at"] = time.time()
+        return False
+
+    def restore(self) -> None:
+        self._swap(self.state.to_json(), GoalState.from_json(self.row, session_id=self.session_id))
+        self.memory["refused_at"] = time.time()
 
 
 async def _parked_goals(runner, profile: str) -> List[_Wait]:
@@ -135,6 +133,8 @@ def _decide(runner, waits: List[_Wait]) -> List[_Wait]:
         wait.state = dataclasses.replace(wait.state, **answer.get("next", {}))
         if answer["action"] == "park":
             replace_goal(wait.session_id, wait.row, wait.state)
+        elif answer["action"] == "wake":
+            wait.turn = answer["turn"]
     return [wait for wait, answer in zip(waits, answers) if answer["action"] == "wake"]
 
 
@@ -147,6 +147,7 @@ async def _start_turn(runner, wait: _Wait) -> None:
     event.message_id = await runner.async_session_store.get_session_metadata(wait.key, "_last_user_message_id", None)
     event.metadata = {"gateway_session_key": wait.key, "gateway_session_id": wait.session_id,
                       "gateway_session_strict": True}
+    event._gateway_turn_plan = wait.turn
     event._gateway_replay_completion = wait
     logger.info("goal wake: resuming the goal of %s in %s", wait.session_id, wait.key)
     try:

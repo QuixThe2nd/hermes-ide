@@ -19,7 +19,7 @@ from contextlib import suppress
 from gateway.config import Platform
 from gateway.platforms.base import DeferredReply, EphemeralReply
 from gateway.platforms.event import (
-    MessageEvent, MessageType, ProcessingOutcome, awaits_turn, is_pending_edit, needs_idle_chat, settle_replay_completion)
+    MessageEvent, MessageType, ProcessingOutcome, awaits_turn, is_pending_edit, settle_replay_completion, turn_constraint)
 from gateway.run_common import _UNSET
 from gateway.run_inbound_unauthorized import (
     PAIRING_RATE_LIMITED_REPLY, UnauthorizedOwnerNotifier, pairing_code_reply, pairing_profile_arg,
@@ -1749,7 +1749,7 @@ class GatewayInboundMixin:
             # consumes the claim and falls through to the cold path below —
             # queueing it behind its own sentinel orphaned the resume. A real
             # live agent (not the sentinel) still owns the busy path.
-            if needs_idle_chat(event):
+            if turn_constraint(event, "idle_only"):
                 return None
             # Resolve the command once; every command's mid-run behavior is
             # declared on its CommandDef (busy_policy / busy_handler in
