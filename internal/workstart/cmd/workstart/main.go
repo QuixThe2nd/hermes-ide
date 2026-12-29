@@ -1,7 +1,7 @@
 // Command workstart is the production decision engine for the delegate_*
 // work-start delivery-mode contract (internal/workstart).
-// tools/workstart_bridge.py invokes decide, lane_outcome, goal_hold and
-// format; without arguments it replays one shared-table case
+// tools/workstart_bridge.py invokes decide, lane_outcome, goal_adopt,
+// goal_hold and format; without arguments it replays one shared-table case
 // (internal/workstart/testdata/workstart_cases.json) through the Go twin and
 // prints the observable transcript as JSON — the parity contract test
 // (tests/tools/test_workstart_go_contract.py) replays the SAME case through
@@ -46,6 +46,19 @@ func runLaneOutcome(r io.Reader, w io.Writer) error {
 		return fmt.Errorf("decode lane request: %w", err)
 	}
 	return writeJSON(w, workstart.DecideLaneOutcome(req))
+}
+
+// runGoalAdopt picks the outstanding work a starting goal takes over.
+func runGoalAdopt(r io.Reader, w io.Writer) error {
+	var req workstart.GoalAdoptRequest
+	if err := json.NewDecoder(r).Decode(&req); err != nil {
+		return fmt.Errorf("decode goal adoption: %w", err)
+	}
+	adopted, err := workstart.DecideGoalAdoption(req)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, adopted)
 }
 
 func runGoalHold(r io.Reader, w io.Writer) error {
@@ -97,6 +110,8 @@ func main() {
 		err = runDecide(os.Stdin, os.Stdout)
 	case "lane_outcome":
 		err = runLaneOutcome(os.Stdin, os.Stdout)
+	case "goal_adopt":
+		err = runGoalAdopt(os.Stdin, os.Stdout)
 	case "goal_hold":
 		err = runGoalHold(os.Stdin, os.Stdout)
 	case "format":

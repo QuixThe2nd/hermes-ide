@@ -17,6 +17,9 @@ type GoalHoldRequest struct {
 	GoalID   string             `json:"goal_id,omitempty"`
 	Events   []GoalResult       `json:"events,omitempty"`
 	Handled  []string           `json:"handled,omitempty"`
+	// Work dispatched before this goal existed. Its result may have been
+	// queued before the goal could be stamped on it.
+	Adopted []string `json:"adopted,omitempty"`
 }
 
 // GoalResult is the identity carried by the parent turn, not its text.
@@ -51,10 +54,16 @@ func (plan *GoalHold) reconcile(req GoalHoldRequest) map[string]bool {
 	for _, id := range req.Handled {
 		seen[id] = true
 	}
+	adopted := make(map[string]bool, len(req.Adopted))
+	for _, id := range req.Adopted {
+		adopted[id] = true
+	}
 	plan.Ignore = len(req.Events) > 0
 	for _, event := range req.Events {
 		id := event.DelegationID
-		if event.Interim || event.GoalID == "" || event.GoalID != req.GoalID || id == "" || seen[id] {
+		// Adoption only fills in a missing owner; it never overrides one.
+		owned := event.GoalID == req.GoalID || event.GoalID == "" && adopted[id]
+		if event.Interim || req.GoalID == "" || !owned || id == "" || seen[id] {
 			continue
 		}
 		plan.Ignore = false
@@ -64,12 +73,21 @@ func (plan *GoalHold) reconcile(req GoalHoldRequest) map[string]bool {
 	return seen
 }
 
+// waitDeadline is when a wait starting now must end, whatever happens.
+func waitDeadline(now, limit float64) (float64, error) {
+	end := now + limit
+	if now <= 0 || limit <= 0 || math.IsInf(end, 0) || math.IsNaN(end) {
+		return 0, errors.New("invalid goal hold clock or limit")
+	}
+	return end, nil
+}
+
 // DecideGoalHold waits for the last outstanding result, not the first drop
 // in live count. New work gets its own allowance even beside a stale worker.
 func DecideGoalHold(req GoalHoldRequest) (GoalHold, error) {
-	capAt := req.Now + req.Limit
-	if req.Now <= 0 || req.Limit <= 0 || math.IsInf(capAt, 0) || math.IsNaN(capAt) {
-		return GoalHold{}, errors.New("invalid goal hold clock or limit")
+	capAt, err := waitDeadline(req.Now, req.Limit)
+	if err != nil {
+		return GoalHold{}, err
 	}
 	plan := GoalHold{Deadlines: make(map[string]float64, len(req.Live))}
 	handled := plan.reconcile(req)

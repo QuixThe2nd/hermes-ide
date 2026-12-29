@@ -199,10 +199,10 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     reconcile_state_schema(conn)
 
 
-def _transaction():
+def _transaction(*, immediate: bool = False):
     from hermes_cli.sqlite_util import transaction
 
-    return transaction(_connect())
+    return transaction(_connect(), immediate=immediate)
 
 
 def _capture_routing_origin() -> Dict[str, Any]:
@@ -296,9 +296,14 @@ def _prune_durable_records() -> None:
 
 def _persist_completion(event: Dict[str, Any], result: Dict[str, Any]) -> None:
     """Store the result under the process that is about to queue it, which need not be the one that
-    dispatched it: no other process may take the row while this one lives."""
+    dispatched it: no other process may take the row while this one lives. ``event`` takes the goal
+    the row names: one may have adopted it since the caller read the live record."""
     now = time.time()
-    with _DB_LOCK, _transaction() as conn:
+    with _DB_LOCK, _transaction(immediate=True) as conn:
+        owner = conn.execute("""SELECT json_extract(task_json, '$.goal_id') FROM async_delegations
+               WHERE delegation_id=? AND json_valid(task_json)""", (event["delegation_id"],)).fetchone()
+        if owner and owner[0]:
+            event["goal_id"] = owner[0]
         conn.execute("""UPDATE async_delegations SET state=?, completed_at=?, updated_at=?,
                event_json=?, result_json=?, delivery_state='pending', owner_pid=?, owner_started_at=?
                WHERE delegation_id=?
@@ -338,7 +343,7 @@ def record_spawn_log_path(delegation_id: str, log_path: str) -> None:
     if not delegation_id or not str(log_path or "").strip():
         return
     try:
-        with _DB_LOCK, _transaction() as conn:
+        with _DB_LOCK, _transaction(immediate=True) as conn:
             row = conn.execute(
                 "SELECT task_json FROM async_delegations WHERE delegation_id=? AND state='running'",
                 (delegation_id,)).fetchone()
@@ -369,7 +374,7 @@ def recover_abandoned_delegations() -> int:
     """Classify records whose owning process disappeared as outcome unknown; children a multi-child unit had already
     recorded (``record_unit_child``) are replayed with their real results."""
     now, recovered = time.time(), 0
-    with _DB_LOCK, _transaction() as conn:
+    with _DB_LOCK, _transaction(immediate=True) as conn:
         rows = conn.execute("""SELECT delegation_id, origin_session, origin_ui_session_id,
                       parent_session_id, dispatched_at, owner_pid,
                       owner_started_at, task_json, origin_session_id, result_json
@@ -509,13 +514,14 @@ def finalize_inline_delivery(delegation_id: str, status: str) -> bool:
     rail, so a claimed inline result strands a ``running``/``pending`` row.
     This flips it to terminal + delivered so it stops being recovery/replay
     bait and becomes prunable. An already-terminal row (a rail publish owns
-    it) is left untouched.
+    it) is left untouched. The claim, like ``claim_inline_takeover``'s, tells a goal
+    that adopted the unit that no completion event is coming.
     """
     now = time.time()
     with _DB_LOCK, _transaction() as conn:
         cur = conn.execute(
             """UPDATE async_delegations SET state=?, completed_at=COALESCE(completed_at, ?),
-                      updated_at=?, delivery_state='delivered', delivered_at=?
+                      updated_at=?, delivery_state='delivered', delivered_at=?, delivery_claim='inline'
                WHERE delegation_id=? AND state IN ('running','finalizing')""",
             (status, now, now, now, delegation_id),
         )

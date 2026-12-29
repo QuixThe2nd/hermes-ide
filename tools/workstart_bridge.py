@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 _HELPER = HelperBinary(
     module="workstart",
-    sources=("workstart.go", "bridge.go", "goal_hold.go", "replay.go", "cmd/workstart/main.go"),
+    sources=("workstart.go", "bridge.go", "goal_adopt.go", "goal_hold.go", "replay.go", "cmd/workstart/main.go"),
     build_target="./cmd/workstart",
     cache_dir="workstart",
     binary_stem="workstart",
@@ -151,15 +151,27 @@ def _invoke(command: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return out if isinstance(out, dict) else None
 
 
-def goal_hold(live, deadlines, now, limit, *, goal_id, events, handled):
+def goal_adopt(delegations, sessions, now, limit, goal_id=""):
+    """Wait deadlines of the ledger rows a goal takes over, and which of its own need no more waiting."""
+    plan = _invoke("goal_adopt", dict(goal_id=goal_id, delegations=delegations, sessions=sessions, now=now, limit=limit))
+    if plan and isinstance(plan.get("deadlines"), dict):
+        return plan["deadlines"], plan.get("settled") or []
+    own = [d for d in delegations if d["session_id"] and d["session_id"] in sessions]
+    return ({d["delegation_id"]: now + limit for d in own if d["delivery"] == "pending" and not d["goal_id"]},
+            [d["delegation_id"] for d in own
+             if goal_id and d["goal_id"] == goal_id and d["delivery"] in ("inline", "dropped")])
+
+
+def goal_hold(live, deadlines, now, limit, *, goal_id, events, handled, adopted=()):
     """Apply workstart's deadline plan, retaining the bounded wait without a helper."""
-    plan = _invoke("goal_hold", dict(live=list(live), progress=live, deadlines=deadlines, now=now,
-                                     limit=limit, goal_id=goal_id, events=events, handled=handled))
+    plan = _invoke("goal_hold", dict(live=list(live), progress=live, deadlines=deadlines, now=now, limit=limit,
+                                     goal_id=goal_id, events=events, handled=handled, adopted=list(adopted)))
     if (plan and isinstance(plan.get("deadlines"), dict) and isinstance(plan.get("until"), (int, float))
             and isinstance(plan.get("ignore"), bool)):
         return plan["deadlines"], plan["until"], plan.get("handled") or [], plan["ignore"]
     seen = dict.fromkeys(handled)
-    seen.update((e["delegation_id"], None) for e in events if e.get("goal_id") == goal_id
+    seen.update((e["delegation_id"], None) for e in events
+                if (e.get("goal_id") == goal_id or not e.get("goal_id") and e.get("delegation_id") in adopted)
                 and e.get("delegation_id") and not e.get("task_failure_notice"))
     kept = {k: end for k, end in deadlines.items()
             if k != "count-only" and k not in seen and end > now}

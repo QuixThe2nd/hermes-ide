@@ -412,3 +412,272 @@ async def test_goal_judge_sees_only_parent_processes(hermes_home):
         await runner._post_turn_goal_continuation(session_entry=entry, source=src, final_response="ready")
     assert judge.call_args.kwargs["background_processes"] == [parent]
 
+
+@pytest.fixture()
+def workers(hermes_home, monkeypatch):
+    """Dispatches are real; a test runs each worker body at the moment its work should finish."""
+    from concurrent.futures import Future
+    from queue import Queue
+
+    from tools import async_delegation as ad
+    from tools.process_registry import process_registry
+
+    futures, bodies = [], []
+
+    def submit(fn):
+        futures.append(Future())
+        bodies.append(lambda future=futures[-1]: future.set_result(fn()))
+        return futures[-1]
+
+    monkeypatch.setattr(ad, "_get_executor", lambda n: MagicMock(submit=submit))
+    monkeypatch.setattr(ad, "_records", {})
+    monkeypatch.setattr(process_registry, "completion_queue", Queue())
+    yield bodies
+    for future in futures:
+        future.cancel()
+
+
+def _dispatch_lane(session_id):
+    from tools import async_delegation as ad
+
+    handle = ad.dispatch_background_delegation(
+        tool="delegate_backend_dev", result_kind=ad.RESULT_KIND_LANE, goal="build",
+        runner=lambda: {"summary": "built"}, session_key="chat", parent_session_id=session_id)
+    assert handle["status"] == "dispatched"
+    return handle["delegation_id"]
+
+
+def _auto_goal(label, session_id):
+    return {"label": label, "confidence": 0.9, "message": "build it", "session_id": session_id,
+            "contract_draft": {"outcome": "it is built"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start, finish", [
+    ("task", "after"), ("task", "before"), ("task", "after restart"), ("task", "before restart"),
+    ("task", "never"), ("approval", "after"), ("/goal", "after"), ("/goal once compressed", "after"),
+])
+async def test_goal_waits_for_work_dispatched_before_it_started(workers, monkeypatch, start, finish):
+    """The dispatch happens first, so it cannot name the goal its own turn goes on to create."""
+    from queue import Queue
+
+    from hermes_cli import goals
+    from hermes_cli.goal_command import dispatch_goal_command
+    from tools import async_delegation as ad
+    from tools.process_registry import process_registry
+    from tools.process_registry_notifications import delegation_receipt
+
+    runner, adapter, entry, src = _make_runner_with_adapter()
+    sid = dispatcher = entry.session_id
+    if start == "approval":
+        goals.GoalManager(sid).set("build it")
+        goals.GoalManager(sid).pause()
+    if start == "/goal once compressed":
+        db, dispatcher = goals._get_session_db(), f"before-{sid}"
+        db.create_session(dispatcher, source="discord")
+        db.end_session(dispatcher, "compression")
+        db.create_session(sid, source="discord", parent_session_id=dispatcher)
+    unit = _dispatch_lane(dispatcher)
+    now = goals.time.time()
+    monkeypatch.setattr(goals, "time", MagicMock(time=lambda: now))
+
+    async def turn(text, *events, decision=None):
+        await runner._post_turn_goal_continuation(
+            session_entry=entry, source=src, final_response=text, auto_decision=decision,
+            delegation_events=[delegation_receipt(event) for event in events])
+
+    with patch.object(goals, "judge_goal", return_value=("continue", "more", False, None, False)) as judge:
+        if "before" in finish:
+            workers[0]()
+        if start.startswith("/goal"):
+            dispatch_goal_command(goals.GoalManager(sid), "build it", authorize_gate=lambda: None)
+            await turn("dispatched")
+        else:
+            await turn("dispatched", decision=_auto_goal(start, sid))
+        state = goals.load_goal(sid)
+        assert state.status == "active" and state.turns_used == 0
+        judge.assert_not_called()
+        assert not adapter._pending_messages
+        if finish == "never":
+            now += goals._MAX_BARRIER_WAIT_S
+            await turn("no result yet")
+            judge.assert_called_once()
+            return
+        queue = process_registry.completion_queue
+        if "restart" in finish:
+            ad._records.clear()
+            queue = Queue()
+            monkeypatch.setattr("gateway.status._pid_exists", lambda pid: False)
+            assert ad.restore_undelivered_completions(queue) == 1
+            assert queue.queue[0]["goal_id"] == state.goal_id
+        elif finish == "after":
+            workers[0]()
+        result = queue.get_nowait()
+        assert result["delegation_id"] == unit
+        await turn("integrated", result)
+        await turn("replayed", result)
+    judge.assert_called_once()
+    assert judge.call_args.args[1] == "integrated"
+    await _drain_until(lambda: adapter._pending_messages)
+    assert adapter._pending_messages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["another goal", "another session", "another home", "an earlier turn"])
+async def test_new_goal_does_not_wait_for_work_that_is_not_its_own(workers, monkeypatch, tmp_path, owner):
+    from hermes_cli import goals
+    from tools import async_delegation as ad
+
+    runner, _, entry, src = _make_runner_with_adapter()
+    previous = goals.GoalManager(entry.session_id)
+    if owner == "another goal":
+        previous.set("previous goal")
+    with monkeypatch.context() as patched:
+        if owner == "another home":
+            patched.setenv("HERMES_HOME", str(tmp_path / "other"))
+        unit = _dispatch_lane("other" if owner == "another session" else entry.session_id)
+    if owner == "an earlier turn":
+        workers[0]()
+        assert ad.mark_completion_delivered(unit)
+    previous.clear()
+    tag = ad._records[unit]["goal_id"]
+    with patch.object(goals, "judge_goal", return_value=("done", "ok", False, None, False)) as judge:
+        await runner._post_turn_goal_continuation(
+            session_entry=entry, source=src, final_response="answered",
+            auto_decision=_auto_goal("task", entry.session_id))
+    judge.assert_called_once()
+    assert ad._records[unit]["goal_id"] == tag
+
+
+@pytest.mark.parametrize("resumed", ["before", "during", "after"])
+@pytest.mark.parametrize("wait", ["returned", "taken over", "abandoned", "abandoned once finished"])
+def test_foreground_wait_holds_its_goal_only_if_abandoned(workers, resumed, wait):
+    from hermes_cli import goals
+    from tools import async_delegation as ad
+    from tools.process_registry import process_registry
+    from tools.process_registry_notifications import delegation_receipt
+
+    def reached(moment):
+        if moment == resumed:
+            goals.GoalManager("s").resume()
+
+    def turn(text, *events):
+        goals.GoalManager("s").evaluate_after_turn(text, delegation_events=[delegation_receipt(e) for e in events])
+
+    goals.GoalManager("s").set("build it")
+    goals.GoalManager("s").pause()
+    reached("before")
+    ad.register_inline_wait("unit", parent_session_id="s")
+    reached("during")
+    event = {"type": "async_delegation", "delegation_id": "unit", "status": "completed"}
+    if wait == "taken over":
+        ad.drop_inline_wait("unit")
+        assert ad.claim_inline_takeover("unit")
+    elif wait == "abandoned":
+        ad.abandon_inline_wait("unit")
+    else:
+        ad.publish_terminal_event(event, {})
+        if wait == "returned":
+            assert ad.claim_inline_result("unit") and ad.finalize_inline_delivery("unit", "completed")
+            ad.finalize_external_delegation("unit", "completed")
+        else:
+            assert ad.publish_terminal_event(ad.abandon_inline_wait("unit"), {})
+    reached("after")
+    with patch.object(goals, "judge_goal", return_value=("continue", "more", False, None, False)) as judge:
+        turn("waited")
+        if "abandoned" in wait:
+            judge.assert_not_called()
+            if wait == "abandoned":
+                assert ad.publish_terminal_event(event, {})
+            result = process_registry.completion_queue.get_nowait()
+            turn("integrated", result)
+            turn("replayed", result)
+    judge.assert_called_once()
+    assert judge.call_args.args[1] == ("integrated" if "abandoned" in wait else "waited")
+
+
+@pytest.mark.parametrize("ending", ["finished", "abandoned"])
+def test_replayed_result_names_the_goal_that_took_the_work(workers, monkeypatch, ending):
+    """The goal takes the work while its outcome is being stored."""
+    import threading
+    from contextlib import nullcontext
+    from queue import Queue
+
+    from hermes_cli import goals
+    from tools import async_delegation as ad, workstart_bridge
+
+    unit, manager = _dispatch_lane("s"), goals.GoalManager("s")
+    monkeypatch.setattr(workstart_bridge, "_invoke", lambda *args: None)
+    if ending == "finished":
+        store = ad._persist_completion
+        monkeypatch.setattr(ad, "_persist_completion", lambda *args: (manager.set("x"), store(*args)))
+        workers[0]()
+    else:
+        # The goal is in another process, which only the database lock can hold back.
+        monkeypatch.setattr(ad, "_DB_LOCK", nullcontext())
+        other = threading.Thread(target=manager.set, args=("x",))
+        with patch.object(ad, "_owner_alive", lambda *args: other.start() or other.join(1)):
+            assert ad.recover_abandoned_delegations() == 1
+        other.join()
+    assert manager.state.adopted_delegations == [unit]
+    ad._records.clear()
+    replayed = Queue()
+    monkeypatch.setattr("gateway.status._pid_exists", lambda pid: False)
+    assert ad.restore_undelivered_completions(replayed) == 1
+    assert replayed.get_nowait()["goal_id"] == manager.state.goal_id
+
+
+def test_work_taken_while_its_log_is_recorded_keeps_its_goal(workers, monkeypatch):
+    import threading
+    from contextlib import nullcontext
+
+    from hermes_cli import goals
+    from tools import async_delegation as ad, workstart_bridge
+
+    unit, manager = _dispatch_lane("s"), goals.GoalManager("s")
+    monkeypatch.setattr(workstart_bridge, "_invoke", lambda *args: None)
+    # The goal is in another process, which only the database lock can hold back.
+    monkeypatch.setattr(ad, "_DB_LOCK", nullcontext())
+    other = threading.Thread(target=manager.set, args=("x",))
+    with patch.object(ad, "time", MagicMock(time=lambda: other.start() or other.join(1) or 1.0)):
+        ad.record_spawn_log_path(unit, "run.jsonl")
+    other.join()
+    assert manager.state.adopted_delegations == [unit]
+    with ad._transaction() as conn:
+        assert conn.execute("""SELECT json_extract(task_json, '$.goal_id'), json_extract(task_json, '$.log_path')
+                               FROM async_delegations""").fetchall() == [(manager.state.goal_id, "run.jsonl")]
+
+
+def test_goal_does_not_adopt_work_of_a_session_continuing_its_own(workers):
+    from hermes_cli import goals
+
+    db = goals._get_session_db()
+    db.create_session("old", source="discord")
+    db.end_session("old", "compression")
+    db.create_session("new", source="discord", parent_session_id="old")
+    before, after = _dispatch_lane("old"), _dispatch_lane("new")
+    assert goals.GoalManager("old").set("x").adopted_delegations == [before]
+    assert goals.GoalManager("new").set("x").adopted_delegations == [after]
+
+
+def test_goals_adopting_at_once_do_not_share_work(workers):
+    from hermes_cli import goals
+    from tools import async_delegation as ad, async_delegation_goals as adg
+
+    unit = _dispatch_lane("s")
+    decide, winner = adg.goal_adopt, goals.GoalManager("s")
+
+    def outrun(*args):
+        with patch.object(adg, "goal_adopt", decide):
+            winner.set("winner")
+        return decide(*args)
+
+    loser = goals.GoalManager("s")
+    with patch.object(adg, "goal_adopt", outrun):
+        loser.set("loser")
+    assert (winner.state.adopted_delegations, loser.state.adopted_delegations) == ([unit], [])
+    assert ad._records[unit]["goal_id"] == winner.state.goal_id
+    with ad._transaction() as conn:
+        assert conn.execute("SELECT json_extract(task_json, '$.goal_id') FROM async_delegations").fetchall() == [
+            (winner.state.goal_id,)]
+

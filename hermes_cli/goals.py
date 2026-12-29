@@ -373,6 +373,8 @@ class GoalState:
     delegation_hold: bool = False
     goal_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     handled_delegations: List[str] = field(default_factory=list)
+    # Work dispatched before this goal was running. Its result may be queued without a goal ID.
+    adopted_delegations: List[str] = field(default_factory=list)
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False)
@@ -383,6 +385,7 @@ class GoalState:
         raw_subgoals = data.get("subgoals") or []
         deadlines = data.get("delegation_deadlines")
         handled = data.get("handled_delegations")
+        adopted = data.get("adopted_delegations")
         goal_id = data.get("goal_id")
         ints = {k: int(data.get(k) or 0) for k in ("turns_used", "consecutive_parse_failures", "consecutive_transport_failures", "waiting_on_delegations")}
         floats = {k: float(data.get(k) or 0.0) for k in ("created_at", "last_turn_at", "waiting_until", "waiting_since")}
@@ -395,6 +398,7 @@ class GoalState:
             goal=data.get("goal", ""),
             goal_id=goal_id,
             handled_delegations=[i for i in handled if isinstance(i, str) and i] if isinstance(handled, list) else [],
+            adopted_delegations=[i for i in adopted if isinstance(i, str) and i] if isinstance(adopted, list) else [],
             status=data.get("status", "active"),
             max_turns=int(data.get("max_turns") or DEFAULT_MAX_TURNS),
             last_verdict=data.get("last_verdict"),
@@ -1130,6 +1134,31 @@ class GoalManager:
         self._pause_state(paused_reason)
         return _decision("paused", False, None, verdict, reason, message)
 
+    def _adopt_delegations(self) -> None:
+        """Take over what this conversation dispatched without a goal to be stamped on it: before the
+        goal started, or as a foreground wait that was then given up. Work whose result came back
+        inside the turn instead sends no event, so it must stop holding the goal here."""
+        state = self._state
+        try:
+            from tools.async_delegation_goals import adopt_for_goal
+
+            db = _get_session_db()
+            if db is None:
+                return  # the goal itself was not stored
+            sessions = db.get_compression_lineage(self.session_id) or [self.session_id]
+            # Oldest first. A later session continues this one but is not this goal's conversation.
+            sessions = sessions[:sessions.index(self.session_id) + 1]
+            adopted, settled = adopt_for_goal(sessions, state.goal_id, time.time(), _MAX_BARRIER_WAIT_S)
+        except Exception:
+            logger.warning("goal %s: cannot adopt earlier delegations", self.session_id, exc_info=True)
+            return
+        settled = [unit for unit in settled if unit not in state.handled_delegations]
+        if adopted or settled:
+            state.delegation_deadlines.update(adopted)
+            state.adopted_delegations.extend(adopted)
+            state.handled_delegations.extend(settled)
+            self._save()
+
     def set(self, goal: str, *, max_turns: Optional[int] = None, contract: Optional[GoalContract] = None) -> GoalState:
         goal = (goal or "").strip()
         if not goal:
@@ -1139,7 +1168,10 @@ class GoalManager:
             max_turns=int(max_turns) if max_turns else self.default_max_turns,
             contract=contract if contract is not None else GoalContract(),
         )
-        return self._save()
+        # Saved first: work must never be stamped with a goal that is not stored.
+        self._save()
+        self._adopt_delegations()
+        return self._state
 
     def set_contract(self, contract: GoalContract) -> Optional[GoalState]:
         """Attach or replace the completion contract on the active goal."""
@@ -1164,7 +1196,9 @@ class GoalManager:
         self._state.clear_wait()   # resuming starts fresh
         if reset_budget:
             self._state.turns_used = 0
-        return self._save()
+        self._save()
+        self._adopt_delegations()
+        return self._state
 
     def clear(self) -> None:
         if self._state is None:
@@ -1414,7 +1448,8 @@ class GoalManager:
 
             deadlines, until, handled, ignore = goal_hold(
                 live, state.delegation_deadlines, time.time(), _MAX_BARRIER_WAIT_S,
-                goal_id=state.goal_id, events=events, handled=state.handled_delegations)
+                goal_id=state.goal_id, events=events, handled=state.handled_delegations,
+                adopted=state.adopted_delegations)
             if ignore:
                 return True
             if handled != state.handled_delegations:
@@ -1492,6 +1527,7 @@ class GoalManager:
             if state and state.status == "paused" and delegation_events:
                 self._hold_for_delegations(state, 0, delegation_events, explicit=True)
             return _decision(state.status if state else None, False, None, "inactive", "no active goal", "")
+        self._adopt_delegations()
 
         # Only turn evaluation can release a delegation hold early: an idle poll
         # must not enqueue a continuation ahead of the worker's completion event.
