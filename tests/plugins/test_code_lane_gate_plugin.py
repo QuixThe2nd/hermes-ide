@@ -413,6 +413,49 @@ class TestBlocking:
         args = {"code": "shutil.copyfile(src, 'app.py')\n"}
         _assert_block(mod._on_pre_tool_call(tool_name="execute_code", args=args))
 
+    @pytest.mark.parametrize(
+        "code, blocks",
+        [
+            (
+                "import shutil, sqlite3, pathlib\n"
+                "tmp = pathlib.Path('/tmp/probe')\n"
+                'shutil.copy2(src, tmp / "c.sqlite")\n'
+                'con = sqlite3.connect(f"file:{tmp / \'c.sqlite\'}?mode=ro", uri=True)\n'
+                'print(con.execute("select 1").fetchone())\n',
+                False,
+            ),
+            ('shutil.copyfile(src, "backup.sqlite")\n', False),
+            ('import os\nos.replace(tmp, "notes.md")\n', False),
+            ('import os\nos.rename("draft.txt", "final.py")\n', True),
+            ('import os\nos.rename("app.py", "app_backup.txt")\n', True),
+            ('dst = "app.py"\nshutil.copyfile(src, dst)\n', True),
+            ('shutil.copyfile(src, dst="app.py")\n', True),
+        ],
+        ids=[
+            "incident-computed-db-path-passes",
+            "copy-to-docs-suffix-passes",
+            "replace-to-docs-suffix-passes",
+            "rename-to-source-suffix-blocks",
+            "rename-from-source-suffix-blocks",
+            "copy-to-assigned-literal-blocks",
+            "copy-to-keyword-dest-blocks",
+        ],
+    )
+    def test_execute_code_copy_move_suffix_scoping(
+        self, monkeypatch, code, blocks
+    ):
+        """Copies block only on a deny-suffixed literal destination; moves
+        block on a deny-suffixed source too (both endpoints are edited)."""
+        mod = _load_plugin_init()
+        monkeypatch.setenv("CODE_LANE_GATE_E2E", "1")
+        out = mod._on_pre_tool_call(
+            tool_name="execute_code", args={"code": code}
+        )
+        if blocks:
+            _assert_block(out)
+        else:
+            assert out is None
+
     def test_execute_code_shell_redirect_blocks(self, monkeypatch):
         mod = _load_plugin_init()
         monkeypatch.setenv("CODE_LANE_GATE_E2E", "1")
