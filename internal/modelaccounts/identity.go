@@ -3,8 +3,37 @@ package modelaccounts
 import (
 	"encoding/base64"
 	"encoding/json"
+	"net/mail"
 	"strings"
 )
+
+// applyClaudeEmails decorates only rendered native keys, including those
+// whose quota is read via a merged LiteLLM credential. Profile availability
+// and credential rotation do not determine the display address.
+func applyClaudeEmails(accounts []Account, raw any) {
+	emails, _ := raw.(map[string]any)
+	if len(emails) == 0 {
+		return
+	}
+	for i := range accounts {
+		a := &accounts[i]
+		if a.Provider != "anthropic" || a.Hidden || a.Superseded ||
+			(a.Source != SourceNative && a.Source != SourceBoth) {
+			continue
+		}
+		email := strings.TrimSpace(stringField(emails, a.Key))
+		// Leave room for quota and reset text in Discord's 100-character name.
+		_, domain, _ := strings.Cut(email, "@")
+		if len(email) > 64 || !strings.Contains(domain, ".") {
+			continue
+		}
+		addr, err := mail.ParseAddress(email)
+		if err != nil || addr.Address != email {
+			continue
+		}
+		a.Label = a.BaseLabel + " " + email
+	}
+}
 
 // jwtAccountIdentity derives a stable, non-secret account identity from the
 // claims of a JWT-shaped OAuth token. The claim VALUE never leaves this
