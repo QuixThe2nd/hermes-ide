@@ -630,14 +630,16 @@ def wire_env():
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
 
+    # Imported before HERMES_HOME moves: the first import points tempfile's default into the current
+    # home, and this one is deleted when the test ends.
+    from pathlib import Path
+
+    from run_agent import AIAgent
+
     test_home = tempfile.mkdtemp(prefix="hermes_api_content_")
     os.makedirs(os.path.join(test_home, ".hermes"))
     prev_home = os.environ.get("HERMES_HOME")
     os.environ["HERMES_HOME"] = os.path.join(test_home, ".hermes")
-
-    from run_agent import AIAgent
-
-    from pathlib import Path
 
     db = SessionDB(db_path=Path(test_home) / "state.db")
     sid = "sess-wire"
