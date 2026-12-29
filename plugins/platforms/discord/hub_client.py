@@ -19,7 +19,7 @@ from typing import Any, Dict, Optional
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import (
-    MessageEvent, ProcessingOutcome, awaits_turn, is_pending_edit, settle_replay_completion)
+    MessageEvent, ProcessingOutcome, awaits_turn, is_pending_edit, settle_replay_completion, turn_constraint)
 from hermes_constants import get_default_hermes_root, get_hermes_home
 from plugins.platforms.discord.hub import default_socket_path
 
@@ -235,6 +235,9 @@ class HubOverlapClientMixin(HubControlClientMixin):
                             target_pid: Optional[int] = None) -> bool:
         """Return an event to the hub; only an accepted RPC transfers its outcome."""
         from gateway.run_drain_queue import serialize_drain_event
+
+        if turn_constraint(event, "local_only"):
+            return False
 
         try:
             record = serialize_drain_event(session_key, event)
@@ -629,7 +632,8 @@ class DiscordHubClientAdapter(HubOverlapClientMixin, BasePlatformAdapter):
                 # A replay's completion callback never crosses the hub: the routing receipt settles
                 # it here. Without one the event is declined and its durable owner keeps the claim.
                 # A background result goes only from a stopping gateway to its successor, never back.
-                if owner and (not awaits_turn(event) or getattr(self.gateway_runner, "_draining", False)):
+                if owner and not turn_constraint(event, "local_only") and (
+                        not awaits_turn(event) or getattr(self.gateway_runner, "_draining", False)):
                     record = serialize_drain_event(session_key, event)
                     generation = await self._call("route", {
                         "session_key": session_key,
@@ -980,6 +984,9 @@ class DiscordHubClientAdapter(HubOverlapClientMixin, BasePlatformAdapter):
 
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         from gateway.run_drain_queue import serialize_drain_event
+
+        if turn_constraint(event, "local_only"):
+            return
 
         with contextlib.suppress(Exception):
             record = serialize_drain_event(self._event_session_key(event), event)

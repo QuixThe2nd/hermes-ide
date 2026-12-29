@@ -702,8 +702,9 @@ async def handoff_overlap_event(
     tick, its recovery record and its Goal Intent. The marks are set after the
     record was serialized and are process-local, so the receiver starts clean.
     """
+    from gateway.platforms.event import turn_constraint
     adapter = _overlap_adapter(runner, event.source)
-    if adapter is None:
+    if adapter is None or turn_constraint(event, "local_only"):
         return False
     if (
         require_successor_ready

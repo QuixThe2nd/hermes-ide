@@ -5480,13 +5480,14 @@ def _exempt_from_empty_response_normalization(agent_result: Any) -> bool:
 
     The empty-response normalizer exists to keep silent failures from being
     indistinguishable from crashes. Typed control outcomes (forced-recovery
-    victims, a committed gateway restart) are deliberately silent —
-    normalizing them would fabricate exactly the prose their contract
-    forbids.
+    victims, a committed gateway restart, a turn withdrawn at its launch) are
+    deliberately silent — normalizing them would fabricate exactly the prose
+    their contract forbids.
     """
     return (
         _is_forced_recovery_control_outcome(agent_result)
         or _is_gateway_restart_control_outcome(agent_result)
+        or (isinstance(agent_result, dict) and agent_result.get("turn_withdrawn") is True)
     )
 
 

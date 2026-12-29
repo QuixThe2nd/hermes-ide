@@ -423,6 +423,9 @@ class GoalState:
         """Numbered ``- N. text`` block; empty when there are no subgoals."""
         return "\n".join(f"- {i}. {text}" for i, text in enumerate(self.subgoals, start=1))
 
+    def parked(self) -> bool:
+        return self.waiting_on_pid is not None or self.waiting_on_session is not None or bool(self.waiting_until)
+
     def clear_wait(self) -> None:
         self.waiting_on_pid = None
         self.waiting_on_session = None
@@ -603,6 +606,27 @@ def save_goal(session_id: str, state: GoalState) -> None:
         db.set_meta(_meta_key(session_id), state.to_json())
     except Exception as exc:
         logger.debug("GoalManager: set_meta failed: %s", exc)
+
+
+def replace_goal(session_id: str, seen: str, state: GoalState) -> bool:
+    """Save *state* only if the stored row is still *seen*: of several callers, in any process, one wins."""
+    db = _get_session_db()
+    return db is not None and db.replace_meta(_meta_key(session_id), seen, state.to_json())
+
+
+def list_parked_goals(db: Any = None) -> List[Tuple[str, str, GoalState]]:
+    """``(session id, stored row, goal)`` of the active parked goals in *db*, by default the store in
+    scope. A row that cannot be parsed is left out; a failing read is raised."""
+    db, prefix, parked = db or _get_session_db(), _meta_key(""), []
+    for key, row in db.list_meta_prefix(prefix) if db else ():
+        session_id = key[len(prefix):]
+        try:
+            state = GoalState.from_json(row, session_id=session_id)
+        except Exception:
+            continue
+        if state.status == "active" and state.parked():
+            parked.append((session_id, row, state))
+    return parked
 
 
 def clear_goal(session_id: str) -> None:
@@ -1059,9 +1083,12 @@ class GoalManager:
     canonical user-role message to feed back into ``run_conversation``.
     """
 
-    def __init__(self, session_id: str, *, default_max_turns: int = DEFAULT_MAX_TURNS):
+    def __init__(self, session_id: str, *, default_max_turns: int = DEFAULT_MAX_TURNS, read_only: bool = False):
+        """A ``read_only`` manager answers questions about the goal and never stores what it finds:
+        ``is_waiting`` normally clears a wait that is over, which only whoever resumes the goal may do."""
         self.session_id = session_id
         self.default_max_turns = int(default_max_turns or DEFAULT_MAX_TURNS)
+        self._read_only = read_only
         self._state: Optional[GoalState] = load_goal(session_id)
 
     # --- introspection ------------------------------------------------
@@ -1108,7 +1135,8 @@ class GoalManager:
     # --- mutation -----------------------------------------------------
 
     def _save(self) -> Optional[GoalState]:
-        save_goal(self.session_id, self._state)
+        if not self._read_only:
+            save_goal(self.session_id, self._state)
         return self._state
 
     def _require_goal(self) -> GoalState:
@@ -1264,6 +1292,21 @@ class GoalManager:
             lines.append(f"- {i}. $ {g.command}{status}")
         return "\n".join(lines)
 
+    def _adopt_stored(self, state: GoalState) -> Optional[Dict[str, Any]]:
+        """A gate or the judge can run for minutes. If the user cleared, paused, parked or replaced
+        the goal meanwhile, take over what they stored and return the decision that ends this
+        evaluation; saving *state* would undo it. Subgoals and gates edited meanwhile are kept."""
+        stored = load_goal(self.session_id)
+        if stored is None:
+            return None
+        if stored.status == "active" and stored.goal_id == state.goal_id and not stored.parked():
+            checked = {gate.command: gate for gate in state.gates}
+            state.gates = [checked.get(gate.command, gate) for gate in stored.gates]
+            state.subgoals = stored.subgoals
+            return None
+        self._state = stored
+        return _decision(stored.status, False, None, "inactive", "the goal changed during its evaluation", "")
+
     def _check_gates(self) -> Optional[Dict[str, Any]]:
         """Run quality gates in order; return a decision dict on failure.
 
@@ -1279,6 +1322,9 @@ class GoalManager:
 
         for gate in state.gates:
             passed, exit_code, tail = run_gate(gate)
+            changed = self._adopt_stored(state)
+            if changed is not None:
+                return changed
             gate.last_exit_code = exit_code
             gate.last_output_tail = tail
             if passed:
@@ -1358,7 +1404,7 @@ class GoalManager:
     def stop_waiting(self) -> bool:
         """Clear any active wait barrier (pid / session / time). Returns True if one was cleared."""
         s = self._state
-        if s is None or (s.waiting_on_pid is None and s.waiting_on_session is None and not s.waiting_until):
+        if s is None or not s.parked():
             return False
         if s.delegation_hold:
             # /goal unwait and idle timeout release only the workers already seen.
@@ -1519,6 +1565,9 @@ class GoalManager:
             state.goal, last_response, subgoals=state.subgoals or None, background_processes=background_processes,
             contract=state.contract if state.has_contract() else None,
         )
+        changed = self._adopt_stored(state)
+        if changed is not None:
+            return changed
         state.last_verdict = verdict
         state.last_reason = reason
         # Parse failures reset on any usable reply INCLUDING transport errors, so a flaky network

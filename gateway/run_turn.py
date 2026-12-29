@@ -24,7 +24,8 @@ from gateway.config import Platform
 from gateway.context_injection_labels import tag_turn_note
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome
-from gateway.platforms.event import MessageEvent, awaits_turn, settle_finished_event, settle_replay_completion
+from gateway.platforms.event import (
+    MessageEvent, awaits_turn, settle_finished_event, settle_replay_completion)
 from gateway.response_filters import display_kind_for_event, is_machinery_display_kind
 from gateway.run_message_edit import message_metadata
 from gateway.warning_notifications import diagnostic_metadata, diagnostic_turn_muted, diagnostic_wake_muted
@@ -5436,14 +5437,22 @@ class GatewayTurnMixin:
         from gateway.run import logger
 
         from gateway.run import _GATEWAY_PROXY_SSE_BUFFER_MAX_CHARS
+        from gateway.run_turn_runner import withdrawn_turn_result
+
+        proxy_plan = (getattr(turn_event, "_gateway_turn_plan", None) or {}).get("proxy")
+        silent = proxy_plan and proxy_plan["silent_without_output"]
+        if getattr(turn_event, "_gateway_replay_returned", False):
+            return withdrawn_turn_result()
         try:
             from aiohttp import ClientSession as _AioClientSession, ClientTimeout
         except ImportError:
-            return self._proxy_error_result("⚠️ Proxy mode requires aiohttp. Install with: pip install aiohttp")
+            return withdrawn_turn_result() if silent else self._proxy_error_result(
+                "⚠️ Proxy mode requires aiohttp. Install with: pip install aiohttp")
 
         proxy_url = self._get_proxy_url()
         if not proxy_url:
-            return self._proxy_error_result("⚠️ Proxy URL not configured (GATEWAY_PROXY_URL or gateway.proxy_url)")
+            return withdrawn_turn_result() if silent else self._proxy_error_result(
+                "⚠️ Proxy URL not configured (GATEWAY_PROXY_URL or gateway.proxy_url)")
 
         # The proxy key is a per-profile credential: honor the installed secret scope under multiplex.
         # Only UnscopedSecretError / import failures fall back to the env; any other get_secret()
@@ -5530,12 +5539,29 @@ class GatewayTurnMixin:
             # (DNS fail, firewall, remote down) fails fast instead of hanging on the OS default.
             _timeout = ClientTimeout(total=0, sock_read=1800, sock_connect=30)
             async with _AioClientSession(timeout=_timeout) as session:
-                async with session.post(f"{proxy_url}/v1/chat/completions", json=body, headers=headers) as resp:
+                restore = None
+                if proxy_plan:
+                    restore = getattr(turn_event._gateway_replay_completion, "restore", None)
+                    if not callable(restore) or not _run_still_current() or not settle_replay_completion(
+                        turn_event, ProcessingOutcome.SUCCESS
+                    ):
+                        return withdrawn_turn_result()
+                options = {"allow_redirects": proxy_plan["follow_redirects"]} if proxy_plan else {}
+                async with session.post(f"{proxy_url}/v1/chat/completions", json=body, headers=headers, **options) as resp:
                     if resp.status != 200:
                         error_text = await resp.text()
                         logger.warning("Proxy error (%d) from %s: %s", resp.status, proxy_url, error_text[:500])
+                        if restore is not None:
+                            expected = proxy_plan["restore_on"].get(str(resp.status))
+                            if expected:
+                                with suppress(ValueError, TypeError, KeyError):
+                                    if json.loads(error_text)["error"]["code"] == expected:
+                                        restore()
+                        if silent:
+                            return withdrawn_turn_result()
                         return self._proxy_error_result(f"⚠️ Proxy error ({resp.status}): {error_text[:300]}")
-                    settle_replay_completion(turn_event, ProcessingOutcome.SUCCESS)
+                    if restore is None:
+                        settle_replay_completion(turn_event, ProcessingOutcome.SUCCESS)
 
                     buffer = ""
                     async for chunk in resp.content.iter_any():
@@ -5565,14 +5591,14 @@ class GatewayTurnMixin:
                             "Proxy SSE stream from %s ended without [DONE] — response may be truncated "
                             "(%d chars received)", proxy_url, len(full_response),
                         )
-                        if not full_response:
+                        if not full_response and not silent:
                             return self._proxy_error_result(
                                 "⚠️ Proxy connection closed before the response completed")
         except asyncio.CancelledError:
             raise
         except Exception as e:
             logger.error("Proxy connection error to %s: %s", proxy_url, e)
-            if not full_response:
+            if not full_response and not silent:
                 return self._proxy_error_result(f"⚠️ Proxy connection error: {e}")
             # Partial response — return what we got
         finally:
@@ -5587,6 +5613,8 @@ class GatewayTurnMixin:
         _elapsed = time.time() - _start
         if not _run_still_current():
             return _stale_result("result")
+        if silent and not full_response:
+            return withdrawn_turn_result()
         logger.info(
             "proxy response: url=%s session=%s time=%.1fs response=%d chars",
             proxy_url, (session_id or "")[:20], _elapsed, len(full_response),
@@ -6808,7 +6836,7 @@ class GatewayTurnMixin:
 
         # ---- Proxy mode: delegate to remote API server ----
         if self._get_proxy_url():
-            return await self._run_agent_via_proxy(
+            proxied = await self._run_agent_via_proxy(
                 message=message,
                 context_prompt=context_prompt,
                 history=history,
@@ -6820,6 +6848,10 @@ class GatewayTurnMixin:
                 scheduled_heartbeat=scheduled_heartbeat,
                 turn_event=turn_event,
             )
+            # The adapter runs what came meanwhile, but looks only in the slot.
+            if session_key and (adapter := self._delivery_adapter_for(source)):
+                self._fill_queue_slot(session_key, adapter)
+            return proxied
 
         from run_agent import AIAgent
         import queue
