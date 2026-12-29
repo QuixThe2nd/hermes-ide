@@ -107,7 +107,7 @@ def proxy(chat, monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("refused", [False, True])
 @pytest.mark.parametrize("runs, arrivals", [
-    ("agent", ("user after a reconnect",)), *product(["agent"], [(), *ARRIVALS]), ("proxy", ())])
+    ("agent", ("user after a reconnect",)), *product(["agent", "proxy"], [(), *ARRIVALS])])
 async def test_what_arrives_while_a_wake_launches_gets_its_turn(chat, monkeypatch, request, runs, arrivals, refused):
     if runs == "proxy":
         request.getfixturevalue("proxy")

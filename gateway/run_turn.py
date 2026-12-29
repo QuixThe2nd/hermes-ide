@@ -6814,7 +6814,7 @@ class GatewayTurnMixin:
 
         # ---- Proxy mode: delegate to remote API server ----
         if self._get_proxy_url():
-            return await self._run_agent_via_proxy(
+            proxied = await self._run_agent_via_proxy(
                 message=message,
                 context_prompt=context_prompt,
                 history=history,
@@ -6826,6 +6826,10 @@ class GatewayTurnMixin:
                 scheduled_heartbeat=scheduled_heartbeat,
                 turn_event=turn_event,
             )
+            # The adapter runs what came meanwhile, but looks only in the slot.
+            if session_key and (adapter := self._delivery_adapter_for(source)):
+                self._fill_queue_slot(session_key, adapter)
+            return proxied
 
         from run_agent import AIAgent
         import queue
