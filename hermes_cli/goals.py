@@ -423,6 +423,9 @@ class GoalState:
         """Numbered ``- N. text`` block; empty when there are no subgoals."""
         return "\n".join(f"- {i}. {text}" for i, text in enumerate(self.subgoals, start=1))
 
+    def parked(self) -> bool:
+        return self.waiting_on_pid is not None or self.waiting_on_session is not None or bool(self.waiting_until)
+
     def clear_wait(self) -> None:
         self.waiting_on_pid = None
         self.waiting_on_session = None
@@ -1268,6 +1271,21 @@ class GoalManager:
             lines.append(f"- {i}. $ {g.command}{status}")
         return "\n".join(lines)
 
+    def _adopt_stored(self, state: GoalState) -> Optional[Dict[str, Any]]:
+        """A gate or the judge can run for minutes. If the user cleared, paused, parked or replaced
+        the goal meanwhile, take over what they stored and return the decision that ends this
+        evaluation; saving *state* would undo it. Subgoals and gates edited meanwhile are kept."""
+        stored = load_goal(self.session_id)
+        if stored is None:
+            return None
+        if stored.status == "active" and stored.goal_id == state.goal_id and not stored.parked():
+            checked = {gate.command: gate for gate in state.gates}
+            state.gates = [checked.get(gate.command, gate) for gate in stored.gates]
+            state.subgoals = stored.subgoals
+            return None
+        self._state = stored
+        return _decision(stored.status, False, None, "inactive", "the goal changed during its evaluation", "")
+
     def _check_gates(self) -> Optional[Dict[str, Any]]:
         """Run quality gates in order; return a decision dict on failure.
 
@@ -1283,6 +1301,9 @@ class GoalManager:
 
         for gate in state.gates:
             passed, exit_code, tail = run_gate(gate)
+            changed = self._adopt_stored(state)
+            if changed is not None:
+                return changed
             gate.last_exit_code = exit_code
             gate.last_output_tail = tail
             if passed:
@@ -1362,7 +1383,7 @@ class GoalManager:
     def stop_waiting(self) -> bool:
         """Clear any active wait barrier (pid / session / time). Returns True if one was cleared."""
         s = self._state
-        if s is None or (s.waiting_on_pid is None and s.waiting_on_session is None and not s.waiting_until):
+        if s is None or not s.parked():
             return False
         if s.delegation_hold:
             # /goal unwait and idle timeout release only the workers already seen.
@@ -1523,6 +1544,9 @@ class GoalManager:
             state.goal, last_response, subgoals=state.subgoals or None, background_processes=background_processes,
             contract=state.contract if state.has_contract() else None,
         )
+        changed = self._adopt_stored(state)
+        if changed is not None:
+            return changed
         state.last_verdict = verdict
         state.last_reason = reason
         # Parse failures reset on any usable reply INCLUDING transport errors, so a flaky network
