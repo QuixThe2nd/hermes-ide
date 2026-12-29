@@ -14,25 +14,34 @@ import pytest
 
 from agent import auxiliary_reasoning_floor
 from agent.auxiliary_client import call_llm
+from agent.error_classifier import is_reasoning_wire_unrepresentable
 
 _PORTAL_400 = (
     "Error code: 400 - {'status': 400, 'message': 'This request is not valid. Check the model name and "
     "other parameters. Additional info: Reasoning is mandatory for this endpoint and cannot be disabled.'}"
 )
 
+_OPENAI_RESPONSES_400 = (
+    'Error code: 400 - {"type":"error","error":{"type":"invalid_request_error",'
+    '"message":"reasoning: cannot be represented by openai-responses; use scoped provider_options '
+    'when the destination has an equivalent option"}}'
+)
+
 
 @pytest.fixture(autouse=True)
 def _fresh_memo():
     auxiliary_reasoning_floor._FLOORED_ROUTES.clear()
+    auxiliary_reasoning_floor._TOP_LEVEL_ROUTES.clear()
     yield
     auxiliary_reasoning_floor._FLOORED_ROUTES.clear()
+    auxiliary_reasoning_floor._TOP_LEVEL_ROUTES.clear()
 
 
-def _call(client):
+def _call(client, provider="custom", model="openai/gpt-6-astra"):
     with (
         patch("agent.auxiliary_client._resolve_task_provider_model",
-              return_value=("custom", "openai/gpt-6-astra", "http://127.0.0.1:8765/v1", "sk-x", None)),
-        patch("agent.auxiliary_client._get_cached_client", return_value=(client, "openai/gpt-6-astra")),
+              return_value=(provider, model, "http://127.0.0.1:8765/v1", "sk-x", None)),
+        patch("agent.auxiliary_client._get_cached_client", return_value=(client, model)),
         patch("agent.auxiliary_client._validate_llm_response", side_effect=lambda resp, _task, **_kw: resp),
         patch("agent.auxiliary_client._try_payment_fallback", return_value=None),
     ):
@@ -74,3 +83,73 @@ def test_field_rejection_still_strips_instead_of_stepping_up():
     retry = client.chat.completions.create.call_args_list[1].kwargs
     assert "reasoning_effort" not in retry
     assert not auxiliary_reasoning_floor._FLOORED_ROUTES
+
+
+def test_responses_wire_rejection_reencodes_reasoning_top_level_and_remembers_the_route():
+    """A profile-less route ships the nested ``reasoning`` object; its Responses wire cannot encode it
+    ("cannot be represented by openai-responses"), while top-level ``reasoning_effort`` works. First
+    call re-encodes at the floor; the memo makes the next call go out top-level up front."""
+    client = MagicMock()
+    client.base_url = "http://127.0.0.1:8765/v1"
+    client.chat.completions.create.side_effect = [
+        RuntimeError(_OPENAI_RESPONSES_400), {"ok": True}, {"ok": True},
+    ]
+
+    assert _call(client, provider="bare-relay", model="subq-savant-1.4-free") == {"ok": True}
+    first, retry = (c.kwargs for c in client.chat.completions.create.call_args_list[:2])
+    assert first["extra_body"]["reasoning"] == {"enabled": False}
+    assert "reasoning_effort" not in first
+    assert retry["reasoning_effort"] == auxiliary_reasoning_floor.REASONING_FLOOR_EFFORT
+    assert "reasoning" not in retry.get("extra_body", {})
+    assert retry["extra_body"]["response_format"] == {"type": "json_object"}
+
+    assert _call(client, provider="bare-relay", model="subq-savant-1.4-free") == {"ok": True}
+    assert client.chat.completions.create.call_count == 3
+    upfront = client.chat.completions.create.call_args_list[2].kwargs
+    assert upfront["reasoning_effort"] == auxiliary_reasoning_floor.REASONING_FLOOR_EFFORT
+    assert "reasoning" not in upfront.get("extra_body", {})
+
+
+def test_wire_rejection_on_top_level_none_steps_up_to_the_floor_and_remembers_the_route():
+    """A route whose profile puts the disable at top level (``reasoning_effort: "none"``) and whose
+    Responses wire refuses that encoding still recovers: the strip rung lifts the effort to the floor,
+    and the route memo makes the next call start at the floor up front."""
+    client = MagicMock()
+    client.base_url = "http://127.0.0.1:8765/v1"
+    client.chat.completions.create.side_effect = [
+        RuntimeError(_OPENAI_RESPONSES_400), {"ok": True}, {"ok": True},
+    ]
+
+    assert _call(client, provider="custom", model="subq-savant-1.4-free") == {"ok": True}
+    first, retry = (c.kwargs for c in client.chat.completions.create.call_args_list[:2])
+    assert first["reasoning_effort"] == "none"
+    assert retry["reasoning_effort"] == auxiliary_reasoning_floor.REASONING_FLOOR_EFFORT
+    assert retry["extra_body"]["response_format"] == {"type": "json_object"}
+    assert retry["model"] == first["model"]
+
+    assert _call(client, provider="custom", model="subq-savant-1.4-free") == {"ok": True}
+    assert client.chat.completions.create.call_count == 3
+    upfront = client.chat.completions.create.call_args_list[2].kwargs
+    assert upfront["reasoning_effort"] == auxiliary_reasoning_floor.REASONING_FLOOR_EFFORT
+
+
+def test_with_top_level_reasoning_floor_only_steps_a_disabled_top_level_effort():
+    """The pure re-encoding unit: an already-top-level disabled effort steps up to the floor, while an
+    absent or already-usable effort returns ``None`` so the ladder never re-sends an unchanged request."""
+    assert auxiliary_reasoning_floor.with_top_level_reasoning_floor({"model": "m"}) is None
+    assert auxiliary_reasoning_floor.with_top_level_reasoning_floor({"reasoning_effort": "low"}) is None
+    retry = auxiliary_reasoning_floor.with_top_level_reasoning_floor({
+        "reasoning_effort": "none", "extra_body": {"response_format": {"type": "json_object"}},
+    })
+    assert retry["reasoning_effort"] == auxiliary_reasoning_floor.REASONING_FLOOR_EFFORT
+    assert retry["extra_body"] == {"response_format": {"type": "json_object"}}
+
+
+def test_reasoning_wire_unrepresentable_predicate_is_wording_specific():
+    """Only the Responses-wire wording matches; the required-rejection and field-rejection classes
+    keep their own rungs."""
+    assert is_reasoning_wire_unrepresentable(_OPENAI_RESPONSES_400)
+    assert not is_reasoning_wire_unrepresentable(_PORTAL_400)
+    assert not is_reasoning_wire_unrepresentable(
+        "Error code: 400 - Unrecognized request argument supplied: reasoning_effort"
+    )
