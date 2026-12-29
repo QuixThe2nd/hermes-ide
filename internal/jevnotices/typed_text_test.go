@@ -18,6 +18,13 @@ const (
 		"[If you need a closer look, use vision_analyze with image_url: /cache/a.png ~]"
 	documentNote = "[The user sent a document: 'spec.pdf'. It is saved at: /cache/spec.pdf. Its text is not inlined here.]"
 	contextBlock = "[Recent channel messages]\n[Bo] ship it\n[Helper [bot]] all green\n\n[New message]\n"
+	restatedNote = "[STILL IN PROGRESS — this is the active request, restated after the compaction boundary because it was not finished yet. Continue it; do not start over.]\n"
+	laneReport   = "[DELEGATION LANE RUN COMPLETE — d1]\nA delegation lane run you dispatched earlier has finished."
+	planPrompt   = "[/plan — plan mode]\n\nFor this turn, you are in PLAN MODE.\n\n"
+	planCraft    = "\n\nWrite the plan for an implementer with zero context for the codebase"
+	learnPrompt  = "[/learn] The user wants you to learn a reusable skill from the request below, and save it.\n\nTHE REQUEST:\n"
+	learnRules   = "\n\nThe request is open-ended and may mix two kinds of content"
+	initPrompt   = "[/init] The user wants you to generate an AGENTS.md project-instructions file for the project at: /srv/app\n"
 )
 
 func TestTypedTextStripsGatewayEnvelopes(t *testing.T) {
@@ -49,6 +56,11 @@ func TestTypedTextStripsGatewayEnvelopes(t *testing.T) {
 		"sent mid-turn":               steerOpen + typed + steerClose,
 		"sent mid-turn with origin":   steerOpen + originNote + typed + steerClose,
 		"redirected with origin":      originNote + typed,
+		"redelivered twice":           "[Re-delivered message (id: `12`) — the gateway received this platform message more than once (queue replay / re-delivery). It is the SAME message, not a new request: answer it once and ignore any further copies.]\n\n[Ana] " + typed,
+		"context around a reply":      "[Context around the replied-to message]\n[Bo] ship it\n\n" + contextBlock + "[Ana] " + typed,
+		"context from unverified":     "[Messages prefixed with [unverified] are from people whose identity hasn't been confirmed against your allowlist.]\n\n" + contextBlock + "[Ana] " + typed,
+		"restated":                    restatedNote + typed,
+		"restated with its envelope":  restatedNote + triggerNote + "[Tue 2026-04-28 13:40:53 CEST] [Ana] " + typed,
 	}
 	for name, row := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -67,6 +79,20 @@ func TestTypedTextKeepsWhatTheUserWrote(t *testing.T) {
 		"quotes a notice":       {"why did it say [IMPORTANT: Background process 7]?", "why did it say [IMPORTANT: Background process 7]?"},
 		"two mid-turn messages": {steerOpen + originNote + "first\n" + originNote + "second" + steerClose, "first\nsecond"},
 		"attached file":         {"[Content of a.txt]:\nx = 1\n\nfix this", "[Content of a.txt]:\nx = 1\n\nfix this"},
+		"quotes a lane report":  {"[Ana] what does [DELEGATION LANE RUN COMPLETE — d1] mean?", "what does [DELEGATION LANE RUN COMPLETE — d1] mean?"},
+		"pastes a report below": {"I got this:\n[ASSISTANT MISSION COMPLETE — d1]\nAll done", "I got this:\n[ASSISTANT MISSION COMPLETE — d1]\nAll done"},
+		"own completion tag":    {"[Ana] [DEPLOY COMPLETE — v2] now test it", "[DEPLOY COMPLETE — v2] now test it"},
+		"own progress tag":      {"[Ana] [STILL IN PROGRESS] the proxy", "[STILL IN PROGRESS] the proxy"},
+		"mentions a command":    {"[Ana] what does [/plan — plan mode] do?", "what does [/plan — plan mode] do?"},
+		"plan":                  {planPrompt + "Task to plan:\nmove it\n\nand test it" + planCraft, "/plan move it\n\nand test it"},
+		"plan with envelope":    {triggerNote + "[Ana] " + planPrompt + "Task to plan:\nmove it" + planCraft, "/plan move it"},
+		"plan without a task":   {planPrompt + "No explicit task was given with /plan" + planCraft, "/plan"},
+		"learn":                 {learnPrompt + "the deploy steps" + learnRules, "/learn the deploy steps"},
+		"learn, no request":     {learnPrompt + "the workflow we just went through in this conversation — review the steps taken" + learnRules, "/learn"},
+		"init":                  {initPrompt, "/init"},
+		"init with notes":       {initPrompt + "\nUSER NOTES — honor these while authoring (they override the defaults above where they conflict):\nkeep it short", "/init keep it short"},
+		"blueprint":             {"Set up the 'Morning brief' automation for me (automation blueprint 'morning-brief'). A daily summary.\n\nAsk me for each of these", "/blueprint morning-brief"},
+		"asks for automation":   {"Set up the 'backup' automation for me", "Set up the 'backup' automation for me"},
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -107,10 +133,23 @@ func TestTypedTextRejectsInjectedNotices(t *testing.T) {
 		"blank":               " \n ",
 		"empty mid-turn":      steerOpen + steerClose,
 		"image, no text sent": imageNote + "\n\n(The user sent a message with no text content)",
+		"lane report":         laneReport,
+		"mission report":      "[ASSISTANT MISSION COMPLETE — d1]\nAn assistant mission you delegated earlier has reached a terminal outcome.",
+		"restated report":     restatedNote + "[Ana] " + laneReport,
+		"cron delivery":       "[Cron delivery: nightly]\nall good",
+		"pruned skills":       "[Skills pruned during compression — reload before acting on these tasks]\nnotes",
+		"imported transcript": "(imported conversation begins with an assistant reply)",
+		"dropped tool call":   "Your previous turn indicated a tool call but none was included. Do not narrate a plan.",
+		"empty tool response": "You just executed tool calls but returned an empty response. Please process the tool results above.",
+		"iteration limit":     "You've reached the maximum number of tool-calling iterations allowed. Please provide a final response.",
+		"compaction marker":   "Continue from the compressed conversation context above. This marker exists because the summary has no user turn.",
+		"conversation spark":  "Before finishing, decide whether anything in this conversation or your wider context is worth starting a new conversation with the user about.",
+		"queued media only":   "[User sent an image: /cache/a.png]\n[User sent a file: /cache/b.pdf]",
 	}
 	envelopes := map[string]string{
 		"bare": "", "sender": "[Ana] ", "timestamp and sender": "[Tue 2026-04-28 13:40:53 CEST] [Ana] ",
 		"trigger and sender": triggerNote + "[Ana] ", "channel context": contextBlock + "[Ana] ",
+		"trigger, timestamp and sender": triggerNote + "[Tue 2026-04-28 13:40:53 CEST] [Ana] ",
 	}
 	for name, notice := range notices {
 		for envelope, prefix := range envelopes {
@@ -135,6 +174,8 @@ func TestRecentTypedMessagesKeepsTheLastThreeOldestFirst(t *testing.T) {
 		{"fewer than three", []string{"one", notice, "two"}, []string{"one", "two"}},
 		{"notices do not use a slot", []string{"one", "two", notice, "three", notice, "[Ana] four", notice}, []string{"two", "three", "four"}},
 		{"repeats are separate messages", []string{"go", "go", "go", "go"}, []string{"go", "go", "go"}},
+		{"a restated request uses one slot", []string{"one", "[Ana] two", "three", restatedNote + "[Ana] two"}, []string{"one", "two", "three"}},
+		{"a restated request can be the only copy", []string{"one", restatedNote + "two"}, []string{"one", "two"}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

@@ -15,11 +15,20 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+from agent.context_compressor import _INFLIGHT_TASK_REPLAY_HEADER
+from agent.learn_prompt import build_learn_prompt
+from agent.plan_prompt import build_plan_prompt
+from cron.blueprint_catalog import CATALOG
+from cron.scheduler_delivery import _cron_mirror_message
 from gateway.jev_notice import go_formatter_binary
 from gateway.run_message_edit import message_metadata
 from hermes_cli import goals
+from hermes_cli.blueprint_cmd import build_blueprint_seed
 from hermes_cli.goals import GoalManager
+from hermes_cli.init_command import build_init_prompt
 from tests.gateway.test_goal_auto import SESSION_KEY, SID, _decision, _event, _source, hermes_home, runner  # noqa: F401
+from tools import async_delegation
+from tools.process_registry_notifications import format_process_notification
 
 pytestmark = pytest.mark.skipif(go_formatter_binary() is None, reason="needs the Go toolchain or a cached binary")
 
@@ -255,6 +264,40 @@ async def test_only_messages_the_human_typed_are_sent(chat):
 
     await chat.turn("[Tue 2026-04-28 13:42:53 CEST] [operator] third", label="task")
     assert _sent_messages(chat) == ["/notes find the cert", "second", "third"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fields", [
+    *({"result_kind": value} for name, value in vars(async_delegation).items() if name.startswith("RESULT_KIND_")),
+    {},
+    {"results": [{"task_index": 0, "status": "completed", "summary": "All done"}]},
+    {"results": [{"task_index": 0, "status": "error", "error": "boom"}], "task_failure_notice": True},
+], ids=lambda fields: fields.get("result_kind") or "-".join(fields) or "no kind")
+async def test_no_delegation_report_is_sent_as_typed(chat, fields):
+    """Renders every result kind for real, so one with a new heading fails here until Go knows it."""
+    report = format_process_notification({
+        "type": "async_delegation", "delegation_id": "d1", "goal": "fix the cert", "summary": "All done", **fields})
+    for envelope in ("", "[operator] ", "[Triggering message id: `1`]\n\n[Tue 2026-04-28 13:40:53 CEST] [operator] "):
+        chat.db.append_message(SID, "user", envelope + report)
+
+    await chat.turn("[operator] fix the proxy", label="task")
+    assert _sent_messages(chat) == ["fix the proxy"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("row,typed", [
+    pytest.param(_cron_mirror_message({"name": "nightly"}, "all good"), [], id="cron mirror"),
+    pytest.param(f"{_INFLIGHT_TASK_REPLAY_HEADER}\n[operator] fix the proxy", ["fix the proxy"], id="restated"),
+    pytest.param(build_plan_prompt("move the proxy"), ["/plan move the proxy"], id="plan"),
+    pytest.param(build_learn_prompt("the deploy steps"), ["/learn the deploy steps"], id="learn"),
+    pytest.param(build_learn_prompt(""), ["/learn"], id="learn without a request"),
+    pytest.param(build_init_prompt("/srv/app", extra="keep it short"), ["/init keep it short"], id="init"),
+    pytest.param(build_blueprint_seed(CATALOG[0]), [f"/blueprint {CATALOG[0].key}"], id="blueprint"),
+])
+async def test_only_the_typed_part_of_a_generated_row_is_sent(chat, row, typed):
+    chat.db.append_message(SID, "user", row)
+    await chat.turn("[operator] and now?", label="task")
+    assert _sent_messages(chat) == [*typed, "and now?"]
 
 
 @pytest.mark.asyncio
