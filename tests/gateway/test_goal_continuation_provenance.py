@@ -84,7 +84,6 @@ def _chase_decision(text: str, sid: str) -> dict:
         "label": "chase",
         "reason": "user is pushing for more work",
         "confidence": 0.9,
-        "contract_draft": None,
         "message": text,
         "session_id": sid,
         "last_assistant": "",

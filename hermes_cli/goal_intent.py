@@ -180,7 +180,6 @@ def _unknown(reason: str) -> Dict[str, Any]:
         "label": "unknown",
         "reason": reason,
         "confidence": 0.0,
-        "contract_draft": None,
     }
 
 
@@ -291,8 +290,6 @@ def classify(
     The no-call bypasses (empty message, missing credential) never invoke it,
     so a consumer can surface one notice per actual request without inferring.
     """
-    from hermes_cli.goals import draft_contract
-
     message = str(message_text or "").strip()
     if not message:
         return _unknown("empty message")
@@ -333,24 +330,7 @@ def classify(
         return _unknown(f"classification unavailable: {last_error.reason if last_error else 'jev decision failed'}")
     label, confidence = decision
 
-    contract_draft = None
-    if label == "task":
-        try:
-            contract = draft_contract(objective=message)
-        except Exception as exc:
-            logger.debug("goal intent contract draft failed: %s", exc)
-            contract = None
-        if contract is not None:
-            try:
-                contract_draft = contract.to_dict()
-            except Exception:
-                contract_draft = None
-    return {
-        "label": label,
-        "reason": "jev decision",
-        "confidence": confidence,
-        "contract_draft": contract_draft,
-    }
+    return {"label": label, "reason": "jev decision", "confidence": confidence}
 
 
 def auto_goal_suppression(message_text: str) -> Optional[str]:
@@ -620,7 +600,6 @@ def evaluate_goal_intent(
         "label": str(result["label"]),
         "reason": str(result["reason"]),
         "confidence": float(result["confidence"]),
-        "contract_draft": result.get("contract_draft"),
     }
     try:
         _append_shadow_record(record)
@@ -636,7 +615,6 @@ def evaluate_goal_intent(
         "label": record["label"],
         "reason": record["reason"],
         "confidence": record["confidence"],
-        "contract_draft": record.get("contract_draft"),
         "message": str(message_text or ""),
         "session_id": str(session_id),
         "last_assistant": str(context.get("last_assistant") or ""),
@@ -736,9 +714,6 @@ def format_intent_report(report: Dict[str, Any]) -> str:
             reason = " ".join(str(row.get("reason") or "").split())
             if reason:
                 lines.append(f"    {reason}")
-            draft = row.get("contract_draft")
-            if draft:
-                lines.append(f"    contract_draft: {json.dumps(draft, ensure_ascii=False, sort_keys=True)}")
     return "\n".join(lines)
 
 
