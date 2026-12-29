@@ -1,0 +1,11 @@
+name: context-mode
+default_enabled: true
+version: 1.0.0
+description: "Native context mode: when a tool result exceeds a byte budget, the full text is stored on disk and the model receives a cut-down version (head, intent-matching middle blocks, tail, and a marker naming the source). The ctx_search tool returns the omitted lines on demand and ctx_stats reports what is stored. A native port of mksglu/context-mode's idea (Elastic-2.0), rebuilt as a Go helper plus this plugin — no npm, no MCP server, no third-party dependencies. Fail-open: any ctxmode failure leaves the original tool result untouched."
+author: Hermes Agent
+kind: standalone
+hooks:
+  - transform_tool_result
+provides_tools:
+  - ctx_search
+  - ctx_stats
