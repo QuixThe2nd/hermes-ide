@@ -634,6 +634,7 @@ def list_parked_goals(db: Any = None) -> List[Tuple[str, str, GoalState]]:
         except Exception:
             continue
         if state.status == "active" and state.parked():
+            state.origin = state.origin or _unmarked_origin(db, session_id)
             parked.append((session_id, row, state))
     return parked
 
