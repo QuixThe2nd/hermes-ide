@@ -202,11 +202,14 @@ class GatewayGoalAutoMixin:
         return None
 
     def _human_message_queued(self: "GatewayRunner", source: Any) -> bool:
-        """A typed message already waits for this session, so its own turn gets the check."""
+        """A typed message already waits for this session, so its own turn gets the check.
+        It waits in the overflow queue while another event, like an internal notice, holds the adapter's slot."""
         key = self._session_key_for_source(source) if source is not None else None
-        adapter = self._adapter_for_source(source) if key else None
-        queued = (getattr(adapter, "_pending_messages", None) or {}).get(key)
-        return queued is not None and not getattr(queued, "internal", False)
+        if not key:
+            return False
+        slot = getattr(self._adapter_for_source(source), "_pending_messages", None) or {}
+        waiting = (slot.get(key), *(self._overflow_queue(key) or ()))
+        return any(event is not None and not getattr(event, "internal", False) for event in waiting)
 
     # ── 'stop' pause (message arrival) ──────────────────────────────────
 

@@ -338,6 +338,63 @@ async def test_queued_human_message_is_checked_on_its_own_turn(chat):
     assert chat.jev.requests == [] and _state().status == "active" and _state().forced_turns == 0
 
 
+def _notice():
+    event = _event(JOB_DONE)
+    event.internal = True
+    return event
+
+
+def _queue_behind_notice(runner, adapter, event):  # noqa: F811
+    """An internal notice holds the adapter's slot, so ``event`` waits in the overflow queue."""
+    runner._enqueue_fifo(SESSION_KEY, _notice(), adapter)
+    runner._fill_queue_slot(SESSION_KEY, adapter)
+    runner._enqueue_fifo(SESSION_KEY, event, adapter)
+    assert adapter._pending_messages[SESSION_KEY].internal and runner._overflow_queue(SESSION_KEY) == [event]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connected", [True, False])
+async def test_human_message_behind_an_internal_notice_is_checked_on_its_own_turn(
+    chat, runner, monkeypatch, connected,  # noqa: F811
+):
+    typed = _event("and the second one")
+    _queue_behind_notice(runner, chat.adapter, typed)
+    if not connected:
+        monkeypatch.setattr(runner, "_adapter_for_source", lambda _source: None)
+
+    await chat.turn("fix the proxy", label="task")
+    assert chat.jev.requests == [] and _state().status == "active" and _state().forced_turns == 0
+    assert runner._overflow_queue(SESSION_KEY) == [typed]
+    assert runner._human_message_queued(_source())  # the hook swallows errors, so a raise would pass the above
+
+
+@pytest.mark.asyncio
+async def test_internal_events_alone_do_not_defer_the_check(chat, runner):  # noqa: F811
+    notice = _notice()
+    _queue_behind_notice(runner, chat.adapter, notice)
+
+    await chat.turn("fix the proxy", label="task")
+    assert len(chat.jev.requests) == 1 and _state().forced_turns == 1
+    first, forced = runner._overflow_queue(SESSION_KEY)
+    assert first is notice and runner._is_goal_continuation_event(forced)
+
+
+@pytest.mark.asyncio
+async def test_queued_human_message_does_not_defer_an_explicit_goal(chat, runner):  # noqa: F811
+    GoalManager(session_id=SID).set("ship the release", max_turns=3)
+    _queue_behind_notice(runner, chat.adapter, _event("and the second one"))
+
+    await chat.turn("how is it going?")
+    chat.judge.assert_called_once()
+
+
+def test_nothing_is_queued_without_a_source_or_session_key(chat, runner, monkeypatch):  # noqa: F811
+    _queue_behind_notice(runner, chat.adapter, _event("and the second one"))
+    assert not runner._human_message_queued(None)
+    monkeypatch.setattr(runner, "_session_key_for_source", lambda _source: "")
+    assert not runner._human_message_queued(_source())
+
+
 @pytest.mark.asyncio
 async def test_failing_gate_spends_the_same_allowance(chat):
     chat.jev.answers = WAIT_BG
