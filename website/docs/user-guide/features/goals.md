@@ -221,8 +221,22 @@ You don't type anything for this — it's the judge's decision, made from the
 process context the loop hands it. The barrier (pid- or time-based) is
 persisted with the goal in `SessionDB.state_meta`, so it survives `/resume`.
 If the PID is already dead when the barrier is set (or dies while parked), or
-the time deadline passes, the barrier clears on the next check — a stale
-barrier can never wedge the loop. Saying "stop" also drops it.
+the time deadline passes, the wait is over — a stale barrier can never wedge
+the loop. Saying "stop" also drops it.
+
+**The goal then resumes by itself.** The terminal app checks while it is idle.
+In a messaging chat the gateway checks about every 15 seconds and starts one
+continuation turn in the goal's own chat or thread, under its own profile:
+
+- If the finished process reports its result to the chat, that report is the
+  turn that resumes the goal; no second one is started.
+- If a turn is already running in the chat, the goal resumes after it.
+- If delegated workers are still running, the goal waits for them instead.
+- A wait that ends while the gateway is down is picked up once it is back.
+- A goal you cleared, paused or replaced in the meantime is not resumed.
+
+The gateway needs a Go toolchain once, to build the small helper that makes
+this decision. Without one, a parked goal continues with your next message.
 
 ## Behavior details
 

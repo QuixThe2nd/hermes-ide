@@ -14800,6 +14800,11 @@ class SessionDB(
             )
         self._execute_write(_do)
 
+    def replace_meta(self, key: str, old: str, new: str) -> bool:
+        """Write *new* only if the stored value is still *old*. False: another writer was first."""
+        return self._execute_write(lambda conn: conn.execute(
+            "UPDATE state_meta SET value = ? WHERE key = ? AND value = ?", (new, key, old)).rowcount) == 1
+
     def list_meta_prefix(self, prefix: str) -> List[Tuple[str, str]]:
         """Return ``[(key, value), ...]`` for state_meta keys with ``prefix``.
 

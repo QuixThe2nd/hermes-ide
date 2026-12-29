@@ -608,6 +608,27 @@ def save_goal(session_id: str, state: GoalState) -> None:
         logger.debug("GoalManager: set_meta failed: %s", exc)
 
 
+def replace_goal(session_id: str, seen: str, state: GoalState) -> bool:
+    """Save *state* only if the stored row is still *seen*: of several callers, in any process, one wins."""
+    db = _get_session_db()
+    return db is not None and db.replace_meta(_meta_key(session_id), seen, state.to_json())
+
+
+def list_parked_goals(db: Any = None) -> List[Tuple[str, str, GoalState]]:
+    """``(session id, stored row, goal)`` of the active parked goals in *db*, by default the store in
+    scope. A row that cannot be parsed is left out; a failing read is raised."""
+    db, prefix, parked = db or _get_session_db(), _meta_key(""), []
+    for key, row in db.list_meta_prefix(prefix) if db else ():
+        session_id = key[len(prefix):]
+        try:
+            state = GoalState.from_json(row, session_id=session_id)
+        except Exception:
+            continue
+        if state.status == "active" and state.parked():
+            parked.append((session_id, row, state))
+    return parked
+
+
 def clear_goal(session_id: str) -> None:
     """Mark a goal cleared in the DB (preserved for audit, status=cleared)."""
     state = load_goal(session_id)

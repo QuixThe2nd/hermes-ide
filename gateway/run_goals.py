@@ -571,14 +571,16 @@ class GatewayGoalsMixin:
         """Fire due /loop wakeups for idle gateway sessions: a coarse ticker scans persisted loops
         (SessionDB ``loop:*`` rows) and injects each due prompt via the synthetic-message path.
         Deferrals: session running a turn (FIFO would race the live turn); active non-parked /goal
-        (goal owns the idle boundary); no routing metadata (one-time warning).
+        (goal owns the idle boundary); no routing metadata (one-time warning). The same pass resumes
+        the goals whose wait has ended (``goal_wake.py``).
 
         Multiplex: one gateway-wide task, so ``list_active_loops`` alone reads only the launch home's
         store — a ``/loop`` set from a secondary profile's chat would never fire. Every served
         profile's store is scanned under its own runtime scope (same shape as ``_handoff_watcher``),
         and each hit is fired against that profile's adapters."""
         from gateway.run import _async_profile_runtime_scope, _handoff_watch_scopes
-        from gateway.run_idle_gates import profile_has_active_loop
+        from gateway.goal_wake import wake_ended_goals
+        from gateway.run_idle_gates import profile_has_wakeup_work
         await asyncio.sleep(5)  # let platforms finish connecting
         warned_no_route: set = set()
 
@@ -592,6 +594,7 @@ class GatewayGoalsMixin:
             # Warm once per scan: the scan reads every persisted loop and a cold cache would
             # run the state.db init on the loop thread before the first read.
             await self._warm_goals_session_db("loop wakeup")
+            await wake_ended_goals(self, profile_name)
             # Off-loop too: the read is lock-free under WAL but convoys on the writer lock without it.
             active_loops = await self._run_in_executor_with_context(list_active_loops)
             now = time.time()
@@ -602,9 +605,9 @@ class GatewayGoalsMixin:
             try:
                 for profile_name, profile_home in _handoff_watch_scopes(self):
                     # Idle gate (run_idle_gates): skip the scope entry when the profile's store holds
-                    # no active loop. The root scan (None) is unscoped and stays cheap.
+                    # no active loop or parked goal. The root scan (None) is unscoped and stays cheap.
                     if profile_home is not None and not await self._run_in_executor_with_context(
-                            profile_has_active_loop, profile_home):
+                            profile_has_wakeup_work, profile_home):
                         continue
                     async with _scope(profile_home):
                         await _scan_one_store(profile_name)
