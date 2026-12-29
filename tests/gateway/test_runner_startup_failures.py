@@ -1,13 +1,20 @@
 import asyncio
+import io
+import json
+import queue
+import threading
+from types import SimpleNamespace
 
 import pytest
-from unittest.mock import AsyncMock
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.restart import GATEWAY_FATAL_CONFIG_EXIT_CODE, is_global_startup_conflict
 from gateway.run import GatewayRunner
 from gateway.status import read_runtime_status
+from hermes_cli import plugins
+from plugins.home_server import core
+from tests.plugins.home_server.conftest import GUILD, FakeDiscord
 
 
 @pytest.mark.parametrize(
@@ -86,42 +93,108 @@ class _SuccessfulAdapter(BasePlatformAdapter):
         return {"id": chat_id}
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("sync_available", [False, True], ids=["missing", "available"])
-async def test_startup_tolerates_optional_home_server_sync(
-    monkeypatch, tmp_path, sync_available
-):
-    """An absent optional sync must not strand connected adapters mid-startup."""
+@pytest.fixture
+def home_server(monkeypatch, tmp_path):
+    """A configured home server in a fake Discord, and a gateway to start next to it.
+
+    Plugin discovery is real. Only home_server's ``on_gateway_start`` callback
+    fires, because other plugins install services from theirs.
+    """
+    (tmp_path / "secrets").mkdir()
+    (tmp_path / "secrets" / "discord.env").write_text("DISCORD_BOT_TOKEN=launch-token\n")
+    (tmp_path / ".env").write_text(f"HOME_GUILD={GUILD}\n")
+    (tmp_path / "config.yaml").write_text("discord_home_server:\n  guild_id: ${HOME_GUILD}\n")
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    config = GatewayConfig(
-        platforms={Platform.DISCORD: PlatformConfig(enabled=True, token="***")},
-        sessions_dir=tmp_path / "sessions",
-    )
-    runner = GatewayRunner(config)
-    adapter = _SuccessfulAdapter()
-    monkeypatch.setattr(runner, "_create_adapter", lambda platform, cfg: adapter)
-    monkeypatch.setattr(runner, "_start_secondary_profile_adapters", AsyncMock(return_value=0))
-    # This notification runs after the sync is scheduled. Checking it prevents
-    # an early clean-exit return from masquerading as completed startup.
-    notification = AsyncMock(return_value=True)
-    monkeypatch.setattr(runner, "_send_update_notification", notification)
-    sync = AsyncMock()
-    if sync_available:
-        monkeypatch.setattr(runner, "_sync_home_server_if_due", sync, raising=False)
-    else:
-        monkeypatch.delattr(GatewayRunner, "_sync_home_server_if_due", raising=False)
+    monkeypatch.setenv("HOME_GUILD", GUILD)
+    server = SimpleNamespace(discord=FakeDiscord(), tokens=[], syncs=queue.Queue(), state=tmp_path / "home_server" / "state.json")
+    server.http = server.discord
+
+    def urlopen(req, timeout):
+        server.tokens.append(req.get_header("Authorization"))
+        status, body = server.http(req)
+        response = io.BytesIO(body)
+        response.status = status
+        return response
+
+    def fire(hook, **kwargs):
+        hooks = plugins.get_plugin_manager()._hooks
+        hooks[hook] = [callback for callback in hooks.get(hook, []) if "home_server" in callback.__module__]
+        return plugins.invoke_hook(hook, **kwargs)
+
+    def sync_if_due(sync=core.sync_if_due):
+        server.syncs.put(threading.current_thread())
+        return sync()
+
+    async def start(multiplex=False):
+        platforms = {Platform.DISCORD: PlatformConfig(enabled=True, token="***")}
+        config = GatewayConfig(platforms=platforms, sessions_dir=tmp_path / "sessions", multiplex_profiles=multiplex)
+        server.runner = GatewayRunner(config)
+        monkeypatch.setattr(server.runner, "_create_adapter", lambda platform, cfg: _SuccessfulAdapter())
+        assert await server.runner.start() is True
+        assert read_runtime_status()["gateway_state"] == "running"
+        assert Platform.DISCORD in server.runner.adapters
+        return await asyncio.to_thread(server.syncs.get, timeout=10)
+
+    server.start = start
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    monkeypatch.setattr("hermes_cli.lifecycle.invoke_hook", fire)
+    monkeypatch.setattr(core, "sync_if_due", sync_if_due)
+    return server
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("multiplex", [False, True])
+async def test_startup_renames_the_home_server_category_in_place(monkeypatch, home_server, multiplex):
+    """An update's template change arrives with the restart, using the launch profile's settings."""
+    core.reconcile()
+    state = json.loads(home_server.state.read_text())
+    category, channels = state["categories"]["quotas"], home_server.discord.channels
+    channels[category]["name"] = "Models • 25/8 3:30pm • Next: 4:00pm"
+    home_server.state.write_text(json.dumps({**state, "template_fingerprint": "previous release"}))
+    ids = set(channels)
+    monkeypatch.setenv("HOME_GUILD", "another profile's guild")
 
     try:
-        assert await runner.start() is True
-        await asyncio.sleep(0)
-        notification.assert_awaited_once()
-        assert runner.should_exit_cleanly is False
-        assert runner.adapters[Platform.DISCORD] is adapter
-        assert read_runtime_status()["gateway_state"] == "running"
-        if sync_available:
-            sync.assert_awaited_once()
+        (await home_server.start(multiplex)).join(10)
+        assert channels[category]["name"] == "Providers"
+        assert set(channels) == ids
+        assert set(home_server.tokens) == {"Bot launch-token"}
+        assert home_server.syncs.empty()
     finally:
-        await runner.stop()
+        await home_server.runner.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guild", ["", GUILD], ids=["unconfigured", "never provisioned"])
+async def test_startup_leaves_an_unprovisioned_home_server_alone(monkeypatch, tmp_path, home_server, guild):
+    (tmp_path / ".env").write_text(f"HOME_GUILD={guild}\n")
+    monkeypatch.setenv("HOME_GUILD", guild)
+    try:
+        (await home_server.start()).join(10)
+        assert home_server.tokens == []
+        assert not home_server.state.parent.exists()
+    finally:
+        await home_server.runner.stop()
+
+
+@pytest.mark.asyncio
+async def test_startup_tolerates_optional_home_server_sync(home_server, caplog):
+    """A slow, then failing, sync neither delays nor stops startup, and its failure is logged."""
+    core.reconcile()
+    home_server.state.write_text('{"guild_id": "1"}')
+    release, secret = threading.Event(), "ghp_" + "a1B2" * 9
+    home_server.http = lambda req: release.wait(20) and (500, secret.encode())
+    try:
+        sync = await home_server.start()
+        assert sync.is_alive()
+        release.set()
+        await asyncio.to_thread(sync.join, 10)
+        [warning] = [r.getMessage() for r in caplog.records if r.levelname == "WARNING" and "ome server" in r.getMessage()]
+        assert "returned 500" in warning
+        assert secret not in caplog.text
+    finally:
+        release.set()
+        await home_server.runner.stop()
 
 
 @pytest.mark.asyncio
