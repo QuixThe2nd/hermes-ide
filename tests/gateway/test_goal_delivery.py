@@ -20,6 +20,7 @@ from agent.learn_prompt import build_learn_prompt
 from agent.plan_prompt import build_plan_prompt
 from cron.blueprint_catalog import CATALOG
 from cron.scheduler_delivery import _cron_mirror_message
+from gateway import jev_friction
 from gateway.config import Platform
 from gateway.jev_notice import go_formatter_binary
 from gateway.run_message_edit import message_metadata
@@ -455,3 +456,57 @@ async def test_failing_gate_spends_the_same_allowance(chat):
     assert "broken" in await chat.job_turn()
     assert await chat.job_turn() is None
     assert _state().status == "paused" and len(chat.jev.requests) == asked  # never reported as done
+
+
+def _change_during_check(monkeypatch, change):
+    """Applies *change* to the user's own copy of the goal while the check is out."""
+    run = jev_friction._run_bridge
+
+    def bridge(request, **kwargs):
+        assert request["op"] == "evaluate_goal_delivery"
+        change(GoalManager(session_id=SID))
+        bridge.saved = goals.load_goal(SID)
+        return run(request, **kwargs)
+
+    monkeypatch.setattr(jev_friction, "_run_bridge", bridge)
+    return bridge
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [
+    lambda user: user.clear(), lambda user: user.pause(), lambda user: user.wait_for_seconds(600),
+    lambda user: user.set("write the docs"),
+], ids=["clear", "pause", "park", "replace"])
+@pytest.mark.parametrize("answers, gate", [(UNFINISHED, None), (FINISHED, None), (FINISHED, "exit 1")],
+                         ids=["unfinished", "finished", "gate failed"])
+async def test_goal_the_user_changed_during_the_check_stays_as_they_left_it(chat, monkeypatch, change, answers, gate):
+    chat.jev.answers = WAIT_BG
+    await chat.turn("fix the proxy", label="task")
+    if gate:
+        GoalManager(session_id=SID).add_gate(gate)
+    chat.jev.answers = answers
+    check = _change_during_check(monkeypatch, change)
+
+    assert await chat.job_turn() is None
+    assert goals.load_goal(SID) == check.saved and check.saved.forced_turns == 0
+    chat.notices.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gates", [[], ["exit 1"]], ids=["checked", "gate failed"])
+async def test_criteria_added_during_the_check_are_kept(chat, monkeypatch, gates):
+    chat.jev.answers = WAIT_BG
+    await chat.turn("fix the proxy", label="task")
+    for command in gates:
+        GoalManager(session_id=SID).add_gate(command)
+    chat.jev.answers = UNFINISHED
+
+    def add_criteria(user):
+        user.add_subgoal("update the docs")
+        user.add_gate("make lint")
+
+    _change_during_check(monkeypatch, add_criteria)
+    assert await chat.job_turn()
+    stored = _state()
+    assert stored.subgoals == ["update the docs"] and [gate.command for gate in stored.gates] == [*gates, "make lint"]
+    assert stored.forced_turns == 1

@@ -117,6 +117,9 @@ def evaluate_delivery(
     error = result.get("error")
     if error:
         logger.warning("goal delivery check failed: %s", error)
+    changed = mgr._adopt_stored(mgr.state)  # the user may have changed the goal meanwhile
+    if changed is not None:
+        return changed
     if error or gate_decision is not None:
         reason = error or gate_decision["reason"]
     else:
