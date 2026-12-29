@@ -98,7 +98,7 @@ def test_bridge_rejects_unsafe_errors_and_forbidden_recovery(
         "hermes_cli.goal_intent._litellm_credential", lambda: "scoped-key"
     )
     monkeypatch.setattr(
-        "gateway.jev_retrospective.subprocess.run",
+        "gateway.jev_friction.subprocess.run",
         lambda *args, **kwargs: SimpleNamespace(
             returncode=0, stdout=json.dumps(payload)
         ),
@@ -127,12 +127,12 @@ def test_local_bridge_failures_are_visible_and_fail_closed(monkeypatch, error):
     )
     if error == "bridge_exit":
         monkeypatch.setattr(
-            "gateway.jev_retrospective.subprocess.run",
+            "gateway.jev_friction.subprocess.run",
             lambda *args, **kwargs: SimpleNamespace(returncode=2, stdout=""),
         )
     elif error == "bridge_error":
         monkeypatch.setattr(
-            "gateway.jev_retrospective.subprocess.run",
+            "gateway.jev_friction.subprocess.run",
             Mock(side_effect=TimeoutError("timed out")),
         )
 
@@ -169,7 +169,7 @@ def test_bridge_uses_each_owning_profile_credential_across_switches(
         seen.append(json.loads(kwargs["input"])["credential"])
         return SimpleNamespace(returncode=0, stdout=json.dumps(_verdict("chat", 0.9)))
 
-    monkeypatch.setattr("gateway.jev_retrospective.subprocess.run", _run)
+    monkeypatch.setattr("gateway.jev_friction.subprocess.run", _run)
     previous = secret_scope.is_multiplex_active()
     secret_scope.set_multiplex_active(True)
     try:
