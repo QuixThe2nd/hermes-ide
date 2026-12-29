@@ -11,7 +11,7 @@ eligible message is classified by a Jev Decisions model
 (`jev-preview` via the litellm proxy): task-like messages **start a goal
 automatically**, follow-up task messages extend it, approvals resume a paused
 loop, and chases reopen work that finished or stalled. A retrospective pass
-reclassifies the completed exchange and can recover a task missed at arrival.
+reclassifies the completed exchange for comparison only; it never starts a goal.
 After every turn a [delivery check](#the-delivery-check-automatic-goals) asks
 whether your request was finished, whether Mesmer is waiting for you, and
 whether the rest is already running in the background. Only when all three
@@ -41,10 +41,9 @@ having to say "keep going":
 The classifier labels messages that want a thing changed, produced, diagnosed,
 or found as **task** — including complaints ("why is tdarr down", "the error
 handling is spamming") — and messages that only want words ("what is X",
-"list the commands") as **chat**. Chat does not start a goal at arrival; a
-high-confidence retrospective `task` can recover a misclassification when no
-goal already exists. Tasks the agent finishes in one turn simply finish; the
-goal matters when a reply stops short of what you asked for.
+"list the commands") as **chat**. Chat does not start a goal. Tasks the agent
+finishes in one turn simply finish; the goal matters when a reply stops short
+of what you asked for.
 
 ## Quick start
 
@@ -341,7 +340,7 @@ goals:
   max_turns: 20
   auto:
     enabled: true
-    # Reclassify completed exchanges and recover missed tasks. Default true.
+    # Reclassify completed exchanges for the log and status line. Default true.
     retrospective:
       enabled: true
 ```
@@ -366,11 +365,9 @@ status remains visible and auditable.
 the same model as `jev-latest`, so verdicts can shift without a Mesmer update.
 Goal classification has no model setting; the Discord gates can be pinned to a
 versioned ID with [`model`](/user-guide/messaging/discord#discordresponse_gate).
-Internal/system events, bot-authored messages, blank
-messages, and slash commands are skipped. Recovery requires a retrospective
-`task` at confidence ≥ 0.6 after an initial `chat`/`unknown`, and no existing
-goal. It never replaces a handled `task`/`approval`/`chase` decision or
-modifies an existing active, paused, or completed goal.
+Internal/system events, bot-authored messages, blank messages, and slash
+commands are skipped. The retrospective verdict is recorded and shown but never
+applied: it does not start, change or reopen a goal.
 
 Records are appended to `<HERMES_HOME>/goals/intent_shadow.jsonl`
 (profile-aware) — the audit trail of what the loop acted on. The directory
