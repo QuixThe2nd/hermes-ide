@@ -2342,7 +2342,8 @@ class TurnRunner(_TurnRunnerCore):
                 with notification_turn(agent, muted=ctx.mute_notification_reply, session_id=ctx.session_id or ""):
                     # The agent has the text from here on: this delivers a background result.
                     if not settle_replay_completion(ctx.turn_event, ProcessingOutcome.SUCCESS):
-                        return {"final_response": None, "messages": [], "completed": False, "interrupted": True}
+                        return {"final_response": None, "messages": [], "completed": False, "interrupted": True,
+                                "turn_withdrawn": True}
                     return agent.run_conversation(api_message, **kwargs)
         finally:
             # Cancel pending clarify entries so blocked agent threads don't hang past the end of the
@@ -2590,7 +2591,7 @@ class TurnRunner(_TurnRunnerCore):
             "failed": result.get("failed", False), "failure_reason": result.get("failure_reason"),
             "partial": result.get("partial", False), "completed": result.get("completed"),
             "interrupted": result.get("interrupted", False), "interrupt_message": result.get("interrupt_message"),
-            "error": result.get("error"),
+            "error": result.get("error"), "turn_withdrawn": result.get("turn_withdrawn", False),
             "served_model": result.get("served_model"),
             "requested_model": result.get("requested_model"),
             "compression_exhausted": result.get("compression_exhausted", False),
