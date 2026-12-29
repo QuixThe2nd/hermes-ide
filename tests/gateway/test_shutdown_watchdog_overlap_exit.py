@@ -27,7 +27,9 @@ from gateway.overlap_restart import (
     HARD_EXIT_OVERLAP,
     HARD_EXIT_PARK,
     HARD_EXIT_REQUESTED,
+    handover_systemd_overlap_successor,
     resolve_hard_exit_action,
+    stopping_notify_permitted,
 )
 from gateway.restart import GATEWAY_OVERLAP_RESTART_EXIT_CODE
 from gateway.shutdown_watchdog import arm_shutdown_watchdog, start_loop_liveness_watchdog
@@ -136,6 +138,106 @@ def test_resolver_treats_failed_newer_probe_as_absent():
     with _successor_evidence(dead_patches):
         # No provable successor and no provable newer line: the armed code stands.
         assert resolve_hard_exit_action(dead) == HARD_EXIT_REQUESTED
+
+
+# ── both doors beside a newer generation ────────────────────────────────────
+
+
+def _planned_door(runner):
+    """A teardown that returned, in the backstop's vocabulary."""
+    code = GATEWAY_OVERLAP_RESTART_EXIT_CODE
+    return HARD_EXIT_OVERLAP if handover_systemd_overlap_successor(runner, code) else HARD_EXIT_REQUESTED
+
+
+def _backstop_door(runner):
+    """A firing watchdog, which plans again for as long as it is told to park."""
+    while (action := resolve_hard_exit_action(runner)) == HARD_EXIT_PARK:
+        time.sleep(0.2)
+    return action
+
+
+def _leave(door, *, newer, transfers=(), **state):
+    """(action, MAINPID targets, waits) of a predecessor leaving through *door*.
+
+    The mirror names *newer*. Each transfer is (systemd's socket took it, the
+    generation the mirror names afterwards)."""
+    runner, patches = _overlap_runner(**state)
+    mirror, targets, steps = [newer], [], iter(transfers)
+
+    def transfer(pid):
+        targets.append(pid)
+        taken, mirror[0] = next(steps)
+        return taken
+
+    with _successor_evidence(patches[:2]), \
+            patch("gateway.overlap_restart.newest_live_other_pid", lambda: mirror[0]), \
+            patch("gateway.systemd_notify.handover_main_pid", transfer), \
+            patch("gateway.overlap_restart.time.sleep") as wait:
+        return door(runner), targets, wait.call_count
+
+
+both_doors = pytest.mark.parametrize("door", [_planned_door, _backstop_door])
+own_successor_gone = pytest.mark.parametrize(
+    "successor", [{"identity": "dead"}, {"started": False}], ids=["known_dead", "forgotten"])
+
+
+@both_doors
+@own_successor_gone
+@pytest.mark.parametrize("newer, transfers, expected", [
+    (777, [(True, 777)], (HARD_EXIT_OVERLAP, [777], 0)),
+    (777, [(False, 777), (True, 777)], (HARD_EXIT_OVERLAP, [777, 777], 1)),
+    (777, [(True, None)], (HARD_EXIT_REQUESTED, [777], 0)),
+    (777, [(False, None)], (HARD_EXIT_REQUESTED, [777], 1)),
+    (777, [(True, 888), (True, 888)], (HARD_EXIT_OVERLAP, [777, 888], 1)),
+    (None, [], (HARD_EXIT_REQUESTED, [], 0)),
+], ids=["hands_over", "retries_a_failed_transfer", "newer_dies_during_the_transfer",
+        "newer_dies_during_the_wait", "line_moves_on", "no_newer_generation"])
+def test_main_pid_leaves_only_once_the_newer_generation_has_the_unit(
+    door, successor, newer, transfers, expected
+):
+    assert _leave(door, newer=newer, transfers=transfers, managed=True, **successor) == expected
+
+
+@both_doors
+@own_successor_gone
+@pytest.mark.parametrize("env, targets", [
+    ({}, []),
+    ({"INVOCATION_ID": "unit"}, []),
+    ({"INVOCATION_ID": "unit", "NOTIFY_SOCKET": "/nonexistent"}, [777]),
+], ids=["unmanaged", "inherited_invocation_without_a_socket", "unit_process"])
+def test_unrecorded_management_is_read_from_the_unit_environment(
+    monkeypatch, door, successor, env, targets
+):
+    """No flag was recorded. Without a notify socket there is nothing to wait for."""
+    for name in ("INVOCATION_ID", "NOTIFY_SOCKET"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    transfers = [(True, 777)] * len(targets)
+    assert _leave(door, newer=777, transfers=transfers, **successor) == (HARD_EXIT_OVERLAP, targets, 0)
+
+
+@both_doors
+def test_successor_lost_during_its_transfer_leaves_the_unit_to_the_newer_generation(door):
+    runner, patches = _overlap_runner(managed=True, newer_live=True)
+    targets: list[int] = []
+
+    def transfer(pid):
+        targets.append(pid)
+        return True
+
+    with _successor_evidence(patches), \
+            patch("gateway.status._pid_exists", lambda pid: pid not in targets), \
+            patch("gateway.systemd_notify.handover_main_pid", transfer):
+        assert (door(runner), targets) == (HARD_EXIT_OVERLAP, [5150, 777])
+
+
+def test_stop_notification_gate_moves_no_main_pid():
+    runner, patches = _overlap_runner(started=False, managed=True, newer_live=True)
+    with _successor_evidence(patches), \
+            patch("gateway.systemd_notify.handover_main_pid") as handover:
+        assert stopping_notify_permitted(runner) is False
+    handover.assert_not_called()
 
 
 # ── watchdog honors the plan ────────────────────────────────────────────────

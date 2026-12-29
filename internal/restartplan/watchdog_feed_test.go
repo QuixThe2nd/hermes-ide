@@ -13,6 +13,7 @@ const (
 	unitWatchdog   = 90 * time.Second
 	predecessorPID = 100
 	successorPID   = 200
+	newerPID       = 300
 )
 
 // datagram is one sd_notify message on the unit's timeline.
@@ -207,9 +208,131 @@ func TestParkedPredecessorKeepsTheUnit(t *testing.T) {
 	}
 }
 
+// mainPIDAfter plays the same systemd for another question: which process is
+// the unit's main PID once everything was sent.
+func mainPIDAfter(sent []datagram) int {
+	mainPID := predecessorPID
+	for _, message := range sent {
+		if message.sender == mainPID {
+			_, _ = fmt.Sscanf(message.text, "MAINPID=%d", &mainPID)
+		}
+	}
+	return mainPID
+}
+
+// TestLostSuccessorLeavesTheUnitToItsHeir: the predecessor's successor started
+// a newer generation and left. The predecessor finishes draining as main PID
+// and repeats its exit attempt until it may go. Whatever happens meanwhile, it
+// leaves behind a live main PID whenever a gateway lives, and the unit is fed
+// throughout.
+func TestLostSuccessorLeavesTheUnitToItsHeir(t *testing.T) {
+	const drained, end = 40 * time.Second, 20 * time.Minute
+	const retry = 200 * time.Millisecond
+	const later, latest = 5 * time.Minute, 10 * time.Minute
+	const nextPID = 400
+	type heirFrom struct {
+		at  time.Duration
+		pid int
+	}
+	rows := []struct {
+		name     string
+		mirror   []heirFrom    // the newest live generation, as it changes
+		accepted time.Duration // systemd takes no transfer before this
+		exit     HardExitAction
+		exitsAt  time.Duration
+		mainPID  int
+	}{
+		{"hands over at once", []heirFrom{{0, newerPID}}, 0, HardExitOverlap, drained, newerPID},
+		{"waits for the transfer", []heirFrom{{0, newerPID}}, latest, HardExitOverlap, latest, newerPID},
+		{"the heir hands on meanwhile", []heirFrom{{0, newerPID}, {later, nextPID}}, latest,
+			HardExitOverlap, latest, nextPID},
+		{"the heir dies meanwhile", []heirFrom{{0, newerPID}, {later, 0}}, latest,
+			HardExitRequested, later, predecessorPID},
+		{"no heir", nil, 0, HardExitRequested, drained, predecessorPID},
+	}
+	for _, identity := range []SuccessorIdentity{IdentityDead, IdentityNone} {
+		for _, row := range rows {
+			t.Run(string(identity)+"/"+row.name, func(t *testing.T) {
+				pass := PlannedExitPass{Identity: identity, SystemdManaged: true, WatchdogConfigured: true}
+				sent := []datagram{{0, predecessorPID, "WATCHDOG=1"}}
+				at := drained
+				for ; at < end; at += retry {
+					for _, heir := range row.mirror {
+						if at >= heir.at {
+							pass.NewerGenerationPID = heir.pid
+						}
+					}
+					pass.TransferSucceeds = at >= row.accepted
+					for _, text := range pass.Datagrams() {
+						if pass.TransferSucceeds || text == "WATCHDOG=1" {
+							sent = append(sent, datagram{at, predecessorPID, text})
+						}
+					}
+					if pass.Action() != HardExitPark {
+						break
+					}
+				}
+				if exit := pass.Action(); exit != row.exit || at != row.exitsAt {
+					t.Fatalf("leaves with %q after %s, want %q after %s", exit, at, row.exit, row.exitsAt)
+				}
+				if mainPID := mainPIDAfter(sent); mainPID != row.mainPID {
+					t.Fatalf("the unit's main PID is %d after the exit, want %d", mainPID, row.mainPID)
+				}
+				watched := at
+				if row.exit == HardExitOverlap {
+					watched = end
+					heir := gatewayProcess{pid: row.mainPID, launchedAsSuccessor: true, runsAt: time.Minute}
+					sent = append(sent, heir.pings(end)...)
+				}
+				if killed, expired := killedAt(sent, watched); expired {
+					t.Fatalf("the watchdog kills the unit at %s", killed)
+				}
+			})
+		}
+	}
+}
+
+// TestEveryPlannedExitAttemptMatchesTheBackstop walks every attempt. Both ways
+// out must reach the same decision, and an attempt may only name the gateway
+// that decision protects.
+func TestEveryPlannedExitAttemptMatchesTheBackstop(t *testing.T) {
+	booleans := []bool{false, true}
+	for _, identity := range []SuccessorIdentity{IdentityLive, IdentityDead, IdentityUnknown, IdentityNone} {
+		for _, newer := range []int{0, newerPID} {
+			for _, managed := range booleans {
+				for _, taken := range booleans {
+					pass := PlannedExitPass{
+						Identity: identity, SuccessorPID: successorPID, NewerGenerationPID: newer,
+						SystemdManaged: managed, TransferSucceeds: taken, WatchdogConfigured: true,
+					}
+					backstop := ResolveRunnerHardExit(
+						identity != IdentityNone, string(identity), newer != 0, managed, taken)
+					if got := pass.Action(); got != backstop {
+						t.Errorf("%+v answers %q, but the backstop %q", pass, got, backstop)
+					}
+					carrier := map[SuccessorIdentity]int{
+						IdentityLive: successorPID, IdentityDead: newer, IdentityNone: newer,
+					}[identity]
+					var want []string
+					if managed && carrier != 0 {
+						want = append(want, HandoverDatagram(carrier, true))
+					}
+					if backstop == HardExitPark {
+						want = append(want, "WATCHDOG=1")
+					}
+					if got := pass.Datagrams(); !slices.Equal(got, want) {
+						t.Errorf("%+v sends %q, want %q", pass, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+
 // watchdogCase carries the shared-table fields of the watchdog ops.
 type watchdogCase struct {
 	SuccessorPID        int              `json:"successor_pid"`
+	NewerGenerationPID  int              `json:"newer_generation_pid"`
 	WatchdogEnabled     bool             `json:"watchdog_enabled"`
 	LaunchedAsSuccessor bool             `json:"launched_as_successor"`
 	IntervalSeconds     float64          `json:"interval_seconds"`
@@ -259,8 +382,8 @@ func checkPlannedExitCase(t *testing.T, tc sharedCase) {
 	t.Helper()
 	pass := PlannedExitPass{
 		Identity: SuccessorIdentity(tc.SuccessorIdentity), SuccessorPID: tc.SuccessorPID,
-		SystemdManaged: tc.SystemdManaged, TransferSucceeds: tc.MainpidTransferSucceeds,
-		WatchdogConfigured: tc.WatchdogEnabled,
+		NewerGenerationPID: tc.NewerGenerationPID, SystemdManaged: tc.SystemdManaged,
+		TransferSucceeds: tc.MainpidTransferSucceeds, WatchdogConfigured: tc.WatchdogEnabled,
 	}
 	if tc.ExpectDatagrams == nil {
 		t.Fatalf("planned_exit_pass case %q has no expectation", tc.Name)
