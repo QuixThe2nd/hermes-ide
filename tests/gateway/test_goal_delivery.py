@@ -20,12 +20,14 @@ from agent.learn_prompt import build_learn_prompt
 from agent.plan_prompt import build_plan_prompt
 from cron.blueprint_catalog import CATALOG
 from cron.scheduler_delivery import _cron_mirror_message
+from gateway.config import Platform
 from gateway.jev_notice import go_formatter_binary
 from gateway.run_message_edit import message_metadata
 from hermes_cli import goals
 from hermes_cli.blueprint_cmd import build_blueprint_seed
 from hermes_cli.goals import GoalManager
 from hermes_cli.init_command import build_init_prompt
+from hermes_cli.loops import LoopManager
 from tests.gateway.test_goal_auto import SESSION_KEY, SID, _decision, _event, _source, hermes_home, runner  # noqa: F401
 from tools import async_delegation
 from tools.process_registry_notifications import format_process_notification
@@ -168,6 +170,29 @@ async def test_unfinished_reply_gets_exactly_one_forced_turn(chat):
     assert _state().paused_reason and chat.notices.await_count == 1  # only the first "continuing" line
     assert await chat.job_turn() is None
     chat.judge.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_due_loop_wakes_the_chat_only_while_the_goal_waits_for_background_work(chat, runner, monkeypatch):  # noqa: F811
+    bot = SimpleNamespace(handle_message=AsyncMock())
+    monkeypatch.setattr(runner, "_adapters_for_profile", lambda _profile: {Platform.DISCORD: bot})
+    LoopManager(SID).set("check the deploy", interval_seconds=300, route={
+        "platform": "discord", "chat_id": "chat-1", "chat_type": "dm", "user_id": "user-1"})
+
+    async def scan():
+        await runner._loop_wakeup_fire_one(SID, LoopManager(SID).state, time.time(), set())
+
+    assert await chat.turn("run the build", label="task")
+    await scan()
+    bot.handle_message.assert_not_awaited()  # the forced turn owns the chat
+
+    chat.jev.answers = WAIT_BG
+    assert await chat.job_turn(reply="The build is running.") is None
+    waiting = chat.db.get_meta(f"goal:{SID}")
+    await scan()
+    [wakeup] = [call.args[0] for call in bot.handle_message.await_args_list]
+    assert "check the deploy" in wakeup.text and wakeup.source.chat_id == "chat-1"
+    assert chat.db.get_meta(f"goal:{SID}") == waiting  # asking changed nothing, so nothing wakes the goal
 
 
 @pytest.mark.asyncio
