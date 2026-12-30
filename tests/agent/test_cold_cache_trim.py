@@ -434,6 +434,40 @@ def test_a_note_recovers_terminal_colors_exactly(wire_env):  # noqa: F811
     trimmed = {"messages": _trim(wire_env)}
     assert _noted(trimmed) == [0]
     assert _recover(wire_env, _results(trimmed)[0]) == colored
+@pytest.mark.parametrize("name", ["todo", "todo_list"])
+def test_cold_trim_keeps_latest_paired_todo_revision(wire_env, name):
+    def snapshot(revision):
+        return {"revision": revision, "todos": [
+            {"id": str(i), "status": "pending", "content": f"revision {revision}: " + "x" * 2000}
+            for i in range(5)]}
+
+    newest = snapshot(4)
+    _store(wire_env, [
+        [("old-todo", name, {}, json.dumps(snapshot(2)))],
+        [("latest-todo", name, {}, json.dumps(newest)),
+         ("decoy", name, {}, json.dumps(snapshot(700)))],
+        [("file", "read_file", {}, _big("file"))], *_small_rounds(0, 4),
+    ])
+    _, _, db, sid = wire_env
+    _sql(wire_env, "UPDATE messages SET tool_calls = json_remove(tool_calls, '$[1]') "
+         "WHERE tool_calls LIKE '%decoy%'")
+    [request], _ = _run(wire_env)
+    assert _noted(request) == [2]  # alternation repair drops the unpaired result from the wire
+    assert _results(request)[:2] == [_whole(json.dumps(snapshot(2))), _whole(json.dumps(newest))]
+    fresh = _agent(wire_env)
+    fresh._hydrate_todo_store(db.get_messages_as_conversation(sid))
+    assert fresh._todo_store.snapshot() == newest
+
+
+def test_cold_trim_shortens_a_successful_result_that_printed_a_traceback(wire_env):
+    printed = json.dumps({"exit_code": 0, "error": None,
+                          "output": "Traceback (most recent call last):\n" + _big("old log")})
+    _store(wire_env, [[("log", "terminal", {}, printed)], *_small_rounds(0, 4)])
+    [request], _ = _run(wire_env)
+    assert _noted(request) == [0]
+    assert _recover(wire_env, _results(request)[0]) == printed
+
+
 
 
 def test_searches_and_windows_return_the_same_text_after_a_trim(wire_env):  # noqa: F811

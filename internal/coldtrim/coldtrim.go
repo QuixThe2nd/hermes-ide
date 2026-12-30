@@ -39,15 +39,12 @@ const (
 	automaticLifetimeSeconds = 3600.0
 
 	skillTool = "skill_view"
-	// userAnswerTool returns the user's own words.
-	userAnswerTool = "clarify"
 )
 
 // lifetimeSeconds maps the TTL label this client puts on its cache markers to the cache lifetime.
 var lifetimeSeconds = map[string]float64{"5m": 300, "1h": 3600}
 
-// failure matches the unescaped fields a tool uses to report its own failure. The same text quoted
-// inside a JSON string has escaped quotes and does not match.
+// failure is the fallback for plaintext or truncated JSON, not for a decoded tool envelope.
 var failure = regexp.MustCompile(
 	`"exit_code"\s*:\s*-?[1-9]` +
 		`|"success"\s*:\s*false` +
@@ -93,27 +90,44 @@ func CacheExpired(lifetime float64, idleSeconds *float64) bool {
 
 // ReportsFailure reports whether a tool result says that the call failed.
 func ReportsFailure(text string) bool {
-	return failure.MatchString(text) || reportsFailedStatus(text)
-}
-
-// reportsFailedStatus reports whether the tool's own JSON answer has a failed status, at its top
-// level or in its results list. Other places do not count: there the word can belong to data the
-// tool read or printed.
-func reportsFailedStatus(text string) bool {
+	// Classify the envelope, not diagnostics inside its printed or returned data.
 	text = text[len(untrustedHeader.FindString(text)):]
 	if !strings.HasPrefix(text, "{") {
-		return false
+		return failure.MatchString(text)
 	}
 	var answer map[string]any
 	if err := json.NewDecoder(strings.NewReader(text)).Decode(&answer); err != nil {
-		return failedStatus.MatchString(text)
+		return failure.MatchString(text) || failedStatus.MatchString(text)
+	}
+	if failedFields(answer) {
+		return true
 	}
 	results, _ := answer["results"].([]any)
-	for _, part := range append(results, answer) {
-		fields, _ := part.(map[string]any)
-		if status, _ := fields["status"].(string); failedStatuses[status] {
+	for _, part := range results {
+		if fields, ok := part.(map[string]any); ok && failedFields(fields) {
 			return true
 		}
+	}
+	return false
+}
+
+func failedFields(fields map[string]any) bool {
+	status, _ := fields["status"].(string)
+	code, _ := fields["exit_code"].(float64)
+	if fields["success"] == false || code != 0 || failedStatuses[status] {
+		return true
+	}
+	switch err := fields["error"].(type) {
+	case bool:
+		return err
+	case float64:
+		return err != 0
+	case string:
+		return err != ""
+	case []any:
+		return len(err) != 0
+	case map[string]any:
+		return len(err) != 0
 	}
 	return false
 }
@@ -149,7 +163,8 @@ func trimmable(row Row, protectedSkills map[string]bool) bool {
 		floor = MinSkillChars
 	}
 	return row.Role == "tool" &&
-		row.Tool != userAnswerTool &&
+		// User answers and durable todo snapshots cannot be replaced by notes.
+		row.Tool != "clarify" && row.Tool != "todo" && row.Tool != "todo_list" &&
 		utf8.RuneCountInString(row.Text) > floor &&
 		!strings.Contains(row.Text, SteerMarker) &&
 		!ReportsFailure(row.Text)

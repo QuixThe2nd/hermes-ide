@@ -34,9 +34,8 @@ _MIN_RESULT_CHARS = 4_000
 _KEEP_NEWEST_MESSAGES = 8
 _MIN_SAVED_TOKENS = 2_000
 _SKILL_TOOL = "skill_view"
-_USER_ANSWER_TOOL = "clarify"
-# Fields a tool uses to report its own failure. Quoted inside a JSON string their quotes are escaped,
-# so text a successful call merely printed does not match.
+_UNTRIMMABLE_TOOLS = {"clarify", "todo", "todo_list"}
+# Fallback for plaintext or truncated JSON, not for a decoded tool envelope.
 _FAILURE_RE = re.compile(
     r'"exit_code"\s*:\s*-?[1-9]'
     r'|"success"\s*:\s*false'
@@ -80,23 +79,24 @@ def cache_expired(lifetime: float, idle_seconds: Optional[float]) -> bool:
 
 
 def reports_failure(text: str) -> bool:
-    return _FAILURE_RE.search(text) is not None or _reports_failed_status(text)
-
-
-def _reports_failed_status(text: str) -> bool:
-    """Whether the tool's own JSON answer has a failed ``status``, at its top level or in its ``results``.
-    Other places do not count: there the word can belong to data the tool read or printed."""
+    """Classify the envelope, not diagnostics inside its printed or returned data."""
     start = _UNTRUSTED_HEADER_RE.match(text).end()
     if not text.startswith("{", start):
-        return False
+        return _FAILURE_RE.search(text[start:]) is not None
     try:
         answer, _ = JSONDecoder().raw_decode(text, start)
     except (ValueError, RecursionError):
-        return _FAILED_STATUS_RE.search(text, start) is not None
+        return _FAILURE_RE.search(text, start) is not None or _FAILED_STATUS_RE.search(text, start) is not None
     results = answer.get("results")
-    parts = [answer, *(results if isinstance(results, list) else ())]
-    statuses = [part.get("status") for part in parts if isinstance(part, dict)]
-    return any(isinstance(status, str) and status in _FAILED_STATUSES for status in statuses)
+    return _failed_fields(answer) or (isinstance(results, list) and any(map(_failed_fields, results)))
+
+
+def _failed_fields(part: Any) -> bool:
+    if not isinstance(part, dict):
+        return False
+    status, code, error = part.get("status"), part.get("exit_code"), part.get("error")
+    return (part.get("success") is False or (type(code) in (int, float) and code != 0)
+            or bool(error) or (isinstance(status, str) and status in _FAILED_STATUSES))
 
 
 def select(rows: List[Row], protected_skills: set[str]) -> List[int]:
@@ -108,7 +108,7 @@ def _trimmable(row: Row, protected_skills: set[str]) -> bool:
     is_skill = row.tool == _SKILL_TOOL
     return (
         row.role == "tool"
-        and row.tool != _USER_ANSWER_TOOL
+        and row.tool not in _UNTRIMMABLE_TOOLS
         and isinstance(row.text, str)
         and len(row.text) > (_SKILL_VIEW_PRUNE_MIN_CHARS if is_skill else _MIN_RESULT_CHARS)
         and not (is_skill and row.skill.lower() in protected_skills)

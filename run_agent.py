@@ -3620,7 +3620,8 @@ class AIAgent(
         """True when the assistant message issued a ``todo`` call with this id."""
         tool_calls = assistant_msg.get("tool_calls")
         return isinstance(tool_calls, list) and any(
-            cls._get_tool_call_id_static(tc) == tool_call_id and cls._get_tool_call_name_static(tc) == "todo"
+            cls._get_tool_call_id_static(tc) == tool_call_id
+            and cls._get_tool_call_name_static(tc) in {"todo", "todo_list"}
             for tc in tool_calls
         )
 
