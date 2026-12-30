@@ -208,6 +208,183 @@ class TestGatewayPinningFailsClosed:
         ).assert_called_once_with(current.session_key, "sess_parent", "sess_tip")
 
 
+class TestSubagentPinResolvesToDelegator:
+    """A completion pinned to a delegated subagent's session belongs to the conversation that
+    delegated it: the chat route must never move onto the subagent's own session. Real SessionDB
+    rows; the route store is a recorder that would accept any move."""
+
+    @pytest.fixture
+    def db(self, tmp_path):
+        from hermes_state import SessionDB
+
+        session_db = SessionDB(db_path=tmp_path / "state.db")
+        session_db.create_session("chat", source="discord")
+        yield session_db
+        session_db.close()
+
+    @staticmethod
+    def _entry(session_id):
+        return TestGatewayPinningFailsClosed._entry(session_id)
+
+    @pytest.fixture
+    def runner(self, db):
+        from gateway.run import GatewayRunner
+        from gateway.session import AsyncSessionStore
+        from hermes_state import AsyncSessionDB
+
+        runner = object.__new__(GatewayRunner)
+        runner._session_db = AsyncSessionDB(db)
+        runner.session_store = MagicMock()
+        runner.session_store.switch_session = MagicMock(
+            side_effect=lambda key, target, **_: self._entry(target)
+        )
+        runner.session_store.advance_compression_session = MagicMock(
+            side_effect=lambda key, prior, target: self._entry(target)
+        )
+        runner._async_session_store = AsyncSessionStore(runner.session_store)
+        return runner
+
+    @staticmethod
+    def _delegate(db, session_id, delegated_from, *, parent=None):
+        db.create_session(
+            session_id,
+            source="subagent",
+            parent_session_id=parent or delegated_from,
+            model_config={"_delegate_from": delegated_from},
+        )
+
+    @staticmethod
+    async def _resolve_and_classify(runner, current, pinned):
+        """Both consumers of the pin, bounded so an endless marker walk fails instead of hanging."""
+        import asyncio
+
+        resolved = await asyncio.wait_for(
+            runner._resolve_async_delegation_session(current, pinned), 10
+        )
+        verdict = await asyncio.wait_for(runner._classify_completion_target(pinned), 10)
+        return resolved.session_id if resolved is not None else None, verdict
+
+    @staticmethod
+    def _assert_no_route_change(runner):
+        TestGatewayPinningFailsClosed._assert_no_route_change(runner)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("pinned", ["child", "grandchild"])
+    async def test_live_subagent_pin_stays_on_the_delegating_chat(self, db, runner, pinned):
+        self._delegate(db, "child", "chat")
+        self._delegate(db, "grandchild", "child")
+
+        outcome = await self._resolve_and_classify(runner, self._entry("chat"), pinned)
+
+        assert outcome == ("chat", "deliver")
+        self._assert_no_route_change(runner)
+
+    @pytest.mark.asyncio
+    async def test_compressed_chat_receives_subagent_pin_on_its_live_continuation(self, db, runner):
+        self._delegate(db, "child", "chat")
+        db.end_session("chat", end_reason="compression")
+        db.create_session("chat-tip", source="discord", parent_session_id="chat")
+        current = self._entry("chat")
+
+        outcome = await self._resolve_and_classify(runner, current, "child")
+
+        assert outcome == ("chat-tip", "deliver")
+        runner.session_store.advance_compression_session.assert_called_once_with(
+            current.session_key, "chat", "chat-tip"
+        )
+        runner.session_store.switch_session.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("pinned", ["child", "child-tip"])
+    async def test_compressed_subagent_pin_stays_on_the_delegating_chat(self, db, runner, pinned):
+        """A subagent's compression continuation keeps the marker of the delegating chat."""
+        self._delegate(db, "child", "chat")
+        db.end_session("child", end_reason="compression")
+        self._delegate(db, "child-tip", "chat", parent="child")
+
+        outcome = await self._resolve_and_classify(runner, self._entry("chat"), pinned)
+
+        assert outcome == ("chat", "deliver")
+        self._assert_no_route_change(runner)
+
+    @pytest.mark.asyncio
+    async def test_subagent_pin_of_a_user_closed_chat_is_terminal(self, db, runner):
+        """The subagent row is still live after /new; the closed chat decides."""
+        self._delegate(db, "child", "chat")
+        db.end_session("chat", end_reason="new_session")
+        db.create_session("chat-after-new", source="discord")
+
+        outcome = await self._resolve_and_classify(runner, self._entry("chat-after-new"), "child")
+
+        assert outcome == (None, "terminal")
+        self._assert_no_route_change(runner)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("pinned", ["branch", "branch-child"])
+    async def test_branch_owns_its_pins(self, db, runner, pinned):
+        """/branch children share parent_session_id with subagents but are conversations: a pin on
+        one, or on a subagent it delegated, re-pins the route to the branch and never walks on to
+        the session it was branched from."""
+        db.create_session(
+            "branch",
+            source="discord",
+            parent_session_id="chat",
+            model_config={"_branched_from": "chat"},
+        )
+        self._delegate(db, "branch-child", "branch")
+        current = self._entry("chat")
+
+        outcome = await self._resolve_and_classify(runner, current, pinned)
+
+        assert outcome == ("branch", "deliver")
+        runner.session_store.switch_session.assert_called_once_with(
+            current.session_key, "branch", expected_session_id="chat"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("raw", ["{not json", "[]", "", '{"_delegate_from": 7}'])
+    async def test_malformed_model_config_carries_no_marker(self, db, runner, raw):
+        db.create_session("other", source="discord")
+        db._execute_write(
+            lambda conn: conn.execute("UPDATE sessions SET model_config = ? WHERE id = 'other'", (raw,))
+        )
+
+        outcome = await self._resolve_and_classify(runner, self._entry("chat"), "other")
+
+        assert outcome == ("other", "deliver")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("marker", ["__orphaned__", "looped"])
+    async def test_subagent_without_an_owning_conversation_fails_closed(self, db, runner, marker):
+        """The owner row is gone, or the markers loop: nobody may receive the completion."""
+        db.create_session("child", source="subagent", model_config={"_delegate_from": marker})
+        db.create_session("looped", source="subagent", model_config={"_delegate_from": "child"})
+
+        outcome = await self._resolve_and_classify(runner, self._entry("chat"), "child")
+
+        assert outcome == (None, "terminal")
+        self._assert_no_route_change(runner)
+
+    @pytest.mark.asyncio
+    async def test_failed_owner_lookup_drops_the_injection_and_retries_the_delivery(self, db, runner):
+        """A DB error on any hop is uncertainty, not a missing owner."""
+        import sqlite3
+
+        self._delegate(db, "child", "chat")
+        read_row = db.get_session
+
+        def owner_unreadable(session_id):
+            if session_id == "chat":
+                raise sqlite3.OperationalError("database is locked")
+            return read_row(session_id)
+
+        with patch.object(db, "get_session", owner_unreadable):
+            outcome = await self._resolve_and_classify(runner, self._entry("chat"), "child")
+
+        assert outcome == (None, "retry")
+        self._assert_no_route_change(runner)
+
+
 class TestResetHandlerInterruptsDelegations:
     def test_reset_command_calls_interrupt_for_session(self):
         """The /new handler must sever the old conversation's delegations."""

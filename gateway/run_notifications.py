@@ -22,6 +22,7 @@ from gateway.platforms.base import BasePlatformAdapter, _mark_notify_metadata
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionEntry, SessionSource
 from gateway.run_shutdown import _log_suppressed, _notice_target_key, _send_error, _send_failed
+from hermes_state_sessions import _parse_model_config
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
@@ -199,14 +200,40 @@ class GatewayNotificationsMixin:
             return None
         return target_session_id
 
+    @staticmethod
+    async def _completion_owner_row(
+        session_db: Any, pinned_session_id: str,
+    ) -> tuple[str, Optional[Dict[str, Any]]]:
+        """Map a completion's pinned session to the conversation that owns it: ``(owner_id, owner_row)``.
+
+        A subagent's session is not a conversation a chat can move onto, so its ``_delegate_from``
+        marker is followed (nested subagents included) to the first row without one. Never
+        ``parent_session_id``: compression continuations and /branch children carry it too, while a
+        compressed subagent keeps its marker. The row is None when the owner is gone or the markers
+        loop. DB errors propagate: each caller has its own answer to uncertainty.
+        """
+        owner_id = pinned_session_id
+        seen: set[str] = set()
+        while owner_id not in seen:
+            seen.add(owner_id)
+            row = await session_db.get_session(owner_id)
+            if row is None:
+                return owner_id, None
+            delegated_from = _parse_model_config(row.get("model_config")).get("_delegate_from")
+            if not isinstance(delegated_from, str) or not delegated_from:
+                return owner_id, row
+            owner_id = delegated_from
+        return owner_id, None
+
     async def _resolve_async_delegation_session(
         self, session_entry: SessionEntry, pinned_session_id: str,
     ) -> Optional[SessionEntry]:
         """Resolve an async completion to its verified owning gateway session.
 
-        Follow compression-rotation lineage (parent row ended, child continues), but never let a
-        late completion override an unrelated /new or restored route. Unknown ownership fails
-        closed; the result stays in the delegation records.
+        A pin on a subagent's session counts as a pin on the conversation that delegated it. Follow
+        compression-rotation lineage (parent row ended, child continues), but never let a late
+        completion override an unrelated /new or restored route. Unknown ownership fails closed;
+        the result stays in the delegation records.
         """
         from gateway.run import _USER_BOUNDARY_END_REASONS
         session_db = cast(Any, self._session_db)
@@ -221,7 +248,7 @@ class GatewayNotificationsMixin:
         # the lookup is pending must not let this completion re-point the route afterwards.
         run_generation = self._current_session_run_generation(session_entry.session_key)
         try:
-            pinned_row = await session_db.get_session(pinned_session_id)
+            pinned_session_id, pinned_row = await self._completion_owner_row(session_db, pinned_session_id)
         except Exception:
             logger.debug("Async-delegation parent lookup failed for %s", pinned_session_id, exc_info=True)
         if pinned_row is None:
@@ -1365,13 +1392,14 @@ class GatewayNotificationsMixin:
         """Classify an async-completion target before adapter acceptance: ``"deliver"`` (spawning
         session live or compression-rotated with a live continuation; the resolver still retargets),
         ``"terminal"`` (parent gone for good — unknown / user boundary like /new; drop the durable row
-        rather than falsely ack), ``"retry"`` (DB unavailable / rotation mid-flight; release the claim)."""
+        rather than falsely ack), ``"retry"`` (DB unavailable / rotation mid-flight; release the claim).
+        A subagent's session is classified as the conversation that delegated it."""
         from gateway.run import _USER_BOUNDARY_END_REASONS
         session_db = getattr(self, "_session_db", None)
         if session_db is None:
             return "retry"
         try:
-            parent = await session_db.get_session(parent_session_id)
+            parent_session_id, parent = await self._completion_owner_row(session_db, parent_session_id)
         except Exception:
             logger.debug("Async-completion pre-flight parent lookup failed for %s", parent_session_id, exc_info=True)
             return "retry"
