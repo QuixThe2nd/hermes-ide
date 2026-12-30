@@ -5930,7 +5930,12 @@ class SessionDB(
                            profile_name = COALESCE(sessions.profile_name,
                                           (SELECT p.profile_name FROM sessions p
                                             WHERE p.id = sessions.parent_session_id
-                                              AND ({_SAME_KEY_NAMESPACE_SQL})))
+                                              AND ({_SAME_KEY_NAMESPACE_SQL}))),
+                           -- A branch starts with its parent's prompt, which may still be cached.
+                           last_model_send_at = COALESCE(sessions.last_model_send_at,
+                                                (SELECT p.last_model_send_at FROM sessions p
+                                                  WHERE p.id = sessions.parent_session_id
+                                                    AND p.id = {_sql_json_extract('sessions.model_config', '$._branched_from')}))
                      WHERE id = ? AND parent_session_id IS NOT NULL""",
                     (session_id,),
                 )

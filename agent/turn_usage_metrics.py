@@ -73,27 +73,58 @@ def _raise_if_retired(agent: Any) -> None:
         raise RequestRetiredError("Provider request no longer owns its session")
 
 
+@dataclass(frozen=True)
+class _LentPrefix:
+    """The session whose cached prompt a detached fork sends again, and the route that reads that cache."""
+
+    agent: Any
+    db: Any
+    session_id: Any
+    route: tuple
+
+
+def _route(agent: Any) -> tuple:
+    return tuple(getattr(agent, name, None) for name in ("provider", "base_url", "model"))
+
+
+def lend_prompt_prefix(agent: Any, fork: Any) -> None:
+    """Let a same-model *fork*, which has no store of its own, keep the send time of *agent*'s session."""
+    fork._lent_prefix = _LentPrefix(
+        agent, getattr(agent, "_session_db", None), getattr(agent, "session_id", None), _route(fork))
+
+
+def _prefix_owner(agent: Any) -> tuple:
+    """``(agent, db, session id)`` of the session whose cached prompt *agent* sends; the db is None if none."""
+    lent = getattr(agent, "_lent_prefix", None)
+    if not isinstance(lent, _LentPrefix):
+        return agent, getattr(agent, "_session_db", None), getattr(agent, "session_id", None)
+    # A fallback route has another cache, and a compacted fork no longer sends the session's messages.
+    compacted = getattr(getattr(agent, "context_compressor", None), "compression_count", 0)
+    return lent.agent, None if compacted or _route(agent) != lent.route else lent.db, lent.session_id
+
+
 def record_model_send(agent: Any) -> None:
     """Record a physical prompt send, including attempts that never return a reply, for the cold-cache trim.
     Only a retired request raises; a time that cannot be stored never holds the request back."""
     from agent.cold_cache_trim import trimming_enabled  # it imports auxiliary_client, which imports this module
 
     _raise_if_retired(agent)
-    db, session_id = getattr(agent, "_session_db", None), getattr(agent, "session_id", None)
+    owner, db, session_id = _prefix_owner(agent)
     if db is None or not isinstance(session_id, str) or not session_id:
         return
     sent_at = time.time()
-    agent._last_model_send = session_id, sent_at
-    if not trimming_enabled(agent):
+    if getattr(owner, "session_id", None) == session_id:  # a fork can outlive its parent's session
+        owner._last_model_send = session_id, sent_at
+    if not trimming_enabled(owner):
         return
     try:
         db.record_model_send(session_id, sent_at)
-        agent._send_time_unstored = False
+        owner._send_time_unstored = False
     except Exception as exc:
-        known = getattr(agent, "_send_time_unstored", False)
+        known = getattr(owner, "_send_time_unstored", False)
         logger.log(logging.DEBUG if known else logging.WARNING,
                    "The send time of session %s could not be stored: %s", session_id, exc)
-        agent._send_time_unstored = True
+        owner._send_time_unstored = True
     _raise_if_retired(agent)  # it may have been cancelled during the write
 
 

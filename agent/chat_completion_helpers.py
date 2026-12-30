@@ -605,6 +605,20 @@ def _cloud_stale_timeout(base: float, api_kwargs: dict) -> float:
     return timeout if floor is None else max(timeout, floor)
 
 
+def _send_chat_request(agent, client, api_kwargs: dict):
+    """Send one chat-completions request and record it for the cold-cache trim.
+
+    The MoA facade records its own sends, once its advisors have answered, and consumes the MoA-internal key;
+    stripping it there forces a duplicate fan-out. After a client replacement ``client`` may be a native
+    OpenAI client while the provider stays "moa". Only the facade exposes ``prepare()`` (#78382).
+    """
+    completions = client.chat.completions
+    if agent.provider != "moa" or not callable(getattr(completions, "prepare", None)):
+        api_kwargs.pop("_moa_prepared_request", None)
+        record_model_send(agent)
+    return completions.create(**api_kwargs)
+
+
 def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client):
     """Run one non-streaming LLM request for the active api_mode and return it.
 
@@ -623,22 +637,14 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client):
         return agent._anthropic_messages_create(api_kwargs, client=request_client)
     if agent.provider == "moa":
         # MoA is a virtual provider backed by the in-process MoAClient facade — never
-        # rebuild a request-local client from the virtual metadata. After a client
-        # replacement agent.client may be a native OpenAI client while provider stays
-        # "moa": pop the MoA-internal key ONLY then (the facade consumes it; stripping
-        # it there forces a duplicate fan-out). Only the facade exposes ``prepare()`` (#78382).
-        _completions = getattr(getattr(agent.client, "chat", None), "completions", None)
-        if not callable(getattr(_completions, "prepare", None)):
-            api_kwargs.pop("_moa_prepared_request", None)
-            record_model_send(agent)
-        return agent.client.chat.completions.create(**api_kwargs)
+        # rebuild a request-local client from the virtual metadata.
+        return _send_chat_request(agent, agent.client, api_kwargs)
     request_client = make_client("chat_completion_request")
     # #93650: keep the bulk wire-format payload out of the SDK's GIL-holding
     # request transform. No-op unless this really is the OpenAI SDK, so the
     # MoA facade above and the suite's stand-in clients are unaffected.
     api_kwargs = bypass_chat_sdk_request_transform(api_kwargs, request_client)
-    record_model_send(agent)
-    return request_client.chat.completions.create(**api_kwargs)
+    return _send_chat_request(agent, request_client, api_kwargs)
 
 
 def should_use_direct_api_call(agent) -> bool:
@@ -2095,7 +2101,7 @@ def _chat_summary_attempt(agent, api_messages: list, api_request_id: str):
     def _attempt(retry_count: int) -> str:
         summary_client = agent._ensure_primary_openai_client(reason="iteration_limit_summary_retry" if retry_count else "iteration_limit_summary")
         response = _managed_summary_call(
-            agent, api_request_id, summary_kwargs, lambda request: summary_client.chat.completions.create(**request), retry_count=retry_count)
+            agent, api_request_id, summary_kwargs, lambda request: _send_chat_request(agent, summary_client, request), retry_count=retry_count)
         return _summary_text(agent, response)
     return _attempt
 
@@ -2582,8 +2588,7 @@ class _StreamingCall(StreamingWaitMonitor):
         # #93650: as above — the streaming path carries the same bulk
         # messages/tools payload and pays the same client-side walk.
         stream_kwargs = bypass_chat_sdk_request_transform(stream_kwargs, request_client)
-        record_model_send(self.agent)
-        return request_client.chat.completions.create(**stream_kwargs)
+        return _send_chat_request(self.agent, request_client, stream_kwargs)
 
     def _chat_stream_created(self, raw_stream: Any) -> None:
         response = self._attempt_stream_response = getattr(raw_stream, "response", None)
