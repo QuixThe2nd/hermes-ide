@@ -409,6 +409,45 @@ def test_a_restored_turn_shows_its_original_again(wire_env):  # noqa: F811
     assert _recover(wire_env, _results({"messages": trimmed})[4]) == _RESULTS[4]
 
 
+@pytest.mark.parametrize("exporter", ["single", "lineage", "all"])
+@pytest.mark.parametrize("archive", [False, True])
+def test_export_import_materializes_trimmed_results(wire_env, tmp_path, exporter, archive):
+    from hermes_state import SessionDB
+
+    _, _, db, sid = wire_env
+    colored = "\x1b[33mtool output\x1b[0m " * 1000
+    _store(wire_env, [[("colored", "terminal", {}, colored)], *_small_rounds(0, 4)])
+    assert _noted({"messages": _trim(wire_env)}) == [0]
+    db.append_message(sid, "user", "undone text")
+    db.rewind_user_turn(sid, -1)
+    if archive:
+        db.archive_and_compact(sid, [{"role": "user", "content": "summary", "_compressed_summary": True}])
+    exported = {
+        "single": lambda: db.export_session(sid),
+        "lineage": lambda: db.export_session_lineage(sid),
+        "all": lambda: next(s for s in db.export_all() if s["id"] == sid),
+    }[exporter]()
+    target = SessionDB(tmp_path / "restore.db")
+    try:
+        target.create_session("unrelated", "cli")
+        target.append_message("unrelated", "assistant", "not part of the import")
+        target.import_sessions([json.loads(json.dumps(exported))])
+        assert db.delete_session(sid)
+        restored = target.get_messages(sid, include_compacted=True)
+        [tool] = [m for m in restored if m["tool_call_id"] == "colored"]
+        assert (tool["content"], tool["api_content"]) == (colored, _whole(colored))
+        assert not (tool.get("display_metadata") or {}).get("trimmed_original")
+        if archive:
+            assert not any(m["role"] == "tool" for m in target.get_messages_as_conversation(sid))
+            assert not tool["active"]
+        reexport = target.export_session(sid)
+        [roundtrip] = [m for m in reexport["messages"] if m["tool_call_id"] == "colored"]
+        assert (roundtrip["content"], roundtrip["api_content"]) == (colored, _whole(colored))
+        assert bool(roundtrip["active"]) is not archive
+        assert not any(m["content"] == "undone text" for m in restored)
+    finally:
+        target.close()
+
 
 def test_a_trim_pointer_cannot_display_another_sessions_kept_row(wire_env):
     _, _, db, sid = wire_env
@@ -434,10 +473,6 @@ def test_a_note_still_recovers_after_a_full_compaction(wire_env, later):  # noqa
         stored = db.get_messages(sid)
         summary = {"role": "user", "content": "summary of the chat", "_compressed_summary": True}
         db.archive_and_compact(sid, [summary, *stored[-4:]], tail_count=4, watermark=stored[-1]["id"])
-    _, _, db, sid = wire_env
-    db.archive_and_compact(sid, [{"role": "user", "content": "summary", "_compressed_summary": True}])
-    assert _recover(wire_env, _results(trimmed)[0]) == colored
-
     else:
         current = "sess-child"
         db.end_session(sid, "compression")
@@ -451,6 +486,9 @@ def test_a_note_recovers_terminal_colors_exactly(wire_env):  # noqa: F811
     _store(wire_env, [[("call_0", "terminal", {"command": "make"}, colored)], *_small_rounds(1, 4)])
     trimmed = {"messages": _trim(wire_env)}
     assert _noted(trimmed) == [0]
+    assert _recover(wire_env, _results(trimmed)[0]) == colored
+    _, _, db, sid = wire_env
+    db.archive_and_compact(sid, [{"role": "user", "content": "summary", "_compressed_summary": True}])
     assert _recover(wire_env, _results(trimmed)[0]) == colored
 @pytest.mark.parametrize("name", ["todo", "todo_list"])
 def test_cold_trim_keeps_latest_paired_todo_revision(wire_env, name):
@@ -563,6 +601,7 @@ def test_an_error_on_the_last_row_changes_no_row(wire_env, write):  # noqa: F811
 
 def _before_the_commit(monkeypatch, env, statement: str, *params) -> None:
     """Let another process write once, after the trim has read the stored chat."""
+    from hermes_state import SessionDB
     _, _, db, sid = env
     read = db.get_messages
 
@@ -597,6 +636,7 @@ def test_a_trim_that_was_overtaken_changes_nothing(wire_env, monkeypatch, statem
 def test_a_message_stored_during_the_trim_stays_live(wire_env, monkeypatch):  # noqa: F811
     _seed(wire_env, _HOUR)
     _, _, db, sid = wire_env
+    before = _rows(wire_env)
     _before_the_commit(
         monkeypatch, wire_env, "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, 'user', ?, ?)",
         sid, "from elsewhere", time.time())
@@ -604,6 +644,9 @@ def test_a_message_stored_during_the_trim_stays_live(wire_env, monkeypatch):  # 
     assert _noted({"messages": _trim(wire_env)}) == [0, 4]
     stored = db.get_messages(sid)
     assert [m["id"] for m in stored[:-1]] == ids and stored[-1]["content"] == "from elsewhere"
+    after = _rows(wire_env)
+    assert all(after[row_id] == row for row_id, row in before.items()
+               if row["role"] != "tool" or row["tool_call_id"] not in {"call_0", "call_4"})
 
 
 def test_a_stored_result_with_other_text_is_left_alone(wire_env):  # noqa: F811
@@ -652,7 +695,6 @@ def test_a_request_that_died_without_a_reply_counts_as_sent(wire_env, monkeypatc
         respond(self)
 
     with monkeypatch.context() as patched:
-    from hermes_state import SessionDB
         patched.setattr(handler, "do_POST", note_newest_row)
         [first], _ = _run(wire_env)
     _sql(wire_env, "DELETE FROM messages WHERE id > ?", newest[-1])
@@ -686,7 +728,6 @@ def test_an_agent_built_from_a_toolset_can_trim(wire_env):  # noqa: F811
     [request], _ = _run(wire_env, agent=built)
     assert _noted(request) == [0, 4]
 
-    before = _rows(wire_env)
 
 @_ROUTES
 @pytest.mark.parametrize("config", [
@@ -694,9 +735,6 @@ def test_an_agent_built_from_a_toolset_can_trim(wire_env):  # noqa: F811
 ])
 def test_switched_off(wire_env, config, route):  # noqa: F811
     _configure(config)
-    after = _rows(wire_env)
-    assert all(after[row_id] == row for row_id, row in before.items()
-               if row["role"] != "tool" or row["tool_call_id"] not in {"call_0", "call_4"})
     _seed(wire_env, 2 * _HOUR)
     _assert_untouched(wire_env, agent=_agent(wire_env, route=route))
 

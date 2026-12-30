@@ -12478,10 +12478,11 @@ class SessionDB(
 
     def get_messages(self, session_id: str, include_inactive: bool = False, include_compacted: bool = False,
                      limit: Optional[int] = None, offset: int = 0, latest: bool = False,
-                     after_id: Optional[int] = None) -> List[Dict[str, Any]]:
+                     after_id: Optional[int] = None, *, show_trimmed_originals: bool = False) -> List[Dict[str, Any]]:
         """Load messages in insertion order (id, never timestamp: clocks regress). ``include_inactive``:
         rewind rows too; ``include_compacted``: compaction-archived display history (not rewind rows).
         ``latest`` pages back from the newest but returns chronological order; ``after_id``: keyset paging."""
+        # show_trimmed_originals expands the selected page without changing which rows are selected.
         if after_id is not None and (latest or offset):
             raise ValueError("after_id is incompatible with latest/offset paging")
         if after_id is not None and include_compacted:
@@ -12521,8 +12522,9 @@ class SessionDB(
             rows = self._read_all(sql, params)
             if latest:
                 rows.reverse()
-        if include_compacted and not include_inactive:
-            rows = self._with_originals_shown(rows, collapses_copies=False)
+        if (include_compacted and not include_inactive) or show_trimmed_originals:
+            rows = self._with_originals_shown(rows, collapses_copies=False,
+                                              show_archived_copies=not include_compacted)
         return [self._row_to_message_dict(row, warn_context="get_messages", summary_flag=True) for row in rows]
 
     def find_pr_url_messages(self, session_ids: List[str]) -> List[Dict[str, Any]]:
@@ -12578,11 +12580,11 @@ class SessionDB(
         if window < 0:
             window = 0
         with self._read_ctx() as conn:
-            # Confirm the anchor exists in this session.
-            anchor = conn.execute(
             resolved = self._resolve_trim_anchor(conn, session_id, around_message_id)
             if resolved is not None:
                 around_message_id = resolved
+            # Confirm the anchor exists in this session.
+            anchor = conn.execute(
                 "SELECT * FROM messages WHERE id = ? AND session_id = ?",
                 (around_message_id, session_id),
             ).fetchone()
@@ -12729,6 +12731,7 @@ class SessionDB(
         repair_alternation: bool = False,
         include_row_ids: bool = False,
         include_compacted: bool = False,
+        *, show_trimmed_originals: bool = False,
     ) -> List[Dict[str, Any]]:
         """
         Load messages in the OpenAI conversation format (role + content dicts).
@@ -12783,6 +12786,9 @@ class SessionDB(
 
         if include_compacted:
             rows = self._dedupe_display_generations(self._with_originals_shown(rows, collapses_copies=True))
+        elif show_trimmed_originals:
+            rows = self._with_originals_shown(rows, collapses_copies=False, show_archived_copies=True)
+            self._require_resolved_trim_notes(rows)
 
         return self._rows_to_conversation(
             rows,

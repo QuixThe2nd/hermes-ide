@@ -147,6 +147,7 @@ class SessionTrimMixin:
         original_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
         metadata[_ORIGINAL_KEY] = original_id
         text = target.note(original_id)
+        metadata[_ANCHOR_KEY] = -original_id
         conn.execute(
             "UPDATE messages SET content = ?, api_content = NULL, display_kind = 'hidden', display_metadata = ? "
             "WHERE id = ?", (text, self._encode_display_metadata(metadata), target.row_id))
@@ -159,7 +160,6 @@ class SessionTrimMixin:
         rows = conn.execute(f"SELECT display_metadata FROM messages WHERE {where} AND {IS_NOTE_SQL}", tuple(params))
         found = {_original_id(self._decode_display_metadata(row[0])) for row in rows}
         return {original for original in found if original is not None}
-        metadata[_ANCHOR_KEY] = -original_id
 
     def _originals_of_rows(self, conn, row_ids: List[int]) -> Set[int]:
         found: Set[int] = set()
@@ -178,6 +178,56 @@ class SessionTrimMixin:
 
     def _restore_undone_originals(self, conn, session_id: str, originals: Set[int]) -> None:
         self._mark_originals(conn, session_id, originals, UNDONE_ORIGINAL, KEPT_ORIGINAL)
+
+    @staticmethod
+    def _mark_originals(conn, session_id: str, originals: Set[int], old: int, new: int) -> None:
+        for chunk in _id_chunks(sorted(originals)):
+            conn.execute(
+                "UPDATE messages SET compacted = ? "
+                f"WHERE session_id = ? AND active = 0 AND compacted = ? AND id IN ({_placeholders(chunk)})",
+                (new, session_id, old, *chunk))
+
+    # ── Display ────────────────────────────────────────────────────────────
+
+    def _with_originals_shown(self, rows: List[Any], *, collapses_copies: bool,
+                              show_archived_copies: bool = False) -> List[Any]:
+        """*rows* with every note that still names its original replaced by that original, at the note's
+        place and under the note's id. ``collapses_copies``: the caller merges equal rows afterwards, so a
+        copy that already shows cannot repeat."""
+        notes: Dict[int, tuple] = {}
+        for index, row in enumerate(rows):
+            metadata = self._decode_display_metadata(row["display_metadata"])
+            owner, _, original_id = _note_reference(row, metadata)
+            if original_id is None:
+                continue
+            if collapses_copies or show_archived_copies or not metadata.get(_COPY_SHOWN_KEY):
+                notes[index] = (original_id, metadata)
+        originals: Dict[int, Any] = {}
+        for chunk in _id_chunks({original_id for original_id, _ in notes.values()}):
+            originals.update({row["id"]: row for row in self._read_all(
+                f"SELECT * FROM messages WHERE active = 0 AND compacted = {KEPT_ORIGINAL} "
+                f"AND id IN ({_placeholders(chunk)})", chunk)})
+        shown = list(rows)
+        for index, (original_id, metadata) in notes.items():
+            note, original = rows[index], originals.get(original_id)
+            owner, _ = _trim_link(note["content"])
+            if original is None or owner != original["session_id"] or not self._same_trim_result(note, original):
+                continue
+            if owner != note["session_id"] and owner not in self._compression_ancestors(note["session_id"]):
+                continue
+            own = {key: value for key, value in metadata.items()
+                   if key not in (_ORIGINAL_KEY, _ANCHOR_KEY, _COPY_SHOWN_KEY)}
+            kept = {"id", "session_id", "active", "compacted"}
+            shown[index] = {
+                **{key: (note if key in kept else original)[key] for key in note.keys()},
+                "display_metadata": self._encode_display_metadata(own)}
+        return shown
+
+    def _require_resolved_trim_notes(self, rows):
+        if any(row["role"] == "tool" and row["display_kind"] == "hidden" and
+               _original_id(self._decode_display_metadata(row["display_metadata"])) is not None for row in rows):
+            raise ValueError("Cannot copy a history with an unavailable trim original")
+
     def _compression_ancestors(self, session_id):
         return {row[0] for row in self._read_all(_TRIM_ANCESTORS_SQL.format(session='?'), (session_id,))}
 
@@ -292,50 +342,29 @@ class SessionTrimMixin:
         with self._read_ctx() as conn:
             return self._resolve_trim_anchor(conn, session_id, anchor_id)
 
+    def materialize_trimmed_history(self, session_id: str, history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Expand durable notes in a CLI branch without discarding unsaved messages."""
+        if not any(_original_id(m.get("display_metadata")) is not None for m in history):
+            return history
+        rows = self._read_all(
+            f"SELECT * FROM messages WHERE session_id = ? AND active = 1 AND {IS_NOTE_SQL}", (session_id,))
+        shown = self._with_originals_shown(rows, collapses_copies=False, show_archived_copies=True)
 
-    @staticmethod
-    def _mark_originals(conn, session_id: str, originals: Set[int], old: int, new: int) -> None:
-        for chunk in _id_chunks(sorted(originals)):
-            conn.execute(
-                "UPDATE messages SET compacted = ? "
-                f"WHERE session_id = ? AND active = 0 AND compacted = ? AND id IN ({_placeholders(chunk)})",
-                (new, session_id, old, *chunk))
+        def identity(row):
+            return row["content"], row["tool_call_id"], row["timestamp"]
 
-    # ── Display ────────────────────────────────────────────────────────────
-
-    def _with_originals_shown(self, rows: List[Any], *, collapses_copies: bool,
-                              show_archived_copies: bool = False) -> List[Any]:
-        """*rows* with every note that still names its original replaced by that original, at the note's
-        place and under the note's id. ``collapses_copies``: the caller merges equal rows afterwards, so a
-        copy that already shows cannot repeat."""
-        notes: Dict[int, tuple] = {}
-        for index, row in enumerate(rows):
-            metadata = self._decode_display_metadata(row["display_metadata"])
-            owner, _, original_id = _note_reference(row, metadata)
-            if original_id is None:
-                continue
-            if collapses_copies or show_archived_copies or not metadata.get(_COPY_SHOWN_KEY):
-                notes[index] = (original_id, metadata)
-        originals: Dict[int, Any] = {}
-        for chunk in _id_chunks({original_id for original_id, _ in notes.values()}):
-            originals.update({row["id"]: row for row in self._read_all(
-                f"SELECT * FROM messages WHERE active = 0 AND compacted = {KEPT_ORIGINAL} "
-                f"AND id IN ({_placeholders(chunk)})", chunk)})
-        shown = list(rows)
-        for index, (original_id, metadata) in notes.items():
-            note, original = rows[index], originals.get(original_id)
-            owner, _ = _trim_link(note["content"])
-            if original is None or owner != original["session_id"] or not self._same_trim_result(note, original):
-                continue
-            if owner != note["session_id"] and owner not in self._compression_ancestors(note["session_id"]):
-                continue
-            own = {key: value for key, value in metadata.items()
-                   if key not in (_ORIGINAL_KEY, _ANCHOR_KEY, _COPY_SHOWN_KEY)}
-            kept = {"id", "session_id", "active", "compacted"}
-            shown[index] = {
-                **{key: (note if key in kept else original)[key] for key in note.keys()},
-                "display_metadata": self._encode_display_metadata(own)}
-        return shown
+        replacements = {identity(note): original for note, original in zip(rows, shown) if note is not original}
+        result = []
+        for msg in history:
+            if (_original_id(msg.get("display_metadata")) is not None and msg.get("role") == "tool"
+                    and msg.get("display_kind") == "hidden" and (row := replacements.get(identity(msg)))):
+                msg = {**msg, **{key: row[key] for key in ("api_content", "display_kind")},
+                       "content": self._decode_content(row["content"]),
+                       "display_metadata": self._decode_display_metadata(row["display_metadata"])}
+            elif _original_id(msg.get("display_metadata")) is not None and msg.get("display_kind") == "hidden":
+                raise ValueError("Cannot branch a history with an unavailable trim original")
+            result.append(msg)
+        return result
 
     def _display_position(self, conn, row: Any) -> int:
         """The id at which *row* stands in the chat: for a kept original that is its note's id."""
