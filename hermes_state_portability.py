@@ -15,6 +15,7 @@ from hermes_cli.timefmt import coerce_epoch
 from hermes_state_ids import new_session_id
 from hermes_state_common import (SCHEMA_SQL, _PREVIEW_RAW_SUBQUERY_SQL, _id_chunks,
                                  _placeholders, _shape_preview, _sql_json_extract, _sql_session_last_active)
+from hermes_state_errors import TrimOriginalUnavailableError
 from hermes_state_trim import IS_NOTE_SQL, KEPT_ORIGINAL
 
 # Pre-split logger identity so log filtering/capture is unchanged.
@@ -243,16 +244,23 @@ class SessionPortabilityMixin:
     def _portable_result_key(row):
         return tuple(row[field] for field in ("session_id", "tool_call_id", "tool_name", "timestamp", "content", "api_content"))
 
-    def _portable_messages(self, rows):
+    def _portable_messages(self, rows, unavailable: Optional[List[str]] = None):
+        """Raises for a session with a missing trim original, or skips it and adds it to *unavailable*."""
         # Materialize live notes in place, and keep otherwise-lost originals as display-only
         # archive rows. An isolated old tool result must never become a replay message on import.
         visible = [row for row in rows if row["compacted"] != KEPT_ORIGINAL]
         shown = self._with_originals_shown(visible, collapses_copies=False, show_archived_copies=True)
-        self._require_resolved_trim_notes(shown)
+        missing = self._sessions_missing_originals(shown)
+        if unavailable is None:
+            self._require_resolved_trim_notes(shown)
+        else:
+            unavailable.extend(sorted(missing))
         positioned = {self._portable_result_key(row) for row in shown if row["role"] == "tool"}
         exported = {self._portable_result_key(row) for row in shown if row["role"] == "tool" and row["active"]}
         shown_by_id = {row["id"]: row for row in shown}
         for row in rows:
+            if row["session_id"] in missing:
+                continue
             message = shown_by_id.get(row["id"], row)
             if not row["active"]:
                 key = self._portable_result_key(message)
@@ -288,11 +296,13 @@ class SessionPortabilityMixin:
             "messages": messages,
         }
 
-    def export_all(self, source: str = None) -> List[Dict[str, Any]]:
-        """Export all sessions (with messages) as dicts, e.g. for JSONL backup."""
+    def export_all(self, source: str = None, *, unavailable: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        """Export all sessions (with messages) as dicts, e.g. for JSONL backup. A session with an unavailable
+        trim original is left out, logged, and added to *unavailable*; the others are still exported."""
         sessions = self.search_sessions(source=source, limit=100000)
         messages_by_session = {session["id"]: [] for session in sessions}
         session_ids = list(messages_by_session)
+        missing: List[str] = []
         # Stay below SQLite's legacy 999-variable limit while replacing the per-session N+1 reads.
         for start in range(0, len(session_ids), 900):
             chunk = session_ids[start:start + 900]
@@ -301,9 +311,14 @@ class SessionPortabilityMixin:
                 f"AND {_PORTABLE_MESSAGE_SQL} ORDER BY session_id, id",
                 chunk,
             )
-            for message in self._portable_messages(rows):
+            for message in self._portable_messages(rows, missing):
                 messages_by_session[message["session_id"]].append(message)
-        return [{**session, "messages": messages_by_session[session["id"]]} for session in sessions]
+        for session_id in missing:
+            logger.warning("Session export: %s", TrimOriginalUnavailableError(session_id))
+        if unavailable is not None:
+            unavailable.extend(missing)
+        return [{**session, "messages": messages_by_session[session["id"]]} for session in sessions
+                if session["id"] not in missing]
 
     def adopt_session_lineage_from(self, donor_db: Any, session_id: str, *, retire_donor: bool = True) -> Dict[str, Any]:
         """Adopt *session_id*'s full compression lineage from *donor_db* (stranded-bot-session

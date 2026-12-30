@@ -51,3 +51,15 @@ def test_save_without_live_adapter_reports_missing_adapter_not_a_crash():
     runner = _runner(_entry(Platform.DISCORD), {})
 
     assert _save(runner, Platform.DISCORD) == "Platform adapter not found to send the document."
+
+
+def test_save_of_a_session_with_an_unavailable_original_says_why():
+    from hermes_state_errors import TrimOriginalUnavailableError
+
+    adapter = MagicMock()
+    adapter.send_document = AsyncMock()
+    runner = _runner(_entry(Platform.DISCORD), {Platform.DISCORD: adapter})
+    runner._session_db._db.export_session.side_effect = TrimOriginalUnavailableError("sess-1")
+
+    assert "'sess-1' cannot be copied" in _save(runner, Platform.DISCORD)
+    adapter.send_document.assert_not_awaited()

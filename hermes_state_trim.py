@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Se
 
 from agent.message_metadata import TRIMMED_ORIGINAL_KEY as _ORIGINAL_KEY, trimmed_original_id
 from hermes_state_common import _COMPRESSION_LOCK_ROW_SQL, _RESET_CHILD_SQL, _id_chunks, _placeholders, _sql_json_extract
-from hermes_state_errors import CompressionSessionBusyError, StateDbReplacedError
+from hermes_state_errors import CompressionSessionBusyError, StateDbReplacedError, TrimOriginalUnavailableError
 
 # A provider request waits for its send time to be stored, so this write gives up long before the others do.
 _SEND_WRITE_PATIENCE_S = 0.25
@@ -258,10 +258,15 @@ class SessionTrimMixin:
                 "display_metadata": self._encode_display_metadata(own)}
         return shown
 
-    def _require_resolved_trim_notes(self, rows):
-        if any(row["role"] == "tool" and row["display_kind"] == "hidden" and
-               trimmed_original_id(self._decode_display_metadata(row["display_metadata"])) is not None for row in rows):
-            raise ValueError("Cannot copy a history with an unavailable trim original")
+    def _sessions_missing_originals(self, rows) -> Set[str]:
+        """Sessions among *rows*, as ``_with_originals_shown`` returned them, that still hold a note."""
+        return {row["session_id"] for row in rows
+                if row["role"] == "tool" and row["display_kind"] == "hidden" and
+                trimmed_original_id(self._decode_display_metadata(row["display_metadata"])) is not None}
+
+    def _require_resolved_trim_notes(self, rows) -> None:
+        for session_id in sorted(self._sessions_missing_originals(rows)):
+            raise TrimOriginalUnavailableError(session_id)
 
     def _compression_ancestors(self, session_id):
         return {row[0] for row in self._read_all(_TRIM_ANCESTORS_SQL.format(session='?'), (session_id,))}
