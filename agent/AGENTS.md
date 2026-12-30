@@ -126,6 +126,10 @@ timestamp may not be used: the gateway's history builder drops it and the next c
 history builder or rewriter must keep the content, `tool_call_id`, `display_kind` and `display_metadata` of a tool
 message, or expand it with `materialize_trimmed_history`.
 
+The turn that trims returns a transcript whose old rows differ from the history its caller passed in.
+`agent._trimmed_results` records each replacement of the turn: note text to the digest of the result it replaced. The
+API server finds the start of the turn with it (`_same_transcript_prefix`). Do not accept a changed row without it.
+
 The `session_search(...)` call in a note is written by `message_metadata.recovery_call` and read by
 `read_recovery_link`, nowhere else (`internal/coldtrim` `Note` and `_LINK_MATCHES_SQL` are the Go and SQL twins).
 Characters of a session id that would end or change the quoted argument are written as `\u00XX`.

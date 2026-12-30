@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from time import time as wall_time
 from typing import Any, Mapping, MutableMapping, Optional, TypeVar
@@ -123,6 +124,11 @@ def append_tool_result_text(message: dict[str, Any], text: str, *, separator: st
     else:
         return False
     return True
+
+
+def text_digest(text: str) -> str:
+    """Names a tool result's exact text without keeping it in memory."""
+    return hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()
 
 
 def append_message(

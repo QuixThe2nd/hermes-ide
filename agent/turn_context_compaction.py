@@ -21,6 +21,7 @@ from agent.conversation_compression import (
     IDLE_COMPACTION_STATUS_TEMPLATE, PREFLIGHT_COMPRESSION_STATUS_TEMPLATE, _reset_read_dedup_caches,
     compression_skipped_due_to_lock, conversation_history_after_compression,
 )
+from agent.message_metadata import text_digest
 from agent.prompt_caching import effective_cache_ttl
 from agent.turn_usage_metrics import last_model_send_at
 from agent.usage_anchor import set_usage_anchor
@@ -158,6 +159,7 @@ def run_turn_start_compaction(
         messages=messages, active_system_prompt=active_system_prompt,
         conversation_history=conversation_history, current_turn_user_idx=current_turn_user_idx,
     )
+    agent._trimmed_results = {}
     _idle_compaction(agent, out, system_message, user_message, effective_task_id)
     # A continued turn already sent these messages, and idle compaction just rewrote them.
     if out.messages is messages and not continue_interrupted_turn:
@@ -267,6 +269,9 @@ def _cold_cache_trim(agent: Any, out: CompactionOutcome, user_message: Any, effe
     trimmed = trim_old_results(agent, out.messages)
     if trimmed is None:
         return
+    agent._trimmed_results = {
+        note["content"]: text_digest(result["content"])
+        for result, note in zip(out.messages, trimmed) if note is not result}
     out.messages = trimmed
     out.current_turn_user_idx = _reanchor(agent, trimmed, user_message)
     set_usage_anchor(agent, None)

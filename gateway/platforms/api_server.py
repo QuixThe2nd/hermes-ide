@@ -3221,6 +3221,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         _session_rotated = isinstance(_eff_sid, str) and isinstance(session_id, str) and _eff_sid != session_id
         if getattr(agent, "_last_compaction_in_place", False) or _session_rotated:
             result["_compressed"] = True
+        # The notes this turn put in place of old results, so the prior history is still recognised in "messages".
+        trimmed_results = getattr(agent, "_trimmed_results", None)
+        if isinstance(trimmed_results, dict) and trimmed_results:
+            result["_trimmed_results"] = trimmed_results
         if requested_runtime or route or confirmed_runtime_lock or (route_source and route_source != "global"):
             runtime = self._turn_runtime_metadata(
                 agent, route=route, requested_runtime=requested_runtime,
