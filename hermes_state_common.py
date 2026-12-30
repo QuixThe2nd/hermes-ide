@@ -64,14 +64,22 @@ def _sql_literal(text: str) -> str:
     return "'" + text.replace("'", "''") + "'"
 
 
-def _sql_json_extract(expression: str, path: str) -> str:
-    """Build a non-throwing JSON marker lookup for a JSON TEXT column."""
-
+def _sql_json_lookup(function: str, expression: str, path: str) -> str:
     safe_json = (
         f"(CASE WHEN json_valid({expression}) "
         f"THEN {expression} ELSE json_object() END)"
     )
-    return f"json_extract({safe_json}, {_sql_literal(path)})"
+    return f"{function}({safe_json}, {_sql_literal(path)})"
+
+
+def _sql_json_extract(expression: str, path: str) -> str:
+    """Build a non-throwing JSON marker lookup for a JSON TEXT column."""
+    return _sql_json_lookup("json_extract", expression, path)
+
+
+def _sql_json_type(expression: str, path: str) -> str:
+    """The JSON type at *path* of a JSON TEXT column; SQL NULL where the key or valid JSON is missing."""
+    return _sql_json_lookup("json_type", expression, path)
 
 
 def _sql_ltrim_whitespace(expression: str) -> str:
@@ -214,6 +222,16 @@ def _ephemeral_child_sql(alias: str = "s") -> str:
     """Subagent runs, not branch, reset, or compression children."""
     return (f"({alias}.parent_session_id IS NOT NULL AND NOT ({_BRANCH_CHILD_SQL.format(a=alias)})"
         f" AND NOT ({_COMPRESSION_CHILD_SQL.format(a=alias)}) AND NOT ({_RESET_CHILD_SQL.format(a=alias)}))")
+
+
+# ``messages.compacted`` values of a kept original, always with ``active = 0``. They differ from the 1
+# of a compaction archive, because every display query, count and index reads ``compacted = 1`` as
+# "shows at its own place in the chat". Search and recovery accept KEPT_ORIGINAL; UNDONE_ORIGINAL
+# belongs to a note the user took back and stays hidden until that note is restored.
+KEPT_ORIGINAL = 2
+UNDONE_ORIGINAL = -1
+# Kept originals are found through their note, never as somebody's neighbour, newest row or message count.
+NOT_AN_ORIGINAL_SQL = f"compacted NOT IN ({KEPT_ORIGINAL}, {UNDONE_ORIGINAL})"
 
 
 def _sql_freshest_of(activity: str, session_id_expr: str, started: str) -> str:

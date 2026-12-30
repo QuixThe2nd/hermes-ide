@@ -181,12 +181,26 @@ func Note(tool, skill string, chars int, sessionID string, messageID int64) stri
 	note := fmt.Sprintf(
 		"[%s output demoted at compaction — %s chars preserved in session history."+
 			" Recover with session_search(session_id='%s', around_message_id=%d, window=1)]",
-		tool, thousands(chars), sessionID, -messageID)
+		tool, thousands(chars), escapeID(sessionID), -messageID)
 	if tool == skillTool && skill != "" {
 		note += fmt.Sprintf(
 			"\n[SKILL_PRUNED: content lost in compression; reload with skill_view(name='%s')]", skill)
 	}
 	return note
+}
+
+// escapeID keeps the printed call valid for every session id. It writes apostrophes, backslashes and
+// control characters as \u00XX, which Python and JSON strings read alike.
+func escapeID(id string) string {
+	var out strings.Builder
+	for _, char := range id {
+		if char < 0x20 || char == '\'' || char == '\\' {
+			fmt.Fprintf(&out, `\u%04x`, char)
+		} else {
+			out.WriteRune(char)
+		}
+	}
+	return out.String()
 }
 
 // thousands renders n with comma separators.

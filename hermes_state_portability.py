@@ -7,16 +7,16 @@ Must never import hermes_state (cycle); shared constants live in hermes_state_co
 import logging
 import json
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from agent.skill_commands import SKILL_SCAFFOLD_SQL_LIKE
 from utils import safe_json_loads
 from hermes_cli.timefmt import coerce_epoch
 from hermes_state_ids import new_session_id
-from hermes_state_common import (SCHEMA_SQL, _PREVIEW_RAW_SUBQUERY_SQL, _id_chunks,
+from hermes_state_common import (KEPT_ORIGINAL, SCHEMA_SQL, _PREVIEW_RAW_SUBQUERY_SQL, _id_chunks,
                                  _placeholders, _shape_preview, _sql_json_extract, _sql_session_last_active)
 from hermes_state_errors import TrimOriginalUnavailableError
-from hermes_state_trim import IS_NOTE_SQL, KEPT_ORIGINAL, without_trim_link
+from hermes_state_trim import IS_NOTE_SQL, without_trim_link
 
 # Pre-split logger identity so log filtering/capture is unchanged.
 logger = logging.getLogger("hermes_state")
@@ -249,12 +249,17 @@ class SessionPortabilityMixin:
         # Materialize live notes in place, and keep otherwise-lost originals as display-only
         # archive rows. An isolated old tool result must never become a replay message on import.
         visible = [row for row in rows if row["compacted"] != KEPT_ORIGINAL]
-        shown = self._with_originals_shown(visible, collapses_copies=False, show_archived_copies=True)
+        undone: Set[int] = set()
+        shown = self._with_originals_shown(
+            visible, collapses_copies=False, show_archived_copies=True, undone_notes=undone)
         missing = self._sessions_missing_originals(shown)
         if unavailable is None:
             self._require_resolved_trim_notes(shown)
         else:
             unavailable.extend(sorted(missing))
+        # Compaction archived a copy of these results before the user took their turn back. An export holds
+        # no archived rows of a chat that was never trimmed, and no undone ones, so these stay out as well.
+        rows, shown = ([row for row in some if row["id"] not in undone] for some in (rows, shown))
         positioned = {self._portable_result_key(row) for row in shown if row["role"] == "tool"}
         exported = {self._portable_result_key(row) for row in shown if row["role"] == "tool" and row["active"]}
         shown_by_id = {row["id"]: row for row in shown}

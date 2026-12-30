@@ -260,7 +260,8 @@ def test_equal_results_under_one_call_id_keep_their_own_originals(gateway, in_pl
     assert [m["timestamp"] for m in found] == times
     assert [m["content"] for m in _shown(after)[1] if m["role"] == "tool"].count(text) == 2
     env[2].rewind_user_turn(after[3], -3)
-    assert [m["content"] for m in _shown(after)[1] if m["role"] == "tool"].count(text) == 1
+    # As without a trim: the archive of an in-place compaction still shows the turn that was taken back.
+    assert [m["content"] for m in _shown(after)[1] if m["role"] == "tool"].count(text) == (2 if in_place else 1)
 
 
 @_MODES

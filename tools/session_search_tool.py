@@ -15,8 +15,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Union
 
-from hermes_state_common import _BOUNDARY_END_REASONS
-from hermes_state_trim import KEPT_ORIGINAL, UNDONE_ORIGINAL
+from hermes_state_common import KEPT_ORIGINAL, UNDONE_ORIGINAL, _BOUNDARY_END_REASONS
 
 # Hidden from browsing/searching — integrations (HERMES_SESSION_SOURCE=tool), delegate
 # subagent runs and historical kanban workers are not the user's history.
@@ -590,32 +589,37 @@ def _scroll(db, session_id: str, around_message_id: int, window: int = 5,
               "means you've hit that end of the session."), **extra)
 
 
+def _names_session(db, session_id: str) -> bool:
+    """Whether *session_id* is an id as it stands, not a link or a padded id. The store accepts any text as an
+    id, so one that looks like either is only an id if such a session exists."""
+    return ("/" not in session_id and session_id == session_id.strip()) or bool(_get_session_meta(db, session_id))
+
+
 def _dispatch(query, role_filter, limit, db, current_session_id, session_id,
               around_message_id, window, sort, profile, detail, owned_dbs,
               after=None, before=None, exclude_session_ids=None) -> str:
     """Mode dispatch (see module docstring); scroll wins when an anchor is set.
     Profile DBs opened here are appended to *owned_dbs* for the caller to close."""
-    # A raw `@session:<profile>/<id>` link as session_id: ids never contain "/", so
-    # split on it and adopt the embedded profile only when none was passed.
-    if isinstance(session_id, str) and "/" in session_id:
-        emb_profile, _, emb_id = session_id.partition("/")
-        if emb_id:
-            session_id = emb_id
-            if emb_profile and (profile is None or not str(profile).strip()):
-                profile = emb_profile
     # Cross-profile: swap in the named profile's DB (read-only) for every shape;
     # current-lineage guards key off ids that won't collide, so they stay inert.
     try:
         profile_db = _resolve_profile_db(profile)
+        if isinstance(session_id, str) and not _names_session(profile_db or db, session_id):
+            # A raw `@session:<profile>/<id>` link: adopt the embedded profile only when none was passed.
+            emb_profile, _, emb_id = session_id.partition("/")
+            session_id = (emb_id or session_id).strip()
+            if emb_id and emb_profile and (profile is None or not str(profile).strip()):
+                profile = emb_profile
+                profile_db = _resolve_profile_db(profile)
     except Exception as e:
         return tool_error(f"profile '{profile}': {e}", success=False)
     if profile_db is not None:
         db, current_session_id = profile_db, None
         owned_dbs.append(profile_db)
-    if isinstance(session_id, str) and session_id.strip():
+    if isinstance(session_id, str) and session_id:
         if around_message_id is not None:
-            return _scroll(db, session_id.strip(), around_message_id, window, current_session_id)
-        return _read_scoped(db, session_id.strip(), profile)
+            return _scroll(db, session_id, around_message_id, window, current_session_id)
+        return _read_scoped(db, session_id, profile)
     limit = _clamp_int(limit, 3, 1, 10)
     if not query or not isinstance(query, str) or not query.strip():
         return _list_recent_sessions(db, limit, current_session_id, link_profile=profile)

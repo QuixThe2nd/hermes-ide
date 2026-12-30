@@ -25,7 +25,7 @@ from agent.auxiliary_client import (
 from agent.context_engine import ContextEngine, sanitize_memory_context
 from agent.context_compressor_summary import SummaryDispatchMixin
 from agent.error_classifier import FailoverReason, classify_api_error
-from agent.message_metadata import trimmed_original_id, wire_sidecar
+from agent.message_metadata import recovery_call, trimmed_original_id, wire_sidecar
 from agent.micro_compaction import MicroCompactionMixin
 from agent.prompt_builder import STEER_DISPLAY_KIND
 from agent.model_metadata import (
@@ -898,11 +898,8 @@ _LEAN_TAIL_DEMOTE_MIN_CHARS = 1_500
 
 def _lean_recovery_stub(tool_name: str, content_len: int, session_id: str, message_id: int | None = None) -> str:
     """One-line replacement for a tool result; ``message_id`` names the stored row that holds the original."""
-    call = (
-        f"query=..., session_id='{session_id}'" if message_id is None
-        else f"session_id='{session_id}', around_message_id={message_id}, window=1"
-    )
-    hint = f" Recover with session_search({call})" if session_id else ""
+    call = recovery_call(session_id, message_id, query="..." if message_id is None else "") if session_id else ""
+    hint = f" Recover with {call}" if call else ""
     return (
         f"[{tool_name or 'tool'} output demoted at compaction — {content_len:,} "
         f"chars preserved in session history.{hint}]"
@@ -965,7 +962,7 @@ def _build_recovery_footer(session_id: str, region_len: int) -> str:
         "session history. If you need any detail this summary does not carry "
         "(exact command output, file contents, error text, earlier "
         "reasoning), recover it with: "
-        f"session_search(query='<keywords>', session_id='{session_id}') — "
+        f"""{recovery_call(session_id, query="'<keywords>'")} — """
         "do not guess at lost specifics when you can look them up."
     )
 

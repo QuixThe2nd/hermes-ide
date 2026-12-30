@@ -80,6 +80,8 @@ import hermes_state_holders as _state_holders
 import hermes_state_lockguard as _lockguard
 from hermes_state_guard import _running_under_pytest
 from hermes_state_common import (  # noqa: F401  (re-exported for back-compat)
+    NOT_AN_ORIGINAL_SQL,
+    UNDONE_ORIGINAL,
     _BRANCH_CHILD_SQL,
     _COMPRESSION_CHILD_SQL,
     _FTS_CJK_TRIGGERS,
@@ -171,7 +173,7 @@ from hermes_state_gateway import SessionGatewayMixin, _COMPRESSION_LINEAGE_CTE
 from hermes_state_maintenance import SessionMaintenanceMixin
 from hermes_state_usage import SessionUsageMixin
 from hermes_state_titles import SessionTitlesMixin
-from hermes_state_trim import NOT_AN_ORIGINAL_SQL, UNDONE_ORIGINAL, SessionTrimMixin, trimmed_original_time
+from hermes_state_trim import SessionTrimMixin, trimmed_original_time
 
 try:  # Hard dependency, but tolerate scaffold-phase imports before pip install.
     import psutil

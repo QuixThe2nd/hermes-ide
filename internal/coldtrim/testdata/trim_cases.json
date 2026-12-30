@@ -131,6 +131,10 @@
     {
       "name": "skill body", "tool": "skill_view", "skill": "deploy", "chars": 6000, "session_id": "S1", "message_id": 7,
       "expect": "[skill_view output demoted at compaction — 6,000 chars preserved in session history. Recover with session_search(session_id='S1', around_message_id=-7, window=1)]\n[SKILL_PRUNED: content lost in compression; reload with skill_view(name='deploy')]"
+    },
+    {
+      "name": "session id with text delimiters", "tool": "terminal", "skill": "", "chars": 5000, "session_id": "it's \"a\\b\"\n\u0000é/1", "message_id": 9,
+      "expect": "[terminal output demoted at compaction — 5,000 chars preserved in session history. Recover with session_search(session_id='it\\u0027s \"a\\u005cb\"\\u000a\\u0000é/1', around_message_id=-9, window=1)]"
     }
   ]
 }

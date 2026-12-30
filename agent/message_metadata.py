@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from time import time as wall_time
 from typing import Any, Mapping, MutableMapping, Optional, TypeVar
 
@@ -12,6 +13,14 @@ PERSISTENCE_ONLY_MESSAGE_FIELDS = frozenset({"timestamp"})
 
 # ``display_metadata`` key of a cold-cache trim note: the stored row that keeps the original.
 TRIMMED_ORIGINAL_KEY = "trimmed_original"
+
+# A note's text up to the session id, and what follows the id.
+RECOVERY_LINK_START = "Recover with session_search(session_id='"
+RECOVERY_LINK_AFTER_ID = "', around_message_id="
+RECOVERY_LINK = re.compile(
+    re.escape(RECOVERY_LINK_START) + "(.+?)" + re.escape(RECOVERY_LINK_AFTER_ID) + r"(0|-?[1-9][0-9]*), window=1\)",
+    re.DOTALL)
+_ESCAPED_IN_ID = re.compile(r"[\x00-\x1f'\\]")
 
 _Message = TypeVar("_Message", bound=MutableMapping[str, Any])
 
@@ -48,7 +57,41 @@ def trimmed_original_id(metadata: Any) -> Optional[int]:
     """The row a trim note stands for, from the note's ``display_metadata``. The note's text holds the
     model's only way back to that row, so nothing may shorten or replace it."""
     value = metadata.get(TRIMMED_ORIGINAL_KEY) if isinstance(metadata, dict) else None
-    return value if type(value) is int else None
+    return value if type(value) is int and abs(value) < 2**63 else None  # no row has a larger id
+
+
+def _escape_id(session_id: str) -> str:
+    return _ESCAPED_IN_ID.sub(lambda match: f"\\u{ord(match[0]):04x}", session_id)
+
+
+def recovery_call(session_id: str, message_id: Optional[int] = None, *, query: str = "") -> str:
+    """The ``session_search`` call a note or summary prints for the model to copy.
+
+    Apostrophes, backslashes and control characters of the id become ``\\u00XX``, which Python and JSON
+    strings read alike, so the copied call names exactly this session. Go twin: ``coldtrim.Note``."""
+    arguments = [f"query={query}"] if query else []
+    arguments.append(f"session_id='{_escape_id(session_id)}'")
+    if message_id is not None:
+        arguments += [f"around_message_id={message_id}", "window=1"]
+    return f"session_search({', '.join(arguments)})"
+
+
+def read_recovery_link(content: Any) -> tuple[Optional[str], Optional[int]]:
+    """The session and message id a note's text leads to, or ``(None, None)``.
+
+    Older notes hold the id unescaped, so text without ``\\u00`` is the id itself. SQL twin:
+    ``hermes_state_trim._LINK_MATCHES_SQL``."""
+    match = RECOVERY_LINK.search(content) if isinstance(content, str) else None
+    if match is None or abs(int(match[2])) >= 2**63:
+        return None, None
+    session_id = written = match[1]
+    if "\\u00" in written:
+        session_id = re.sub(r"\\u00([0-9a-f]{2})", lambda code: chr(int(code[1], 16)), written)
+        if _escape_id(session_id) != written:
+            return None, None
+    elif RECOVERY_LINK_AFTER_ID in written:
+        return None, None
+    return session_id, int(match[2])
 
 
 def with_sent_tool_text(messages: list[Any]) -> list[Any]:

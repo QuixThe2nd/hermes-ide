@@ -10,13 +10,16 @@ Plain mixin for ``hermes_state.SessionDB``. Must never import hermes_state (cycl
 from __future__ import annotations
 
 import logging
-import re
 import sqlite3
 import time
 from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Set
 
-from agent.message_metadata import TRIMMED_ORIGINAL_KEY as _ORIGINAL_KEY, trimmed_original_id
-from hermes_state_common import _COMPRESSION_LOCK_ROW_SQL, _RESET_CHILD_SQL, _id_chunks, _placeholders, _sql_json_extract
+from agent.message_metadata import (
+    RECOVERY_LINK, RECOVERY_LINK_AFTER_ID, RECOVERY_LINK_START, TRIMMED_ORIGINAL_KEY as _ORIGINAL_KEY,
+    read_recovery_link, recovery_call, trimmed_original_id)
+from hermes_state_common import (
+    KEPT_ORIGINAL, NOT_AN_ORIGINAL_SQL, UNDONE_ORIGINAL, _COMPRESSION_LOCK_ROW_SQL, _RESET_CHILD_SQL, _id_chunks,
+    _placeholders, _sql_json_extract, _sql_json_type, _sql_literal)
 from hermes_state_errors import CompressionSessionBusyError, StateDbReplacedError, TrimOriginalUnavailableError
 
 logger = logging.getLogger(__name__)
@@ -24,16 +27,7 @@ logger = logging.getLogger(__name__)
 # A provider request waits for its send time to be stored, so this write gives up long before the others do.
 _SEND_WRITE_PATIENCE_S = 0.25
 
-# ``messages.compacted`` values of a kept original, always with ``active = 0``. They differ from the 1
-# of a compaction archive, because every display query, count and index reads ``compacted = 1`` as
-# "shows at its own place in the chat". Search and recovery accept KEPT_ORIGINAL; UNDONE_ORIGINAL
-# belongs to a note the user took back and stays hidden until that note is restored.
-KEPT_ORIGINAL = 2
-UNDONE_ORIGINAL = -1
-# Kept originals are found through their note, never as somebody's neighbour.
-NOT_AN_ORIGINAL_SQL = f"compacted NOT IN ({KEPT_ORIGINAL}, {UNDONE_ORIGINAL})"
 
-_RECOVERY_LINK = re.compile(r"Recover with session_search\(session_id='([^']+)', around_message_id=(-?\d+), window=1\)")
 _ANCHOR_KEY = "trimmed_anchor"
 # The original's own timestamp. History builders drop or restamp the note's, so that one identifies nothing.
 _ORIGINAL_TIME_KEY = "trimmed_timestamp"
@@ -60,16 +54,45 @@ _TRIM_ANCESTORS_SQL = f"""WITH RECURSIVE parents(id) AS (
       AND {_sql_json_extract('child.model_config', '$._delegate_from')} IS NULL
       AND NOT ({_RESET_CHILD_SQL.format(a='child')})
 ) SELECT id FROM parents"""
-_NOTE_ID_SQL = _sql_json_extract('messages.display_metadata', '$.' + _ORIGINAL_KEY)
-_NOTE_ANCHOR_SQL = _sql_json_extract('messages.display_metadata', '$.' + _ANCHOR_KEY)
-_NOTE_TIME_SQL = _sql_json_extract('messages.display_metadata', '$.' + _ORIGINAL_TIME_KEY)
-# The SQL twin of ``_note_reference`` and ``_same_trim_result``.
+_METADATA_SQL = "messages.display_metadata"
+_NOTE_ID_SQL = f"""CASE WHEN {_sql_json_type(_METADATA_SQL, '$.' + _ORIGINAL_KEY)} = 'integer'
+    THEN {_sql_json_extract(_METADATA_SQL, '$.' + _ORIGINAL_KEY)} END"""
+# Notes of the first versions lack these two keys. A key that is there must hold a number.
+_NOTE_ANCHOR_SQL = f"""CASE coalesce({_sql_json_type(_METADATA_SQL, '$.' + _ANCHOR_KEY)}, '') WHEN '' THEN kept.id
+    WHEN 'integer' THEN {_sql_json_extract(_METADATA_SQL, '$.' + _ANCHOR_KEY)} END"""
+_NOTE_TIME_SQL = f"""CASE coalesce({_sql_json_type(_METADATA_SQL, '$.' + _ORIGINAL_TIME_KEY)}, 'null')
+    WHEN 'null' THEN messages.timestamp
+    WHEN 'integer' THEN {_sql_json_extract(_METADATA_SQL, '$.' + _ORIGINAL_TIME_KEY)}
+    WHEN 'real' THEN {_sql_json_extract(_METADATA_SQL, '$.' + _ORIGINAL_TIME_KEY)} END"""
+
+
+def _escaped_id_sql(session_id: str) -> str:
+    """What ``recovery_call`` writes for that id. ``json_quote`` is the only built-in that can escape NUL; the
+    replacements turn its short escapes into the ``\\u00XX`` form."""
+    escaped = f"substr(json_quote({session_id}), 2, length(json_quote({session_id})) - 2)"
+    for short, full in ((r"\\", r"\u005c"), (r"\"", '"'), (r"\b", r"\u0008"), (r"\t", r"\u0009"),
+                        (r"\n", r"\u000a"), (r"\f", r"\u000c"), (r"\r", r"\u000d"), ("'", r"\u0027")):
+        escaped = f"replace({escaped}, {_sql_literal(short)}, {_sql_literal(full)})"
+    return escaped
+
+
+def _first_link_is_sql(written_id: str) -> str:
+    start = _sql_literal(RECOVERY_LINK_START)
+    link = f"{start} || {written_id} || {_sql_literal(RECOVERY_LINK_AFTER_ID)} || ({_NOTE_ANCHOR_SQL}) || ', window=1)'"
+    return f"instr(messages.content, {link}) = instr(messages.content, {start})"
+
+
+# The SQL twin of ``read_recovery_link``. Built-ins only: Mission Control runs it on its own connection.
+_LINK_MATCHES_SQL = f"""(instr(messages.content, {_sql_literal(RECOVERY_LINK_START)}) > 0
+      AND ({_first_link_is_sql(_escaped_id_sql('kept.session_id'))}
+           OR (instr(kept.session_id, {_sql_literal(chr(92) + 'u00')}) = 0
+               AND instr(kept.session_id, {_sql_literal(RECOVERY_LINK_AFTER_ID)}) = 0
+               AND {_first_link_is_sql('kept.session_id')})))"""
+# The SQL twin of ``_note_reference``, ``_same_trim_result`` and the checks in ``_with_originals_shown``.
 _KEPT_FOR_DISPLAY_SQL = f"""FROM messages AS kept
     WHERE kept.id = {_NOTE_ID_SQL} AND kept.active = 0
-      AND kept.role = 'tool' AND abs(kept.timestamp - coalesce({_NOTE_TIME_SQL}, messages.timestamp)) < {_SAME_TIME_S}
-      AND kept.tool_call_id IS messages.tool_call_id
-      AND instr(messages.content, 'Recover with session_search(session_id=' || quote(kept.session_id) ||
-        ', around_message_id=' || coalesce({_NOTE_ANCHOR_SQL}, kept.id) || ', window=1)') > 0
+      AND kept.role = 'tool' AND abs(kept.timestamp - {_NOTE_TIME_SQL}) < {_SAME_TIME_S}
+      AND kept.tool_call_id IS messages.tool_call_id AND {_LINK_MATCHES_SQL}
       AND (kept.session_id = messages.session_id OR
            kept.session_id IN ({_TRIM_ANCESTORS_SQL.format(session='messages.session_id')}))
       AND (kept.compacted = {KEPT_ORIGINAL} OR (messages.active = 0 AND kept.compacted = {UNDONE_ORIGINAL}))"""
@@ -90,19 +113,18 @@ class TrimTarget(NamedTuple):
     note: Callable[[int], str]
 
 
-def _trim_link(content):
-    match = _RECOVERY_LINK.search(content) if isinstance(content, str) else None
-    if match:
-        return match[1], int(match[2])
-    return None, None
+def _is_trim_note(row, metadata) -> bool:
+    """Whether *row* stands for an original, even one its metadata no longer names correctly."""
+    return row["role"] == "tool" and row["display_kind"] == "hidden" and _ORIGINAL_KEY in (metadata or {})
 
 
 def _note_reference(note, metadata):
     original = trimmed_original_id(metadata)
-    if original is None or note["role"] != "tool" or note["display_kind"] != "hidden":
+    if original is None or not _is_trim_note(note, metadata):
         return None, None, None
-    owner, anchor = _trim_link(note["content"])
-    if anchor != metadata.get(_ANCHOR_KEY, original):
+    owner, anchor = read_recovery_link(note["content"])
+    expected = metadata.get(_ANCHOR_KEY, original)
+    if type(expected) is not int or anchor != expected:
         return None, None, None
     return owner, anchor, original
 
@@ -274,8 +296,8 @@ class SessionTrimMixin:
             self._clone_message_rows(
                 conn, [original_id], session_id=session_id, active=0, compacted=KEPT_ORIGINAL)
             own_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
-            link = f"Recover with session_search(session_id='{session_id}', around_message_id={-own_id}, window=1)"
-            content = _RECOVERY_LINK.sub(lambda _: link, note["content"], count=1)
+            link = f"Recover with {recovery_call(session_id, -own_id)}"
+            content = RECOVERY_LINK.sub(lambda _: link, note["content"], count=1)
             metadata = {**metadata, _ORIGINAL_KEY: own_id, _ANCHOR_KEY: -own_id,
                         _ORIGINAL_TIME_KEY: original["timestamp"]}
             metadata.pop(_COPY_SHOWN_KEY, None)  # the archived copy stayed in the parent
@@ -299,11 +321,12 @@ class SessionTrimMixin:
 
     # ── Display ────────────────────────────────────────────────────────────
 
-    def _with_originals_shown(self, rows: List[Any], *, collapses_copies: bool,
-                              show_archived_copies: bool = False) -> List[Any]:
+    def _with_originals_shown(self, rows: List[Any], *, collapses_copies: bool, show_archived_copies: bool = False,
+                              undone_notes: Optional[Set[int]] = None) -> List[Any]:
         """*rows* with every note that still names its original replaced by that original, at the note's
         place and under the note's id. ``collapses_copies``: the caller merges equal rows afterwards, so a
-        copy that already shows cannot repeat."""
+        copy that already shows cannot repeat. An archived copy of a note shows its original even after the
+        user took the live note back; ``undone_notes`` receives the ids of such copies."""
         notes: Dict[int, tuple] = {}
         for index, row in enumerate(rows):
             metadata = self._decode_display_metadata(row["display_metadata"])
@@ -311,21 +334,25 @@ class SessionTrimMixin:
             if original_id is None:
                 continue
             if collapses_copies or show_archived_copies or not metadata.get(_COPY_SHOWN_KEY):
-                notes[index] = (original_id, metadata)
+                notes[index] = (owner, original_id, metadata)
         originals: Dict[int, Any] = {}
-        for chunk in _id_chunks({original_id for original_id, _ in notes.values()}):
+        for chunk in _id_chunks({original_id for _, original_id, _ in notes.values()}):
             originals.update({row["id"]: row for row in self._read_all(
-                f"SELECT * FROM messages WHERE active = 0 AND compacted = {KEPT_ORIGINAL} "
+                f"SELECT * FROM messages WHERE active = 0 AND compacted IN ({KEPT_ORIGINAL}, {UNDONE_ORIGINAL}) "
                 f"AND id IN ({_placeholders(chunk)})", chunk)})
         shown = list(rows)
-        for index, (original_id, metadata) in notes.items():
+        for index, (owner, original_id, metadata) in notes.items():
             note, original = rows[index], originals.get(original_id)
-            owner, _ = _trim_link(note["content"])
             if (original is None or owner != original["session_id"]
                     or not self._same_trim_result(note, metadata, original)):
                 continue
             if owner != note["session_id"] and owner not in self._compression_ancestors(note["session_id"]):
                 continue
+            if original["compacted"] == UNDONE_ORIGINAL:
+                if note["active"]:
+                    continue
+                if undone_notes is not None:
+                    undone_notes.add(note["id"])
             kept = {"id", "session_id", "active", "compacted"}
             shown[index] = {
                 **{key: (note if key in kept else original)[key] for key in note.keys()},
@@ -335,8 +362,7 @@ class SessionTrimMixin:
     def _sessions_missing_originals(self, rows) -> Set[str]:
         """Sessions among *rows*, as ``_with_originals_shown`` returned them, that still hold a note."""
         return {row["session_id"] for row in rows
-                if row["role"] == "tool" and row["display_kind"] == "hidden" and
-                trimmed_original_id(self._decode_display_metadata(row["display_metadata"])) is not None}
+                if _is_trim_note(row, self._decode_display_metadata(row["display_metadata"]))}
 
     def _require_resolved_trim_notes(self, rows) -> None:
         for session_id in sorted(self._sessions_missing_originals(rows)):
@@ -369,7 +395,7 @@ class SessionTrimMixin:
             metadata = self._decode_display_metadata(note["display_metadata"])
             owner, anchor, original_id = _note_reference(note, metadata)
             if original_id is None:
-                if trimmed_original_id(metadata) is not None and note["display_kind"] == "hidden":
+                if _is_trim_note(note, metadata):
                     raise ValueError(f"Cannot move {session_id}: invalid trim note {note['id']}")
                 continue
             if owner == session_id:
@@ -415,7 +441,7 @@ class SessionTrimMixin:
             metadata = self._decode_display_metadata(note["display_metadata"])
             owner, anchor, row_id = _note_reference(note, metadata)
             if row_id is None:
-                if note["display_kind"] == "hidden" and trimmed_original_id(metadata) is not None:
+                if _is_trim_note(note, metadata):
                     return False
                 continue
             original = kept.get(row_id)
@@ -440,7 +466,7 @@ class SessionTrimMixin:
             (session_id, f"around_message_id={anchor_id},"))
         ids = set()
         for note in notes:
-            if _trim_link(note["content"]) != (session_id, anchor_id):
+            if read_recovery_link(note["content"]) != (session_id, anchor_id):
                 continue
             recognized = True
             metadata = self._decode_display_metadata(note["display_metadata"])
@@ -466,7 +492,10 @@ class SessionTrimMixin:
 
     def materialize_trimmed_history(self, session_id: str, history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Expand durable notes in a CLI branch without discarding unsaved messages."""
-        if not any(trimmed_original_id(m.get("display_metadata")) is not None for m in history):
+        def is_note(message):
+            return _is_trim_note({"display_kind": None, **message}, message.get("display_metadata"))
+
+        if not any(map(is_note, history)):
             return history
         rows = self._read_all(
             f"SELECT * FROM messages WHERE session_id = ? AND active = 1 AND {IS_NOTE_SQL}", (session_id,))
@@ -474,7 +503,7 @@ class SessionTrimMixin:
         originals = {row["id"]: original for row, original in zip(rows, shown) if row is not original}
 
         def key(note):
-            return _trim_link(note.get("content")), note.get("tool_call_id"), trimmed_original_time(note)
+            return read_recovery_link(note.get("content")), note.get("tool_call_id"), trimmed_original_time(note)
 
         by_note: Dict[tuple, Any] = {}
         for row in rows:
@@ -483,7 +512,7 @@ class SessionTrimMixin:
             by_note[of_row] = originals.get(row["id"]) if by_note.get(of_row, True) else None
         result = []
         for msg in history:
-            if trimmed_original_id(msg.get("display_metadata")) is not None and msg.get("display_kind") == "hidden":
+            if is_note(msg):
                 original = by_note.get(key(msg))
                 if original is None:
                     raise ValueError("Cannot branch a history with an unavailable trim original")
