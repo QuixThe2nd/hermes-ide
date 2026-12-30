@@ -16,6 +16,7 @@ import uuid
 from contextlib import suppress
 from typing import Any, Dict, List, Optional
 
+from agent.message_metadata import trimmed_original_id
 from agent.turn_context import drop_stale_api_content
 
 try:
@@ -121,7 +122,8 @@ def _cap_text(text: str, keep: int) -> str:
 def _cap_history_tool_outputs(history: List[Dict[str, Any]], max_chars: int) -> List[Dict[str, Any]]:
     """Copy of ``history`` with tool outputs and string tool-call arguments longer than
     ``max_chars`` cut down. Only tool rows and ``tool_calls`` blobs change; user/assistant text
-    is left alone, and the agent's own transcript rows are never mutated (rows are copied).
+    is left alone, and so are trim notes: their text is the way back to the stored original. The
+    agent's own transcript rows are never mutated (rows are copied).
     Opt-in via gateway.api_server.history_tool_output_max_chars: a single stored snapshot
     embeds the full cumulative history, so a few large tool outputs pushed one
     response_store.db write to ~677 KB (#82513)."""
@@ -133,7 +135,8 @@ def _cap_history_tool_outputs(history: List[Dict[str, Any]], max_chars: int) -> 
             out.append(msg)
             continue
         content = msg.get("content")
-        if msg.get("role") == "tool" and isinstance(content, str) and len(content) > max_chars:
+        if (msg.get("role") == "tool" and isinstance(content, str) and len(content) > max_chars
+                and trimmed_original_id(msg.get("display_metadata")) is None):
             msg = {**msg, "content": _cap_text(content, max_chars)}
             drop_stale_api_content(msg)
         tool_calls = msg.get("tool_calls")

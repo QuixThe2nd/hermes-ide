@@ -15,7 +15,7 @@ import pytest
 from agent.context_compressor import _build_recovery_footer
 from tests.agent.test_api_content_sidecar import wire_env  # noqa: F401
 from tests.agent.test_cold_cache_trim import (
-    _HOUR, _RESULTS, _only_turn_requests, _seed, _shown, _sql, _trim, _whole,  # noqa: F401
+    _HOUR, _RESULTS, _age, _agent, _only_turn_requests, _seed, _shown, _sql, _trim, _whole,  # noqa: F401
 )
 from tests.agent.test_trim_after_rotation import _compact
 from tools.session_search_tool import session_search
@@ -108,3 +108,67 @@ def test_the_summary_footer_names_the_session(sid):
     call = re.search(r"session_search\(.*'\)", _build_recovery_footer(sid, 100_000), re.DOTALL)[0]
     arguments = ast.parse(call, mode="eval").body.keywords
     assert {a.arg: ast.literal_eval(a.value) for a in arguments}["session_id"] == sid
+
+
+# The longest id the API takes, of characters that each need six in the printed call: its notes alone are longer
+# than the size from which a compaction shortens the older results of the running turn.
+_LONGEST_ID = "'" * 256
+
+
+def _long_turn_result(n: int) -> str:
+    return f"result {n}:" + "x" * (12_000 if n < 4 else 3_000)
+
+
+def _trimmed_in_a_long_turn(env, sid):
+    """Twelve tool rounds of one turn: the first four are notes, the others hold ordinary results."""
+    env = (*env[:3], sid)
+    rows = []
+    for n in range(20):
+        rows += [{"role": "user", "content": f"question {n} " + "q" * 4000},
+                 {"role": "assistant", "content": f"answer {n} " + "a" * 4000}]
+    rows.append({"role": "user", "content": "do all of it"})
+    for n in range(12):
+        rows += [
+            {"role": "assistant", "content": "", "tool_calls": [{"id": f"call_{n}", "type": "function", "function": {
+                "name": "read_file", "arguments": json.dumps({"path": f"f{n}"})}}]},
+            {"role": "tool", "content": _long_turn_result(n), "tool_call_id": f"call_{n}", "tool_name": "read_file"}]
+    rows.append({"role": "assistant", "content": "all done"})
+    env[2].create_session(sid, source="cli")
+    env[2].replace_messages(sid, rows)
+    _age(env, _HOUR)
+    assert _trim(env)
+    assert len(_notes(env)) == 4
+    return env
+
+
+@pytest.mark.parametrize("sid", [_IDS["ordinary"], _LONGEST_ID], ids=["ordinary", "longest"])
+@pytest.mark.parametrize("in_place", [False, True], ids=["rotation", "in place"])
+def test_a_compaction_leaves_the_notes_of_the_running_turn_whole(wire_env, monkeypatch, sid, in_place):  # noqa: F811
+    monkeypatch.setattr(
+        "agent.context_compressor.ContextCompressor._call_summary_llm", lambda *_args, **_kwargs: "what happened so far")
+    env = _trimmed_in_a_long_turn(wire_env, sid)
+    agent = _agent(env)
+    agent.session_id = sid
+    after, live = _compact(env, agent, compress=agent.context_compressor.compress, in_place=in_place)
+
+    results = {m["tool_call_id"]: m["content"] for m in live if m["role"] == "tool"}
+    assert len(results) == 12
+    full = [_long_turn_result(n) for n in range(4)]
+    assert [_open(after, results[f"call_{n}"]) for n in range(4)] == full
+    exported = {m["tool_call_id"]: m["content"] for m in after[2].export_session(after[3])["messages"]
+                if m["role"] == "tool" and m["active"]}
+    assert [exported[f"call_{n}"] for n in range(4)] == full
+    # An ordinary result this old is still shortened, and a recent one is not.
+    assert "demoted at compaction" in results["call_4"] and len(results["call_4"]) < len(_long_turn_result(4))
+    assert results["call_11"] == _long_turn_result(11)
+
+
+def test_a_compaction_leaves_equal_notes_whole(wire_env):  # noqa: F811
+    """Only a repeated ordinary result may give way to a reference to its later copy."""
+    env = _trimmed_in_a_long_turn(wire_env, _LONGEST_ID)
+    notes = [m for m in env[2].get_messages_as_conversation(env[3]) if m["role"] == "tool"][:4]
+    ordinary = {"role": "tool", "content": "same text " * 50, "tool_call_id": "again", "tool_name": "read_file"}
+    pruned, _ = _agent(env).context_compressor._prune_old_tool_results(
+        [ordinary, *notes, *notes, ordinary], protect_tail_count=10)
+    assert [m["content"] for m in pruned[1:-1]] == [m["content"] for m in notes] * 2
+    assert "Duplicate tool output" in pruned[0]["content"] and pruned[-1] == ordinary

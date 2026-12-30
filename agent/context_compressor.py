@@ -2993,7 +2993,10 @@ class ContextCompressor(SummaryDispatchMixin, MicroCompactionMixin, ContextEngin
             msg = result[i]
             content = msg.get("content") or ""
             # Non-string/multimodal-envelope shapes can't be hashed by text.
-            if msg.get("role") != "tool" or not isinstance(content, str) or len(content) < _PRUNE_MIN_CHARS:
+            if (
+                msg.get("role") != "tool" or _is_trim_note(msg) or not isinstance(content, str)
+                or len(content) < _PRUNE_MIN_CHARS
+            ):
                 continue
             h = hashlib.md5(content.encode("utf-8", errors="replace")).hexdigest()[:12]
             if h in content_hashes:
@@ -3467,7 +3470,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         for i in range(tail_start, len(messages)):
             msg = messages[i]
             content = msg.get("content")
-            if msg.get("role") != "tool" or i in protected or not isinstance(content, str):
+            if msg.get("role") != "tool" or _is_trim_note(msg) or i in protected or not isinstance(content, str):
                 continue
             if len(content) < _LEAN_TAIL_DEMOTE_MIN_CHARS or SKILL_PRUNED_MARKER_PREFIX in content or _is_summary_stub(content):
                 continue
