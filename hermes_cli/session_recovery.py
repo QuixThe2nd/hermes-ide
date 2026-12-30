@@ -936,11 +936,14 @@ def _reserve_used_message_ids(source: sqlite3.Connection, destination: sqlite3.C
     """Keep every message id that *source* ever gave out used in *destination*, as far as it can be read.
     Otherwise a later trim could store its original under the id of a lost one, and an old link would open it."""
     queries = ["SELECT max(seq) FROM sqlite_sequence WHERE name = 'messages' AND typeof(seq) = 'integer'"]
-    # ``.recover`` cannot name the table of a record: there the sequence is the record ('messages', <id>).
-    queries += [
-        f"SELECT max(c1) FROM \"{table}\" WHERE nfield = 2 AND c0 = 'messages' AND typeof(c1) = 'integer'"
+    try:
+        # ``.recover`` cannot name the table of a record: there the sequence is the record ('messages', <id>).
         for (table,) in source.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'lost_and_found%'")]
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'lost_and_found%'"):
+            queries.append(f"SELECT max(c1) FROM \"{table}\" "
+                           "WHERE nfield = 2 AND c0 = 'messages' AND typeof(c1) = 'integer'")
+    except sqlite3.DatabaseError:
+        pass  # A damaged schema page hides the tables after it; those already listed still count.
     used = [destination.execute(NEWEST_LINKED_ID_SQL).fetchone()[0]]
     for query in queries:
         try:

@@ -16,6 +16,7 @@ from hermes_cli import session_lost_and_found
 from hermes_cli.session_recovery import recover_session_database
 from hermes_state import SessionDB
 from tests.agent.test_cold_cache_trim import _HOUR, _NOTE, _RESULTS, _noted, _recover, _seed, _trim
+from tests.hermes_cli.test_session_recovery import _btree_leaf_pages
 from tools.session_search_tool import session_search
 
 _CHAT, _OTHER = "20260812_135300_abc001", "20260812_135301_abc002"
@@ -153,3 +154,40 @@ def test_a_later_trim_never_answers_for_a_lost_original(recover, deleted):
     new = _notes(env)["call_4"]
     assert _refused(_recover(env, old["call_0"]["content"]))
     assert _recover(env, new["content"]) == _RESULTS[4]
+
+
+@pytest.mark.parametrize("allow_partial", [False, True], ids=["whole", "partial"])
+@pytest.mark.parametrize("trimmed", [False, True], ids=["never trimmed", "trimmed"])
+def test_a_damaged_schema_page_does_not_stop_the_recovery(tmp_path, trimmed, allow_partial):
+    """The tables of the chats can still be opened, so every message is still there to be recovered."""
+    source, output = tmp_path / "state.db", tmp_path / "recovered.db"
+    with SessionDB(source) as db:
+        env = (None, None, db, _CHAT)
+        _seed(env, _HOUR)
+        if trimmed:
+            assert _noted({"messages": _trim(env)}) == [0, 4]
+        stored = db.get_messages(_CHAT, include_inactive=True)
+    with sqlite3.connect(source) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    conn.close()
+    intact = source.read_bytes()
+    page_size, pages = _btree_leaf_pages(source, 1)
+    # Without the definition of a chat table only the page-level salvage above is left.
+    names_a_chat = [page for page in pages if any(
+        definition in intact[(page - 1) * page_size:page * page_size]
+        for definition in (b"CREATE TABLE sessions", b"CREATE TABLE messages"))]
+    pages = pages[pages.index(names_a_chat[-1]) + 1:]
+    assert len(pages) > 1
+
+    for page in pages:
+        start = (page - 1) * page_size
+        source.write_bytes(intact[:start] + b"\xa5" * page_size + intact[start + page_size:])
+        report = recover_session_database(source, output, work_dir=tmp_path, allow_partial=allow_partial)
+        assert report["verified"] and report["complete"] and not report["verification"]["errors"], page
+        with SessionDB(output) as db:
+            assert db.get_messages(_CHAT, include_inactive=True) == stored
+            env = (None, None, db, _CHAT)
+            opened = {call: _recover(env, note["content"]) for call, note in _notes(env).items()}
+            assert opened == ({"call_0": _RESULTS[0], "call_4": _RESULTS[4]} if trimmed else {})
+        for path in tmp_path.glob("recovered.db*"):
+            path.unlink()
