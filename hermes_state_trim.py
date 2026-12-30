@@ -465,8 +465,9 @@ class SessionTrimMixin:
         return True
 
     def _resolve_trim_anchor(self, conn, session_id, anchor_id, *, allow_undone=False):
+        # Anchor 0 stands for links a recovery saw but could not read: it vouches for no positive id.
         recognized = anchor_id <= 0 or conn.execute(
-            "SELECT 1 FROM trim_legacy_links WHERE session_id = ? AND anchor = ?",
+            "SELECT 1 FROM trim_legacy_links WHERE session_id = ? AND anchor IN (?, 0)",
             (session_id, anchor_id)).fetchone() is not None
         # Positive links did not have an alias registry before the upgrade. A live note
         # bearing that address still takes precedence over unrelated physical rows.

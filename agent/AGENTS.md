@@ -134,6 +134,10 @@ A kept original has a higher row id than the messages after its result, and it i
 `messages` that picks a chat's newest row or counts its messages needs `active = 1` or `NOT_AN_ORIGINAL_SQL`
 (`SessionDB.NOT_AN_ORIGINAL_SQL` in plugins, `newest_message_ids_sql` for the newest row).
 
+Lost-and-found recovery (`hermes_cli/session_lost_and_found.py`) restores the `trim_legacy_links` rows it can
+prove. For a session with links it cannot prove it stores anchor 0, which refuses every positive id no note in
+that session still names, rather than open an unrelated row.
+
 Rotation (`publish_compression_child`) copies every original its notes name into the child and points the
 notes at the copies, so no delete, prune or cascade of an earlier session can take a result from a later one.
 Children rotated by older versions still look their originals up in the sessions they were compacted from.

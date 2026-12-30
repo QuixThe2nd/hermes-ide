@@ -983,7 +983,7 @@ def _recover_via_lost_and_found(
     is then heuristically mapped into a fresh current-schema database."""
     from hermes_cli.session_lost_and_found import (
         SQLITE3_CLI_GUIDANCE, LostAndFoundError, find_sqlite3_cli, find_sqlite3_cli_refusal, map_lost_and_found_rows,
-        rebuild_fts_indexes, run_cli_lost_and_found_recover, stub_missing_parent_sessions,
+        rebuild_fts_indexes, restore_trim_links, run_cli_lost_and_found_recover, stub_missing_parent_sessions,
     )
     missing = ", ".join(missing_required)
     sqlite3_bin = find_sqlite3_cli()
@@ -1014,6 +1014,7 @@ def _recover_via_lost_and_found(
     try:
         mapping = map_lost_and_found_rows(lf_conn, destination_conn)
         stubbing = stub_missing_parent_sessions(destination_conn)
+        restore_trim_links(lf_conn, destination_conn, mapping)
         fts = rebuild_fts_indexes(destination_conn)
         derived_metadata = _finalize_derived_metadata(destination_conn)
     finally:
@@ -1040,6 +1041,11 @@ def _recover_via_lost_and_found(
         "BEST-EFFORT page-level salvage: the source table schemas were unreadable, so rows were rebuilt from raw "
         "pages and mapped heuristically. Review every count before trusting this output."
     )
+    if mapping["trim_links"]["unmapped"]:
+        verification["warnings"].append(
+            f"{mapping['trim_links']['unmapped']} record(s) that may link a message id to a trimmed tool result "
+            "could not be restored."
+        )
     if cli_report.get("header_zeroed"):
         verification["warnings"].append(
             "header salvage: SQLite refused the source outright (page-1 header damaged, 'file is not a "
