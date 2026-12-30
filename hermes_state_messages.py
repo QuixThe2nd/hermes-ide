@@ -267,6 +267,14 @@ class SessionMessagesMixin:
             "AND role NOT IN ('session_meta', 'system') ORDER BY id DESC LIMIT 1", (session_id,))
         return row[0] if row else None
 
+    def last_reply_at(self, session_id: str) -> Optional[float]:
+        """When the model last replied in this session, or ``None``. Undone and compacted replies
+        count: their request also refreshed the provider's prompt cache."""
+        row = self._read_one(
+            "SELECT timestamp FROM messages WHERE session_id = ? AND role = 'assistant' "
+            "ORDER BY timestamp DESC LIMIT 1", (session_id,))
+        return row[0] if row else None
+
     def _drop_shadowed_checkpoint_rows(self, conn, session_id: str, carrier_row_id: int) -> int:
         """Rewrite older active assistant rows so only the row *carrier_row_id* keeps a ``type: "compaction"``
         checkpoint (durable twin of ``context_compressor.drop_shadowed_checkpoints``). Under native compaction

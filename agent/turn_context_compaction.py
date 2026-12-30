@@ -122,6 +122,19 @@ def _reanchor(agent: Any, messages: List[Any], user_message: Any) -> int:
     return idx
 
 
+def _seconds_since_last_reply(agent: Any) -> Optional[float]:
+    """Age of the session's newest stored model reply, ``None`` when unknown. ``_last_activity_ts``
+    cannot tell: the turn entry points restamp it before these passes run, and a restart resets it."""
+    try:
+        replied_at = agent._session_db.last_reply_at(agent.session_id)
+    except Exception:  # no store, or an agent double without one
+        return None
+    if isinstance(replied_at, bool) or not isinstance(replied_at, (int, float)) or replied_at <= 0:
+        return None
+    age = time.time() - replied_at
+    return age if age >= 0 else None
+
+
 # ── Turn-start passes ──
 
 
@@ -145,14 +158,16 @@ def _idle_compaction(
     effective_task_id: str,
 ) -> None:
     """Idle-triggered compaction (opt-in; ``idle_compact_after_seconds``): fires on the
-    wall-clock gap since ``_last_activity_ts``; a cheap gap check gates the estimate."""
+    wall-clock gap since the last stored reply; a cheap gap check gates the estimate."""
     from agent import turn_context as _tc
 
     messages = out.messages
     _idle_after = getattr(agent, "compression_idle_compact_after_seconds", 0)
     if not (agent.compression_enabled and _idle_after > 0 and messages):
         return
-    _idle_gap = time.time() - getattr(agent, "_last_activity_ts", time.time())
+    _idle_gap = _seconds_since_last_reply(agent)
+    if _idle_gap is None:  # nothing stored yet
+        _idle_gap = time.time() - getattr(agent, "_last_activity_ts", time.time())
     if _idle_gap < _idle_after:
         return
     _compressor = agent.context_compressor
