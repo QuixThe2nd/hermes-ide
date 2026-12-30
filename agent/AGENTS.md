@@ -101,7 +101,11 @@ for the locks, a failure is logged once per outage, and the request goes out reg
 request (`RequestRetiredError`: cancelled, or its agent moved to another session) is not sent. An unknown
 time (older database, trimming was off, failed write before a restart) leaves the reply/message guards,
 which cannot see a send that died without a reply. A send recorded just before cancellation may
-conservatively keep a conversation warm.
+conservatively keep a conversation warm. Every request that sends the session's prefix must reach
+`record_model_send`: chat requests go through `_send_chat_request`, the MoA facade records its own after the
+advisors, and a same-model fork (`/btw`, background review) records for its parent through
+`lend_prompt_prefix`. Requests with a prompt of their own (auxiliary calls, routed forks) are not recorded. A
+branch starts with its parent's send time.
 
 `hermes_state_trim.py` replaces eligible results in one transaction. The note keeps the original
 row's place; a new inactive `compacted = 2` row keeps the exact payload and API sidecar. Undo hides it
@@ -109,8 +113,16 @@ with `compacted = -1`; restore makes it recoverable again. New recovery addresse
 from ordinary scroll row IDs. Profile repair remaps physical pointers and preserves old positive links
 through a per-session alias table. A retry keeps the source when it cannot verify the destination;
 missing or ambiguous originals cannot be synthesized. Restore a pre-move SQLite snapshot if an older
-repair already deleted the only usable copy. Portable exports materialize exact results and keep
-archived results out of replay; they do not preserve live recovery links or rewind state.
+repair already deleted the only usable copy.
+
+Rotation (`publish_compression_child`) copies every original its notes name into the child and points the
+notes at the copies, so no delete, prune or cascade of an earlier session can take a result from a later one.
+Children rotated by older versions still look their originals up in the sessions they were compacted from.
+The compressor never shortens a note: its text is the only way back to the original. An original that is
+already gone never blocks compaction; reading it back then reports it unavailable.
+
+Portable exports materialize exact results and keep archived results out of replay; they do not preserve
+live recovery links or rewind state. A batch export leaves out and names a session whose original is gone.
 Trace exports expand results still in active history; use session JSONL for retained archives.
 `clarify`, `todo` and `todo_list` results are never shortened; failure detection uses the tool's own
 envelope, not diagnostic text a successful command printed.
