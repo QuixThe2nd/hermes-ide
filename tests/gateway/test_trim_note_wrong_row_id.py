@@ -121,3 +121,33 @@ def test_taking_back_a_note_that_names_the_original_of_another_call_does_not_los
     assert _stored(_RESULTS[0])[0] in _originals(env)
     assert store.rewrite_transcript(env[3], store.load_transcript(env[3]))
     assert _originals(env) == _stored(_RESULTS[0])
+
+
+@pytest.mark.parametrize("damage", [
+    {}, {"trimmed_original": 0}, {"trimmed_anchor": -1}, {"trimmed_timestamp": 5},
+], ids=["valid", "row id", "anchor", "time"])
+@pytest.mark.parametrize("damaged", ["before the undo", "after the undo"])
+def test_a_note_restored_after_an_undo_keeps_its_original_in_a_full_rewrite(gateway, damage, damaged):  # noqa: F811
+    store, env = gateway
+    _, _, db, sid = env
+    _seed(env, _HOUR)
+    assert _trim(env)
+    question = next(m["id"] for m in db.get_messages(sid) if m["content"] == "question 4")
+    if damaged == "before the undo":
+        _set(env, "call_4", **damage)
+    db.rewind_user_turn(sid, 4)
+    if damaged == "after the undo":
+        _set(env, "call_4", **damage)
+    db.restore_rewound(sid, question)
+    assert store.rewrite_transcript(sid, store.load_transcript(sid))
+    assert _originals(env, 2, -1) == _stored(_RESULTS[0], _RESULTS[4])
+
+
+def test_a_full_rewrite_deletes_the_original_of_a_note_that_was_taken_back(gateway):  # noqa: F811
+    store, env = gateway
+    _seed(env, _HOUR)
+    assert _trim(env)
+    env[2].rewind_user_turn(env[3], 4)
+    assert _originals(env, -1) == _stored(_RESULTS[4])
+    assert store.rewrite_transcript(env[3], store.load_transcript(env[3]))
+    assert _originals(env, 2, -1) == _stored(_RESULTS[0])

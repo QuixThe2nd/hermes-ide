@@ -39,6 +39,7 @@ def newest_message_ids_sql(sessions: int) -> str:
 # SQLite may read a JSON number one rounding step beside the stored float (0.24 µs today). Rows of one batch
 # are 1 µs apart, so this still tells them from each other.
 _SAME_TIME_S = 5e-7
+_ANY_ORIGINAL_SQL = f"active = 0 AND compacted IN ({KEPT_ORIGINAL}, {UNDONE_ORIGINAL})"
 # The SQL twin of ``_is_trim_note``. NULL-safe, so ``NOT`` of it keeps rows without display fields.
 IS_NOTE_SQL = "(role = 'tool' AND display_kind IS 'hidden' AND ({}))".format(
     " OR ".join(f"""IFNULL(display_metadata, '') LIKE '%"{key}"%'""" for key in TRIM_NOTE_KEYS))
@@ -262,7 +263,8 @@ class SessionTrimMixin:
 
     def _spared_originals(self, conn, session_id: str) -> Set[int]:
         """Originals that no hiding or deleting may touch: those the live notes name, and all of its call for a
-        live note that does not lead to its own. This only spares rows, it never links the note to one of them."""
+        live note that does not lead to its own. This only spares rows, it never links the note to one of them.
+        A damaged note that was undone and restored is live, but its original still counts as undone."""
         owners = self._original_owners(conn, session_id)
         spared, calls = set(), set()
         for note in conn.execute(
@@ -273,8 +275,8 @@ class SessionTrimMixin:
                 calls.add(note["tool_call_id"])
         for call in calls:
             spared.update(row[0] for row in conn.execute(
-                "SELECT id FROM messages WHERE session_id = ? AND tool_call_id IS ? AND active = 0 "
-                f"AND compacted = {KEPT_ORIGINAL}", (session_id, call)))
+                f"SELECT id FROM messages WHERE session_id = ? AND tool_call_id IS ? AND {_ANY_ORIGINAL_SQL}",
+                (session_id, call)))
         return spared - {None}
 
     @staticmethod
@@ -355,13 +357,12 @@ class SessionTrimMixin:
         """First half of a full rewrite; ``_delete_unnamed_originals`` ends it once the new rows are stored."""
         conn.execute(
             "DELETE FROM messages WHERE session_id = ? AND id NOT IN (SELECT id FROM messages "
-            f"WHERE session_id = ? AND active = 0 AND compacted = {KEPT_ORIGINAL})", (session_id, session_id))
+            f"WHERE session_id = ? AND {_ANY_ORIGINAL_SQL})", (session_id, session_id))
 
     def _delete_unnamed_originals(self, conn, session_id: str) -> None:
-        kept = {row[0] for row in conn.execute(
-            f"SELECT id FROM messages WHERE session_id = ? AND active = 0 AND compacted = {KEPT_ORIGINAL}",
-            (session_id,))}
-        for chunk in _id_chunks(sorted(kept - self._spared_originals(conn, session_id))):
+        originals = {row[0] for row in conn.execute(
+            f"SELECT id FROM messages WHERE session_id = ? AND {_ANY_ORIGINAL_SQL}", (session_id,))}
+        for chunk in _id_chunks(sorted(originals - self._spared_originals(conn, session_id))):
             conn.execute(f"DELETE FROM messages WHERE id IN ({_placeholders(chunk)})", chunk)
 
     # ── Display ────────────────────────────────────────────────────────────
