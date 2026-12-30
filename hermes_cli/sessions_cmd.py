@@ -9,6 +9,7 @@ import — must run without opening ``SessionDB()``, which a malformed schema pr
 import json
 import os
 import shutil
+import sqlite3
 import sys
 from functools import partial
 from pathlib import Path
@@ -142,7 +143,6 @@ def _cmd_repair(args):
 
 def _cmd_recover(args):
     """Offline recovery: works on a disposable copy of the source; never touches the active database."""
-    import sqlite3
     from hermes_cli.session_recovery import (
         SessionRecoveryError, inspect_session_database, recover_session_database, write_recovery_report,
     )
