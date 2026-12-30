@@ -9,6 +9,7 @@ Plain mixin for ``hermes_state.SessionDB``. Must never import hermes_state (cycl
 
 from __future__ import annotations
 
+import logging
 import re
 import sqlite3
 import time
@@ -17,6 +18,8 @@ from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Se
 from agent.message_metadata import TRIMMED_ORIGINAL_KEY as _ORIGINAL_KEY, trimmed_original_id
 from hermes_state_common import _COMPRESSION_LOCK_ROW_SQL, _RESET_CHILD_SQL, _id_chunks, _placeholders, _sql_json_extract
 from hermes_state_errors import CompressionSessionBusyError, StateDbReplacedError, TrimOriginalUnavailableError
+
+logger = logging.getLogger(__name__)
 
 # A provider request waits for its send time to be stored, so this write gives up long before the others do.
 _SEND_WRITE_PATIENCE_S = 0.25
@@ -221,6 +224,57 @@ class SessionTrimMixin:
                 "UPDATE messages SET compacted = ? "
                 f"WHERE session_id = ? AND active = 0 AND compacted = ? AND id IN ({_placeholders(chunk)})",
                 (new, session_id, old, *chunk))
+
+    # ── Rewrites that move notes into other rows ───────────────────────────
+
+    def _localize_trim_notes(self, conn, session_id: str, parent_id: str) -> Dict[int, Dict[str, Any]]:
+        """Give a new compression child its own copy of every original its notes name, so that deleting any
+        earlier session cannot take a result from it. Returns the new ``content`` and ``display_metadata``
+        by note id. The first request after a compaction is new to the provider anyway, so the text may change.
+
+        Ownership is checked from *parent_id*: a child inherits its parent's branch and delegate markers, so
+        its own row does not tell that it continues that parent. A note whose original is gone stays as it is."""
+        notes = conn.execute(
+            f"SELECT * FROM messages WHERE session_id = ? AND active = 1 AND {IS_NOTE_SQL} ORDER BY id",
+            (session_id,)).fetchall()
+        if not notes:
+            return {}
+        owners = {row[0] for row in conn.execute(_TRIM_ANCESTORS_SQL.format(session='?'), (parent_id,))}
+        rewritten = {}
+        for note in notes:
+            metadata = self._decode_display_metadata(note["display_metadata"])
+            owner, _, original_id = _note_reference(note, metadata)
+            original = conn.execute(
+                f"SELECT * FROM messages WHERE id = ? AND session_id = ? AND active = 0 AND compacted = {KEPT_ORIGINAL}",
+                (original_id, owner)).fetchone() if owner in owners else None
+            if original is None or not self._same_trim_result(note, original):
+                logger.warning("Session %s: the original behind trimmed tool result %s is unavailable",
+                               session_id, note["id"])
+                continue
+            self._clone_message_rows(
+                conn, [original_id], session_id=session_id, active=0, compacted=KEPT_ORIGINAL)
+            own_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+            link = f"Recover with session_search(session_id='{session_id}', around_message_id={-own_id}, window=1)"
+            content = _RECOVERY_LINK.sub(lambda _: link, note["content"], count=1)
+            metadata = {**metadata, _ORIGINAL_KEY: own_id, _ANCHOR_KEY: -own_id}
+            metadata.pop(_COPY_SHOWN_KEY, None)  # the archived copy stayed in the parent
+            conn.execute("UPDATE messages SET content = ?, display_metadata = ? WHERE id = ?",
+                         (content, self._encode_display_metadata(metadata), note["id"]))
+            rewritten[note["id"]] = {"content": content, "display_metadata": metadata}
+        return rewritten
+
+    def _delete_rows_except_originals(self, conn, session_id: str) -> None:
+        """First half of a full rewrite; ``_delete_unnamed_originals`` ends it once the new rows are stored."""
+        conn.execute(
+            "DELETE FROM messages WHERE session_id = ? AND id NOT IN (SELECT id FROM messages "
+            f"WHERE session_id = ? AND active = 0 AND compacted = {KEPT_ORIGINAL})", (session_id, session_id))
+
+    def _delete_unnamed_originals(self, conn, session_id: str) -> None:
+        kept = {row[0] for row in conn.execute(
+            f"SELECT id FROM messages WHERE session_id = ? AND active = 0 AND compacted = {KEPT_ORIGINAL}",
+            (session_id,))}
+        for chunk in _id_chunks(sorted(kept - self._live_originals(conn, session_id))):
+            conn.execute(f"DELETE FROM messages WHERE id IN ({_placeholders(chunk)})", chunk)
 
     # ── Display ────────────────────────────────────────────────────────────
 

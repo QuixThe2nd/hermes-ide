@@ -7072,6 +7072,7 @@ class SessionDB(
                     self._clone_message_rows(conn, tail_ids, session_id=child_session_id)
                     total_messages += len(tail_ids)
                     total_tool_calls += tail_tool_calls
+            rewritten_notes = self._localize_trim_notes(conn, child_session_id, parent_session_id)
             conn.execute(
                 "UPDATE sessions SET message_count = ?, tool_call_count = ? WHERE id = ?",
                 (total_messages, total_tool_calls, child_session_id),
@@ -7085,8 +7086,12 @@ class SessionDB(
                 raise RuntimeError(
                     f"Compression parent changed during publication: {parent_session_id}"
                 )
+            return rewritten_notes
 
-        self._execute_write(_do)
+        rewritten_notes = self._execute_write(_do)
+        # The live messages must stay byte-identical to their stored rows. Only now, because the write may retry.
+        for message in messages:
+            message.update(rewritten_notes.get(message.get("_row_id"), {}))
 
     def _bump_conversation_generation(self, conn, session_id: str, end_reason: str) -> None:
         """Advance this peer's conversation generation past a boundary.
@@ -12011,8 +12016,6 @@ class SessionDB(
         process cannot archive or replace a turn that is still being produced.
         """
 
-        active_clause = " AND active = 1" if active_only else ""
-
         def _do(conn):
             if reject_active_turn_lease:
                 self._check_transcript_write_guards(
@@ -12045,11 +12048,14 @@ class SessionDB(
                     "WHERE session_id = ? AND active = 1",
                     (session_id,),
                 )
-            else:
+            elif active_only:
                 conn.execute(
-                    f"DELETE FROM messages WHERE session_id = ?{active_clause}",
+                    "DELETE FROM messages WHERE session_id = ? AND active = 1",
                     (session_id,),
                 )
+            else:
+                # The new messages may still hold notes whose originals only this session has.
+                self._delete_rows_except_originals(conn, session_id)
             conn.execute(
                 "UPDATE sessions SET message_count = 0, tool_call_count = 0 WHERE id = ?",
                 (session_id,),
@@ -12061,7 +12067,10 @@ class SessionDB(
                 "UPDATE sessions SET message_count = ?, tool_call_count = ? WHERE id = ?",
                 (total_messages, total_tool_calls, session_id),
             )
-            self._hide_undone_originals(conn, session_id, originals)
+            if active_only or archive_dropped:
+                self._hide_undone_originals(conn, session_id, originals)
+            else:
+                self._delete_unnamed_originals(conn, session_id)
 
         self._execute_write(_do)
 
