@@ -642,6 +642,10 @@ DEFAULT_CONFIG = {
         # already at/below threshold × target_ratio; honors the same cooldown/ anti-thrash/lock
         # guards. Example: 1800 = 30 min.
         "idle_compact_after_seconds": 0,
+        # When a chat resumes after its prompt cache expired, replace old large tool results with short
+        # notes that say how to read the original back. The whole prompt is paid for again then anyway,
+        # so the smaller one is only cheaper. No effect without prompt caching.
+        "trim_after_cache_expiry": True,
     },
     # Anthropic prompt caching (Claude via OpenRouter or native API). cache_ttl: "5m" | "1h"; other
     # non-falsy values are ignored; falsy (false, null, "off", "disabled", "no", "none") disables

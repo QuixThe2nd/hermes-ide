@@ -54,7 +54,8 @@ Adding one: register in that table (no `if name == ...` chain); `tools/todo_tool
 
 - **Prompt caching must not break.** Never alter past context, change toolsets, reload memories,
   or rebuild the system prompt mid-conversation. The system prompt is byte-stable for the life of
-  a conversation; the ONLY context mutation is compression. Anything that must inject content
+  a conversation; the ONLY context mutations are compression and the cold-cache trim (below), which
+  runs only when the provider cache has already expired. Anything that must inject content
   mid-conversation rides a **user message or tool result**, never the system prompt: skill slash
   commands (`agent/skill_commands.py`) inject as a user message; subdirectory `AGENTS.md` hints
   (`agent/subdirectory_hints.py`) append to the tool result (head+tail truncated past `_MAX_HINT_CHARS = 32_000`;
@@ -91,6 +92,11 @@ the cooldown ladder) ends with the deterministic fallback summary through the sa
 prune committed outside the lease/fence. Compression is the sanctioned
 cache break — keep it the only one. Full detail:
 `website/docs/developer-guide/context-compression-and-caching.md`.
+
+The cold-cache trim (`cold_cache_trim.py`, `compression.trim_after_cache_expiry`) is not a cache break:
+at turn start, only when the last stored reply is older than the cache lifetime, it replaces old large
+tool results with notes that name the archived original. An unknown reply time counts as warm. The Go
+contract is `internal/coldtrim`; both sides assert `testdata/trim_cases.json`, so change them together.
 
 ## Model and provider resolution
 

@@ -1499,6 +1499,7 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
         codex_responses_native=responses_native,
         codex_responses_compact_threshold=compact_threshold,
         idle_compact_after_seconds=idle_compact_after_seconds,
+        trim_after_cache_expiry=_cfg_flag(cfg, "trim_after_cache_expiry", True),
     )
 
 
@@ -1906,6 +1907,7 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
     )
     agent.max_compression_attempts = cs.max_attempts
     agent.compression_idle_compact_after_seconds = cs.idle_compact_after_seconds
+    agent.compression_trim_after_cache_expiry = cs.trim_after_cache_expiry
 
 
 def _enforce_minimum_context(agent):

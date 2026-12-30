@@ -741,6 +741,15 @@ compression:
   # summarization on a short idle thread. Example: 1800 = compact after 30 min idle.
   idle_compact_after_seconds: 0
 
+  # Trim after cache expiry (default: true). When a chat resumes after its
+  # provider prompt cache has expired (prompt_caching.cache_ttl since the last
+  # reply), old large tool results are replaced once with short notes before the
+  # first request, because that request pays for the whole prompt anyway. Each
+  # note says how to read the full text back with session_search. Nothing changes
+  # while the cache could still be warm. No effect when compression or prompt
+  # caching is disabled.
+  trim_after_cache_expiry: true
+
   # Gateway session-hygiene turn-hold budget (default: 10). Max seconds an
   # arriving user turn is held while a still-streaming hygiene summary
   # finishes. Distinct from hygiene_timeout_seconds (compressor inactivity

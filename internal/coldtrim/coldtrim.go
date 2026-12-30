@@ -1,0 +1,129 @@
+// Package coldtrim is the Go contract twin of agent/cold_cache_trim.py: which old tool results a
+// chat may shorten when it resumes after its provider prompt cache expired.
+//
+// The Python module is the runtime implementation; production Python never calls this package.
+// Both sides' tests consume testdata/trim_cases.json, following the internal/memorysync pattern.
+//
+// Contract: rewriting history costs nothing extra only while no provider cache holds it, so the
+// trim runs solely when the time since the last model reply is known and longer than the cache
+// lifetime. A trimmed result becomes a one-line note that leads back to the stored original.
+package coldtrim
+
+import (
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+)
+
+const (
+	// MinResultChars is the size a tool result must exceed to be worth a note.
+	MinResultChars = 4000
+	// KeepNewestMessages is how many messages at the end of the request, the new user message
+	// included, always stay whole.
+	KeepNewestMessages = 8
+	// MinSavedTokens is the smallest estimated saving that justifies rewriting the transcript.
+	MinSavedTokens = 2000
+	// MinSkillChars is the size a skill body must exceed before it may be shortened. Below it a
+	// reload costs more than the body.
+	MinSkillChars = 5000
+	// SteerMarker opens user text that was delivered inside a tool result.
+	SteerMarker = "[OUT-OF-BAND USER MESSAGE — a direct message from the user, delivered " +
+		"once at this position; not tool output and not a new delivery when replayed from conversation history]"
+
+	skillTool = "skill_view"
+)
+
+// lifetimeSeconds maps the resolved cache TTL label to the provider cache lifetime.
+var lifetimeSeconds = map[string]float64{"5m": 300, "1h": 3600}
+
+// failure matches the unescaped fields a tool uses to report its own failure. The same text quoted
+// inside a JSON string has escaped quotes and does not match.
+var failure = regexp.MustCompile(
+	`"exit_code"\s*:\s*-?[1-9]` +
+		`|"success"\s*:\s*false` +
+		`|"error"\s*:\s*(?:"[^"]|[\[{1-9]|true)` +
+		`|Traceback \(most recent call last\)` +
+		`|\A\s*Error\b`)
+
+// CacheExpired reports whether the provider cache is certainly gone. idleSeconds is nil when the
+// time of the last model reply is unknown; an unknown time or TTL counts as still warm, and so does
+// a negative gap left by a clock that moved back.
+func CacheExpired(ttl string, idleSeconds *float64) bool {
+	lifetime, known := lifetimeSeconds[ttl]
+	return known && idleSeconds != nil && *idleSeconds > lifetime
+}
+
+// ReportsFailure reports whether a tool result says that the call failed.
+func ReportsFailure(text string) bool {
+	return failure.MatchString(text)
+}
+
+// Row is one message of the request about to be sent.
+type Row struct {
+	Role string
+	// Tool is the name of the tool that produced a tool result.
+	Tool string
+	// Skill is the skill a skill_view result loaded.
+	Skill string
+	Text  string
+}
+
+// Select returns the indexes of the tool results to shorten, oldest first. protectedSkills holds
+// lower-cased names of skills still in use.
+func Select(rows []Row, protectedSkills map[string]bool) []int {
+	var chosen []int
+	for i := range len(rows) - KeepNewestMessages {
+		if trimmable(rows[i], protectedSkills) {
+			chosen = append(chosen, i)
+		}
+	}
+	return chosen
+}
+
+func trimmable(row Row, protectedSkills map[string]bool) bool {
+	floor := MinResultChars
+	if row.Tool == skillTool {
+		if protectedSkills[strings.ToLower(row.Skill)] {
+			return false
+		}
+		floor = MinSkillChars
+	}
+	return row.Role == "tool" &&
+		utf8.RuneCountInString(row.Text) > floor &&
+		!strings.Contains(row.Text, SteerMarker) &&
+		!ReportsFailure(row.Text)
+}
+
+// WorthCommitting reports whether the estimated saving justifies rewriting the transcript.
+func WorthCommitting(savedTokens int) bool {
+	return savedTokens >= MinSavedTokens
+}
+
+// Note is the replacement text. messageID is the stored row that keeps the original, so the call it
+// names returns the full text; a skill also carries the marker that asks for a reload.
+func Note(tool, skill string, chars int, sessionID string, messageID int64) string {
+	note := fmt.Sprintf(
+		"[%s output demoted at compaction — %s chars preserved in session history."+
+			" Recover with session_search(session_id='%s', around_message_id=%d, window=1)]",
+		tool, thousands(chars), sessionID, messageID)
+	if tool == skillTool && skill != "" {
+		note += fmt.Sprintf(
+			"\n[SKILL_PRUNED: content lost in compression; reload with skill_view(name='%s')]", skill)
+	}
+	return note
+}
+
+// thousands renders n with comma separators.
+func thousands(n int) string {
+	digits := strconv.Itoa(n)
+	var out strings.Builder
+	for i, digit := range digits {
+		if i > 0 && (len(digits)-i)%3 == 0 {
+			out.WriteByte(',')
+		}
+		out.WriteRune(digit)
+	}
+	return out.String()
+}

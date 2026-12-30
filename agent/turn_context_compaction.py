@@ -1,8 +1,9 @@
 """Turn-start compaction for ``build_turn_context`` plus the small compression-attempt
 helpers shared with the pre-API / post-tool sites in ``turn_preflight``.
 
-Three passes, in order: idle-triggered compaction (opt-in, wall-clock gap), preflight
-context compression (token threshold), and the uncompressed-session overflow-warning
+Four passes, in order: idle-triggered compaction (opt-in, wall-clock gap), the cold-cache
+trim (old tool results become notes once the prompt cache has expired), preflight context
+compression (token threshold), and the uncompressed-session overflow-warning
 re-arm. ``run_turn_start_compaction`` mutates ``agent`` exactly as the inline prologue
 did and returns a ``CompactionOutcome``. Predicates/estimators that tests patch on
 ``agent.turn_context`` are imported lazily through that module so patches intercept."""
@@ -14,11 +15,14 @@ import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+from agent.cold_cache_trim import cache_expired, trim_old_results, trimming_enabled
 from agent.context_engine import automatic_compaction_status_message
 from agent.conversation_compression import (
-    IDLE_COMPACTION_STATUS_TEMPLATE, PREFLIGHT_COMPRESSION_STATUS_TEMPLATE,
+    IDLE_COMPACTION_STATUS_TEMPLATE, PREFLIGHT_COMPRESSION_STATUS_TEMPLATE, _reset_read_dedup_caches,
     compression_skipped_due_to_lock, conversation_history_after_compression,
 )
+from agent.prompt_caching import effective_cache_ttl
+from agent.usage_anchor import set_usage_anchor
 
 logger = logging.getLogger("agent.turn_context")
 
@@ -142,13 +146,17 @@ def run_turn_start_compaction(
     agent: Any, *, messages: List[Dict[str, Any]], system_message: Optional[str],
     active_system_prompt: Optional[str], conversation_history: Optional[List[Dict[str, Any]]],
     current_turn_user_idx: int, user_message: Any, effective_task_id: str,
+    continue_interrupted_turn: bool = False,
 ) -> CompactionOutcome:
-    """Idle compaction, then preflight compression (or the uncompressed guard)."""
+    """Idle compaction, else the cold-cache trim, then preflight compression (or the uncompressed guard)."""
     out = CompactionOutcome(
         messages=messages, active_system_prompt=active_system_prompt,
         conversation_history=conversation_history, current_turn_user_idx=current_turn_user_idx,
     )
     _idle_compaction(agent, out, system_message, user_message, effective_task_id)
+    # A continued turn already sent these messages, and idle compaction just rewrote them.
+    if out.messages is messages and not continue_interrupted_turn:
+        _cold_cache_trim(agent, out, user_message, effective_task_id)
     _preflight_compression(agent, out, system_message, user_message, effective_task_id)
     return out
 
@@ -226,6 +234,23 @@ def _idle_compaction(
             agent, out.messages, out.conversation_history
         )
         out.current_turn_user_idx = _reanchor(agent, out.messages, user_message)
+
+
+def _cold_cache_trim(agent: Any, out: CompactionOutcome, user_message: Any, effective_task_id: str) -> None:
+    """Shorten old tool results at the one moment that costs no extra cache write: when the provider
+    has already dropped the prompt cache."""
+    if not trimming_enabled(agent):
+        return
+    ttl = effective_cache_ttl(agent._cache_ttl, provider=agent.provider, model=agent.model)
+    if not cache_expired(ttl, _seconds_since_last_reply(agent)):
+        return
+    trimmed = trim_old_results(agent, out.messages)
+    if trimmed is None:
+        return
+    out.messages = trimmed
+    out.current_turn_user_idx = _reanchor(agent, trimmed, user_message)
+    set_usage_anchor(agent, None)
+    _reset_read_dedup_caches(effective_task_id, session_id=agent.session_id or "")
 
 
 def _codex_native_auto_compaction(agent: Any) -> bool:

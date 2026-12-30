@@ -363,6 +363,20 @@ def stamp_db_persisted_markers(messages: List[Dict[str, Any]]) -> None:
             msg[_DB_PERSISTED_MARKER] = True
 
 
+def commit_transcript_rewrite(
+    session_db: Any, session_id: str, messages: List[Dict[str, Any]], what: str, **commit_args: Any,
+) -> bool:
+    """Archive the stored transcript, make ``messages`` the live one and stamp them (#98450).
+    ``False`` after a logged failure: nothing was stored, so the caller keeps the original list."""
+    try:
+        session_db.archive_and_compact(session_id, messages, **commit_args)
+    except Exception as exc:
+        logger.warning("%s DB commit failed; keeping the original transcript: %s", what, exc)
+        return False
+    stamp_db_persisted_markers(messages)
+    return True
+
+
 def _is_checkpoint_item(item: Any) -> bool:
     return isinstance(item, dict) and item.get("type") == "compaction"
 
@@ -878,9 +892,13 @@ _LEAN_TAIL_KEEP_TOOL_ROUNDS = 6
 _LEAN_TAIL_DEMOTE_MIN_CHARS = 1_500
 
 
-def _lean_recovery_stub(tool_name: str, content_len: int, session_id: str) -> str:
-    """One-line replacement for a demoted tail tool result."""
-    hint = f" Recover with session_search(query=..., session_id='{session_id}')" if session_id else ""
+def _lean_recovery_stub(tool_name: str, content_len: int, session_id: str, message_id: int | None = None) -> str:
+    """One-line replacement for a tool result; ``message_id`` names the stored row that holds the original."""
+    call = (
+        f"query=..., session_id='{session_id}'" if message_id is None
+        else f"session_id='{session_id}', around_message_id={message_id}, window=1"
+    )
+    hint = f" Recover with session_search({call})" if session_id else ""
     return (
         f"[{tool_name or 'tool'} output demoted at compaction — {content_len:,} "
         f"chars preserved in session history.{hint}]"
@@ -3238,18 +3256,11 @@ class ContextCompressor(SummaryDispatchMixin, MicroCompactionMixin, ContextEngin
         # Require a full trigger-sized regrowth before the next cache-breaking rewrite.
         runway = max(reclaimed, self.proactive_prune_tokens, self.proactive_prune_min_reclaim_tokens)
         next_rearm_tokens = after + runway
-        if session_db and session_id:
-            try:
-                session_db.archive_and_compact(
-                    session_id, pruned_msgs,
-                    model_config_patch={PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY: next_rearm_tokens},
-                )
-            except Exception as exc:
-                logger.warning("Proactive tool-result prune DB commit failed; keeping the original transcript: %s", exc)
-                return messages, 0
-            # Shared post-commit stamp site with the in-place commit and micro-compaction sync.
-            # See #98450.
-            stamp_db_persisted_markers(pruned_msgs)
+        if session_db and session_id and not commit_transcript_rewrite(
+            session_db, session_id, pruned_msgs, "Proactive tool-result prune",
+            model_config_patch={PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY: next_rearm_tokens},
+        ):
+            return messages, 0
         self._proactive_prune_rearm_tokens = next_rearm_tokens
         # Reclamation just ran: let a future lockout warn again.
         self._last_reclaim_block_warn = None
