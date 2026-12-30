@@ -24,7 +24,7 @@ from hermes_state_repair import _db_opens_cleanly
 ProgressCallback = Callable[[dict[str, Any]], None]
 _CANONICAL_TABLES = (
     "system_prompts", "sessions", "messages", "session_model_usage", "compression_locks", "gateway_routing",
-    "async_delegations",
+    "async_delegations", "trim_legacy_links",
 )
 
 
@@ -739,7 +739,7 @@ def _reconcile(destination: sqlite3.Connection, table: str, where: str, mutation
     return count
 
 
-_DEPENDENT_TABLES = ("messages", "session_model_usage", "compression_locks")
+_DEPENDENT_TABLES = ("messages", "session_model_usage", "compression_locks", "trim_legacy_links")
 _RELINK_COUNTERS = ("session_prompt_refs_cleared", "sessions_parent_cleared")
 
 

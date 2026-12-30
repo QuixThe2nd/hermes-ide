@@ -908,3 +908,29 @@ def test_salvage_bounds_damaged_low_edge_from_the_aggregate_not_the_int64_domain
     assert result["range_queries"] < 200
     # Only the rows on the damaged leaf are lost; everything behind it is recovered.
     assert result["copied_rows"] >= 180 - 60
+
+
+@pytest.mark.parametrize("allow_partial", [False, True])
+def test_recovery_keeps_an_old_result_link_from_opening_another_row(tmp_path: Path, allow_partial: bool) -> None:
+    """A shortened tool result can carry a message id from before its chat changed profile. The recovered store
+    must still know that id as unavailable, not read it as whichever message has it now."""
+    source, output = tmp_path / "state.db", tmp_path / "recovered.db"
+    _make_source(source)
+    with SessionDB(db_path=source) as db:
+        db._conn.execute("INSERT INTO trim_legacy_links (session_id, anchor) VALUES ('recovery-session-0', 9)")
+        assert db.resolve_trim_anchor("recovery-session-0", 9) == 0
+    assert recover_session_database(source, output, allow_partial=allow_partial)["complete"] is True
+    with SessionDB(db_path=output) as db:
+        assert db.resolve_trim_anchor("recovery-session-0", 9) == 0
+        assert db.resolve_trim_anchor("recovery-session-0", 10) is None
+
+
+@pytest.mark.parametrize("allow_partial", [False, True])
+def test_recovery_of_a_store_older_than_result_links_is_not_lossy(tmp_path: Path, allow_partial: bool) -> None:
+    source, output = tmp_path / "state.db", tmp_path / "recovered.db"
+    _make_source(source)
+    conn = sqlite3.connect(str(source))
+    conn.execute("DROP TABLE trim_legacy_links")
+    conn.commit()
+    conn.close()
+    assert recover_session_database(source, output, allow_partial=allow_partial)["complete"] is True
