@@ -140,7 +140,8 @@ def _note_reference(note, metadata):
 def trimmed_original_time(message: Dict[str, Any]) -> Any:
     """When the result behind a trim note was stored, or ``None`` if *message* is no note that knows it."""
     metadata = message.get("display_metadata")
-    return metadata.get(_ORIGINAL_TIME_KEY) if trimmed_original_id(metadata) is not None else None
+    stored_at = metadata.get(_ORIGINAL_TIME_KEY) if trimmed_original_id(metadata) is not None else None
+    return None if isinstance(stored_at, (list, dict)) else stored_at
 
 
 def without_trim_link(metadata: Dict[str, Any]) -> Dict[str, Any]:
