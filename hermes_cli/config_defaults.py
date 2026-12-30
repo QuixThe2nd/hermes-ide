@@ -651,7 +651,7 @@ DEFAULT_CONFIG = {
     # "5m" | "1h"; other non-falsy values are ignored; falsy (false, null, "off", "disabled", "no",
     # "none") disables caching. automatic_cache_lifetime_seconds, for all other routes: the provider may
     # cache by itself, and trim_after_cache_expiry treats that cache as gone this long after the last
-    # reply. Too low a value trims prompts that are still cached.
+    # message. Too low a value trims prompts that are still cached.
     "prompt_caching": {"cache_ttl": "5m", "automatic_cache_lifetime_seconds": 3600},
     # Auxiliary model config — provider/model per side task. provider "auto" = auto-detect;
     # empty model = provider's default aux model; all tasks fall back to

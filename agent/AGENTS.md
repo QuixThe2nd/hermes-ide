@@ -94,8 +94,12 @@ cache break — keep it the only one. Full detail:
 `website/docs/developer-guide/context-compression-and-caching.md`.
 
 The cold-cache trim (`cold_cache_trim.py`, `compression.trim_after_cache_expiry`) is not a cache break:
-at turn start, only when the last stored reply is older than the cache lifetime, it replaces old large
-tool results with notes that name the archived original. An unknown reply time counts as warm.
+at turn start, only when the last stored reply and every other message stored before this turn are older
+than the cache lifetime, it replaces old large tool results with notes that name the original. An unknown
+reply time counts as warm. `hermes_state_trim.py` stores it in one transaction: the row keeps its id and
+becomes the note, and a new row with `compacted = 2` keeps the original. That row is not a compaction
+archive (`compacted = 1`): it shows only through its note, where display readers put it back
+(`_with_originals_shown`). An undo of the note's turn sets it to `compacted = -1`, which hides it.
 `cache_lifetime()` decides the lifetime from the route in use at that moment: the marker TTL when this
 client adds `cache_control`, else `prompt_caching.automatic_cache_lifetime_seconds`. `_use_prompt_caching`
 false means "no markers", not "no cache"; `_cache_disabled` is the operator's off switch. The Go

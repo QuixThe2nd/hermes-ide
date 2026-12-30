@@ -822,7 +822,7 @@ compression:
 #
 # automatic_cache_lifetime_seconds: for every other model. The provider may cache
 # by itself and Hermes cannot see for how long, so this is how many seconds
-# after the last reply compression.trim_after_cache_expiry treats that cache as
+# after the last message compression.trim_after_cache_expiry treats that cache as
 # expired. Lower it only if you know your provider forgets sooner: too low a
 # value trims prompts that are still cached, which costs more. Anything but a
 # positive number counts as 3600.
