@@ -326,6 +326,11 @@ class SessionPortabilityMixin:
                     "error": f"session {session_id!r} not found in donor store"}
         segments = payload.get("segments") or [payload]
 
+        def tool_payloads(messages):
+            return {json.dumps([row.get(field) for field in
+                               ("tool_call_id", "tool_name", "timestamp", "content", "api_content")],
+                               sort_keys=True) for row in messages if row["role"] == "tool"}
+
         # Divergence guard: a segment we will SKIP (already here) may have kept growing in
         # the donor after a partial adoption; retiring it would strand those messages
         # behind a non-recoverable archive. Still import, but refuse to retire.
@@ -336,16 +341,11 @@ class SessionPortabilityMixin:
                 continue
             donor_count = sum(bool(row.get("active", True)) for row in seg.get("messages") or [])
             local_count = len(self.get_messages(seg_id))
-            local = self.export_session(seg_id)
-            if local is None:
-                donor_ahead = True
-                continue
-            # Counts alone cannot detect an older import that replaced exact results with notes.
-            def tool_payloads(session):
-                return {json.dumps([row.get(field) for field in
-                                   ("tool_call_id", "tool_name", "timestamp", "content", "api_content")],
-                                   sort_keys=True) for row in session["messages"] if row["role"] == "tool"}
-            missing_results = tool_payloads(seg) - tool_payloads(local)
+            # Counts alone cannot detect an older import that replaced exact results with notes. Compare the
+            # stored rows, not an export: a note such an import left without its original cannot be exported.
+            stored = [self._row_to_message_dict(row, warn_context="adoption", summary_flag=True)
+                      for row in self._read_all("SELECT * FROM messages WHERE session_id = ? AND role = 'tool'", (seg_id,))]
+            missing_results = tool_payloads(seg.get("messages") or []) - tool_payloads(stored)
             if donor_count > local_count or missing_results:
                 donor_ahead = True
                 logger.warning("adoption divergence: donor segment %s has history missing from the "

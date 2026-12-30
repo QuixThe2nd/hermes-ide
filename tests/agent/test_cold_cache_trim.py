@@ -449,6 +449,31 @@ def test_export_import_materializes_trimmed_results(wire_env, tmp_path, exporter
         target.close()
 
 
+@pytest.mark.parametrize("local", ["complete", "note_without_original", "sidecar_lost"])
+def test_adoption_retires_the_donor_only_when_every_exact_result_arrived(wire_env, tmp_path, local):
+    from hermes_state import SessionDB
+
+    _, _, db, sid = wire_env
+    _seed(wire_env, _HOUR)
+    assert _trim(wire_env)
+    target = SessionDB(tmp_path / "profile.db")
+    try:
+        if local == "note_without_original":  # what an import made before the fix stored
+            target.create_session(sid, "cli")
+            target.replace_messages(sid, db.get_messages(sid))
+        else:
+            target.import_sessions([db.export_session(sid)])
+        if local == "sidecar_lost":
+            target._execute_write(lambda conn: conn.execute(
+                "UPDATE messages SET api_content = NULL WHERE role = 'tool'"))
+        assert len(target.get_messages(sid)) == len(db.get_messages(sid))
+        result = target.adopt_session_lineage_from(db, sid)
+        assert result["adopted"] and result["donor_retired"] is (local == "complete")
+        assert bool(db.get_session(sid)["archived"]) is (local == "complete")
+    finally:
+        target.close()
+
+
 def test_a_trim_pointer_cannot_display_another_sessions_kept_row(wire_env):
     _, _, db, sid = wire_env
     _seed(wire_env, _HOUR)
