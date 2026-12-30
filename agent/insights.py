@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from agent.usage_pricing import CanonicalUsage, estimate_usage_cost, format_cost_label, format_duration_compact, has_known_pricing
 from hermes_cli.timefmt import coerce_epoch
+from hermes_state_trim import NOT_AN_ORIGINAL_SQL
 
 _TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
 _SKILL_TOOLS = {"skill_view", "skill_manage"}
@@ -124,9 +125,8 @@ class InsightsEngine:
                    FROM messages m
                    JOIN sessions s ON s.id = m.session_id
                    WHERE s.started_at >= ?""",
-        """
-                     AND m.role = 'tool' AND m.tool_name IS NOT NULL
-                   GROUP BY m.session_id, m.tool_name""",
+        f" AND m.role = 'tool' AND m.tool_name IS NOT NULL AND m.{NOT_AN_ORIGINAL_SQL}"
+        " GROUP BY m.session_id, m.tool_name",
     )
     _GET_MESSAGE_STATS_ALL, _GET_MESSAGE_STATS_WITH_SOURCE = _scoped(
         """SELECT
@@ -137,6 +137,7 @@ class InsightsEngine:
                    FROM messages m
                    JOIN sessions s ON s.id = m.session_id
                    WHERE s.started_at >= ?""",
+        f" AND m.{NOT_AN_ORIGINAL_SQL}",
     )
     _GET_MODEL_USAGE_ALL, _GET_MODEL_USAGE_WITH_SOURCE = _scoped(
         "SELECT u.session_id, u.model, u.billing_provider, u.billing_base_url,"
