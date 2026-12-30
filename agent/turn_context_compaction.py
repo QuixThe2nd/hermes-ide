@@ -22,6 +22,7 @@ from agent.conversation_compression import (
     compression_skipped_due_to_lock, conversation_history_after_compression,
 )
 from agent.prompt_caching import effective_cache_ttl
+from agent.turn_usage_metrics import last_model_send_at
 from agent.usage_anchor import set_usage_anchor
 
 logger = logging.getLogger("agent.turn_context")
@@ -252,7 +253,7 @@ def _cold_cache_trim(agent: Any, out: CompactionOutcome, user_message: Any, effe
     if not cache_expired(lifetime, _seconds_since_last_reply(agent)):
         return
     try:
-        sent_at = agent._session_db.last_model_send_at(agent.session_id)
+        sent_at = last_model_send_at(agent)
     except Exception:
         return  # A failed read does not prove the cache expired.
     if sent_at is not None and not cache_expired(lifetime, _seconds_since(lambda: sent_at)):

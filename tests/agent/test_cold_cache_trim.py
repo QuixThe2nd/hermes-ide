@@ -10,7 +10,9 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -91,6 +93,12 @@ def _age(env, seconds: float) -> None:
     _sql(env, "UPDATE messages SET timestamp = timestamp - ?", seconds)
     if env[2]._read_one("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'last_model_send_at'"):
         _sql(env, "UPDATE sessions SET last_model_send_at = last_model_send_at - ? WHERE id = ?", seconds, env[3])
+
+
+def _pass_time(monkeypatch, seconds: float) -> None:
+    """Let time go by for the store and for a running agent alike."""
+    now = time.time
+    monkeypatch.setattr(time, "time", lambda: now() + seconds)
 
 
 @pytest.fixture(autouse=True)
@@ -181,7 +189,7 @@ def _recover(env, text: str, current_session_id=None):
 
 
 @pytest.mark.parametrize("restarted, trimmed", [(True, {0, 4}), (False, {0, 4, 5})])
-def test_cold_resume_sends_notes_and_keeps_them_for_the_turn(wire_env, restarted, trimmed):  # noqa: F811
+def test_cold_resume_sends_notes_and_keeps_them_for_the_turn(wire_env, monkeypatch, restarted, trimmed):  # noqa: F811
     _seed(wire_env, _HOUR if restarted else 1)
     agent = history = None
     if not restarted:
@@ -189,7 +197,7 @@ def test_cold_resume_sends_notes_and_keeps_them_for_the_turn(wire_env, restarted
         [warm], result = _run(wire_env, "deploy", agent=agent)
         assert _results(warm) == [_whole(r) for r in _RESULTS]
         history = result["messages"]
-        _age(wire_env, _HOUR)
+        _pass_time(monkeypatch, _HOUR)
 
     (first, second), _ = _run(
         wire_env, agent=agent, history=history, replies=[_tc_resp("read_file", '{"path": "/nonexistent"}')])
@@ -522,13 +530,184 @@ def test_a_note_recovers_terminal_colors_exactly(wire_env):  # noqa: F811
     assert _recover(wire_env, _results(trimmed)[0]) == colored
 
 
-def test_a_failed_send_watermark_write_prevents_provider_dispatch(wire_env):
+def _around_send_writes(monkeypatch, db, around) -> list:
+    """Store every send time inside ``around()``; returns how long each attempt took."""
+    write, took = db.record_model_send, []
+
+    def wrapped(*args):
+        with around():
+            started = time.monotonic()
+            try:
+                return write(*args)
+            finally:
+                took.append(time.monotonic() - started)
+
+    monkeypatch.setattr(db, "record_model_send", wrapped)
+    return took
+
+
+@contextmanager
+def _held(db, by: str):
+    """Keep the store busy, for 5 seconds at most so that a writer without a limit also ends."""
+    held, done = threading.Event(), threading.Event()
+
+    def hold():
+        if by == "another connection":
+            other = sqlite3.connect(db.db_path, isolation_level=None)
+            other.execute("BEGIN IMMEDIATE")
+            held.set()
+            done.wait(5)
+            other.close()
+        else:
+            with db._lock:
+                held.set()
+                done.wait(5)
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    assert held.wait(10)
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join()
+
+
+def _refuse_send_times(env) -> None:
+    _sql(env, "CREATE TRIGGER refuse_send BEFORE UPDATE ON sessions WHEN NEW.last_model_send_at IS NOT NULL "
+              "BEGIN SELECT RAISE(ABORT, 'send time storage unavailable'); END")
+
+
+def _send_warnings(caplog) -> list:
+    return [r for r in caplog.records if r.name == "agent.turn_usage_metrics" and r.levelname == "WARNING"]
+
+
+@pytest.mark.parametrize("storage", ["refused", "read-only", "closed", "corrupt"])
+def test_a_send_time_that_cannot_be_stored_never_stops_the_request(wire_env, monkeypatch, storage):
+    _seed(wire_env, 10)
+    db = wire_env[2]
+    if storage == "refused":
+        _refuse_send_times(wire_env)
+
+    @contextmanager
+    def broken():
+        if storage == "read-only":
+            db._conn.execute("PRAGMA query_only = ON")
+        elif storage == "closed":
+            db.close()
+        elif storage == "corrupt":
+            db._db_corrupt = True
+        try:
+            yield
+        finally:
+            db._db_corrupt = False
+            if storage == "read-only":
+                db._conn.execute("PRAGMA query_only = OFF")
+
+    tried = _around_send_writes(monkeypatch, db, broken)
+    requests, result = _run(wire_env, replies=[_tc_resp("read_file", '{"path": "/nonexistent"}')])
+    assert len(tried) == len(requests) == 2 and result["final_response"] == "done"
+
+
+@pytest.mark.parametrize("holder", ["another connection", "a thread of this process"])
+def test_a_busy_store_delays_the_request_only_briefly(wire_env, monkeypatch, holder):
+    _seed(wire_env, 10)
+    db = wire_env[2]
+    took = _around_send_writes(monkeypatch, db, lambda: _held(db, holder))
+    requests, result = _run(wire_env)
+    assert len(requests) == 1 and result["final_response"] == "done"
+    assert len(took) == 1 and took[0] < 2
+    # The short patience belongs to that write alone: the next ordinary write still outwaits the holder.
+    with _held(db, "another connection"):
+        db.append_message(wire_env[3], "user", "after the busy spell")
+    assert db.get_messages(wire_env[3])[-1]["content"] == "after the busy spell"
+
+
+def test_each_storage_outage_is_reported_once(wire_env, caplog):
     _seed(wire_env, 10)
     agent = _agent(wire_env)
-    _sql(wire_env, "CREATE TRIGGER refuse_send BEFORE UPDATE ON sessions WHEN NEW.last_model_send_at IS NOT NULL "
-                   "BEGIN SELECT RAISE(ABORT, 'watermark storage unavailable'); END")
-    requests, _ = _run(wire_env, agent=agent)
-    assert requests == []
+    for outage in (1, 2):
+        _refuse_send_times(wire_env)
+        assert len(_run(wire_env, agent=agent)[0]) == len(_run(wire_env, agent=agent)[0]) == 1
+        assert len(_send_warnings(caplog)) == outage
+        _sql(wire_env, "DROP TRIGGER refuse_send")
+        _run(wire_env, agent=agent)
+    assert len(_send_warnings(caplog)) == 2
+
+
+@pytest.mark.parametrize("config", [
+    "compression: {trim_after_cache_expiry: false}", "compression: {enabled: false}", "prompt_caching: {cache_ttl: false}",
+])
+def test_no_send_time_is_stored_while_trimming_is_off(wire_env, config):
+    """Switched on later, the unknown send time leaves the decision to the times of the stored messages."""
+    _, _, db, sid = wire_env
+    _configure(config)
+    _seed(wire_env, 2 * _HOUR)
+    requests, _ = _run(wire_env)
+    assert len(requests) == 1 and db.last_model_send_at(sid) is None
+
+    _configure("")
+    _assert_untouched(wire_env)
+    assert db.last_model_send_at(sid) is not None
+    _sql(wire_env, "UPDATE sessions SET last_model_send_at = NULL")
+    _age(wire_env, 2 * _HOUR)
+    [cold], _ = _run(wire_env)
+    assert {0, 4} <= set(_noted(cold))
+
+
+def test_a_send_that_was_not_stored_keeps_the_chat_warm_in_this_process(wire_env, monkeypatch):
+    _, _, db, sid = wire_env
+    _seed(wire_env, 2 * _HOUR)
+    agent = _agent(wire_env)
+    _run(wire_env, agent=agent)
+    _refuse_send_times(wire_env)
+    [sent], _ = _run(wire_env, "more", agent=agent)
+    before = _noted(sent)
+
+    # Messages can carry an older time than their request, so only the send itself shows the cache is warm.
+    def look_cold():
+        _sql(wire_env, "UPDATE messages SET timestamp = timestamp - ?", 3 * _HOUR)
+        _sql(wire_env, "UPDATE sessions SET last_model_send_at = NULL")
+
+    look_cold()
+    [warm], _ = _run(wire_env, "still there?", agent=agent)
+    assert _noted(warm) == before and len(_results(warm)) == len(_RESULTS)
+    assert db.last_model_send_at(sid) is None
+
+    look_cold()
+    other = (*wire_env[:3], "sess-other")
+    _seed(other, 2 * _HOUR)
+    agent.session_id = "sess-other"
+    [elsewhere], _ = _run(other, agent=agent)
+    assert _noted(elsewhere) == [0, 4]  # the send belonged to the first chat
+    agent.session_id = sid
+
+    _pass_time(monkeypatch, 2 * _HOUR)
+    [cold], _ = _run(wire_env, "much later", agent=agent)
+    assert len(_noted(cold)) > len(before)
+
+
+@pytest.mark.parametrize("stored", [True, False])
+def test_a_request_cancelled_while_its_send_time_is_stored_is_not_sent(wire_env, monkeypatch, stored):
+    from agent.turn_usage_metrics import model_send_scope, record_model_send
+
+    _seed(wire_env, 10)
+    _, _, db, sid = wire_env
+    agent, cancelled = _agent(wire_env), []
+    if not stored:
+        _refuse_send_times(wire_env)
+
+    @contextmanager
+    def stop_meanwhile():
+        try:
+            yield
+        finally:
+            cancelled.append(True)
+
+    _around_send_writes(monkeypatch, db, stop_meanwhile)
+    with model_send_scope(agent, lambda: bool(cancelled))(), pytest.raises(InterruptedError):
+        record_model_send(agent)
+    assert cancelled
 
 
 def test_a_chat_whose_row_could_not_be_created_yet_still_reaches_the_provider(wire_env, monkeypatch):
@@ -546,7 +725,6 @@ def test_a_chat_whose_row_could_not_be_created_yet_still_reaches_the_provider(wi
     assert len(requests) == 1 and result["final_response"] == "done"
 
 
-
 def test_future_send_watermark_keeps_old_history_warm(wire_env):
     _seed(wire_env, 2 * _HOUR)
     _sql(wire_env, "UPDATE sessions SET last_model_send_at = ?", time.time() + _HOUR)
@@ -558,7 +736,7 @@ def test_retired_request_cannot_stamp_a_successor_in_the_same_store(wire_env):
 
     _, _, db, sid = wire_env
     db.create_session("successor", "cli")
-    agent = SimpleNamespace(_session_db=db, session_id=sid)
+    agent = _agent(wire_env)
     scope = model_send_scope(agent, lambda: False)
     agent.session_id = "successor"
     with scope(), pytest.raises(InterruptedError):
@@ -638,7 +816,7 @@ def test_searches_and_windows_return_the_same_text_after_a_trim(wire_env):  # no
     assert texts() == before
 
 
-def test_a_trimmed_file_can_be_read_again(wire_env, tmp_path):  # noqa: F811
+def test_a_trimmed_file_can_be_read_again(wire_env, monkeypatch, tmp_path):  # noqa: F811
     source = tmp_path / "notes.txt"
     source.write_text("\n".join(f"line {n} of the file" for n in range(900)), encoding="utf-8")
     read = _tc_resp("read_file", json.dumps({"path": str(source), "limit": 900}))
@@ -648,7 +826,7 @@ def test_a_trimmed_file_can_be_read_again(wire_env, tmp_path):  # noqa: F811
     _run(wire_env, "read it", agent=agent, history=[], replies=[read])
     for prompt in ("one", "two", "three"):
         _run(wire_env, prompt, agent=agent)
-    _age(wire_env, _HOUR)
+    _pass_time(monkeypatch, _HOUR)
 
     (first, second), _ = _run(wire_env, "read it again", agent=agent, replies=[read])
     assert _NOTE.search(_results(first)[0])

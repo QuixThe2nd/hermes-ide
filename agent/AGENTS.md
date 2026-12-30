@@ -95,11 +95,13 @@ cache break — keep it the only one. Full detail:
 
 The cold-cache trim (`cold_cache_trim.py`, `compression.trim_after_cache_expiry`) is not a cache break:
 at turn start, only when the last recorded provider send, last stored reply, and other stored messages
-are older than the cache lifetime. The send watermark is committed before dispatch, independent of the
-trim flag and event timestamps. Existing databases gain a nullable column; a legacy NULL uses the
-reply/message guards, which cannot reconstruct a send from before the upgrade.
-If that write fails, the provider request is not sent. A send recorded just before cancellation
-may conservatively keep a conversation warm.
+are older than the cache lifetime. The send time is kept on the agent and, only while trimming is enabled,
+stored before dispatch; the trim uses the newer of the two. Storing it fails open: it waits at most 250 ms
+for the locks, a failure is logged once per outage, and the request goes out regardless. Only a retired
+request (`RequestRetiredError`: cancelled, or its agent moved to another session) is not sent. An unknown
+time (older database, trimming was off, failed write before a restart) leaves the reply/message guards,
+which cannot see a send that died without a reply. A send recorded just before cancellation may
+conservatively keep a conversation warm.
 
 `hermes_state_trim.py` replaces eligible results in one transaction. The note keeps the original
 row's place; a new inactive `compacted = 2` row keeps the exact payload and API sidecar. Undo hides it

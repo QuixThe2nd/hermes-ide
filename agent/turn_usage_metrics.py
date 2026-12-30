@@ -6,6 +6,7 @@ tokens in) and the seconds of the attempt that succeeded. Billing, session count
 
 from __future__ import annotations
 
+import logging
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
@@ -13,6 +14,8 @@ from dataclasses import asdict, dataclass
 from typing import Any, Callable, Optional
 
 from agent.usage_pricing import cache_read_reported, normalize_usage
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -38,6 +41,10 @@ def mark_request_start(agent: Any) -> float:
     return agent._request_started_at
 
 
+class RequestRetiredError(InterruptedError):
+    """The request was cancelled, or its agent has moved to another session: it must not be sent."""
+
+
 _model_send_owner = ContextVar("model_send_owner", default=None)
 
 
@@ -56,17 +63,47 @@ def model_send_scope(agent: Any, cancelled: Callable[[], bool]):
     return bind
 
 
-def record_model_send(agent: Any) -> None:
-    """Record a physical prompt send, including attempts that never return a reply."""
-    db = getattr(agent, "_session_db", None)
-    session_id = getattr(agent, "session_id", None)
+def _raise_if_retired(agent: Any) -> None:
     owner = _model_send_owner.get()
-    if owner is not None:
-        owner_db, owner_id, cancelled = owner
-        if owner_db is not db or owner_id != session_id or cancelled():
-            raise InterruptedError("Provider request no longer owns its session")
-    if getattr(agent, "_persist_disabled", False) is not True and db is not None and isinstance(session_id, str) and session_id:
-        db.record_model_send(session_id, time.time())
+    if owner is None:
+        return
+    owner_db, owner_id, cancelled = owner
+    if (owner_db is not getattr(agent, "_session_db", None)
+            or owner_id != getattr(agent, "session_id", None) or cancelled()):
+        raise RequestRetiredError("Provider request no longer owns its session")
+
+
+def record_model_send(agent: Any) -> None:
+    """Record a physical prompt send, including attempts that never return a reply, for the cold-cache trim.
+    Only a retired request raises; a time that cannot be stored never holds the request back."""
+    from agent.cold_cache_trim import trimming_enabled  # it imports auxiliary_client, which imports this module
+
+    _raise_if_retired(agent)
+    db, session_id = getattr(agent, "_session_db", None), getattr(agent, "session_id", None)
+    if db is None or not isinstance(session_id, str) or not session_id:
+        return
+    sent_at = time.time()
+    agent._last_model_send = session_id, sent_at
+    if not trimming_enabled(agent):
+        return
+    try:
+        db.record_model_send(session_id, sent_at)
+        agent._send_time_unstored = False
+    except Exception as exc:
+        known = getattr(agent, "_send_time_unstored", False)
+        logger.log(logging.DEBUG if known else logging.WARNING,
+                   "The send time of session %s could not be stored: %s", session_id, exc)
+        agent._send_time_unstored = True
+    _raise_if_retired(agent)  # it may have been cancelled during the write
+
+
+def last_model_send_at(agent: Any) -> Optional[float]:
+    """The newest known send of the agent's session: the stored one, or one that could not be stored."""
+    stored = agent._session_db.last_model_send_at(agent.session_id)
+    session_id, sent_at = getattr(agent, "_last_model_send", (None, None))
+    if session_id != agent.session_id:
+        return stored
+    return sent_at if stored is None else max(stored, sent_at)
 
 
 def request_stamper(agent: Any) -> Callable[[], None]:

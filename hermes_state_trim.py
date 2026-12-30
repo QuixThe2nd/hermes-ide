@@ -10,11 +10,15 @@ Plain mixin for ``hermes_state.SessionDB``. Must never import hermes_state (cycl
 from __future__ import annotations
 
 import re
+import sqlite3
 import time
 from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Set
 
 from hermes_state_common import _COMPRESSION_LOCK_ROW_SQL, _RESET_CHILD_SQL, _id_chunks, _placeholders, _sql_json_extract
-from hermes_state_errors import CompressionSessionBusyError
+from hermes_state_errors import CompressionSessionBusyError, StateDbReplacedError
+
+# A provider request waits for its send time to be stored, so this write gives up long before the others do.
+_SEND_WRITE_PATIENCE_S = 0.25
 
 # ``messages.compacted`` values of a kept original, always with ``active = 0``. They differ from the 1
 # of a compaction archive, because every display query, count and index reads ``compacted = 1`` as
@@ -118,11 +122,36 @@ class SessionTrimMixin:
         return row[0] if row else None
 
     def record_model_send(self, session_id: str, sent_at: float) -> None:
-        """Commit the wall-clock boundary before a request can refresh a provider cache. A session whose row
-        could not be created yet has no stored history to trim, so it needs no boundary."""
-        self._execute_write(lambda conn: conn.execute(
-            "UPDATE sessions SET last_model_send_at = max(coalesce(last_model_send_at, ?), ?) WHERE id = ?",
-            (sent_at, sent_at, session_id)))
+        """Store when a request was sent, or raise after ``_SEND_WRITE_PATIENCE_S`` of waiting for the locks.
+        A session whose row could not be created yet has no stored history to trim, so it needs no time.
+
+        ``_execute_write`` cannot bound this: it waits for the in-process lock without a limit, and it may
+        reopen the database or save a lost WAL. A handle in need of that is left to the next ordinary write."""
+        deadline = time.monotonic() + _SEND_WRITE_PATIENCE_S
+        self._raise_if_db_corrupt()
+        if not self._lock.acquire(timeout=_SEND_WRITE_PATIENCE_S):
+            raise sqlite3.OperationalError("the state store is busy in this process")
+        try:
+            conn = self._conn
+            if conn is None:
+                raise sqlite3.OperationalError("the state store is closed")
+            if (self._db_replaced or self._db_wal_generation_lost
+                    or self._db_file_was_replaced() or self._wal_generation_was_lost()):
+                raise StateDbReplacedError("the state store was replaced on disk")
+            usual_wait = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            conn.execute(f"PRAGMA busy_timeout = {max(0, int((deadline - time.monotonic()) * 1000))}")
+            try:
+                conn.execute(  # autocommit: the statement is its own transaction
+                    "UPDATE sessions SET last_model_send_at = max(coalesce(last_model_send_at, ?), ?) WHERE id = ?",
+                    (sent_at, sent_at, session_id))
+            finally:
+                conn.execute(f"PRAGMA busy_timeout = {usual_wait}")
+        except sqlite3.DatabaseError as exc:
+            if self._is_structural_corruption_error(exc):
+                self._halt_db_corrupt(exc)
+            raise
+        finally:
+            self._lock.release()
 
     def last_model_send_at(self, session_id: str) -> Optional[float]:
         row = self._read_one("SELECT last_model_send_at FROM sessions WHERE id = ?", (session_id,))
