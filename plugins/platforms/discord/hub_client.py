@@ -888,10 +888,9 @@ class DiscordHubClientAdapter(HubOverlapClientMixin, BasePlatformAdapter):
         )
 
     async def send_multiple_images(self, chat_id: str, images: list, metadata: Optional[dict] = None,
-                                   reply_to: Optional[str] = None) -> SendResult:
+    ) -> SendResult:
         return self._send_result(await self._rpc(
-            "send_multiple_images", chat_id, images,
-            metadata=metadata, reply_to=reply_to))
+            "send_multiple_images", chat_id, images, metadata=metadata))
 
     async def send_image_file(self, chat_id: str, image_path: str, caption: Optional[str] = None,
                               reply_to: Optional[str] = None, metadata: Optional[dict] = None) -> SendResult:
