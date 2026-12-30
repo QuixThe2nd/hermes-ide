@@ -126,6 +126,11 @@ def _is_trim_note(row, metadata) -> bool:
     return row["role"] == "tool" and row["display_kind"] == "hidden" and _ORIGINAL_KEY in (metadata or {})
 
 
+def is_live_trim_note(message: Dict[str, Any]) -> bool:
+    """``_is_trim_note`` for a message of a live history, which may lack the display fields."""
+    return _is_trim_note({"display_kind": None, **message}, message.get("display_metadata"))
+
+
 def _note_reference(note, metadata):
     """The session, link id and row *note* names, or three ``None`` if it is no note or a damaged one."""
     original = trimmed_original_id(metadata)
@@ -499,11 +504,9 @@ class SessionTrimMixin:
             return self._resolve_trim_anchor(conn, session_id, anchor_id)
 
     def materialize_trimmed_history(self, session_id: str, history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Expand durable notes in a CLI branch without discarding unsaved messages."""
-        def is_note(message):
-            return _is_trim_note({"display_kind": None, **message}, message.get("display_metadata"))
-
-        if not any(map(is_note, history)):
+        """*history* with every note replaced by the original it stands for, for a branch or a saved file. Messages
+        that are not stored yet stay. The live messages are not changed; without a note *history* is returned."""
+        if not any(map(is_live_trim_note, history)):
             return history
         rows = self._read_all(
             f"SELECT * FROM messages WHERE session_id = ? AND active = 1 AND {IS_NOTE_SQL}", (session_id,))
@@ -520,7 +523,7 @@ class SessionTrimMixin:
             by_note[of_row] = originals.get(row["id"]) if by_note.get(of_row, True) else None
         result = []
         for msg in history:
-            if is_note(msg):
+            if is_live_trim_note(msg):
                 original = by_note.get(key(msg))
                 if original is None:
                     raise ValueError("Cannot branch a history with an unavailable trim original")
