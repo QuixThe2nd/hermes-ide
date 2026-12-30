@@ -129,7 +129,8 @@ def _session_filter_where(
 
 def _collect_delegate_child_ids(conn, parent_ids: List[str]) -> List[str]:
     """Delegate-subagent ids (``_delegate_from`` marker, walked recursively) to cascade-delete with
-    *parent_ids*; untagged children stay orphaned, not deleted."""
+    *parent_ids*; untagged children stay orphaned, not deleted. So does the continuation of a compacted
+    subagent: it inherits the marker, so it belongs to the session that spawned them both."""
     df = _delegate_from_json()
     seeds = {sid for sid in parent_ids if sid}
     # Seed visited with the parents: a marker chain can loop back onto a parent,
@@ -147,7 +148,9 @@ def _collect_delegate_child_ids(conn, parent_ids: List[str]) -> List[str]:
             ph = _session_ids_placeholders(chunk)
             cursor = conn.execute(
                 f"SELECT id FROM sessions WHERE {df} IN ({ph}) "
-                f"OR (parent_session_id IN ({ph}) AND {df} IS NOT NULL)", chunk + chunk,
+                f"OR (parent_session_id IN ({ph}) AND {df} IS NOT NULL AND {df} IS NOT (SELECT "
+                f"{_delegate_from_json('p.model_config')} FROM sessions p WHERE p.id = sessions.parent_session_id))",
+                chunk + chunk,
             )
             for row in cursor.fetchall():
                 if row["id"] not in found:

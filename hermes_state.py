@@ -160,7 +160,10 @@ from hermes_state_messages import (
     _SET_DISPLAY_META_SQL,
     _coerce_timestamp,
 )
-from hermes_state_sessions import SessionSessionsMixin, _cwd_prefix_clause, _workspace_key_clause, classify_session_status, workspace_key
+from hermes_state_sessions import (
+    SessionSessionsMixin, _collect_delegate_child_ids, _cwd_prefix_clause, _delete_delegate_children,
+    _workspace_key_clause, classify_session_status, workspace_key,
+)
 from hermes_state_fts import SessionFtsSetupMixin, fts5_cjk_so_path
 from hermes_state_profile_repair import SessionProfileRepairMixin
 from hermes_state_compression import SessionCompressionMixin
@@ -462,62 +465,6 @@ SQL_VARIABLE_CHUNK = 900
 def _chunked(seq: List[str], size: int = SQL_VARIABLE_CHUNK) -> Iterator[List[str]]:
     for i in range(0, len(seq), size):
         yield seq[i:i + size]
-
-
-def _collect_delegate_child_ids(conn, parent_ids: List[str]) -> List[str]:
-    """Delegate-subagent ids to cascade-delete with *parent_ids*.
-
-    Only rows carrying the ``_delegate_from`` marker (set at creation, and
-    backfilled by the v16 migration) — generic untagged children keep the
-    orphan-don't-delete contract. Walks marker chains recursively so an
-    orchestrator subagent's own delegate children go too (FK safety).
-    """
-    df = _delegate_from_json()
-    seeds = {sid for sid in parent_ids if sid}
-    # Seed the visited set with the parents themselves. A delegation marker
-    # chain can loop back onto a parent — a cycle, or a parent that is also
-    # another parent's delegate child when several ids are deleted at once —
-    # and without this guard that parent would be collected as one of its own
-    # descendants and cascade-deleted along with all of its messages. Callers
-    # delete the parents separately, so parents must never appear in the
-    # returned child set. (#49148)
-    found: set[str] = set(seeds)
-    frontier = list(seeds)
-    while frontier:
-        # The frontier can grow past the variable limit when one delete
-        # sweep collects thousands of delegate descendants at once.
-        next_frontier: list[str] = []
-        # Each statement binds the chunk twice (marker IN + parent IN), so
-        # halve the chunk to stay under the limit.
-        for chunk in _chunked(frontier, SQL_VARIABLE_CHUNK // 2):
-            ph = ",".join("?" * len(chunk))
-            cursor = conn.execute(
-                f"SELECT id FROM sessions WHERE {df} IN ({ph}) "
-                f"OR (parent_session_id IN ({ph}) AND {df} IS NOT NULL)",
-                chunk + chunk,
-            )
-            next_frontier.extend(
-                row["id"] for row in cursor.fetchall() if row["id"] not in found
-            )
-        frontier = next_frontier
-        found.update(frontier)
-    # Return only the discovered children — never the parents themselves.
-    return [sid for sid in found if sid not in seeds]
-
-
-def _delete_delegate_children(conn, parent_ids: List[str]) -> List[str]:
-    ids = _collect_delegate_child_ids(conn, parent_ids)
-    for chunk in _chunked(ids):
-        ph = ",".join("?" * len(chunk))
-        conn.execute(f"DELETE FROM messages WHERE session_id IN ({ph})", chunk)
-        # FK safety: orphan any untagged stragglers pointing at a doomed row.
-        conn.execute(
-            f"UPDATE sessions SET parent_session_id = NULL "
-            f"WHERE parent_session_id IN ({ph})",
-            chunk,
-        )
-        conn.execute(f"DELETE FROM sessions WHERE id IN ({ph})", chunk)
-    return ids
 
 
 _SESSION_DB_CONSEQUENCE = "Sessions will not be saved until this is fixed."
