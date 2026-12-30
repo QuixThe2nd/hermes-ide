@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -74,6 +75,8 @@ def _store(env, rounds, idle: float = _HOUR) -> None:
         row["timestamp"] = last_reply - back
     db.create_session(sid, source="cli")
     db.replace_messages(sid, rows)
+    if db._read_one("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'last_model_send_at'"):
+        _sql(env, "UPDATE sessions SET last_model_send_at = NULL WHERE id = ?", sid)
 
 
 def _small_rounds(first: int, count: int) -> list:
@@ -86,6 +89,8 @@ def _sql(env, statement: str, *params) -> None:
 
 def _age(env, seconds: float) -> None:
     _sql(env, "UPDATE messages SET timestamp = timestamp - ?", seconds)
+    if env[2]._read_one("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'last_model_send_at'"):
+        _sql(env, "UPDATE sessions SET last_model_send_at = last_model_send_at - ? WHERE id = ?", seconds, env[3])
 
 
 @pytest.fixture(autouse=True)
@@ -515,6 +520,52 @@ def test_a_note_recovers_terminal_colors_exactly(wire_env):  # noqa: F811
     _, _, db, sid = wire_env
     db.archive_and_compact(sid, [{"role": "user", "content": "summary", "_compressed_summary": True}])
     assert _recover(wire_env, _results(trimmed)[0]) == colored
+
+
+def test_a_failed_send_watermark_write_prevents_provider_dispatch(wire_env):
+    _seed(wire_env, 10)
+    agent = _agent(wire_env)
+    _sql(wire_env, "CREATE TRIGGER refuse_send BEFORE UPDATE ON sessions WHEN NEW.last_model_send_at IS NOT NULL "
+                   "BEGIN SELECT RAISE(ABORT, 'watermark storage unavailable'); END")
+    requests, _ = _run(wire_env, agent=agent)
+    assert requests == []
+
+
+def test_a_chat_whose_row_could_not_be_created_yet_still_reaches_the_provider(wire_env, monkeypatch):
+    """Row creation is retried on a later turn, so a locked store must not block this one."""
+    db = wire_env[2]
+    agent = _agent(wire_env)
+    agent.session_id = "row-not-created"
+
+    def locked(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db, "create_session", locked)
+    requests, result = _run(wire_env, agent=agent)
+    assert db.get_session("row-not-created") is None
+    assert len(requests) == 1 and result["final_response"] == "done"
+
+
+
+def test_future_send_watermark_keeps_old_history_warm(wire_env):
+    _seed(wire_env, 2 * _HOUR)
+    _sql(wire_env, "UPDATE sessions SET last_model_send_at = ?", time.time() + _HOUR)
+    _assert_untouched(wire_env)
+
+
+def test_retired_request_cannot_stamp_a_successor_in_the_same_store(wire_env):
+    from agent.turn_usage_metrics import model_send_scope, record_model_send
+
+    _, _, db, sid = wire_env
+    db.create_session("successor", "cli")
+    agent = SimpleNamespace(_session_db=db, session_id=sid)
+    scope = model_send_scope(agent, lambda: False)
+    agent.session_id = "successor"
+    with scope(), pytest.raises(InterruptedError):
+        record_model_send(agent)
+    assert db.last_model_send_at(sid) is None and db.last_model_send_at("successor") is None
+
+
 @pytest.mark.parametrize("name", ["todo", "todo_list"])
 def test_cold_trim_keeps_latest_paired_todo_revision(wire_env, name):
     def snapshot(revision):
@@ -549,6 +600,23 @@ def test_cold_trim_shortens_a_successful_result_that_printed_a_traceback(wire_en
     assert _recover(wire_env, _results(request)[0]) == printed
 
 
+def test_insights_ignores_trim_storage_rows(wire_env):
+    from agent.insights import InsightsEngine
+
+    _seed(wire_env, _HOUR)
+    _, _, db, sid = wire_env
+    engine = InsightsEngine(db)
+
+    def reports():
+        found = [engine.generate(source=source) for source in (None, "cli")]
+        return [{key: value for key, value in report.items() if key != "generated_at"} for report in found]
+
+    before = reports()
+    assert _noted({"messages": _trim(wire_env)}) == [0, 4]
+    assert reports() == before
+    db.rewind_user_turn(sid, 4)
+    assert [(report["overview"]["tool_messages"], report["tools"]) for report in reports()] == [
+        (report["overview"]["tool_messages"], report["tools"]) for report in before]
 
 
 def test_searches_and_windows_return_the_same_text_after_a_trim(wire_env):  # noqa: F811
@@ -595,23 +663,6 @@ def _assert_untouched(env, **kwargs) -> None:
     assert [m["id"] for m in db.get_messages(sid)][:len(before)] == before
     return result
 
-def test_insights_ignores_trim_storage_rows(wire_env):
-    from agent.insights import InsightsEngine
-
-    _seed(wire_env, _HOUR)
-    _, _, db, sid = wire_env
-    engine = InsightsEngine(db)
-
-    def reports():
-        found = [engine.generate(source=source) for source in (None, "cli")]
-        return [{key: value for key, value in report.items() if key != "generated_at"} for report in found]
-
-    before = reports()
-    assert _noted({"messages": _trim(wire_env)}) == [0, 4]
-    assert reports() == before
-    db.rewind_user_turn(sid, 4)
-    assert [(report["overview"]["tool_messages"], report["tools"]) for report in reports()] == [
-        (report["overview"]["tool_messages"], report["tools"]) for report in before]
 
 @pytest.mark.parametrize("breakage", ["trim raises", "store cannot trim", "compression in progress"])
 def test_a_failed_commit_sends_the_originals(wire_env, monkeypatch, breakage):  # noqa: F811
@@ -722,6 +773,82 @@ def test_answers_and_failures_stay_whole(wire_env):  # noqa: F811
     trimmed = {"messages": _trim(wire_env)}
     assert _noted(trimmed) == [3]
     assert _results(trimmed)[:3] == [result for _, result in kept]
+
+
+def test_delayed_delivery_stays_warm_after_the_sending_process_dies(wire_env, monkeypatch, tmp_path):
+    import io
+    import subprocess
+    import sys
+    from threading import Event
+    from hermes_state import SessionDB
+
+    _configure("prompt_caching: {cache_ttl: 5m}")
+    _, handler, db, sid = wire_env
+    url = _agent(wire_env).base_url
+    _seed(wire_env, 280)
+    now = time.time()
+    received, release = Event(), Event()
+    respond = handler.do_POST
+    first = []
+
+    def block_delayed_delivery(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        request = json.loads(body)
+        if any(m.get("role") == "user" and "delayed delivery" in str(m.get("content"))
+               for m in request.get("messages", ())):
+            first.append(request)
+            received.set()
+            release.wait(45)
+            return
+        self.rfile = io.BytesIO(body)
+        respond(self)
+
+    code = '''
+import sys
+from pathlib import Path
+from hermes_constants import get_hermes_home
+assert get_hermes_home().resolve() != Path('/root/.hermes')
+import agent.cold_cache_trim, hermes_state
+assert all(Path(m.__file__).resolve().is_relative_to(Path.cwd()) for m in (agent.cold_cache_trim, hermes_state))
+from run_agent import AIAgent
+from tests.agent.test_cold_cache_trim import _MARKED
+from unittest.mock import patch
+path, sid, url, sent, event = sys.argv[1:]
+with patch('time.time', return_value=float(sent)):
+    db = hermes_state.SessionDB(Path(path))
+    agent = AIAgent(**_MARKED, api_key='test-key', base_url=url, enabled_toolsets=[],
+                     quiet_mode=True, skip_context_files=True, skip_memory=True,
+                     platform='cli', session_db=db, session_id=sid)
+    agent.valid_tool_names = {'read_file', 'session_search'}
+    agent.run_conversation('delayed delivery', conversation_history=db.get_messages_as_conversation(sid),
+                           persist_user_timestamp=float(event), task_id='t')
+'''
+    with monkeypatch.context() as patched, (tmp_path / "child.log").open("w+") as log:
+        patched.setattr(handler, "do_POST", block_delayed_delivery)
+        with subprocess.Popen([sys.executable, "-c", code, str(db.db_path), sid, url,
+                               str(now), str(now - 275)], stdout=log, stderr=log) as child:
+            try:
+                if not received.wait(30):
+                    log.seek(0)
+                    pytest.fail(log.read())
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                child.wait(timeout=10)
+                release.set()
+    assert _noted(first[0]) == []
+    fresh = SessionDB(db.db_path)
+    try:
+        assert fresh.get_messages(sid)[-1]["content"] == "delayed delivery"
+        for elapsed, cold in [(30, False), (331, True)]:
+            with monkeypatch.context() as clock:
+                clock.setattr(time, "time", lambda: now + elapsed)
+                agent = _agent(wire_env)
+                agent._session_db = fresh
+                [request], _ = _run((wire_env[0], handler, fresh, sid), "resume", agent=agent)
+                assert bool(_noted(request)) is cold
+    finally:
+        fresh.close()
 
 
 def test_a_request_that_died_without_a_reply_counts_as_sent(wire_env, monkeypatch):  # noqa: F811

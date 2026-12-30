@@ -336,7 +336,9 @@ def _notify_aux_progress() -> None:
 
 def _notify_aux_dispatch() -> None:
     """Record an actual provider dispatch without claiming response progress."""
-    _tick_hook(_aux_dispatch, "dispatch")
+    hook = getattr(_aux_dispatch, "hook", None)
+    if hook is not None:
+        hook()  # A required before-send callback can veto dispatch.
 
 
 def _notify_aux_timing_response() -> None:

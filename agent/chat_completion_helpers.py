@@ -33,7 +33,8 @@ from agent.chat_completion_stream_monitor import StreamingWaitMonitor
 from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
 from agent.fast_mode import effective_request_overrides
 from agent.turn_context import substitute_api_content
-from agent.turn_usage_metrics import mark_request_start, note_request_usage, request_seconds
+from agent.turn_usage_metrics import (mark_request_start, model_send_scope, note_request_usage,
+                                      record_model_send, request_seconds)
 from agent.gemini_native_adapter import is_native_gemini_base_url
 # Remote endpoints must never be fingerprinted: the probe waterfall is only valid for local/LM-Studio/Ollama
 # boxes. Non-Ollama remotes (sglang, vLLM, OpenAI-compat) expose Ollama-compat endpoints that can
@@ -629,12 +630,14 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client):
         _completions = getattr(getattr(agent.client, "chat", None), "completions", None)
         if not callable(getattr(_completions, "prepare", None)):
             api_kwargs.pop("_moa_prepared_request", None)
+            record_model_send(agent)
         return agent.client.chat.completions.create(**api_kwargs)
     request_client = make_client("chat_completion_request")
     # #93650: keep the bulk wire-format payload out of the SDK's GIL-holding
     # request transform. No-op unless this really is the OpenAI SDK, so the
     # MoA facade above and the suite's stand-in clients are unaffected.
     api_kwargs = bypass_chat_sdk_request_transform(api_kwargs, request_client)
+    record_model_send(agent)
     return request_client.chat.completions.create(**api_kwargs)
 
 
@@ -882,13 +885,15 @@ def direct_api_call(agent, api_kwargs: dict):
     if hard_timeout is not None and "timeout" not in api_kwargs:
         api_kwargs = {**api_kwargs, "timeout": hard_timeout}
     request = _InlineRequest(agent, api_kwargs, stale_timeout, call_start)
+    send_scope = model_send_scope(agent, lambda: request.cancelled or request.stale)
     request.start_watchdogs()
 
     # Only a clean return reports the reuse reason; errors/interrupts really
     # close the client so the retry builds a fresh pool.
     succeeded = False
     try:
-        response = _dispatch_nonstreaming_api_request(agent, api_kwargs, make_client=request.make_client)
+        with send_scope():
+            response = _dispatch_nonstreaming_api_request(agent, api_kwargs, make_client=request.make_client)
     except Exception:
         if getattr(agent, "_interrupt_requested", False):
             raise InterruptedError("Agent interrupted during API call") from None
@@ -2366,6 +2371,7 @@ class _StreamingCall(StreamingWaitMonitor):
         # Request-local cancel flag: the worker recognizes its own interrupt
         # force-close (RemoteProtocolError) and exits instead of retrying (#6600).
         self._request_cancelled = {"value": False}
+        self.send_scope = model_send_scope(agent, lambda: self._request_cancelled["value"])
         self.first_delta_fired = {"done": False}
         self.deltas_were_sent = {"yes": False}  # for the partial-delivery fallback
         self.provider_tool_in_flight = {"yes": False}
@@ -2576,6 +2582,7 @@ class _StreamingCall(StreamingWaitMonitor):
         # #93650: as above — the streaming path carries the same bulk
         # messages/tools payload and pays the same client-side walk.
         stream_kwargs = bypass_chat_sdk_request_transform(stream_kwargs, request_client)
+        record_model_send(self.agent)
         return request_client.chat.completions.create(**stream_kwargs)
 
     def _chat_stream_created(self, raw_stream: Any) -> None:
@@ -2933,6 +2940,7 @@ class _StreamingCall(StreamingWaitMonitor):
             sanitize_anthropic_kwargs(final_kwargs, log_prefix=getattr(self.agent, "log_prefix", ""))
             manager = request_client.messages.stream(**final_kwargs)
             _stream_context["manager"] = manager
+            record_model_send(self.agent)
             return manager.__enter__()
 
         def _anthropic_stream_created(raw_stream: Any) -> None:
@@ -3162,8 +3170,9 @@ class _StreamingCall(StreamingWaitMonitor):
                     emit_llm_call_retry(self.agent, _stream_attempt)
                     mark_request_start(self.agent)
                 try:
-                    self.result["response"] = _with_stream_emitters(
-                        self.agent, lambda: self._call_wire(stream_attempt_id))
+                    with self.send_scope():
+                        self.result["response"] = _with_stream_emitters(
+                            self.agent, lambda: self._call_wire(stream_attempt_id))
                     return  # success
                 except Exception as e:
                     self._close_managed_stream()

@@ -117,6 +117,17 @@ class SessionTrimMixin:
             (session_id, except_message.get("_row_id"), except_message.get("timestamp")))
         return row[0] if row else None
 
+    def record_model_send(self, session_id: str, sent_at: float) -> None:
+        """Commit the wall-clock boundary before a request can refresh a provider cache. A session whose row
+        could not be created yet has no stored history to trim, so it needs no boundary."""
+        self._execute_write(lambda conn: conn.execute(
+            "UPDATE sessions SET last_model_send_at = max(coalesce(last_model_send_at, ?), ?) WHERE id = ?",
+            (sent_at, sent_at, session_id)))
+
+    def last_model_send_at(self, session_id: str) -> Optional[float]:
+        row = self._read_one("SELECT last_model_send_at FROM sessions WHERE id = ?", (session_id,))
+        return row[0] if row else None
+
     def trim_tool_results(
         self, session_id: str, targets: List[TrimTarget], *, lock_holder: str,
     ) -> List[Dict[str, Any]]:

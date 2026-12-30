@@ -358,6 +358,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     system_prompt_hash TEXT,
     parent_session_id TEXT,
     started_at REAL NOT NULL,
+    last_model_send_at REAL,
     ended_at REAL,
     end_reason TEXT,
     message_count INTEGER DEFAULT 0,

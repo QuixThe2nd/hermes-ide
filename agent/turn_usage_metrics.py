@@ -7,6 +7,8 @@ tokens in) and the seconds of the attempt that succeeded. Billing, session count
 from __future__ import annotations
 
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, Optional
 
@@ -36,13 +38,46 @@ def mark_request_start(agent: Any) -> float:
     return agent._request_started_at
 
 
+_model_send_owner = ContextVar("model_send_owner", default=None)
+
+
+def model_send_scope(agent: Any, cancelled: Callable[[], bool]):
+    # Capture before the worker starts, not after /stop or a session handoff.
+    owner = getattr(agent, "_session_db", None), getattr(agent, "session_id", None), cancelled
+
+    @contextmanager
+    def bind():
+        token = _model_send_owner.set(owner)
+        try:
+            yield
+        finally:
+            _model_send_owner.reset(token)
+
+    return bind
+
+
+def record_model_send(agent: Any) -> None:
+    """Record a physical prompt send, including attempts that never return a reply."""
+    db = getattr(agent, "_session_db", None)
+    session_id = getattr(agent, "session_id", None)
+    owner = _model_send_owner.get()
+    if owner is not None:
+        owner_db, owner_id, cancelled = owner
+        if owner_db is not db or owner_id != session_id or cancelled():
+            raise InterruptedError("Provider request no longer owns its session")
+    if getattr(agent, "_persist_disabled", False) is not True and db is not None and isinstance(session_id, str) and session_id:
+        db.record_model_send(session_id, time.time())
+
+
 def request_stamper(agent: Any) -> Callable[[], None]:
     """Stamp now and return the re-stamp for this request's later sends. It goes inert once another
     request has stamped, so a worker abandoned by ``/stop`` cannot restart its successor's clock."""
     mine = mark_request_start(agent)
+    context = copy_context()
 
     def restamp() -> None:
         nonlocal mine
+        context.copy().run(record_model_send, agent)
         if agent._request_started_at == mine:
             mine = mark_request_start(agent)
     return restamp

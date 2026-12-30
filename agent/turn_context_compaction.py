@@ -251,6 +251,12 @@ def _cold_cache_trim(agent: Any, out: CompactionOutcome, user_message: Any, effe
     lifetime = cache_lifetime(marker_ttl, agent._automatic_cache_lifetime)
     if not cache_expired(lifetime, _seconds_since_last_reply(agent)):
         return
+    try:
+        sent_at = agent._session_db.last_model_send_at(agent.session_id)
+    except Exception:
+        return  # A failed read does not prove the cache expired.
+    if sent_at is not None and not cache_expired(lifetime, _seconds_since(lambda: sent_at)):
+        return
     # A request that died before its reply may have cached the prompt again, so every stored message
     # counts, except the one this turn is about to send.
     current = out.messages[out.current_turn_user_idx]

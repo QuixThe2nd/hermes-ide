@@ -1007,6 +1007,8 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
         return bool(agent._interrupt_requested)
 
     def _open_codex_stream(next_api_kwargs: dict[str, Any]):
+        if not _request_is_current() or agent._interrupt_requested:
+            raise InterruptedError("Codex Responses request retired before dispatch")
         from hermes_cli.providers import is_actual_route
 
         if is_actual_route(
@@ -1018,6 +1020,8 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
             )
         stream_kwargs = _sanitize_consumer_codex_request(agent, next_api_kwargs)
         stream_kwargs["stream"] = True
+        from agent.turn_usage_metrics import record_model_send
+        record_model_send(agent)
         return active_client.responses.create(**bypass_sdk_request_transform(stream_kwargs))
 
     def _log_failure(exc: BaseException) -> None:
