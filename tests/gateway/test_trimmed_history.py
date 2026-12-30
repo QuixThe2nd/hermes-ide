@@ -138,22 +138,22 @@ async def test_the_compress_command_keeps_every_original(gateway, monkeypatch, i
 
 
 @pytest.mark.asyncio
-async def test_the_hygiene_compaction_keeps_every_original(gateway, monkeypatch, tmp_path):
+@_MODES
+async def test_the_hygiene_compaction_keeps_every_original(gateway, monkeypatch, tmp_path, in_place):
+    """Hygiene itself always compacts in place; ``in_place`` is how the chat was compacted before."""
     from tests.gateway.test_session_hygiene import _make_cooldown_runner
 
     store, env = gateway
-    _seed(env, _HOUR)
-    assert _trim(env, history=_history(store, env[3]))
-    agent = _agent(env)
-    agent.context_compressor.protect_last_n = 14
-    monkeypatch.setattr("agent.context_compressor.ContextCompressor._call_summary_llm",
-                        lambda *_args, **_kwargs: "what happened so far")
-    runner, _, event = _make_cooldown_runner(monkeypatch, tmp_path, lambda **_kwargs: agent, env[2], env[3])
+    before = _compacted(store, env, in_place)
+    agent = _agent(before)
+    agent.session_id = before[3]
+    agent.context_compressor.compress = _drop_the_middle
+    runner, _, event = _make_cooldown_runner(monkeypatch, tmp_path, lambda **_kwargs: agent, env[2], before[3])
     runner.session_store.load_transcript = store.load_transcript
     runner.session_store.rewrite_transcript = store.rewrite_transcript
     await runner._handle_message(event)
-    assert agent._last_compaction_in_place
-    _assert_complete(env)
+    assert agent._last_compaction_in_place and agent.session_id == before[3]
+    _assert_complete(before)
 
 
 @pytest.mark.asyncio
@@ -230,6 +230,11 @@ def test_rebuilt_messages_expand_to_the_full_results(gateway):
     expanded = env[2].materialize_trimmed_history(env[3], [*_history(store, env[3]), unsaved])
     results = [(m["content"], m["api_content"]) for m in expanded if m["role"] == "tool"]
     assert results == [(text, _whole(text)) for text in _RESULTS] and expanded[-1] == unsaved
+
+    [note, _] = _notes(env)
+    for lost in ("content", "tool_call_id"):
+        with pytest.raises(ValueError, match="unavailable trim original"):
+            env[2].materialize_trimmed_history(env[3], [{k: v for k, v in note.items() if k != lost}])
 
 
 @_MODES
