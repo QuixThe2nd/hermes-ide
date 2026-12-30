@@ -173,7 +173,7 @@ from hermes_state_gateway import SessionGatewayMixin, _COMPRESSION_LINEAGE_CTE
 from hermes_state_maintenance import SessionMaintenanceMixin
 from hermes_state_usage import SessionUsageMixin
 from hermes_state_titles import SessionTitlesMixin
-from hermes_state_trim import SessionTrimMixin, newest_message_ids_sql, trimmed_original_time
+from hermes_state_trim import IS_NOTE_SQL, SessionTrimMixin, newest_message_ids_sql, trimmed_original_time
 
 try:  # Hard dependency, but tolerate scaffold-phase imports before pip install.
     import psutil
@@ -12481,15 +12481,11 @@ class SessionDB(
         for start in range(0, len(ids), 900):  # SQLite's bound-variable ceiling.
             chunk = ids[start : start + 900]
             placeholders = ",".join("?" * len(chunk))
-            with self._read_ctx() as conn:
-                rows = conn.execute(
-                    f"""SELECT session_id, content FROM messages
-                        WHERE session_id IN ({placeholders})
-                          AND role = 'tool' AND content LIKE '%/pull/%'
-                        ORDER BY id ASC""",
-                    chunk,
-                ).fetchall()
-            found.extend({"session_id": row[0], "content": row[1]} for row in rows)
+            rows = self._read_all(
+                f"SELECT * FROM messages WHERE session_id IN ({placeholders}) AND role = 'tool' "
+                f"AND {NOT_AN_ORIGINAL_SQL} AND (content LIKE '%/pull/%' OR {IS_NOTE_SQL}) ORDER BY id ASC", chunk)
+            found.extend({"session_id": row["session_id"], "content": row["content"]}
+                         for row in self._each_result_once(rows) if "/pull/" in row["content"].lower())
         return found
 
     def get_messages_around(

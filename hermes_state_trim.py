@@ -378,6 +378,17 @@ class SessionTrimMixin:
                 "display_metadata": self._encode_display_metadata(without_trim_link(metadata))}
         return shown
 
+    def _each_result_once(self, rows: List[Any]) -> List[Any]:
+        """Tool *rows* with every note replaced by its original. A compaction stores a shortened result again, so
+        only its last note's place counts. Results that were never shortened keep all their rows."""
+        shown = self._with_originals_shown(rows, collapses_copies=False, show_archived_copies=True)
+
+        def result(row) -> tuple:
+            return row["session_id"], row["tool_call_id"], row["timestamp"], row["content"]
+
+        places = {result(new): index for index, (old, new) in enumerate(zip(rows, shown)) if new is not old}
+        return [row for index, row in enumerate(shown) if places.get(result(row), index) == index]
+
     def _sessions_missing_originals(self, rows) -> Set[str]:
         """Sessions among *rows*, as ``_with_originals_shown`` returned them, that still hold a note."""
         return {row["session_id"] for row in rows
