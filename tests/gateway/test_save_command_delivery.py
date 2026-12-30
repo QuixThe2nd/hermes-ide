@@ -9,6 +9,7 @@ from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
 from gateway.session import SessionEntry, SessionSource, build_session_key
 from hermes_state import AsyncSessionDB
+from tests.hermes_cli.test_session_export_missing_original import damaged  # noqa: F401
 
 
 def _runner(entry, adapters):
@@ -53,13 +54,13 @@ def test_save_without_live_adapter_reports_missing_adapter_not_a_crash():
     assert _save(runner, Platform.DISCORD) == "Platform adapter not found to send the document."
 
 
-def test_save_of_a_session_with_an_unavailable_original_says_why():
-    from hermes_state_errors import TrimOriginalUnavailableError
-
+def test_save_of_a_session_with_an_unavailable_original_says_why(damaged):  # noqa: F811
     adapter = MagicMock()
     adapter.send_document = AsyncMock()
-    runner = _runner(_entry(Platform.DISCORD), {Platform.DISCORD: adapter})
-    runner._session_db._db.export_session.side_effect = TrimOriginalUnavailableError("sess-1")
+    entry = _entry(Platform.DISCORD)
+    entry.session_id = "damaged"
+    runner = _runner(entry, {Platform.DISCORD: adapter})
+    runner._session_db = AsyncSessionDB(damaged)
 
-    assert "'sess-1' cannot be copied" in _save(runner, Platform.DISCORD)
+    assert "'damaged' cannot be copied" in _save(runner, Platform.DISCORD)
     adapter.send_document.assert_not_awaited()

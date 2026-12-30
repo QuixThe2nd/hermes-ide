@@ -2,6 +2,7 @@
 
 import json
 import sys
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -48,6 +49,7 @@ def _assert_only_the_whole_sessions(text):
 
 
 def test_export_all_returns_the_other_sessions_and_names_the_damaged_one(damaged, caplog):
+    _assert_only_the_whole_sessions(json.dumps(damaged.export_all()))
     left_out = []
     exported = damaged.export_all(unavailable=left_out)
     assert left_out == ["damaged"] and "damaged" in caplog.text
@@ -109,7 +111,8 @@ def test_save_never_writes_the_shortened_text(damaged, tmp_path, capsys):
 
     history = damaged.get_messages_as_conversation("damaged")
     assert "SHORTENED" in json.dumps(history)
-    cli = SimpleNamespace(_session_db=damaged, session_id="damaged", conversation_history=history)
+    cli = SimpleNamespace(_session_db=damaged, session_id="damaged", conversation_history=history,
+                          model="m", session_start=datetime.now())
     target = tmp_path / "saved.json"
     CLISessionMixin.save_conversation(cli, f"/save json {target}")
     assert "cannot be copied" in capsys.readouterr().out and not target.exists()

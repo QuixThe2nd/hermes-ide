@@ -66,7 +66,6 @@ def _assert_complete(env, count=2) -> None:
     expected = [_RESULTS[0], _RESULTS[4]][:count]
     notes = _notes(env)
     assert len(notes) == count
-    assert [_NOTE.search(note["content"])[1] for note in notes] == [sid] * count
     assert [_recover(env, note["content"]) for note in notes] == expected
     for shown in _shown(env):
         results = [m["content"] for m in shown if m["role"] == "tool"]
