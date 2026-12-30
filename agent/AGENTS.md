@@ -94,12 +94,24 @@ cache break — keep it the only one. Full detail:
 `website/docs/developer-guide/context-compression-and-caching.md`.
 
 The cold-cache trim (`cold_cache_trim.py`, `compression.trim_after_cache_expiry`) is not a cache break:
-at turn start, only when the last stored reply and every other message stored before this turn are older
-than the cache lifetime, it replaces old large tool results with notes that name the original. An unknown
-reply time counts as warm. `hermes_state_trim.py` stores it in one transaction: the row keeps its id and
-becomes the note, and a new row with `compacted = 2` keeps the original. That row is not a compaction
-archive (`compacted = 1`): it shows only through its note, where display readers put it back
-(`_with_originals_shown`). An undo of the note's turn sets it to `compacted = -1`, which hides it.
+at turn start, only when the last recorded provider send, last stored reply, and other stored messages
+are older than the cache lifetime. The send watermark is committed before dispatch, independent of the
+trim flag and event timestamps. Existing databases gain a nullable column; a legacy NULL uses the
+reply/message guards, which cannot reconstruct a send from before the upgrade.
+If that write fails, the provider request is not sent. A send recorded just before cancellation
+may conservatively keep a conversation warm.
+
+`hermes_state_trim.py` replaces eligible results in one transaction. The note keeps the original
+row's place; a new inactive `compacted = 2` row keeps the exact payload and API sidecar. Undo hides it
+with `compacted = -1`; restore makes it recoverable again. New recovery addresses are negative, separate
+from ordinary scroll row IDs. Profile repair remaps physical pointers and preserves old positive links
+through a per-session alias table. A retry keeps the source when it cannot verify the destination;
+missing or ambiguous originals cannot be synthesized. Restore a pre-move SQLite snapshot if an older
+repair already deleted the only usable copy. Portable exports materialize exact results and keep
+archived results out of replay; they do not preserve live recovery links or rewind state.
+Trace exports expand results still in active history; use session JSONL for retained archives.
+`clarify`, `todo` and `todo_list` results are never shortened; failure detection uses the tool's own
+envelope, not diagnostic text a successful command printed.
 `cache_lifetime()` decides the lifetime from the route in use at that moment: the marker TTL when this
 client adds `cache_control`, else `prompt_caching.automatic_cache_lifetime_seconds`. `_use_prompt_caching`
 false means "no markers", not "no cache"; `_cache_disabled` is the operator's off switch. The Go
