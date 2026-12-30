@@ -8,6 +8,7 @@ internal/coldtrim is the Go contract for the decisions; both sides assert its ca
 from __future__ import annotations
 
 import logging
+import math
 import re
 from collections import defaultdict
 from typing import Any, Dict, List, NamedTuple, Optional
@@ -22,7 +23,10 @@ from agent.prompt_builder import STEER_MARKER_OPEN
 
 logger = logging.getLogger("agent.turn_context")
 
+# By the TTL label this client puts on its cache markers.
 _LIFETIME_SECONDS = {"5m": 300, "1h": 3600}
+# Long, because the client cannot see how long a cache it did not ask for lives.
+_AUTOMATIC_LIFETIME_SECONDS = 3600
 _MIN_RESULT_CHARS = 4_000
 _KEEP_NEWEST_MESSAGES = 8
 _MIN_SAVED_TOKENS = 2_000
@@ -48,10 +52,21 @@ class Row(NamedTuple):
     text: Any
 
 
-def cache_expired(ttl: str, idle_seconds: Optional[float]) -> bool:
-    """True only when the provider cache is certainly gone; an unknown time or TTL counts as warm."""
-    lifetime = _LIFETIME_SECONDS.get(ttl)
-    return lifetime is not None and idle_seconds is not None and idle_seconds > lifetime
+def cache_lifetime(marker_ttl: Optional[str], configured: Any) -> float:
+    """Seconds after a reply in which the provider may still hold the prompt.
+
+    ``marker_ttl`` is None on a route where this client adds no cache markers. The provider may still
+    cache there, so the operator's ``configured`` number applies, or the default when it is not a finite
+    positive number. An unknown marker TTL never expires."""
+    if marker_ttl is not None:
+        return _LIFETIME_SECONDS.get(marker_ttl, math.inf)
+    valid = type(configured) in (int, float) and 0 < configured < math.inf  # a bool is an int subclass
+    return configured if valid else _AUTOMATIC_LIFETIME_SECONDS
+
+
+def cache_expired(lifetime: float, idle_seconds: Optional[float]) -> bool:
+    """True only when the provider cache is certainly gone; an unknown time counts as warm."""
+    return idle_seconds is not None and idle_seconds > lifetime
 
 
 def reports_failure(text: str) -> bool:
@@ -90,7 +105,9 @@ def trimming_enabled(agent: Any) -> bool:
     return (
         getattr(agent, "compression_trim_after_cache_expiry", False) is True
         and bool(agent.compression_enabled)
-        and bool(getattr(agent, "_use_prompt_caching", False))
+        and not agent._cache_disabled
+        # That server keeps its own history and is sent only the new message.
+        and agent.api_mode != "codex_app_server"
         # Another context engine owns its own transcript.
         and isinstance(getattr(agent, "context_compressor", None), ContextCompressor)
         # Every lossy rewrite then has to pass the checkpoint gate, which this pass does not run.

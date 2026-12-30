@@ -550,6 +550,21 @@ class TestFlushOverrideSidecar:
 # End-to-end wire invariant against an in-process mock provider
 # ---------------------------------------------------------------------------
 
+def _responses_events(msg: dict) -> list:
+    """A queued chat reply as the Responses API streams it."""
+    items = [
+        {"type": "function_call", "id": f"fc_{tc['id']}", "call_id": tc["id"], "status": "completed", **tc["function"]}
+        for tc in msg.get("tool_calls") or []]
+    if msg.get("content"):
+        items.append({"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                      "content": [{"type": "output_text", "text": msg["content"], "annotations": []}]})
+    return [
+        *({"type": "response.output_item.done", "output_index": n, "item": item} for n, item in enumerate(items)),
+        {"type": "response.completed", "response": {
+            "id": "resp_1", "object": "response", "created_at": 0, "status": "completed", "model": "m", "output": items}},
+    ]
+
+
 class _MockHandler(BaseHTTPRequestHandler):
     captured_requests: list = []
     response_queue: list = []
@@ -564,7 +579,15 @@ class _MockHandler(BaseHTTPRequestHandler):
         else:
             resp = _text_resp("DONE")
         msg = resp["choices"][0]["message"]
-        if is_stream:
+        if "input" in req:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for event in _responses_events(msg):
+                self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+        elif is_stream:
             content = msg.get("content") or ""
             tcs = msg.get("tool_calls")
             self.send_response(200)
@@ -619,9 +642,10 @@ def _text_resp(text: str) -> dict:
 def wire_env():
     """Mock provider + isolated HERMES_HOME + a shared SessionDB.
 
-    Yields (make_agent, handler, db, sid): ``make_agent()`` builds a fresh
-    AIAgent bound to the shared DB/session, so a second call models a
-    process-restart turn N+1 that reloads history from the store.
+    Yields (make_agent, handler, db, sid): ``make_agent(**overrides)`` builds a
+    fresh AIAgent bound to the shared DB/session, so a second call models a
+    process-restart turn N+1 that reloads history from the store. Overrides are
+    constructor arguments (``provider``, ``api_mode``, ``model``, ...).
     """
     _MockHandler.captured_requests = []
     _MockHandler.response_queue = []
@@ -644,15 +668,15 @@ def wire_env():
     db = SessionDB(db_path=Path(test_home) / "state.db")
     sid = "sess-wire"
 
-    def make_agent():
-        agent = AIAgent(
+    def make_agent(**overrides):
+        agent = AIAgent(**{**dict(
             api_key="test-key", base_url=f"http://127.0.0.1:{port}/v1",
             provider="openai-compat", model="test-model",
             max_iterations=10, enabled_toolsets=[],
             quiet_mode=True, skip_context_files=True, skip_memory=True,
             save_trajectories=False, platform="cli",
             session_db=db, session_id=sid,
-        )
+        ), **overrides})
         agent.valid_tool_names = {"read_file"}
         return agent
 
@@ -676,8 +700,8 @@ def wire_env():
 
 def _chat_requests(handler) -> list:
     # The model context-length probe also hits the mock; keep only
-    # chat-completions payloads.
-    return [r for r in handler.captured_requests if "messages" in r]
+    # chat-completions and Responses payloads.
+    return [r for r in handler.captured_requests if "messages" in r or "input" in r]
 
 
 def _user_messages(req: dict) -> list:

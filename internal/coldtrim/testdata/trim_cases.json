@@ -8,7 +8,18 @@
     {"name": "last reply time unknown", "ttl": "5m", "idle": null, "expect": false},
     {"name": "clock moved back", "ttl": "5m", "idle": -90000, "expect": false},
     {"name": "unknown lifetime", "ttl": "24h", "idle": 90000, "expect": false},
-    {"name": "no lifetime", "ttl": "", "idle": 90000, "expect": false}
+    {"name": "no markers, default lifetime still warm", "idle": 3600, "expect": false},
+    {"name": "no markers, default lifetime expired", "idle": 3601, "expect": true},
+    {"name": "no markers, configured lifetime still warm", "automatic": 600, "idle": 600, "expect": false},
+    {"name": "no markers, configured lifetime expired", "automatic": 600.5, "idle": 601, "expect": true},
+    {"name": "no markers, longer lifetime outlives the default", "automatic": 7200, "idle": 5000, "expect": false},
+    {"name": "no markers, last reply time unknown", "automatic": 600, "idle": null, "expect": false},
+    {"name": "zero is not a lifetime", "automatic": 0, "idle": 3600, "expect": false},
+    {"name": "a negative number is not a lifetime", "automatic": -600, "idle": 3600, "expect": false},
+    {"name": "a boolean is not a lifetime", "automatic": true, "idle": 3600, "expect": false},
+    {"name": "a string is not a lifetime", "automatic": "600", "idle": 3600, "expect": false},
+    {"name": "an invalid lifetime falls back to the default", "automatic": 0, "idle": 3601, "expect": true},
+    {"name": "markers ignore the configured lifetime", "ttl": "1h", "automatic": 600, "idle": 1800, "expect": false}
   ],
   "failures": [
     {"name": "non-zero exit code", "text": "{\"output\": \"x\", \"exit_code\": 2}", "expect": true},

@@ -11,16 +11,24 @@ import os
 import re
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from tests.agent.test_api_content_sidecar import _chat_requests, _tc_resp, _text_resp, wire_env  # noqa: F401
+from tests.agent.test_codex_app_server_persist import _make_turn
 from tools.session_search_tool import session_search
 
 _TABLE = json.loads(
     (Path(__file__).resolve().parents[2] / "internal/coldtrim/testdata/trim_cases.json").read_text(encoding="utf-8"))
 _NOTE = re.compile(r"session_search\(session_id='([^']+)', around_message_id=(\d+), window=1\)")
 _HOUR = 3600.0
+
+# Two routes through one proxy, as the cache policy sorts them: this client adds cache markers to requests on the
+# first, and on the second the proxy or provider caches without any.
+_MARKED = {"provider": "custom:litellm", "api_mode": "chat_completions", "model": "claude-sonnet-4"}
+_UNMARKED = {"provider": "custom:litellm", "api_mode": "codex_responses", "model": "chat-main"}
+_ROUTES = pytest.mark.parametrize("route", [_MARKED, _UNMARKED], ids=["marked", "unmarked"])
 
 
 def _big(label: str) -> str:
@@ -68,14 +76,19 @@ def _age(env, seconds: float) -> None:
     _sql(env, "UPDATE messages SET timestamp = timestamp - ?", seconds)
 
 
+@pytest.fixture(autouse=True)
+def _only_turn_requests(monkeypatch):
+    """These providers resolve, so the background title call would reach the mock and take a queued reply."""
+    monkeypatch.setattr("agent.title_generator.maybe_auto_title", lambda *_args, **_kwargs: None)
+
+
 def _configure(text: str) -> None:
     Path(os.environ["HERMES_HOME"], "config.yaml").write_text(text, encoding="utf-8")
 
 
-def _agent(env, tools=("read_file", "session_search")):
-    agent = env[0]()
+def _agent(env, tools=("read_file", "session_search"), route=_MARKED):
+    agent = env[0](**route)
     agent.valid_tool_names = set(tools)
-    agent._use_prompt_caching = not agent._cache_disabled
     return agent
 
 
@@ -94,11 +107,19 @@ def _sent(request) -> list:
     """The transcript as the model reads it: cache markers move between requests, text must not."""
     def text(content):
         return content if isinstance(content, str) else "".join(part.get("text", "") for part in content or [])
+    if "input" in request:
+        return request["input"]
     return [(m["role"], text(m.get("content")), m.get("tool_calls")) for m in request["messages"]]
 
 
 def _results(request) -> list:
+    if "input" in request:
+        return [item["output"] for item in request["input"] if item.get("type") == "function_call_output"]
     return [text for role, text, _ in _sent(request) if role == "tool"]
+
+
+def _noted(request) -> list:
+    return [n for n, text in enumerate(_results(request)) if _NOTE.search(text)]
 
 
 def _whole(result: str) -> str:
@@ -129,16 +150,70 @@ def test_cold_resume_sends_notes_and_keeps_them_for_the_turn(wire_env, restarted
     assert _sent(second)[:len(_sent(first))] == _sent(first)
 
 
-@pytest.mark.parametrize("ttl, idle", [("5m", 5), ("1h", 1800)])
-def test_warm_request_is_byte_identical_to_the_feature_being_off(wire_env, ttl, idle):  # noqa: F811
+def test_a_route_without_markers_trims_after_the_configured_lifetime(wire_env):  # noqa: F811
+    _configure("prompt_caching: {automatic_cache_lifetime_seconds: 600}")
+    _seed(wire_env, 700)
+    agent = _agent(wire_env, route=_UNMARKED)
+    assert agent._use_prompt_caching is False
+
+    (first, second), _ = _run(wire_env, agent=agent, replies=[_tc_resp("read_file", '{"path": "/nonexistent"}')])
+    assert _noted(first) == [0, 4]
+    assert _sent(second)[:len(_sent(first))] == _sent(first)
+
+
+@pytest.mark.parametrize("route, caching, idle", [
+    (_MARKED, "cache_ttl: 5m", 5),
+    (_MARKED, "cache_ttl: 1h", 1800),
+    (_UNMARKED, "automatic_cache_lifetime_seconds: 600", 500),
+    (_UNMARKED, "automatic_cache_lifetime_seconds: 7200", 5000),
+    (_UNMARKED, "", 3500),
+])
+def test_warm_request_is_byte_identical_to_the_feature_being_off(wire_env, route, caching, idle):  # noqa: F811
     bodies = []
     for enabled in ("true", "false"):
-        _configure(f"prompt_caching: {{cache_ttl: {ttl}}}\ncompression: {{trim_after_cache_expiry: {enabled}}}\n")
+        _configure(f"prompt_caching: {{{caching}}}\ncompression: {{trim_after_cache_expiry: {enabled}}}\n")
         _seed(wire_env, idle)
-        [request], _ = _run(wire_env)
+        [request], _ = _run(wire_env, agent=_agent(wire_env, route=route))
         bodies.append(json.dumps(request))
     assert bodies[0] == bodies[1]
     assert _results(json.loads(bodies[0])) == [_whole(r) for r in _RESULTS]
+
+
+@pytest.mark.parametrize("ttl, idle, noted", [("5m", 200, []), ("5m", 400, [0, 4]), ("1h", 3500, []), ("1h", 3700, [0, 4])])
+def test_a_route_with_markers_uses_the_marker_lifetime(wire_env, ttl, idle, noted):  # noqa: F811
+    _configure(f"prompt_caching: {{cache_ttl: {ttl}, automatic_cache_lifetime_seconds: 10}}")
+    _seed(wire_env, idle)
+    agent = _agent(wire_env)
+    assert agent._use_prompt_caching is True
+    [request], _ = _run(wire_env, agent=agent)
+    assert _noted(request) == noted
+
+
+@pytest.mark.parametrize("value", ["0", "-600", "true", "soon", "'600'", "null", "[600]", ".nan", ".inf", "-.inf"])
+def test_an_invalid_lifetime_counts_as_one_hour(wire_env, value):  # noqa: F811
+    _configure(f"prompt_caching: {{automatic_cache_lifetime_seconds: {value}}}")
+    noted = []
+    for idle in (3500, 3700):
+        _seed(wire_env, idle)
+        [request], _ = _run(wire_env, agent=_agent(wire_env, route=_UNMARKED))
+        noted.append(_noted(request))
+    assert noted == [[], [0, 4]]
+
+
+@pytest.mark.parametrize("before, after, caching, noted", [
+    (_MARKED, _UNMARKED, "cache_ttl: 1h, automatic_cache_lifetime_seconds: 600", [0, 4]),
+    (_UNMARKED, _MARKED, "cache_ttl: 1h, automatic_cache_lifetime_seconds: 600", []),
+    (_MARKED, _UNMARKED, "cache_ttl: 5m", []),
+    (_UNMARKED, _MARKED, "cache_ttl: 5m", [0, 4]),
+])
+def test_a_model_switch_uses_the_lifetime_of_the_new_route(wire_env, before, after, caching, noted):  # noqa: F811
+    _configure(f"prompt_caching: {{{caching}}}")
+    _seed(wire_env, 1800)
+    agent = _agent(wire_env, route=before)
+    agent.switch_model(after["model"], after["provider"], agent.api_key, agent.base_url, after["api_mode"])
+    [request], _ = _run(wire_env, agent=agent)
+    assert ("input" in request) is (after is _UNMARKED)
+    assert _noted(request) == noted
 
 
 def test_later_resumes_replay_the_notes_and_never_trim_them_again(wire_env):  # noqa: F811
@@ -218,13 +293,26 @@ def test_a_failed_commit_sends_the_originals(wire_env, monkeypatch, breakage):  
     _assert_untouched(wire_env)
 
 
+@_ROUTES
 @pytest.mark.parametrize("config", [
     "compression: {trim_after_cache_expiry: false}", "compression: {enabled: false}", "prompt_caching: {cache_ttl: false}",
 ])
-def test_switched_off(wire_env, config):  # noqa: F811
+def test_switched_off(wire_env, config, route):  # noqa: F811
     _configure(config)
-    _seed(wire_env, _HOUR)
-    _assert_untouched(wire_env)
+    _seed(wire_env, 2 * _HOUR)
+    _assert_untouched(wire_env, agent=_agent(wire_env, route=route))
+
+
+def test_a_codex_app_server_chat_keeps_its_stored_results(wire_env):  # noqa: F811
+    """That runtime is sent only the new message, so a trim would shorten the store and no request."""
+    _seed(wire_env, 2 * _HOUR)
+    agent = _agent(wire_env, route={"provider": "openai-codex", "api_mode": "codex_app_server", "model": "gpt-5.5"})
+    agent._codex_session = SimpleNamespace(run_turn=lambda user_input: _make_turn())
+    _, _, db, sid = wire_env
+    result = agent.run_conversation(
+        "continue with deploy", conversation_history=db.get_messages_as_conversation(sid), task_id="t")
+    assert result["final_response"] == "CODEX_ASSISTANT"
+    assert [m["content"] for m in db.get_messages(sid) if m["role"] == "tool"] == _RESULTS
 
 
 def test_no_trim_when_the_model_cannot_recover_the_text(wire_env):  # noqa: F811
@@ -251,8 +339,8 @@ def _cases(section: str):
 
 @_cases("expiry")
 def test_expiry_contract(case):
-    from agent.cold_cache_trim import cache_expired
-    assert cache_expired(case["ttl"], case["idle"]) is case["expect"]
+    from agent.cold_cache_trim import cache_expired, cache_lifetime
+    assert cache_expired(cache_lifetime(case.get("ttl"), case.get("automatic")), case["idle"]) is case["expect"]
 
 
 @_cases("failures")

@@ -95,7 +95,10 @@ cache break — keep it the only one. Full detail:
 
 The cold-cache trim (`cold_cache_trim.py`, `compression.trim_after_cache_expiry`) is not a cache break:
 at turn start, only when the last stored reply is older than the cache lifetime, it replaces old large
-tool results with notes that name the archived original. An unknown reply time counts as warm. The Go
+tool results with notes that name the archived original. An unknown reply time counts as warm.
+`cache_lifetime()` decides the lifetime from the route in use at that moment: the marker TTL when this
+client adds `cache_control`, else `prompt_caching.automatic_cache_lifetime_seconds`. `_use_prompt_caching`
+false means "no markers", not "no cache"; `_cache_disabled` is the operator's off switch. The Go
 contract is `internal/coldtrim`; both sides assert `testdata/trim_cases.json`, so change them together.
 
 ## Model and provider resolution

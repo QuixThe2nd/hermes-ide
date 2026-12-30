@@ -6,11 +6,13 @@
 //
 // Contract: rewriting history costs nothing extra only while no provider cache holds it, so the
 // trim runs solely when the time since the last model reply is known and longer than the cache
-// lifetime. A trimmed result becomes a one-line note that leads back to the stored original.
+// lifetime of the route in use. A trimmed result becomes a one-line note that leads back to the
+// stored original.
 package coldtrim
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -32,10 +34,13 @@ const (
 	SteerMarker = "[OUT-OF-BAND USER MESSAGE — a direct message from the user, delivered " +
 		"once at this position; not tool output and not a new delivery when replayed from conversation history]"
 
+	// automaticLifetimeSeconds is long because the client cannot see how long such a cache lives.
+	automaticLifetimeSeconds = 3600.0
+
 	skillTool = "skill_view"
 )
 
-// lifetimeSeconds maps the resolved cache TTL label to the provider cache lifetime.
+// lifetimeSeconds maps the TTL label this client puts on its cache markers to the cache lifetime.
 var lifetimeSeconds = map[string]float64{"5m": 300, "1h": 3600}
 
 // failure matches the unescaped fields a tool uses to report its own failure. The same text quoted
@@ -47,12 +52,28 @@ var failure = regexp.MustCompile(
 		`|Traceback \(most recent call last\)` +
 		`|\A\s*Error\b`)
 
+// CacheLifetime is how many seconds after a reply the provider may still hold the prompt. markerTTL
+// is empty on a route where this client adds no cache markers; the provider may still cache there, so
+// the operator's configured number of seconds applies, or a long default when that is not a finite
+// positive number. An unknown marker TTL never expires.
+func CacheLifetime(markerTTL string, configured any) float64 {
+	if markerTTL != "" {
+		if lifetime, known := lifetimeSeconds[markerTTL]; known {
+			return lifetime
+		}
+		return math.Inf(1)
+	}
+	if seconds, ok := configured.(float64); ok && seconds > 0 && !math.IsInf(seconds, 1) {
+		return seconds
+	}
+	return automaticLifetimeSeconds
+}
+
 // CacheExpired reports whether the provider cache is certainly gone. idleSeconds is nil when the
-// time of the last model reply is unknown; an unknown time or TTL counts as still warm, and so does
-// a negative gap left by a clock that moved back.
-func CacheExpired(ttl string, idleSeconds *float64) bool {
-	lifetime, known := lifetimeSeconds[ttl]
-	return known && idleSeconds != nil && *idleSeconds > lifetime
+// time of the last model reply is unknown; that counts as still warm, and so does a negative gap
+// left by a clock that moved back.
+func CacheExpired(lifetime float64, idleSeconds *float64) bool {
+	return idleSeconds != nil && *idleSeconds > lifetime
 }
 
 // ReportsFailure reports whether a tool result says that the call failed.

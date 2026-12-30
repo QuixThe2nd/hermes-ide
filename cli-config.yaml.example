@@ -742,12 +742,12 @@ compression:
   idle_compact_after_seconds: 0
 
   # Trim after cache expiry (default: true). When a chat resumes after its
-  # provider prompt cache has expired (prompt_caching.cache_ttl since the last
-  # reply), old large tool results are replaced once with short notes before the
-  # first request, because that request pays for the whole prompt anyway. Each
-  # note says how to read the full text back with session_search. Nothing changes
-  # while the cache could still be warm. No effect when compression or prompt
-  # caching is disabled.
+  # provider prompt cache has expired (see prompt_caching below for how long
+  # that takes), old large tool results are replaced once with short notes
+  # before the first request, because that request pays for the whole prompt
+  # anyway. Each note says how to read the full text back with session_search.
+  # Nothing changes while the cache could still be warm. No effect when
+  # compression is disabled or prompt_caching.cache_ttl is off.
   trim_after_cache_expiry: true
 
   # Gateway session-hygiene turn-hold budget (default: 10). Max seconds an
@@ -813,14 +813,23 @@ compression:
 #   mcp_result_size_chars: 50000   # per-result spillover threshold for mcp_* tools
 
 # =============================================================================
-# Anthropic prompt caching TTL
+# Prompt caching
 # =============================================================================
-# When prompt caching is active (Claude via OpenRouter or native Anthropic),
-# Anthropic supports two TTL tiers for cached prefixes: "5m" (default) and
-# "1h". Other values are ignored and "5m" is used.
+# cache_ttl: for models where Hermes marks what to cache (Claude via OpenRouter
+# or native Anthropic, for example). Anthropic supports two TTL tiers for
+# cached prefixes: "5m" (default) and "1h". false switches caching off; other
+# values are ignored and "5m" is used.
+#
+# automatic_cache_lifetime_seconds: for every other model. The provider may cache
+# by itself and Hermes cannot see for how long, so this is how many seconds
+# after the last reply compression.trim_after_cache_expiry treats that cache as
+# expired. Lower it only if you know your provider forgets sooner: too low a
+# value trims prompts that are still cached, which costs more. Anything but a
+# positive number counts as 3600.
 #
 prompt_caching:
   cache_ttl: "5m" # use "1h" for long sessions with pauses between turns
+  automatic_cache_lifetime_seconds: 3600
 
 # =============================================================================
 # Auxiliary Models (Advanced — Experimental)

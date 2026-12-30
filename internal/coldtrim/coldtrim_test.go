@@ -2,6 +2,7 @@ package coldtrim
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"slices"
 	"strings"
@@ -13,10 +14,11 @@ import (
 
 type caseTable struct {
 	Expiry []struct {
-		Name   string   `json:"name"`
-		TTL    string   `json:"ttl"`
-		Idle   *float64 `json:"idle"`
-		Expect bool     `json:"expect"`
+		Name      string   `json:"name"`
+		TTL       string   `json:"ttl"`
+		Automatic any      `json:"automatic"`
+		Idle      *float64 `json:"idle"`
+		Expect    bool     `json:"expect"`
 	} `json:"expiry"`
 	Failures []struct {
 		Name   string `json:"name"`
@@ -71,8 +73,17 @@ func loadTable(t *testing.T) caseTable {
 
 func TestCacheExpired(t *testing.T) {
 	for _, tc := range loadTable(t).Expiry {
-		if got := CacheExpired(tc.TTL, tc.Idle); got != tc.Expect {
+		if got := CacheExpired(CacheLifetime(tc.TTL, tc.Automatic), tc.Idle); got != tc.Expect {
 			t.Errorf("%s: CacheExpired = %v, want %v", tc.Name, got, tc.Expect)
+		}
+	}
+}
+
+// JSON has no literal for these, so the shared table cannot carry them.
+func TestCacheLifetimeRejectsNonFiniteNumbers(t *testing.T) {
+	for _, configured := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if got := CacheLifetime("", configured); got != 3600 {
+			t.Errorf("CacheLifetime(%v) = %v, want 3600", configured, got)
 		}
 	}
 }

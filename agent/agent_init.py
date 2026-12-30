@@ -639,10 +639,12 @@ def _init_prompt_cache_config(agent):
     # subscription users where cache writes bill against "extra usage" or for third-party proxies that
     # inject their own cache_control markers (#13477).
     agent._cache_ttl = "5m"
+    agent._automatic_cache_lifetime = None  # as configured; cache_lifetime() validates it
     with suppress(Exception):
         from hermes_cli.config import load_config_readonly as _load_pc_cfg
         from agent.agent_runtime_helpers import cache_ttl_means_disabled
         _pc_cfg = _load_pc_cfg().get("prompt_caching", {}) or {}
+        agent._automatic_cache_lifetime = _pc_cfg.get("automatic_cache_lifetime_seconds")
         _ttl = _pc_cfg.get("cache_ttl", "5m")
         if _ttl in {"5m", "1h"}:
             agent._cache_ttl = _ttl

@@ -186,7 +186,9 @@ class TestExtractCacheBustingConfig:
         assert out["compression.codex_app_server_auto"] == "hermes"
 
 
-    @pytest.mark.parametrize("key, before, after", [("cache_ttl", "5m", False)])
+    @pytest.mark.parametrize("key, before, after", [
+        ("cache_ttl", "5m", False), ("automatic_cache_lifetime_seconds", 3600, 600),
+    ])
     def test_a_prompt_caching_edit_rebuilds_the_cached_agent(self, key, before, after):
         """The agent reads this section once, in its constructor."""
         from gateway.run import GatewayRunner

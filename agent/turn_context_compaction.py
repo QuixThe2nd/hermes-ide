@@ -15,7 +15,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
-from agent.cold_cache_trim import cache_expired, trim_old_results, trimming_enabled
+from agent.cold_cache_trim import cache_expired, cache_lifetime, trim_old_results, trimming_enabled
 from agent.context_engine import automatic_compaction_status_message
 from agent.conversation_compression import (
     IDLE_COMPACTION_STATUS_TEMPLATE, PREFLIGHT_COMPRESSION_STATUS_TEMPLATE, _reset_read_dedup_caches,
@@ -241,8 +241,11 @@ def _cold_cache_trim(agent: Any, out: CompactionOutcome, user_message: Any, effe
     has already dropped the prompt cache."""
     if not trimming_enabled(agent):
         return
-    ttl = effective_cache_ttl(agent._cache_ttl, provider=agent.provider, model=agent.model)
-    if not cache_expired(ttl, _seconds_since_last_reply(agent)):
+    marker_ttl = None
+    if agent._use_prompt_caching:
+        marker_ttl = effective_cache_ttl(agent._cache_ttl, provider=agent.provider, model=agent.model)
+    lifetime = cache_lifetime(marker_ttl, agent._automatic_cache_lifetime)
+    if not cache_expired(lifetime, _seconds_since_last_reply(agent)):
         return
     trimmed = trim_old_results(agent, out.messages)
     if trimmed is None:
