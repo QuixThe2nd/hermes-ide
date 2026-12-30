@@ -130,7 +130,8 @@ briefs are labelled user turns appended at a turn boundary, preserving role alte
 
 `_loop_wakeup_watcher` (`run_goals.py`, every 15 s, each served profile's store in its own scope) also
 resumes a `/goal` whose wait has ended (`goal_wake.py`; the decision table is `internal/goalwake`). The
-goal stays parked while the turn is only scheduled. The launch of the agent run ends the wait through
+goal stays parked while the turn is only scheduled. An automatic goal is never woken: that would be a forced
+turn on top of the one its delivery check may grant. The launch of the agent run ends the wait through
 `replace_goal`, a compare-and-swap on the stored row, so a goal that was cleared, paused, replaced or
 already resumed by an overlapping gateway vetoes the turn, which then ends without a word in the chat
 (`turn_withdrawn`): any text would be judged as the goal's reply. `is_waiting()` clears a wait that is

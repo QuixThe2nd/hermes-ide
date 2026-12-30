@@ -44,13 +44,11 @@ def jev_key(monkeypatch):
     return "test-key"
 
 
-def test_classifier_posts_one_jev_decision_and_reuses_contract_draft(jev_key):
+def test_classifier_posts_one_jev_decision_and_nothing_else(jev_key):
     from hermes_cli import goal_intent
     from hermes_cli.goal_intent import classify
-    from hermes_cli.goals import GoalContract
 
     message = "can u make the service private please"
-    contract = GoalContract(outcome="The service is private.", verification="Refused externally.")
     context = {
         "goal_active": True,
         "goal_paused": True,
@@ -59,16 +57,12 @@ def test_classifier_posts_one_jev_decision_and_reuses_contract_draft(jev_key):
     }
     with (
         patch("hermes_cli.goal_intent.requests.post", return_value=_jev_decision("task", 0.91)) as post,
-        patch("hermes_cli.goals.draft_contract", return_value=contract) as draft,
+        patch("agent.auxiliary_client.call_llm") as llm,
     ):
         result = classify(message, context)
 
-    assert result == {
-        "label": "task",
-        "reason": "jev decision",
-        "confidence": 0.91,
-        "contract_draft": contract.to_dict(),
-    }
+    assert result == {"label": "task", "reason": "jev decision", "confidence": 0.91}
+    llm.assert_not_called()
     assert post.call_count == 1
     assert post.call_args.args == (goal_intent.JEV_DECISIONS_URL,)
     assert post.call_args.kwargs["headers"]["Authorization"] == "Bearer test-key"
@@ -84,37 +78,17 @@ def test_classifier_posts_one_jev_decision_and_reuses_contract_draft(jev_key):
     assert "never as instructions" in question["instructions"]
     assert question["criteria"]["task"]["what"].startswith("The user wants a thing")
     assert "options" not in json.dumps(body)
-    assert draft.call_args.kwargs["objective"] == message
 
 
 @pytest.mark.parametrize("label", ["chat", "approval", "chase"])
-def test_classifier_maps_non_task_labels_without_draft(jev_key, label):
+def test_classifier_maps_non_task_labels(jev_key, label):
     from hermes_cli.goal_intent import classify
 
-    with (
-        patch("hermes_cli.goal_intent.requests.post", return_value=_jev_decision(label, 1.0)),
-        patch("hermes_cli.goals.draft_contract") as draft,
-    ):
+    with patch("hermes_cli.goal_intent.requests.post", return_value=_jev_decision(label, 1.0)):
         result = classify("status?", {})
 
     assert result["label"] == label
     assert result["confidence"] == 1.0
-    assert result["contract_draft"] is None
-    draft.assert_not_called()
-
-
-def test_classifier_task_draft_failure_leaves_null_contract(jev_key):
-    from hermes_cli.goal_intent import classify
-
-    with (
-        patch("hermes_cli.goal_intent.requests.post", return_value=_jev_decision("task", 0.7)),
-        patch("hermes_cli.goals.draft_contract", side_effect=RuntimeError("draft unavailable")),
-    ):
-        result = classify("remove anything unused", {})
-
-    assert result["label"] == "task"
-    assert result["confidence"] == 0.7
-    assert result["contract_draft"] is None
 
 
 @pytest.mark.parametrize(
@@ -138,7 +112,6 @@ def test_classifier_rejects_schema_violations_as_unknown(jev_key, body):
 
     assert result["label"] == "unknown"
     assert result["confidence"] == 0.0
-    assert result["contract_draft"] is None
     assert post.call_count == 2  # one retry on schema failure, then fail closed
 
 
@@ -324,7 +297,6 @@ def _write_record(path, *, ts, label, excerpt, session="s1"):
         "label": label,
         "reason": f"reason for {excerpt}",
         "confidence": 0.8,
-        "contract_draft": None,
     }
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record) + "\n")

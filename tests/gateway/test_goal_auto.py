@@ -53,13 +53,11 @@ def _decision(
     *,
     confidence: float = 0.9,
     last_assistant: str = "",
-    contract_draft: dict | None = None,
 ) -> dict:
     return {
         "label": label,
         "reason": "jev decision",
         "confidence": confidence,
-        "contract_draft": contract_draft,
         "message": message,
         "session_id": SID,
         "last_assistant": last_assistant,
@@ -118,57 +116,38 @@ def _goal_state():
 
 
 @pytest.mark.asyncio
-async def test_task_creates_goal_with_exactly_one_target_line(runner):
-    """Task + confidence creates one active goal; the turn boundary (integration
-    test below) sends the single 🎯 notice through the deferred status lane.
-    The finish line is the DRAFTED outcome, never the raw message."""
-    from hermes_cli.goals import GoalContract
+async def test_task_creates_goal_from_the_users_own_words(runner):
+    """Task + confidence creates one active goal. Nothing drafts an outcome the
+    user did not type, so there is no 🎯 line to send."""
+    notice = await runner._apply_auto_goal_decision(
+        _decision("task", "why is tdarr down"), _session_entry(), _source()
+    )
 
-    with patch(
-        "hermes_cli.goals.draft_contract",
-        return_value=GoalContract(outcome="tdarr is back up and verified"),
-    ):
-        notice = await runner._apply_auto_goal_decision(
-            _decision("task", "why is tdarr down"), _session_entry(), _source()
-        )
-
-    assert notice == "🎯 Done when: tdarr is back up and verified"
+    assert notice is None
     state = _goal_state()
     assert state is not None and state.status == "active"
     assert state.goal == "why is tdarr down"
+    assert not state.has_contract()
 
 
 @pytest.mark.asyncio
 async def test_task_at_confidence_floor_starts_goal(runner):
     """0.6 is the floor: a task at exactly the floor starts a goal."""
-    from hermes_cli.goals import GoalContract
+    await runner._apply_auto_goal_decision(
+        _decision("task", "fix the lint errors", confidence=0.6),
+        _session_entry(),
+        _source(),
+    )
 
-    with patch(
-        "hermes_cli.goals.draft_contract",
-        return_value=GoalContract(outcome="the lint errors are fixed"),
-    ):
-        notice = await runner._apply_auto_goal_decision(
-            _decision("task", "fix the lint errors", confidence=0.6),
-            _session_entry(),
-            _source(),
-        )
-
-    assert notice == "🎯 Done when: the lint errors are fixed"
     assert _goal_state() is not None and _goal_state().status == "active"
 
 
 @pytest.mark.asyncio
-async def test_task_done_when_line_overrides_outcome_verbatim(runner):
-    from hermes_cli.goals import GoalContract
-
+async def test_task_done_when_line_is_the_outcome_verbatim(runner):
     message = "fix the cert\nDone when: cert valid AND reloaded without restart"
-    with patch(
-        "hermes_cli.goals.draft_contract",
-        return_value=GoalContract(outcome="drafted outcome that must lose"),
-    ):
-        notice = await runner._apply_auto_goal_decision(
-            _decision("task", message), _session_entry(), _source()
-        )
+    notice = await runner._apply_auto_goal_decision(
+        _decision("task", message), _session_entry(), _source()
+    )
 
     assert notice == "🎯 Done when: cert valid AND reloaded without restart"
     state = _goal_state()
@@ -178,19 +157,14 @@ async def test_task_done_when_line_overrides_outcome_verbatim(runner):
 
 @pytest.mark.asyncio
 async def test_finish_line_carries_stop_when_as_stop_and_ask_clause(runner):
-    """A contract with a stop_when ("stop and ask") condition rides the 🎯 line."""
-    from hermes_cli.goals import GoalContract
-
-    with patch(
-        "hermes_cli.goals.draft_contract",
-        return_value=GoalContract(
-            outcome="auth is migrated to JWT",
-            stop_when="a DB schema migration is required",
-        ),
-    ):
-        notice = await runner._apply_auto_goal_decision(
-            _decision("task", "migrate auth to jwt"), _session_entry(), _source()
-        )
+    """A typed stop_when ("stop and ask") condition rides the 🎯 line."""
+    message = (
+        "migrate auth\ndone when: auth is migrated to JWT\n"
+        "stop when: a DB schema migration is required"
+    )
+    notice = await runner._apply_auto_goal_decision(
+        _decision("task", message), _session_entry(), _source()
+    )
 
     assert notice == (
         "🎯 Done when: auth is migrated to JWT "
@@ -250,45 +224,16 @@ async def test_approval_resumes_paused_goal_without_papercut(runner):
 
 
 @pytest.mark.asyncio
-async def test_approval_with_no_paused_goal_starts_goal_with_drafted_contract(runner):
-    """Regression: an approval with nothing paused used to start a goal with NO
-    contract (drafts were task-only), so the 🎯 line fell back to the raw
-    message. A goal started from ANY label drafts the contract; the finish
-    line is the drafted outcome, with the assistant's last reply as drafting
-    context when the decision carries one."""
-    from hermes_cli.goals import GoalContract
-
-    decision = _decision(
-        "approval", "do it", last_assistant="Should I deploy the service now?"
+async def test_approval_with_no_paused_goal_starts_goal_without_target_line(runner):
+    """'do it' must not post '🎯 Done when: do it': with nothing paused the goal
+    starts from the message, and only a typed outcome gets a 🎯 line."""
+    notice = await runner._apply_auto_goal_decision(
+        _decision("approval", "do it", last_assistant="Should I deploy the service now?"),
+        _session_entry(),
+        _source(),
     )
-    with patch(
-        "hermes_cli.goals.draft_contract",
-        return_value=GoalContract(outcome="the service is deployed"),
-    ) as draft:
-        notice = await runner._apply_auto_goal_decision(
-            decision, _session_entry(), _source()
-        )
-
-    assert notice == "🎯 Done when: the service is deployed"
-    state = _goal_state()
-    assert state is not None and state.status == "active"
-    assert state.contract.outcome == "the service is deployed"
-    objective = draft.call_args.kwargs["objective"]
-    assert "do it" in objective
-    assert "Should I deploy the service now?" in objective
-
-
-@pytest.mark.asyncio
-async def test_approval_start_with_no_draftable_outcome_posts_no_target_line(runner):
-    """The live bug: 'do it' posted '🎯 Done when: do it'. When no outcome can
-    be drafted there is NO 🎯 line — the goal still starts, free-form."""
-    with patch("hermes_cli.goals.draft_contract", return_value=None):
-        notice = await runner._apply_auto_goal_decision(
-            _decision("approval", "do it"), _session_entry(), _source()
-        )
 
     assert notice is None
-    assert notice != "🎯 Done when: do it"
     state = _goal_state()
     assert state is not None and state.status == "active"
     assert not state.has_contract()
@@ -321,48 +266,34 @@ async def test_chase_with_last_reply_and_no_goal_starts_nothing(runner):
     """A chase carrying the assistant's last reply still must not mint a goal
     when there is nothing to resume — the ordinary reply answers a "status?"
     against an empty session."""
-    from hermes_cli.goals import GoalContract
-
-    with patch(
-        "hermes_cli.goals.draft_contract",
-        return_value=GoalContract(outcome="the proxy fix is verified working"),
-    ) as draft:
-        notice = await runner._apply_auto_goal_decision(
-            _decision("chase", "status?", last_assistant="Still working on the proxy fix."),
-            _session_entry(),
-            _source(),
-        )
+    notice = await runner._apply_auto_goal_decision(
+        _decision("chase", "status?", last_assistant="Still working on the proxy fix."),
+        _session_entry(),
+        _source(),
+    )
 
     assert notice is None
     assert _goal_state() is None
-    draft.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_chase_with_no_last_reply_and_no_goal_starts_nothing(runner):
     """The empty-session case: no goal, no last assistant reply — same rule."""
-    from hermes_cli.goals import GoalContract
-
-    with patch(
-        "hermes_cli.goals.draft_contract",
-        return_value=GoalContract(outcome="a goal nobody asked for"),
-    ) as draft:
-        notice = await runner._apply_auto_goal_decision(
-            _decision("chase", "youve been restarted"),
-            _session_entry(),
-            _source(),
-        )
+    notice = await runner._apply_auto_goal_decision(
+        _decision("chase", "youve been restarted"),
+        _session_entry(),
+        _source(),
+    )
 
     assert notice is None
     assert _goal_state() is None
-    draft.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_chase_after_window_leaves_stale_done_goal_untouched(runner):
     """A done goal outside the dedupe window is neither reopened, replaced by
     a fresh goal, nor given the not-done note — a chase never restarts work."""
-    from hermes_cli.goals import GoalContract, GoalManager
+    from hermes_cli.goals import GoalManager
     from hermes_cli.goal_intent import CHASE_DEDUPE_WINDOW
 
     mgr = GoalManager(session_id=SID)
@@ -373,15 +304,11 @@ async def test_chase_after_window_leaves_stale_done_goal_untouched(runner):
     state.last_turn_at = time.time() - CHASE_DEDUPE_WINDOW.total_seconds() - 60.0
     mgr._save()
 
-    with patch(
-        "hermes_cli.goals.draft_contract",
-        return_value=GoalContract(outcome="a fresh goal drafted from the chase"),
-    ) as draft:
-        notice = await runner._apply_auto_goal_decision(
-            _decision("chase", "status?", last_assistant="The proxy fix landed."),
-            _session_entry(),
-            _source(),
-        )
+    notice = await runner._apply_auto_goal_decision(
+        _decision("chase", "status?", last_assistant="The proxy fix landed."),
+        _session_entry(),
+        _source(),
+    )
 
     assert notice is None
     state = _goal_state()
@@ -389,7 +316,6 @@ async def test_chase_after_window_leaves_stale_done_goal_untouched(runner):
     assert state.status == "done"  # not reopened
     assert state.goal == "fix the proxy"  # not replaced by a goal named after the chase
     assert state.subgoals == ["verify the health endpoint"]  # no not-done note
-    draft.assert_not_called()
 
 
 # ── suppression ───────────────────────────────────────────────────────
@@ -441,21 +367,14 @@ async def test_non_owner_in_group_thread_cannot_start_goal(runner):
 
 @pytest.mark.asyncio
 async def test_session_owner_in_group_thread_can_start_goal(runner):
-    from hermes_cli.goals import GoalContract
-
     owner = _source(user_id="user-1", chat_type="group")
 
-    with patch(
-        "hermes_cli.goals.draft_contract",
-        return_value=GoalContract(outcome="the certificate is delivered"),
-    ):
-        notice = await runner._apply_auto_goal_decision(
-            _decision("task", "give me the certificate"),
-            _session_entry(origin_user="user-1"),
-            owner,
-        )
+    await runner._apply_auto_goal_decision(
+        _decision("task", "give me the certificate"),
+        _session_entry(origin_user="user-1"),
+        owner,
+    )
 
-    assert notice == "🎯 Done when: the certificate is delivered"
     assert _goal_state() is not None
 
 
@@ -487,8 +406,6 @@ async def test_leftover_goals_auto_key_is_ignored_not_an_error(runner):
     """The retired ``goals.auto.mode`` setting (here left at ``off`` in the
     fixture's config.yaml) must neither disable classification nor error:
     the message is classified, parked for the turn boundary, and applied."""
-    from hermes_cli.goals import GoalContract
-
     decision = _decision("task", "why is tdarr down")
     with patch(
         "hermes_cli.goal_intent.evaluate_goal_intent",
@@ -501,14 +418,7 @@ async def test_leftover_goals_auto_key_is_ignored_not_an_error(runner):
     parked = runner._auto_goal_pending.get(SESSION_KEY)
     assert parked is not None and parked.done()
 
-    with patch(
-        "hermes_cli.goals.draft_contract",
-        return_value=GoalContract(outcome="tdarr is back up and verified"),
-    ):
-        notice = await runner._apply_auto_goal_decision(
-            await parked, _session_entry(), _source()
-        )
-    assert notice == "🎯 Done when: tdarr is back up and verified"
+    await runner._apply_auto_goal_decision(await parked, _session_entry(), _source())
     state = _goal_state()
     assert state is not None and state.status == "active"
 
@@ -517,16 +427,15 @@ async def test_leftover_goals_auto_key_is_ignored_not_an_error(runner):
 
 
 @pytest.mark.asyncio
-async def test_decision_applies_before_judge_at_turn_boundary(runner):
-    """The parked decision is applied inside the turn boundary, BEFORE the judge
-    runs — the judge sees the goal minted by this turn's message."""
+async def test_decision_applies_before_the_check_at_turn_boundary(runner):
+    """The parked decision is applied inside the turn boundary, BEFORE the check
+    runs — the check sees the goal minted by this turn's message."""
     from hermes_cli import goals
-    from hermes_cli.goals import GoalContract
 
-    judge_calls = []
+    checked = []
 
     def fake_evaluate(self, response, **kwargs):
-        judge_calls.append(self.state.goal if self.state else None)
+        checked.append(self.state.goal if self.state else None)
         return {
             "status": "active",
             "should_continue": True,
@@ -538,21 +447,17 @@ async def test_decision_applies_before_judge_at_turn_boundary(runner):
         patch.object(goals.GoalManager, "evaluate_after_turn", fake_evaluate),
         patch.object(runner, "_defer_goal_status_notice_after_delivery", new=AsyncMock()) as defer,
         patch.object(runner, "_warm_goals_session_db", new=AsyncMock()),
-        patch(
-            "hermes_cli.goals.draft_contract",
-            return_value=GoalContract(outcome="tdarr is back up and verified"),
-        ),
     ):
         await runner._post_turn_goal_continuation(
             session_entry=_session_entry(),
             source=_source(),
             final_response="I started looking at tdarr.",
-            auto_decision=_decision("task", "why is tdarr down"),
+            auto_decision=_decision("task", "why is tdarr down\ndone when: tdarr is back up"),
         )
 
-    assert judge_calls == ["why is tdarr down"]  # judge ran AFTER the apply
-    assert defer.await_count == 1  # exactly one 🎯 line; the judge message was empty
-    assert defer.await_args.args[1] == "🎯 Done when: tdarr is back up and verified"
+    assert checked == ["why is tdarr down"]  # the check ran AFTER the apply
+    assert defer.await_count == 1  # exactly one 🎯 line; the check's message was empty
+    assert defer.await_args.args[1] == "🎯 Done when: tdarr is back up"
     state = _goal_state()
     assert state is not None and state.status == "active"
 

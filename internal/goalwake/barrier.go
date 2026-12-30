@@ -29,6 +29,8 @@ type Barrier struct {
 type StoredGoal struct {
 	Barrier
 	ID string `json:"goal_id"`
+	// Origin is "automatic" for a goal the gateway made out of a message.
+	Origin string `json:"origin"`
 	// Handled lists the delegations whose result the goal has already seen.
 	Handled []string `json:"handled_delegations"`
 }

@@ -615,13 +615,16 @@ def goal_blocks_loop_tick(session_id: str) -> bool:
 
     Both features inject synthetic turns at idle boundaries; interleaving them would burn the
     goal's turn budget. Parked (waiting), paused, or done goals do NOT block the loop. A goal whose
-    wait is over does, and keeps its wait: whoever resumes the goal still has to find it.
+    wait is over does, and keeps its wait: whoever resumes the goal still has to find it. An automatic
+    goal waits for background work without a barrier, so its last decision tells that it is waiting.
     """
     try:
         from hermes_cli.goals import GoalManager
 
         mgr = GoalManager(session_id=session_id, read_only=True)
-        return mgr.is_active() and not mgr.is_waiting()
+        if not mgr.is_active() or mgr.is_waiting():
+            return False
+        return not (mgr.state.is_automatic and mgr.state.last_verdict == "wait")
     except Exception:
         return False
 

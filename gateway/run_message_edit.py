@@ -53,9 +53,12 @@ def message_digests(event: Any) -> Dict[str, str]:
 
 
 def message_metadata(event: Any) -> Dict[str, Any]:
-    """What a stored turn keeps so a later edit can find it and be compared with it."""
+    """What a stored turn keeps so a later edit can find it and be compared with it, and whether a bot sent it."""
     parts = message_digests(event)
-    return {"message_parts": parts, "message_author": author_of(event)} if parts else {}
+    metadata = {"message_parts": parts, "message_author": author_of(event)} if parts else {}
+    if event is not None and not event.internal and getattr(event.source, "is_bot", False) is True:
+        metadata["from_bot"] = True
+    return metadata
 
 
 def _row(message: Dict[str, Any], active: bool) -> Row:
