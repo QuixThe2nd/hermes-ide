@@ -64,7 +64,8 @@ CREATE TABLE sessions (
   hidden INTEGER NOT NULL DEFAULT 0,
   cwd TEXT,
   thread_id TEXT,
-  parent_session_id TEXT
+  parent_session_id TEXT,
+  model_config TEXT
 );
 CREATE TABLE messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
