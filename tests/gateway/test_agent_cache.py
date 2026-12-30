@@ -186,6 +186,20 @@ class TestExtractCacheBustingConfig:
         assert out["compression.codex_app_server_auto"] == "hermes"
 
 
+    @pytest.mark.parametrize("key, before, after", [("cache_ttl", "5m", False)])
+    def test_a_prompt_caching_edit_rebuilds_the_cached_agent(self, key, before, after):
+        """The agent reads this section once, in its constructor."""
+        from gateway.run import GatewayRunner
+
+        def signature(value):
+            return GatewayRunner._agent_config_signature(
+                "m", {"api_key": "k", "base_url": "u", "provider": "p"}, [], "",
+                cache_keys=GatewayRunner._extract_cache_busting_config({"prompt_caching": {key: value}}))
+
+        assert signature(before) == signature(before)
+        assert signature(before) != signature(after)
+
+
     def test_missing_keys_yield_none(self):
         """Absent config keys must produce None values (still contribute to signature)."""
         from gateway.run import GatewayRunner

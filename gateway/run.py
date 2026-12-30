@@ -10151,6 +10151,7 @@ class GatewayRunner(
         ("compression", "proactive_prune_min_reclaim_tokens"),
         ("compression", "trim_after_cache_expiry"),
         ("compression", "min_tail_user_messages"),
+        ("prompt_caching", "cache_ttl"),
         ("agent", "disabled_toolsets"),
         ("memory", "provider"),
         ("checkpoints", "enabled"),
