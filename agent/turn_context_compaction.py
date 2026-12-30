@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from agent.cold_cache_trim import cache_expired, cache_lifetime, trim_old_results, trimming_enabled
 from agent.context_engine import automatic_compaction_status_message
@@ -129,13 +129,17 @@ def _reanchor(agent: Any, messages: List[Any], user_message: Any) -> int:
 def _seconds_since_last_reply(agent: Any) -> Optional[float]:
     """Age of the session's newest stored model reply, ``None`` when unknown. ``_last_activity_ts``
     cannot tell: the turn entry points restamp it before these passes run, and a restart resets it."""
+    return _seconds_since(lambda: agent._session_db.last_reply_at(agent.session_id))
+
+
+def _seconds_since(read_stored_time: Callable[[], Any]) -> Optional[float]:
     try:
-        replied_at = agent._session_db.last_reply_at(agent.session_id)
+        stored_at = read_stored_time()
     except Exception:  # no store, or an agent double without one
         return None
-    if isinstance(replied_at, bool) or not isinstance(replied_at, (int, float)) or replied_at <= 0:
+    if isinstance(stored_at, bool) or not isinstance(stored_at, (int, float)) or stored_at <= 0:
         return None
-    age = time.time() - replied_at
+    age = time.time() - stored_at
     return age if age >= 0 else None
 
 
@@ -246,6 +250,12 @@ def _cold_cache_trim(agent: Any, out: CompactionOutcome, user_message: Any, effe
         marker_ttl = effective_cache_ttl(agent._cache_ttl, provider=agent.provider, model=agent.model)
     lifetime = cache_lifetime(marker_ttl, agent._automatic_cache_lifetime)
     if not cache_expired(lifetime, _seconds_since_last_reply(agent)):
+        return
+    # A request that died before its reply may have cached the prompt again, so every stored message
+    # counts, except the one this turn is about to send.
+    current = out.messages[out.current_turn_user_idx]
+    if not cache_expired(lifetime, _seconds_since(
+        lambda: agent._session_db.newest_message_at(agent.session_id, except_message=current))):
         return
     trimmed = trim_old_results(agent, out.messages)
     if trimmed is None:

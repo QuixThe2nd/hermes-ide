@@ -5,9 +5,9 @@
 // Both sides' tests consume testdata/trim_cases.json, following the internal/memorysync pattern.
 //
 // Contract: rewriting history costs nothing extra only while no provider cache holds it, so the
-// trim runs solely when the time since the last model reply is known and longer than the cache
-// lifetime of the route in use. A trimmed result becomes a one-line note that leads back to the
-// stored original.
+// trim runs solely when the age of the newest message stored before this turn is known and longer
+// than the cache lifetime of the route in use: a request can fill the cache and die before its reply
+// is stored. A trimmed result becomes a one-line note that leads back to the stored original.
 package coldtrim
 
 import (
@@ -85,7 +85,7 @@ func CacheLifetime(markerTTL string, configured any) float64 {
 }
 
 // CacheExpired reports whether the provider cache is certainly gone. idleSeconds is nil when the
-// time of the last model reply is unknown; that counts as still warm, and so does a negative gap
+// time of the newest stored message is unknown; that counts as still warm, and so does a negative gap
 // left by a clock that moved back.
 func CacheExpired(lifetime float64, idleSeconds *float64) bool {
 	return idleSeconds != nil && *idleSeconds > lifetime

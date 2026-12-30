@@ -584,6 +584,41 @@ def test_answers_and_failures_stay_whole(wire_env):  # noqa: F811
     assert _results(trimmed)[:3] == [result for _, result in kept]
 
 
+def test_a_request_that_died_without_a_reply_counts_as_sent(wire_env, monkeypatch):  # noqa: F811
+    """The process was killed while its first request ran, so the newest stored row is the user message."""
+    _store(wire_env, [
+        *([(f"call_{n}", "read_file", {"path": f"f{n}"}, _big(f"file {n}"))] for n in range(5)),
+        [("call_5", "read_file", {"path": "f5"}, _big("file 5")), ("call_6", "read_file", {"path": "f6"}, "small")]])
+    _, handler, db, sid = wire_env
+    respond, newest = handler.do_POST, []
+
+    def note_newest_row(self):
+        newest.append(max(_rows(wire_env)))
+        respond(self)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(handler, "do_POST", note_newest_row)
+        [first], _ = _run(wire_env)
+    _sql(wire_env, "DELETE FROM messages WHERE id > ?", newest[-1])
+    assert db.get_messages(sid)[-1]["role"] == "user"
+
+    [second], _ = _run(wire_env, "go on")
+    assert _noted(first) and _results(second) == _results(first)
+
+
+def test_a_stored_message_of_this_turn_does_not_count_as_sent(wire_env):  # noqa: F811
+    """Closing the CLI can store a typed message before its turn starts."""
+    _seed(wire_env, _HOUR)
+    _, _, db, sid = wire_env
+    history, agent = db.get_messages_as_conversation(sid), _agent(wire_env)
+    typed = {"role": "user", "content": "continue with deploy", "timestamp": time.time()}
+    agent._pending_cli_user_message = typed
+    agent._flush_messages_to_session_db([typed])
+    assert db.get_messages(sid)[-1]["content"] == typed["content"]
+    [request], _ = _run(wire_env, agent=agent, history=history)
+    assert _noted(request) == [0, 4]
+
+
 def test_an_agent_built_from_a_toolset_can_trim(wire_env):  # noqa: F811
     """The other tests set the tool names by hand."""
     _seed(wire_env, 2 * _HOUR)

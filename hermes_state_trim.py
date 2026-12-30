@@ -65,6 +65,16 @@ class SessionTrimMixin:
       AND kept.compacted IN ({KEPT_ORIGINAL}, {UNDONE_ORIGINAL})), content) ELSE content END"""
     SHOWN_ROW_SQL = f"(IFNULL(display_kind, '') != 'hidden' OR {IS_NOTE_SQL}) AND {NOT_AN_ORIGINAL_SQL}"
 
+    def newest_message_at(self, session_id: str, *, except_message: Dict[str, Any]) -> Optional[float]:
+        """When the newest message of any role was stored, or ``None``. Undone and compacted messages
+        count, because they were sent too. ``except_message`` is the live message of the turn that is
+        starting; its row may be stored already."""
+        row = self._read_one(
+            "SELECT timestamp FROM messages WHERE session_id = ? AND id IS NOT ? "
+            "AND NOT (role = 'user' AND timestamp IS ?) ORDER BY timestamp DESC LIMIT 1",
+            (session_id, except_message.get("_row_id"), except_message.get("timestamp")))
+        return row[0] if row else None
+
     def trim_tool_results(
         self, session_id: str, targets: List[TrimTarget], *, lock_holder: str,
     ) -> List[Dict[str, Any]]:
