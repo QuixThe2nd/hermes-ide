@@ -70,6 +70,8 @@ _NOTE_ANCHOR_SQL = f"""CASE WHEN {_sql_json_type(_METADATA_SQL, '$.' + _ANCHOR_K
     THEN {_sql_json_extract(_METADATA_SQL, '$.' + _ANCHOR_KEY)} END"""
 _NOTE_TIME_SQL = f"""CASE WHEN {_sql_json_type(_METADATA_SQL, '$.' + _ORIGINAL_TIME_KEY)} = 'real'
     THEN {_sql_json_extract(_METADATA_SQL, '$.' + _ORIGINAL_TIME_KEY)} END"""
+# The highest id that the link of a stored note names, whether or not its original still exists.
+NEWEST_LINKED_ID_SQL = f"SELECT max(-({_NOTE_ANCHOR_SQL})) FROM messages WHERE {IS_NOTE_SQL}"
 
 
 def _escaped_id_sql(session_id: str) -> str:

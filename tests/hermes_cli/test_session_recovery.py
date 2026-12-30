@@ -908,3 +908,16 @@ def test_salvage_bounds_damaged_low_edge_from_the_aggregate_not_the_int64_domain
     assert result["range_queries"] < 200
     # Only the rows on the damaged leaf are lost; everything behind it is recovered.
     assert result["copied_rows"] >= 180 - 60
+
+
+@pytest.mark.parametrize("allow_partial", [False, True])
+def test_a_recovered_store_never_reuses_the_id_of_a_deleted_message(tmp_path: Path, allow_partial: bool) -> None:
+    """A shortened tool result names its original by id, also after both were deleted."""
+    source, output = tmp_path / "state.db", tmp_path / "recovered.db"
+    _make_source(source)
+    with SessionDB(db_path=source) as db:
+        deleted = db.append_message("recovery-session-0", "user", "taken back")
+        db._execute_write(lambda conn: conn.execute("DELETE FROM messages WHERE id = ?", (deleted,)))
+    assert recover_session_database(source, output, allow_partial=allow_partial)["complete"] is True
+    with SessionDB(db_path=output) as db:
+        assert db.append_message("recovery-session-0", "user", "after the recovery") > deleted

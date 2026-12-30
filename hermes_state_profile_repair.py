@@ -25,7 +25,7 @@ import logging
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from hermes_state_common import (
-    KEPT_ORIGINAL, UNDONE_ORIGINAL, _id_chunks, _placeholders as _session_ids_placeholders)
+    KEPT_ORIGINAL, UNDONE_ORIGINAL, _id_chunks, _placeholders as _session_ids_placeholders, raise_message_sequence)
 
 logger = logging.getLogger(__name__)
 
@@ -204,11 +204,8 @@ class SessionProfileRepairMixin:
                 session["parent_session_id"] = None
             session["system_prompt_hash"] = self._store_system_prompt(conn, payload.get("system_prompt"))
             self._insert_row(conn, "sessions", session, skip=frozenset())
-            # AUTOINCREMENT history includes deleted notes and originals, whose addresses cannot be reused.
-            floor = max([payload.get("message_sequence", 0), *(message["id"] for message in messages)])
-            conn.execute("INSERT INTO sqlite_sequence(name, seq) SELECT 'messages', ? WHERE NOT EXISTS "
-                         "(SELECT 1 FROM sqlite_sequence WHERE name = 'messages')", (floor,))
-            conn.execute("UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = 'messages'", (floor,))
+            raise_message_sequence(
+                conn, max([payload.get("message_sequence", 0), *(message["id"] for message in messages)]))
             ids = {}
             for message in messages:
                 ids[message["id"]] = self._insert_row(

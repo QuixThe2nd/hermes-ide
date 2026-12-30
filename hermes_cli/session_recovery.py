@@ -17,8 +17,9 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
 from hermes_state import SessionDB
-from hermes_state_common import FTS_STORAGE_VERSION, NOT_AN_ORIGINAL_SQL, SCHEMA_VERSION
+from hermes_state_common import FTS_STORAGE_VERSION, NOT_AN_ORIGINAL_SQL, SCHEMA_VERSION, raise_message_sequence
 from hermes_state_repair import _db_opens_cleanly
+from hermes_state_trim import NEWEST_LINKED_ID_SQL
 
 
 ProgressCallback = Callable[[dict[str, Any]], None]
@@ -931,6 +932,25 @@ def _finalize_derived_metadata(destination: sqlite3.Connection) -> dict[str, Any
     return result
 
 
+def _reserve_used_message_ids(source: sqlite3.Connection, destination: sqlite3.Connection) -> None:
+    """Keep every message id that *source* ever gave out used in *destination*, as far as it can be read.
+    Otherwise a later trim could store its original under the id of a lost one, and an old link would open it."""
+    queries = ["SELECT max(seq) FROM sqlite_sequence WHERE name = 'messages' AND typeof(seq) = 'integer'"]
+    # ``.recover`` cannot name the table of a record: there the sequence is the record ('messages', <id>).
+    queries += [
+        f"SELECT max(c1) FROM \"{table}\" WHERE nfield = 2 AND c0 = 'messages' AND typeof(c1) = 'integer'"
+        for (table,) in source.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'lost_and_found%'")]
+    used = [destination.execute(NEWEST_LINKED_ID_SQL).fetchone()[0]]
+    for query in queries:
+        try:
+            used.append(source.execute(query).fetchone()[0])
+        except sqlite3.DatabaseError:
+            continue  # Damaged or absent in this source; the surviving notes still count.
+    with _immediate_transaction(destination):
+        raise_message_sequence(destination, max(value or 0 for value in used))
+
+
 def _lost_and_found_plausibility_errors(
     conn: sqlite3.Connection,
 ) -> list[str]:
@@ -1015,6 +1035,7 @@ def _recover_via_lost_and_found(
         mapping = map_lost_and_found_rows(lf_conn, destination_conn)
         stubbing = stub_missing_parent_sessions(destination_conn)
         fts = rebuild_fts_indexes(destination_conn)
+        _reserve_used_message_ids(lf_conn, destination_conn)
         derived_metadata = _finalize_derived_metadata(destination_conn)
     finally:
         lf_conn.close()
@@ -1152,6 +1173,7 @@ def recover_session_database(
                     progress_cb=progress_cb, source_rows=inspection["tables"][table].get("rows"),
                 )
             orphan_cleanup = _cleanup_partial_orphans(destination_conn) if allow_partial else None
+            _reserve_used_message_ids(source_conn, destination_conn)
             derived_metadata = _finalize_derived_metadata(destination_conn)
         finally:
             source_conn.close()

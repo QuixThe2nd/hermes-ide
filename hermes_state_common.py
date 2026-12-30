@@ -234,6 +234,14 @@ UNDONE_ORIGINAL = -1
 NOT_AN_ORIGINAL_SQL = f"compacted NOT IN ({KEPT_ORIGINAL}, {UNDONE_ORIGINAL})"
 
 
+def raise_message_sequence(conn, floor: int) -> None:
+    """Give no message an id up to *floor* any more. The ids of deleted messages count as used too: a new
+    original must never get the id that an old note or an old call names."""
+    conn.execute("INSERT INTO sqlite_sequence(name, seq) SELECT 'messages', ? WHERE NOT EXISTS "
+                 "(SELECT 1 FROM sqlite_sequence WHERE name = 'messages')", (floor,))
+    conn.execute("UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = 'messages'", (floor,))
+
+
 def _sql_freshest_of(activity: str, session_id_expr: str, started: str) -> str:
     """Freshest of *activity* and the latest message timestamp for *session_id_expr*, else *started*.
     Heartbeats are rate-limited (~60s) so ``last_activity_at`` can lag a newer message; never use it alone."""

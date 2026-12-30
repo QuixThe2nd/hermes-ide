@@ -132,3 +132,24 @@ def test_a_note_whose_original_was_lost_is_refused(recover, lost_call, whole_cal
     notes = _notes(env)
     assert _refused(_recover(env, notes[lost_call]["content"]))
     assert _recover(env, notes[whole_call]["content"]) == _RESULTS[int(whole_call[-1])]
+
+
+@pytest.mark.parametrize("deleted", [False, True], ids=["note kept", "note deleted"])
+def test_a_later_trim_never_answers_for_a_lost_original(recover, deleted):
+    """The lost original had the highest id of the store, so without care the next original would get it."""
+    old = {}
+
+    def change(env):
+        history = env[2].get_messages_as_conversation(env[3])
+        assert _noted({"messages": _trim(env, history=history[:-4])}) == [0]
+        old.update(_notes(env))
+        original_id = _original_id(old["call_0"])
+        assert env[2]._read_one("SELECT MAX(id) FROM messages")[0] == original_id
+        return [original_id, *([old["call_0"]["id"]] if deleted else [])]
+
+    env = recover(change)
+    assert _refused(_recover(env, old["call_0"]["content"]))
+    assert _trim(env)
+    new = _notes(env)["call_4"]
+    assert _refused(_recover(env, old["call_0"]["content"]))
+    assert _recover(env, new["content"]) == _RESULTS[4]
