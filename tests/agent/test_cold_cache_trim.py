@@ -569,6 +569,21 @@ def test_live_messages_keep_naming_their_stored_rows(wire_env):  # noqa: F811
     assert named.items() <= {m["id"]: (m["role"], m["content"]) for m in db.get_messages(sid)}.items()
 
 
+def test_answers_and_failures_stay_whole(wire_env):  # noqa: F811
+    kept = [
+        ("clarify", json.dumps({"question": "Spec?", "choices_offered": None, "user_response": "my spec " * 1500})),
+        ("terminal", json.dumps({"status": "timeout", "output": _big("cut off")})),
+        ("delegate_agent", json.dumps({"results": [{"status": "failed", "summary": _big("child")}]})),
+    ]
+    printed = json.dumps({"output": '{"status": "error"}' + _big("log"), "exit_code": 0})
+    _store(wire_env, [
+        *([(f"call_{n}", tool, {}, result)] for n, (tool, result) in enumerate([*kept, ("terminal", printed)])),
+        *_small_rounds(4, 3)])
+    trimmed = {"messages": _trim(wire_env)}
+    assert _noted(trimmed) == [3]
+    assert _results(trimmed)[:3] == [result for _, result in kept]
+
+
 def test_an_agent_built_from_a_toolset_can_trim(wire_env):  # noqa: F811
     """The other tests set the tool names by hand."""
     _seed(wire_env, 2 * _HOUR)

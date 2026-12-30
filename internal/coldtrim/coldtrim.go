@@ -11,6 +11,7 @@
 package coldtrim
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"regexp"
@@ -38,6 +39,8 @@ const (
 	automaticLifetimeSeconds = 3600.0
 
 	skillTool = "skill_view"
+	// userAnswerTool returns the user's own words.
+	userAnswerTool = "clarify"
 )
 
 // lifetimeSeconds maps the TTL label this client puts on its cache markers to the cache lifetime.
@@ -51,6 +54,18 @@ var failure = regexp.MustCompile(
 		`|"error"\s*:\s*(?:"[^"]|[\[{1-9]|true)` +
 		`|Traceback \(most recent call last\)` +
 		`|\A\s*Error\b`)
+
+// failedStatuses are the status values with which a tool says that it did not do its work.
+var failedStatuses = map[string]bool{
+	"error": true, "failed": true, "timeout": true, "blocked": true, "cancelled": true,
+	"interrupted": true, "killed": true, "rejected": true, "stalled": true,
+}
+
+// failedStatus is for a result that starts as JSON but was cut off, so it does not parse.
+var failedStatus = regexp.MustCompile(
+	`"status"\s*:\s*"(?:error|failed|timeout|blocked|cancelled|interrupted|killed|rejected|stalled)"`)
+
+var untrustedHeader = regexp.MustCompile(`\A\s*(?:<untrusted_tool_result source="(?:.+\n)+\n)?`)
 
 // CacheLifetime is how many seconds after a reply the provider may still hold the prompt. markerTTL
 // is empty on a route where this client adds no cache markers; the provider may still cache there, so
@@ -78,7 +93,29 @@ func CacheExpired(lifetime float64, idleSeconds *float64) bool {
 
 // ReportsFailure reports whether a tool result says that the call failed.
 func ReportsFailure(text string) bool {
-	return failure.MatchString(text)
+	return failure.MatchString(text) || reportsFailedStatus(text)
+}
+
+// reportsFailedStatus reports whether the tool's own JSON answer has a failed status, at its top
+// level or in its results list. Other places do not count: there the word can belong to data the
+// tool read or printed.
+func reportsFailedStatus(text string) bool {
+	text = text[len(untrustedHeader.FindString(text)):]
+	if !strings.HasPrefix(text, "{") {
+		return false
+	}
+	var answer map[string]any
+	if err := json.NewDecoder(strings.NewReader(text)).Decode(&answer); err != nil {
+		return failedStatus.MatchString(text)
+	}
+	results, _ := answer["results"].([]any)
+	for _, part := range append(results, answer) {
+		fields, _ := part.(map[string]any)
+		if status, _ := fields["status"].(string); failedStatuses[status] {
+			return true
+		}
+	}
+	return false
 }
 
 // Row is one message of the request about to be sent.
@@ -112,6 +149,7 @@ func trimmable(row Row, protectedSkills map[string]bool) bool {
 		floor = MinSkillChars
 	}
 	return row.Role == "tool" &&
+		row.Tool != userAnswerTool &&
 		utf8.RuneCountInString(row.Text) > floor &&
 		!strings.Contains(row.Text, SteerMarker) &&
 		!ReportsFailure(row.Text)

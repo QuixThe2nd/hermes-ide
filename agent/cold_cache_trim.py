@@ -12,6 +12,7 @@ import math
 import re
 from collections import defaultdict
 from functools import partial
+from json import JSONDecoder
 from typing import Any, Dict, List, NamedTuple, Optional
 
 from agent.context_compressor import (
@@ -33,6 +34,7 @@ _MIN_RESULT_CHARS = 4_000
 _KEEP_NEWEST_MESSAGES = 8
 _MIN_SAVED_TOKENS = 2_000
 _SKILL_TOOL = "skill_view"
+_USER_ANSWER_TOOL = "clarify"
 # Fields a tool uses to report its own failure. Quoted inside a JSON string their quotes are escaped,
 # so text a successful call merely printed does not match.
 _FAILURE_RE = re.compile(
@@ -43,6 +45,12 @@ _FAILURE_RE = re.compile(
     r"|\A\s*Error\b",
     re.ASCII,
 )
+# ``status`` values with which a tool says that it did not do its work.
+_FAILED_STATUSES = frozenset({
+    "error", "failed", "timeout", "blocked", "cancelled", "interrupted", "killed", "rejected", "stalled"})
+# For a result that starts as JSON but was cut off, so it does not parse.
+_FAILED_STATUS_RE = re.compile(rf'"status"\s*:\s*"(?:{"|".join(sorted(_FAILED_STATUSES))})"', re.ASCII)
+_UNTRUSTED_HEADER_RE = re.compile(r'\A\s*(?:<untrusted_tool_result source="(?:.+\n)+\n)?')
 
 
 class Row(NamedTuple):
@@ -72,7 +80,23 @@ def cache_expired(lifetime: float, idle_seconds: Optional[float]) -> bool:
 
 
 def reports_failure(text: str) -> bool:
-    return _FAILURE_RE.search(text) is not None
+    return _FAILURE_RE.search(text) is not None or _reports_failed_status(text)
+
+
+def _reports_failed_status(text: str) -> bool:
+    """Whether the tool's own JSON answer has a failed ``status``, at its top level or in its ``results``.
+    Other places do not count: there the word can belong to data the tool read or printed."""
+    start = _UNTRUSTED_HEADER_RE.match(text).end()
+    if not text.startswith("{", start):
+        return False
+    try:
+        answer, _ = JSONDecoder().raw_decode(text, start)
+    except (ValueError, RecursionError):
+        return _FAILED_STATUS_RE.search(text, start) is not None
+    results = answer.get("results")
+    parts = [answer, *(results if isinstance(results, list) else ())]
+    statuses = [part.get("status") for part in parts if isinstance(part, dict)]
+    return any(isinstance(status, str) and status in _FAILED_STATUSES for status in statuses)
 
 
 def select(rows: List[Row], protected_skills: set[str]) -> List[int]:
@@ -84,6 +108,7 @@ def _trimmable(row: Row, protected_skills: set[str]) -> bool:
     is_skill = row.tool == _SKILL_TOOL
     return (
         row.role == "tool"
+        and row.tool != _USER_ANSWER_TOOL
         and isinstance(row.text, str)
         and len(row.text) > (_SKILL_VIEW_PRUNE_MIN_CHARS if is_skill else _MIN_RESULT_CHARS)
         and not (is_skill and row.skill.lower() in protected_skills)
