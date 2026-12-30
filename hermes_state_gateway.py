@@ -13,8 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from hermes_state_common import (
-    _RECOVERABLE_END_REASONS_SQL, _RESET_CHILD_SQL, _RESET_END_REASONS_SQL, _sql_json_extract,
-    _sql_session_last_active)
+    _RECOVERABLE_END_REASONS_SQL, _RESET_CHILD_SQL, _RESET_END_REASONS_SQL, _sql_json_extract)
 
 # Log-record parity with the origin module (caplog tests pin "hermes_state").
 logger = logging.getLogger("hermes_state")
@@ -91,46 +90,6 @@ _PEER_BY_TUPLE_SQL = f"""{_PEER_SELECT_HEAD}                WHERE s.source = ?
                 LIMIT 1
                 """
 
-_ORPHAN_DONOR_COLUMNS = (
-    "d.id, d.session_key, d.chat_id, d.chat_type, d.thread_id, "
-    "d.user_id, d.origin_json, d.display_name, d.end_reason"
-)
-_ORPHANS_SQL = f"""
-                SELECT o.id, o.source, o.user_id, o.started_at,
-                       o.parent_session_id,
-                       {_sql_session_last_active("o")} AS last_active,
-                       (SELECT COUNT(*) FROM messages m
-                         WHERE m.session_id = o.id) AS message_count
-                FROM sessions o
-                WHERE o.session_key IS NULL
-                  AND EXISTS (SELECT 1 FROM messages m
-                               WHERE m.session_id = o.id)
-                  AND COALESCE(o.source, '') != 'tool'
-                  AND {_sql_json_extract('o.model_config', '$._branched_from')} IS NULL
-                  AND {_sql_json_extract('o.model_config', '$._delegate_from')} IS NULL
-                ORDER BY o.started_at ASC
-                """
-_ORPHAN_LINEAGE_DONOR_SQL = f"""
-                        SELECT {_ORPHAN_DONOR_COLUMNS}
-                        FROM sessions d
-                        WHERE d.id = ?
-                          AND d.session_key IS NOT NULL
-                          AND COALESCE(d.source, '') = COALESCE(?, '')
-                        """
-_ORPHAN_CONTIGUITY_DONORS_SQL = f"""
-                        SELECT {_ORPHAN_DONOR_COLUMNS}, {_sql_session_last_active("d")} AS last_active
-                        FROM sessions d
-                        WHERE d.session_key IS NOT NULL
-                          AND d.id != ?
-                          AND COALESCE(d.source, '') = COALESCE(?, '')
-                          AND (COALESCE(d.user_id, '') = ''
-                               OR COALESCE(?, '') = ''
-                               OR d.user_id = ?)
-                          AND {_sql_session_last_active("d")} BETWEEN ? AND ?
-                          AND {_sql_session_last_active("d")} < ?
-                        ORDER BY last_active DESC
-                        LIMIT 2
-                        """
 _OPTIONAL_TABLE_NAMES = ("delivery_obligations",)
 
 
