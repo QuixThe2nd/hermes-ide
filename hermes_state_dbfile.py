@@ -26,7 +26,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from hermes_state_holders import canonical_sqlite_path
 from hermes_state_common import (
-    FTS_REBUILD_DEFERRAL_KEY, stat_db_file_identity as _stat_db_file_identity
+    FTS_REBUILD_DEFERRAL_KEY, count_messages, stat_db_file_identity as _stat_db_file_identity
 )
 
 # Log-record parity with the origin module (caplog tests pin "hermes_state").
@@ -708,7 +708,8 @@ def collect_state_db_stats(db_path: Path) -> Dict[str, Any]:
         stats["freelist_count"] = _int("PRAGMA freelist_count")
         jm = _scalar("PRAGMA journal_mode")
         stats["journal_mode"] = str(jm) if jm is not None else None
-        stats["messages"] = _int("SELECT COUNT(*) FROM messages")
+        with contextlib.suppress(Exception):
+            stats["messages"] = count_messages(conn)
         stats["sessions"] = _int("SELECT COUNT(*) FROM sessions")
         # FTS table presence via sqlite_master (never SELECTs from the
         # virtual tables themselves — a corrupt index must not fail stats).

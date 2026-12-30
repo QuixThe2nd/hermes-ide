@@ -233,6 +233,20 @@ UNDONE_ORIGINAL = -1
 # Kept originals are found through their note, never as somebody's neighbour, newest row or message count.
 NOT_AN_ORIGINAL_SQL = f"compacted NOT IN ({KEPT_ORIGINAL}, {UNDONE_ORIGINAL})"
 
+# Originals are inactive, so the index on (session_id, active) finds them without reading the text of every
+# other message.
+_MESSAGE_COUNT_SQL = (
+    "SELECT (SELECT COUNT(*) FROM messages) - (SELECT COUNT(*) FROM sessions AS s CROSS JOIN messages "
+    f"ON session_id = s.id AND active = 0 WHERE NOT ({NOT_AN_ORIGINAL_SQL}))")
+
+
+def count_messages(conn) -> int:
+    """Number of messages in a store of any version, without the originals that a trim keeps. A store that
+    lacks one of the columns cannot hold an original."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+    sql = _MESSAGE_COUNT_SQL if {"active", "compacted"} <= columns else "SELECT COUNT(*) FROM messages"
+    return int(conn.execute(sql).fetchone()[0])
+
 
 def raise_message_sequence(conn, floor: int) -> None:
     """Give no message an id up to *floor* any more. The ids of deleted messages count as used too: a new

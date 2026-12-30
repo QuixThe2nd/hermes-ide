@@ -804,7 +804,9 @@ def map_lost_and_found_rows(lf_conn: sqlite3.Connection, dest: sqlite3.Connectio
 def stub_missing_parent_sessions(dest: sqlite3.Connection) -> dict[str, Any]:
     """Fabricate clearly-marked placeholder parents for salvaged child rows: children (messages,
     model-usage rows) are NEVER deleted for FK cleanup — a stub parent beats losing the only copy."""
-    result: dict[str, Any] = {"sessions_stubbed": 0, "messages_retained": 0, "usage_rows_retained": 0}
+    # ``messages_retained`` counts rows, ``message_count`` leaves out the originals that a trim keeps.
+    result: dict[str, Any] = {
+        "sessions_stubbed": 0, "messages_retained": 0, "message_count": 0, "usage_rows_retained": 0}
     with _immediate_transaction(dest):
         orphan_ids: dict[str, dict[str, Any]] = {}
         for session_id, first_ts, count, shown in dest.execute(
@@ -831,6 +833,7 @@ def stub_missing_parent_sessions(dest: sqlite3.Connection) -> dict[str, Any]:
             )
             result["sessions_stubbed"] += 1
             result["messages_retained"] += info["rows"]
+            result["message_count"] += info["message_count"]
         result["usage_rows_retained"] = int(dest.execute("SELECT COUNT(*) FROM session_model_usage").fetchone()[0])
 
         # Repair dangling intra-sessions references without deleting rows.

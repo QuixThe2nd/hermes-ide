@@ -222,7 +222,7 @@ def _print_recovery_verdict(report, output, allow_partial) -> int:
         )
         return 0
     if allow_partial and report.get("verified"):
-        counts = report.get("verification", {}).get("table_counts", {})
+        verification = report.get("verification", {})
         if report.get("best_effort"):
             print(
                 f"✓ BEST-EFFORT page-level salvage verified at: {output}\n"
@@ -231,7 +231,8 @@ def _print_recovery_verdict(report, output, allow_partial) -> int:
             )
         else:
             print(f"✓ Partial recovery output verified at: {output}")
-        sessions_n, messages_n = int(counts.get("sessions") or 0), int(counts.get("messages") or 0)
+        sessions_n = int(verification.get("table_counts", {}).get("sessions") or 0)
+        messages_n = int(verification.get("message_count") or 0)
         print(
             f"  Recovered {sessions_n:,} sessions and {messages_n:,} messages.\n"
             "  The active session database was not changed.\n"

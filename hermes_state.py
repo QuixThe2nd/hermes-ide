@@ -82,6 +82,7 @@ from hermes_state_guard import _running_under_pytest
 from hermes_state_common import (  # noqa: F401  (re-exported for back-compat)
     NOT_AN_ORIGINAL_SQL,
     UNDONE_ORIGINAL,
+    count_messages,
     _BRANCH_CHILD_SQL,
     _COMPRESSION_CHILD_SQL,
     _FTS_CJK_TRIGGERS,
@@ -13782,11 +13783,7 @@ class SessionDB(
                 return conn.execute(
                     f"SELECT COUNT(*) FROM messages WHERE session_id = ? AND {NOT_AN_ORIGINAL_SQL}", (session_id,)
                 ).fetchone()[0]
-            # Originals are inactive, so the index on (session_id, active) finds them without reading the
-            # text of every other message.
-            return conn.execute(
-                "SELECT (SELECT COUNT(*) FROM messages) - (SELECT COUNT(*) FROM sessions AS s CROSS JOIN messages "
-                f"ON session_id = s.id AND active = 0 WHERE NOT ({NOT_AN_ORIGINAL_SQL}))").fetchone()[0]
+            return count_messages(conn)
 
     def has_platform_message_id(
         self, session_id: str, platform_message_id: str
