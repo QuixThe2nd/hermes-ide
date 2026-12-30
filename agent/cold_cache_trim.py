@@ -11,15 +11,17 @@ import logging
 import math
 import re
 from collections import defaultdict
+from functools import partial
 from typing import Any, Dict, List, NamedTuple, Optional
 
 from agent.context_compressor import (
     _SKILL_VIEW_PRUNE_MIN_CHARS, ContextCompressor, _collect_protected_skill_names, _estimate_msg_budget_tokens,
     _json_dict, _lean_recovery_stub, _rewritten, _skill_pruned_marker, _tool_calls_by_id,
-    commit_transcript_rewrite, stamp_db_persisted_markers,
+    stamp_db_persisted_markers,
 )
 from agent.conversation_compression import _compression_lock_holder
 from agent.prompt_builder import STEER_MARKER_OPEN
+from hermes_state_trim import TrimTarget
 
 logger = logging.getLogger("agent.turn_context")
 
@@ -118,12 +120,12 @@ def trimming_enabled(agent: Any) -> bool:
 
 
 def trim_old_results(agent: Any, messages: List[Dict[str, Any]]) -> Optional[List[Dict[str, Any]]]:
-    """Commit the trimmed transcript and return the new live list; ``None`` leaves everything unchanged."""
+    """Store the notes and return the new live list; ``None`` leaves everything unchanged."""
     rows = _rows(messages)
     protected = _collect_protected_skill_names(messages, len(messages) - _KEEP_NEWEST_MESSAGES)
     chosen = select(rows, protected)
     db, session_id = getattr(agent, "_session_db", None), agent.session_id
-    if not chosen or not session_id or not callable(getattr(db, "archive_and_compact", None)):
+    if not chosen or not session_id or not callable(getattr(db, "trim_tool_results", None)):
         return None
     # A detached hygiene worker may be compacting this session; its commit must not race this one.
     holder = _compression_lock_holder(agent)
@@ -154,46 +156,66 @@ def _rows(messages: List[Dict[str, Any]]) -> List[Row]:
 def _trim_locked(
     db: Any, session_id: str, holder: str, messages: List[Dict[str, Any]], rows: List[Row], chosen: List[int],
 ) -> Optional[List[Dict[str, Any]]]:
-    # The live list can lack rows, timestamps and platform ids, so the stored rows are what gets rewritten.
-    stored = db.get_messages(session_id)
+    row_ids = _stored_row_ids(messages, db.get_messages(session_id))
+    chosen = [i for i in chosen if i in row_ids]
+    targets = []
+    saved = 0
+    for i in chosen:
+        write_note = partial(note, rows[i].tool, rows[i].skill, len(rows[i].text), session_id)
+        targets.append(TrimTarget(row_ids[i], rows[i].text, write_note))
+        # The id of the kept original is not known yet; any id gives the same estimate.
+        shortened = _rewritten(messages[i], write_note(row_ids[i]))
+        saved += _estimate_msg_budget_tokens(messages[i]) - _estimate_msg_budget_tokens(shortened)
+    if not worth_committing(saved):
+        return None
+
+    trimmed = list(messages)
+    notes = db.trim_tool_results(session_id, targets, lock_holder=holder)
+    for i, target, stored_note in zip(chosen, targets, notes):
+        trimmed[i] = {
+            **_rewritten(messages[i], stored_note["content"]), "_row_id": target.row_id,
+            # Hidden, because the chat history still shows the original there.
+            "display_kind": "hidden", "display_metadata": stored_note["display_metadata"]}
+    stamp_db_persisted_markers([trimmed[i] for i in chosen])
+    logger.info(
+        "Cold-cache trim: replaced %d old tool result(s) with notes, ~%s tokens saved (session %s)",
+        len(chosen), f"{saved:,}", session_id,
+    )
+    return trimmed
+
+
+def _stored_row_ids(messages: List[Dict[str, Any]], stored: List[Dict[str, Any]]) -> Dict[int, int]:
+    """Row id behind each live tool result, by index; results whose row is not certain are left out.
+
+    A live message that knows its row matches that row only. The others match by call id and text, which
+    can fit several rows when a provider reuses ids. Both lists are in chat order, so the earliest and the
+    latest row that fit are looked up in order, and only a result for which they agree has a certain row."""
+    known_ids = {row["id"] for row in stored}
     positions: Dict[tuple, List[int]] = defaultdict(list)
     for position, row in enumerate(stored):
         if row["role"] == "tool" and isinstance(row["content"], str):
             positions[row["tool_call_id"], row["content"]].append(position)
+    fitting: Dict[int, List[int]] = {}
+    for i, msg in enumerate(messages):
+        if msg.get("role") == "tool" and isinstance(msg.get("content"), str):
+            fits = positions.get((msg.get("tool_call_id"), msg["content"]), [])
+            if msg.get("_row_id") in known_ids:
+                fits = [position for position in fits if stored[position]["id"] == msg["_row_id"]]
+            if fits:
+                fitting[i] = fits
 
-    trimmed = list(messages)
-    committed = list(stored)
-    replaced: Dict[int, int] = {}
-    saved = 0
-    for i in reversed(chosen):  # newest first, so repeated calls pair up from the end
-        matches = positions[messages[i].get("tool_call_id"), rows[i].text]
-        if not matches:
-            continue
-        position = matches.pop()
-        text = note(rows[i].tool, rows[i].skill, len(rows[i].text), session_id, stored[position]["id"])
-        # Hidden, because the archived original still shows at its place in the chat history.
-        trimmed[i] = {**_rewritten(messages[i], text), "display_kind": "hidden"}
-        committed[position] = {**_rewritten(stored[position], text), "display_kind": "hidden"}
-        replaced[i] = position
-        saved += _estimate_msg_budget_tokens(messages[i]) - _estimate_msg_budget_tokens(trimmed[i])
-    if not worth_committing(saved):
-        return None
-
-    old_ids = [row["id"] for row in stored]
-    if not commit_transcript_rewrite(
-        db, session_id, committed, "Cold-cache trim", watermark=max(old_ids), lock_holder=holder,
-    ):
-        return None
-    # The commit re-inserted every row under a new id.
-    new_ids = dict(zip(old_ids, (row["_row_id"] for row in committed)))
-    for i, msg in enumerate(trimmed):
-        if i in replaced:
-            msg["_row_id"] = new_ids[old_ids[replaced[i]]]
-        elif msg.get("_row_id") in new_ids:
-            msg["_row_id"] = new_ids[msg["_row_id"]]
-    stamp_db_persisted_markers([trimmed[i] for i in replaced])
-    logger.info(
-        "Cold-cache trim: replaced %d old tool result(s) with notes, ~%s tokens saved (session %s)",
-        len(replaced), f"{saved:,}", session_id,
-    )
-    return trimmed
+    earliest: Dict[int, int] = {}
+    taken = -1
+    for i, fits in fitting.items():
+        position = next((position for position in fits if position > taken), None)
+        if position is not None:
+            earliest[i] = taken = position
+    row_ids: Dict[int, int] = {}
+    taken = len(stored)
+    for i, fits in reversed(fitting.items()):
+        position = next((position for position in reversed(fits) if position < taken), None)
+        if position is not None:
+            taken = position
+            if earliest.get(i) == position:
+                row_ids[i] = stored[position]["id"]
+    return row_ids

@@ -32,6 +32,8 @@ import unittest.mock
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__)))))
@@ -39,6 +41,8 @@ SERVER_PY = os.path.join(REPO, "plugins", "mission_control", "server.py")
 
 sys.path.insert(0, REPO)
 
+from agent.cold_cache_trim import trim_old_results  # noqa: E402
+from hermes_state import SessionDB  # noqa: E402
 from hermes_state_common import SCHEMA_SQL  # noqa: E402
 
 SESSION_SCHEMA = SCHEMA_SQL
@@ -271,6 +275,40 @@ class TestCursorDiscipline(FeedBarrierCase):
         self.assertEqual(every.count("written between polls"), 1)
         self.assertEqual(every.count("first message"), 1)
         self.assertTrue(barrier.fired)
+
+
+class TestTrimmedToolResults(FeedBarrierCase):
+    """Shortening old tool results for the model changes nothing in the feed."""
+
+    def test_a_trimmed_result_still_shows_its_original_once(self):
+        db = SessionDB(Path(self.db))
+        now, rows = time.time(), []
+        for n in range(5):
+            rows += [
+                {"role": "user", "content": "question %d" % n},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "call_%d" % n, "type": "function", "function": {
+                        "name": "terminal", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "call_%d" % n,
+                 "tool_name": "terminal",
+                 "content": "output %d\n" % n * (3000 if n == 0 else 1)},
+                {"role": "assistant", "content": "answer %d" % n},
+            ]
+        for n, row in enumerate(rows):
+            row["timestamp"] = now - 100 + n
+        db.replace_messages(SID, rows)
+        first = db.get_messages(SID)[0]["id"]
+        before = [self.feed(after)["messages"] for after in (0, first)]
+
+        trimmed = trim_old_results(
+            SimpleNamespace(_session_db=db, session_id=SID),
+            [*db.get_messages_as_conversation(SID),
+             {"role": "user", "content": "go on"}])
+        db.close()
+
+        self.assertNotEqual(trimmed[2]["content"], rows[2]["content"])
+        self.assertEqual(
+            [self.feed(after)["messages"] for after in (0, first)], before)
 
 
 if __name__ == "__main__":

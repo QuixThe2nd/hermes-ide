@@ -78,7 +78,9 @@ CREATE TABLE messages (
   timestamp REAL NOT NULL,
   finish_reason TEXT,
   active INTEGER NOT NULL DEFAULT 1,
-  display_kind TEXT
+  compacted INTEGER NOT NULL DEFAULT 0,
+  display_kind TEXT,
+  display_metadata TEXT
 );
 """
 

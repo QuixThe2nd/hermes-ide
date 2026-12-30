@@ -168,6 +168,7 @@ from hermes_state_gateway import SessionGatewayMixin, _COMPRESSION_LINEAGE_CTE
 from hermes_state_maintenance import SessionMaintenanceMixin
 from hermes_state_usage import SessionUsageMixin
 from hermes_state_titles import SessionTitlesMixin
+from hermes_state_trim import NOT_AN_ORIGINAL_SQL, SessionTrimMixin
 
 try:  # Hard dependency, but tolerate scaffold-phase imports before pip install.
     import psutil
@@ -3656,6 +3657,7 @@ class SessionDB(
     SessionUsageMixin,
     SessionTitlesMixin,
     SessionMessagesMixin,
+    SessionTrimMixin,
     SessionRewindMixin,
     SessionProfileRepairMixin,
     SessionPortabilityMixin,
@@ -12106,6 +12108,7 @@ class SessionDB(
                     and session["end_reason"] == "compression"
                 ):
                     raise CompressionSessionClosedError(session_id)
+            originals = self._live_originals(conn, session_id) if active_only or archive_dropped else set()
             if archive_dropped:
                 # Content-preserving UPDATE: the rows keep their FTS entries
                 # (the messages_fts triggers fire on INSERT / DELETE / UPDATE
@@ -12133,6 +12136,7 @@ class SessionDB(
                 "UPDATE sessions SET message_count = ?, tool_call_count = ? WHERE id = ?",
                 (total_messages, total_tool_calls, session_id),
             )
+            self._hide_undone_originals(conn, session_id, originals)
 
         self._execute_write(_do)
 
@@ -12517,6 +12521,8 @@ class SessionDB(
             rows = self._read_all(sql, params)
             if latest:
                 rows.reverse()
+        if include_compacted and not include_inactive:
+            rows = self._with_originals_shown(rows, collapses_copies=False)
         return [self._row_to_message_dict(row, warn_context="get_messages", summary_flag=True) for row in rows]
 
     def find_pr_url_messages(self, session_ids: List[str]) -> List[Dict[str, Any]]:
@@ -12573,30 +12579,28 @@ class SessionDB(
             window = 0
         with self._read_ctx() as conn:
             # Confirm the anchor exists in this session.
-            anchor_exists = conn.execute(
-                "SELECT 1 FROM messages WHERE id = ? AND session_id = ? LIMIT 1",
+            anchor = conn.execute(
+                "SELECT * FROM messages WHERE id = ? AND session_id = ?",
                 (around_message_id, session_id),
             ).fetchone()
-            if not anchor_exists:
+            if anchor is None:
                 return {"window": [], "messages_before": 0, "messages_after": 0}
 
-            # Two queries: anchor + before (DESC, take window+1), and after
-            # (ASC, take window). Final order is id ASC.
+            position = self._display_position(conn, anchor)
             before_rows = conn.execute(
                 "SELECT * FROM messages "
-                "WHERE session_id = ? AND id <= ? "
+                f"WHERE session_id = ? AND id < ? AND {NOT_AN_ORIGINAL_SQL} "
                 "ORDER BY id DESC LIMIT ?",
-                (session_id, around_message_id, window + 1),
+                (session_id, position, window),
             ).fetchall()
             after_rows = conn.execute(
                 "SELECT * FROM messages "
-                "WHERE session_id = ? AND id > ? "
+                f"WHERE session_id = ? AND id > ? AND {NOT_AN_ORIGINAL_SQL} "
                 "ORDER BY id ASC LIMIT ?",
-                (session_id, around_message_id, window),
+                (session_id, position, window),
             ).fetchall()
 
-        # before_rows is DESC; reverse so it's ASC, then concatenate after_rows.
-        rows = list(reversed(before_rows)) + list(after_rows)
+        rows = self._with_originals_shown([*reversed(before_rows), anchor, *after_rows], collapses_copies=False)
         result = []
         for row in rows:
             msg = dict(row)
@@ -12614,14 +12618,10 @@ class SessionDB(
                 msg["display_metadata"] = self._decode_display_metadata(msg["display_metadata"])
             result.append(msg)
 
-        # before_rows includes the anchor itself; subtract 1 for the count of
-        # messages strictly before the anchor in the returned slice.
-        messages_before = max(0, len(before_rows) - 1)
-        messages_after = len(after_rows)
         return {
             "window": result,
-            "messages_before": messages_before,
-            "messages_after": messages_after,
+            "messages_before": len(before_rows),
+            "messages_after": len(after_rows),
         }
 
     def resolve_resume_session_id(self, session_id: str) -> str:
@@ -12779,7 +12779,7 @@ class SessionDB(
             ).fetchall()
 
         if include_compacted:
-            rows = self._dedupe_display_generations(rows)
+            rows = self._dedupe_display_generations(self._with_originals_shown(rows, collapses_copies=True))
 
         return self._rows_to_conversation(
             rows,
@@ -13059,7 +13059,7 @@ class SessionDB(
             include_summary_markers=True,
         )
         display_history = self._rows_to_conversation(
-            self._dedupe_display_generations(rows),
+            self._dedupe_display_generations(self._with_originals_shown(rows, collapses_copies=True)),
             session_id=session_id,
             include_ancestors=True,
             repair_alternation=False,
@@ -13238,7 +13238,7 @@ class SessionDB(
                 "ORDER BY id",
                 tuple(session_ids),
             ).fetchall()
-        rows = self._dedupe_display_generations(rows)
+        rows = self._dedupe_display_generations(self._with_originals_shown(rows, collapses_copies=True))
         ancestor_ids = {
             int(row["id"])
             for row in rows
@@ -13577,6 +13577,7 @@ class SessionDB(
                     f"UPDATE messages SET active = 0 WHERE id IN ({placeholders})",
                     ids,
                 )
+                self._hide_undone_originals(conn, session_id, self._originals_of_rows(conn, ids))
             if replacement is not None:
                 self._insert_message_rows(conn, session_id, [replacement])
                 inserted = conn.execute("SELECT last_insert_rowid()").fetchone()
@@ -13630,7 +13631,7 @@ class SessionDB(
         def _do(conn):
             cursor = conn.execute(
                 "SELECT id FROM messages "
-                "WHERE session_id = ? AND id >= ? AND active = 0",
+                f"WHERE session_id = ? AND id >= ? AND active = 0 AND {NOT_AN_ORIGINAL_SQL}",
                 (session_id, since_message_id),
             )
             ids = [r[0] for r in cursor.fetchall()]
@@ -13640,6 +13641,7 @@ class SessionDB(
                     f"UPDATE messages SET active = 1 WHERE id IN ({placeholders})",
                     ids,
                 )
+                self._restore_undone_originals(conn, session_id, self._originals_of_rows(conn, ids))
             return len(ids)
 
         return self._execute_write(_do)
@@ -14909,13 +14911,14 @@ class SessionDB(
             ):
                 raise CompressionSessionClosedError(session_id)
             if ids:
-                placeholders = ",".join("?" for _ in ids)
-                conn.execute(
-                    "UPDATE messages SET active = 0 "
-                    f"WHERE session_id = ? AND active = 1 AND role = 'tool' "
-                    f"AND tool_call_id IN ({placeholders})",
+                superseded = [row[0] for row in conn.execute(
+                    "SELECT id FROM messages WHERE session_id = ? AND active = 1 AND role = 'tool' "
+                    f"AND tool_call_id IN ({_placeholders(ids)})",
                     (session_id, *ids),
-                )
+                )]
+                conn.execute(
+                    f"UPDATE messages SET active = 0 WHERE id IN ({_placeholders(superseded)})", superseded)
+                self._hide_undone_originals(conn, session_id, self._originals_of_rows(conn, superseded))
             if rows:
                 self._insert_message_rows(conn, session_id, rows)
             conn.execute(

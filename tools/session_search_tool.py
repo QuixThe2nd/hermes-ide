@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Union
 
 from hermes_state_common import _BOUNDARY_END_REASONS
+from hermes_state_trim import KEPT_ORIGINAL
 
 # Hidden from browsing/searching — integrations (HERMES_SESSION_SOURCE=tool), delegate
 # subagent runs and historical kanban workers are not the user's history.
@@ -222,9 +223,9 @@ def _get_message_storage_state(db, message_id) -> Optional[Dict[str, Any]]:
 
 
 def _is_compacted_state(state: Optional[Dict[str, Any]]) -> bool:
-    """Compaction archives are ``active=0, compacted=1``; rewind/undo rows are
-    ``active=0, compacted=0`` and must stay hidden."""
-    return state is not None and state["active"] == 0 and state["compacted"] == 1
+    """Compaction archives (``compacted=1``) and the kept originals of trimmed tool results left live
+    context; rewind/undo rows are ``active=0`` with any other value and must stay hidden."""
+    return state is not None and state["active"] == 0 and state["compacted"] in (1, KEPT_ORIGINAL)
 
 
 def _is_compacted_message(db, message_id) -> bool:
@@ -562,10 +563,13 @@ def _scroll(db, session_id: str, around_message_id: int, window: int = 5,
             session_meta = _get_session_meta(db, owning) or session_meta
     if not messages:
         return tool_error(f"around_message_id {around_message_id} not in session_id {session_id}", success=False)
+    shaped = [_shape_message(m, anchor_id=around_message_id) for m in messages]
+    # The note of a trimmed tool result promises its exact text, so that text keeps its ANSI codes.
+    exact = {m["id"]: m["content"] for m in messages if m.get("compacted") == KEPT_ORIGINAL}
     return _ok(
         mode="scroll", session_id=session_id, around_message_id=around_message_id,
         session_meta=_session_meta_block(session_meta), window=window,
-        messages=[_shape_message(m, anchor_id=around_message_id) for m in messages],
+        messages=[{**m, "content": exact.get(m["id"], m["content"])} for m in shaped],
         messages_before=view.get("messages_before", 0), messages_after=view.get("messages_after", 0),
         hint=("Scroll forward: re-call with around_message_id = the LAST message's "
               "id; backward: the FIRST message's id (the boundary message repeats "

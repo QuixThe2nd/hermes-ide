@@ -296,9 +296,10 @@ class SessionMessagesMixin:
         rows = conn.execute(sql, params).fetchall()
         return [int(r["id"]) for r in rows], sum(_tool_calls_len(r["tool_calls"]) for r in rows)
 
-    def _clone_message_rows(self, conn, tail_ids: List[int], *, session_id: Optional[str] = None) -> None:
-        """Pure-SQL clone of *tail_ids* as fresh live rows (new id/display order, active=1, compacted=0;
-        message payload columns stay byte-exact and FTS triggers index the clones), into *session_id* when given."""
+    def _clone_message_rows(self, conn, tail_ids: List[int], *, session_id: Optional[str] = None,
+                            active: int = 1, compacted: int = 0) -> None:
+        """Pure-SQL clone of *tail_ids* as fresh rows, live by default (new id/display order; message payload
+        columns stay byte-exact and FTS triggers index the clones), into *session_id* when given."""
         retarget = session_id is not None
         # A clone is a newly positioned display generation. Copy its indexed
         # identity, but let the insert trigger assign order from rows that are
@@ -307,9 +308,9 @@ class SessionMessagesMixin:
         col_list = ", ".join(c for c in self._message_column_names(conn) if c not in skip)
         conn.execute(
             f"INSERT INTO messages ({col_list}, {'session_id, ' if retarget else ''}active, compacted) "
-            f"SELECT {col_list}, {'?, ' if retarget else ''}1, 0 FROM messages "
+            f"SELECT {col_list}, {'?, ' if retarget else ''}?, ? FROM messages "
             f"WHERE id IN ({_placeholders(tail_ids)}) ORDER BY id",
-            [session_id, *tail_ids] if retarget else tail_ids)
+            [*([session_id] if retarget else []), active, compacted, *tail_ids])
 
     def set_message_api_content(
         self, session_id: str, row_id: int, content: Any, api_content: str

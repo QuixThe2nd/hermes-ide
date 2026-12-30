@@ -74,7 +74,7 @@ def _read_rows(store: Any, session_id: str) -> Tuple[str, List[Row]]:
         _row(message, bool(message["active"]) and part == tip)
         for part in db.get_compression_lineage(tip)
         for message in db.get_messages(part, include_inactive=True)
-        if message["active"] or message["compacted"]]
+        if message["active"] or message["compacted"] == 1]
 
 
 async def _restore_records(adapter: Any, records: List[list]) -> None:

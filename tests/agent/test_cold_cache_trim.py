@@ -15,6 +15,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent.cold_cache_trim import trim_old_results
+from hermes_state_timeline import get_session_messages_around
 from tests.agent.test_api_content_sidecar import _chat_requests, _tc_resp, _text_resp, wire_env  # noqa: F401
 from tests.agent.test_codex_app_server_persist import _make_turn
 from tools.session_search_tool import session_search
@@ -49,16 +51,22 @@ _RESULTS = [result for _, _, result in _ROUNDS]
 
 
 def _seed(env, idle: float) -> None:
-    """Store a finished chat whose last reply is ``idle`` seconds old."""
+    _store(env, [[(f"call_{n}", *call)] for n, call in enumerate(_ROUNDS)], idle)
+
+
+def _store(env, rounds, idle: float = _HOUR) -> None:
+    """Store a finished chat whose last reply is ``idle`` seconds old. A round is a question, one assistant
+    message with the given (id, tool, args, result) calls, their results and an answer."""
     _, _, db, sid = env
     rows: list = []
-    for n, (tool, args, result) in enumerate(_ROUNDS):
-        call = {"id": f"call_{n}", "type": "function", "function": {"name": tool, "arguments": json.dumps(args)}}
+    for n, calls in enumerate(rounds):
         rows += [
             {"role": "user", "content": f"question {n}", "platform_message_id": f"p{n}"},
-            {"role": "assistant", "content": "", "tool_calls": [call], "reasoning": "why", "finish_reason": "tool_calls"},
-            {"role": "tool", "content": result, "tool_call_id": f"call_{n}", "tool_name": tool,
-             "api_content": f"{result}\n\nmachine note"},
+            {"role": "assistant", "content": "", "reasoning": "why", "finish_reason": "tool_calls", "tool_calls": [
+                {"id": call_id, "type": "function", "function": {"name": tool, "arguments": json.dumps(args)}}
+                for call_id, tool, args, _ in calls]},
+            *({"role": "tool", "content": result, "tool_call_id": call_id, "tool_name": tool,
+               "api_content": _whole(result)} for call_id, tool, _, result in calls),
             {"role": "assistant", "content": f"answer {n}", "token_count": n},
         ]
     last_reply = time.time() - idle
@@ -66,6 +74,10 @@ def _seed(env, idle: float) -> None:
         row["timestamp"] = last_reply - back
     db.create_session(sid, source="cli")
     db.replace_messages(sid, rows)
+
+
+def _small_rounds(first: int, count: int) -> list:
+    return [[(f"call_{n}", "read_file", {"path": f"s{n}"}, "small")] for n in range(first, first + count)]
 
 
 def _sql(env, statement: str, *params) -> None:
@@ -124,6 +136,43 @@ def _noted(request) -> list:
 
 def _whole(result: str) -> str:
     return f"{result}\n\nmachine note"
+
+
+def _trim(env, session_id=None, history=None):
+    """Shorten the stored chat as the start of a cold turn does, without running the turn."""
+    _, _, db, sid = env
+    agent = SimpleNamespace(_session_db=db, session_id=session_id or sid)
+    history = history or db.get_messages_as_conversation(agent.session_id)
+    return trim_old_results(agent, [*history, {"role": "user", "content": "continue with deploy"}])
+
+
+def _rows(env) -> dict:
+    with env[2]._read_ctx() as conn:
+        return {row["id"]: dict(row) for row in conn.execute("SELECT * FROM messages ORDER BY id")}
+
+
+def _shown(env) -> list:
+    """The chat as each display reader returns it, without its hidden rows and the row ids."""
+    _, _, db, sid = env
+    page = db.get_messages(sid, include_compacted=True)
+    readers = [
+        page,
+        db.get_messages_as_conversation(sid, include_compacted=True),
+        db.get_resume_conversations(sid)[1],
+        get_session_messages_around(db, sid, page[0]["id"], limit=200)["messages"],
+    ]
+    return [[
+        {k: v for k, v in m.items() if k not in ("id", "active", "compacted", "display_order")}
+        for m in messages if m.get("display_kind") != "hidden"] for messages in readers]
+
+
+def _recover(env, text: str, current_session_id=None):
+    """The text the call named in a note returns."""
+    [(session_id, row_id)] = _NOTE.findall(text)
+    found = json.loads(session_search(
+        db=env[2], current_session_id=current_session_id or env[3], session_id=session_id,
+        around_message_id=int(row_id), window=1))
+    return next((m["content"] for m in found.get("messages", []) if m["id"] == int(row_id)), found)
 
 
 @pytest.mark.parametrize("restarted, trimmed", [(True, {0, 4}), (False, {0, 4, 5})])
@@ -230,27 +279,180 @@ def test_later_resumes_replay_the_notes_and_never_trim_them_again(wire_env):  # 
     assert [n for n, text in enumerate(after) if _NOTE.search(text)] == [0, 4, 5]
     assert (after[0], after[4], after[6]) == (before[0], before[4], _whole(_RESULTS[6]))
 
-    _, _, db, sid = wire_env
     for n in (0, 4, 5):
-        [(session_id, row_id)] = _NOTE.findall(after[n])
-        found = json.loads(session_search(
-            db=db, current_session_id=sid, session_id=session_id, around_message_id=int(row_id), window=1))
-        assert [m["content"] for m in found["messages"] if m["id"] == int(row_id)] == [_RESULTS[n]]
+        assert _recover(wire_env, after[n]) == _RESULTS[n]
+
+
+@pytest.mark.parametrize("same_id", [True, False])
+def test_a_note_lands_on_the_row_it_describes(wire_env, same_id):  # noqa: F811
+    """Some providers reuse call ids, so two rounds can hold the same id and the same text."""
+    _store(wire_env, [
+        [("call_0" if same_id else f"call_{n}", "terminal", {"command": f"c{n}"},
+          _big("same file") if n in (0, 4) else "small")] for n in range(5)])
+    [first], _ = _run(wire_env)
+    [second], _ = _run(wire_env, "go on")
+    assert _noted(first) == [0]
+    assert _sent(second)[:len(_sent(first))] == _sent(first)
+
+
+@pytest.mark.parametrize("row_ids, noted, stored", [("none", [1], [2]), ("foreign", [1], [2]), ("own", [0, 1], [0, 2])])
+def test_a_result_that_fits_two_stored_rows_stays_whole(wire_env, row_ids, noted, stored):  # noqa: F811
+    """The live history lacks one of two equal rounds; only row ids tell which one it still has."""
+    same = [("call_0", "terminal", {"command": "make"}, _big("same"))]
+    _store(wire_env, [same, same, [("call_2", "read_file", {"path": "b"}, _big("other"))], *_small_rounds(3, 4)])
+    _, _, db, sid = wire_env
+    history = db.get_messages_as_conversation(sid, include_row_ids=row_ids != "none")
+    del history[4:8]
+    if row_ids == "foreign":
+        for message in history:
+            message["_row_id"] += 10_000
+    assert _noted({"messages": _trim(wire_env, history=history)}) == noted
+    results = [m["content"] for m in db.get_messages(sid) if m["role"] == "tool"]
+    assert [n for n, text in enumerate(results) if _NOTE.search(text)] == stored
 
 
 def test_the_rewrite_changes_only_the_trimmed_rows(wire_env):  # noqa: F811
-    def stored():
-        with wire_env[2]._read_ctx() as conn:
-            rows = conn.execute("SELECT * FROM messages WHERE active = 1 ORDER BY id").fetchall()
-        return [{k: r[k] for k in r.keys() if k not in ("id", "display_order")} for r in rows]
+    def hits():
+        return {word: sorted((hit["timestamp"], hit["role"], hit["snippet"]) for hit in db.search_messages(word))
+                for word in ("answer", "question", "old")}
 
     _seed(wire_env, _HOUR)
-    before = stored()
+    _, _, db, sid = wire_env
+    before, hits_before = _rows(wire_env), hits()
+    assert all(hits_before.values())
     _run(wire_env)
-    after = stored()
-    assert len(after) == len(before) + 2
-    changed = {n: {k for k in old if old[k] != new[k]} for n, (old, new) in enumerate(zip(before, after)) if old != new}
-    assert changed == dict.fromkeys((2, 18), {"content", "api_content", "display_kind", "display_identity"})
+    db.get_messages(sid, include_compacted=True)  # a content change clears display_order until the next display read
+    after = _rows(wire_env)
+    results = [row_id for row_id, row in before.items() if row["role"] == "tool"]
+    changed = {
+        row_id: {k for k in row if row[k] != after[row_id][k]} for row_id, row in before.items() if row != after[row_id]}
+    assert changed == dict.fromkeys(
+        (results[0], results[4]), {"content", "api_content", "display_kind", "display_identity", "display_metadata"})
+
+    # Besides the question and answer of this turn, the only new rows are the two originals.
+    kept = [row for row_id, row in after.items() if row_id not in before and not row["active"]]
+    own = {"id", "active", "compacted", "display_order"}
+    assert [{k: v for k, v in row.items() if k not in own} for row in kept] == [
+        {k: v for k, v in before[row_id].items() if k not in own} for row_id in (results[0], results[4])]
+    assert len(after) == len(before) + 4
+    assert hits() == hits_before
+    assert db.get_session(sid)["message_count"] == len(before) + 2
+
+
+def test_the_chat_history_looks_the_same_after_a_trim(wire_env):  # noqa: F811
+    _seed(wire_env, _HOUR)
+    before = _shown(wire_env)
+    [request], _ = _run(wire_env)
+    assert _noted(request) == [0, 4]
+    assert [shown[:-2] for shown in _shown(wire_env)] == before
+
+
+def test_an_original_shows_once_when_a_copy_was_archived_before(wire_env):  # noqa: F811
+    """A pressure prune archives the whole chat and stores it again."""
+    _seed(wire_env, _HOUR)
+    _, _, db, sid = wire_env
+    db.archive_and_compact(sid, db.get_messages(sid))
+    before = _shown(wire_env)
+    assert _noted({"messages": _trim(wire_env)}) == [0, 4]
+    assert _shown(wire_env) == before
+
+
+def test_an_original_shows_once_when_the_parent_session_has_it_too(wire_env):  # noqa: F811
+    _seed(wire_env, _HOUR)
+    _, _, db, sid = wire_env
+    db.end_session(sid, "compression")
+    db.create_session("sess-child", source="cli", parent_session_id=sid)
+    db.replace_messages("sess-child", db.get_messages(sid))
+
+    def shown():
+        return [m for m in db.get_resume_conversations("sess-child")[1] if m.get("display_kind") != "hidden"]
+
+    before = shown()
+    assert _noted({"messages": _trim(wire_env, "sess-child")}) == [0, 4]
+    assert shown() == before
+
+
+@pytest.mark.parametrize("undone", [4, 6])
+@pytest.mark.parametrize("way", ["undo", "retry"])
+def test_an_undo_hides_its_own_turns_and_no_earlier_original(wire_env, way, undone):  # noqa: F811
+    """Round 4 was trimmed and round 6 was not; the original of round 0 has to survive both."""
+    _seed(wire_env, _HOUR)
+    _, _, db, sid = wire_env
+    shown = _shown(wire_env)
+    trimmed = {"messages": _trim(wire_env)}
+    assert _noted(trimmed) == [0, 4]
+    if way == "undo":
+        db.rewind_user_turn(sid, undone)
+    else:
+        db.replace_messages(sid, db.get_messages_as_conversation(sid)[:4 * undone], active_only=True)
+
+    assert [_roles_and_texts(messages) for messages in _shown(wire_env)] == [
+        _roles_and_texts(messages[:4 * undone]) for messages in shown]
+    assert len(db.search_messages('"old skill"')) == (undone > 4)
+    assert not db.search_messages('"recent 2"') and not db.search_messages('"question 6"')
+    for n in (0, 4)[:1 if undone == 4 else 2]:
+        assert _recover(wire_env, _results(trimmed)[n]) == _RESULTS[n]
+
+
+def _roles_and_texts(messages) -> list:
+    return [(m["role"], m["content"]) for m in messages]
+
+
+def test_a_restored_turn_shows_its_original_again(wire_env):  # noqa: F811
+    _seed(wire_env, _HOUR)
+    _, _, db, sid = wire_env
+    trimmed = _trim(wire_env)
+    before = _shown(wire_env)
+    db.rewind_user_turn(sid, 4)
+    db.restore_rewound(sid, next(row_id for row_id, row in _rows(wire_env).items() if row["content"] == "question 4"))
+    assert _shown(wire_env) == before
+    assert _recover(wire_env, _results({"messages": trimmed})[4]) == _RESULTS[4]
+
+
+@pytest.mark.parametrize("later", ["compacted", "rotated"])
+def test_a_note_still_recovers_after_a_full_compaction(wire_env, later):  # noqa: F811
+    _seed(wire_env, _HOUR)
+    _, _, db, sid = wire_env
+    trimmed = {"messages": _trim(wire_env)}
+    assert _noted(trimmed) == [0, 4]
+    current = sid
+    if later == "compacted":
+        stored = db.get_messages(sid)
+        summary = {"role": "user", "content": "summary of the chat", "_compressed_summary": True}
+        db.archive_and_compact(sid, [summary, *stored[-4:]], tail_count=4, watermark=stored[-1]["id"])
+    else:
+        current = "sess-child"
+        db.end_session(sid, "compression")
+        db.create_session(current, source="cli", parent_session_id=sid)
+    for n in (0, 4):
+        assert _recover(wire_env, _results(trimmed)[n], current) == _RESULTS[n]
+
+
+def test_a_note_recovers_terminal_colors_exactly(wire_env):  # noqa: F811
+    colored = "\x1b[31mred\x1b[0m " * 1500
+    _store(wire_env, [[("call_0", "terminal", {"command": "make"}, colored)], *_small_rounds(1, 4)])
+    trimmed = {"messages": _trim(wire_env)}
+    assert _noted(trimmed) == [0]
+    assert _recover(wire_env, _results(trimmed)[0]) == colored
+
+
+def test_searches_and_windows_return_the_same_text_after_a_trim(wire_env):  # noqa: F811
+    _seed(wire_env, _HOUR)
+    _, _, db, sid = wire_env
+    question = db.get_messages(sid)[0]["id"]
+
+    def texts():
+        found = [json.loads(session_search(db=db, current_session_id="another", detail="full", **query)) for query in (
+            {"query": "answer"}, {"query": "old", "role_filter": "tool"},
+            {"session_id": sid, "around_message_id": question})]
+        return [
+            [_roles_and_texts(part.get(key) or []) for part in (answer, *answer.get("results", []))
+             for key in ("bookend_start", "messages", "bookend_end")] for answer in found]
+
+    before = texts()
+    assert all(any(parts) for parts in before)
+    assert _noted({"messages": _trim(wire_env)}) == [0, 4]
+    assert texts() == before
 
 
 def test_a_trimmed_file_can_be_read_again(wire_env, tmp_path):  # noqa: F811
@@ -273,12 +475,13 @@ def test_a_trimmed_file_can_be_read_again(wire_env, tmp_path):  # noqa: F811
 def _assert_untouched(env, **kwargs) -> None:
     _, _, db, sid = env
     before = [m["id"] for m in db.get_messages(sid)]
-    [request], _ = _run(env, **kwargs)
+    [request], result = _run(env, **kwargs)
     assert _results(request) == [_whole(r) for r in _RESULTS]
     assert [m["id"] for m in db.get_messages(sid)][:len(before)] == before
+    return result
 
 
-@pytest.mark.parametrize("breakage", ["commit raises", "store cannot archive", "compression in progress"])
+@pytest.mark.parametrize("breakage", ["trim raises", "store cannot trim", "compression in progress"])
 def test_a_failed_commit_sends_the_originals(wire_env, monkeypatch, breakage):  # noqa: F811
     _, _, db, sid = wire_env
     _seed(wire_env, _HOUR)
@@ -289,8 +492,93 @@ def test_a_failed_commit_sends_the_originals(wire_env, monkeypatch, breakage):  
     if breakage == "compression in progress":
         assert db.try_acquire_compression_lock(sid, "other-process")
     else:
-        monkeypatch.setattr(db, "archive_and_compact", fail if breakage == "commit raises" else None)
+        monkeypatch.setattr(db, "trim_tool_results", fail if breakage == "trim raises" else None)
     _assert_untouched(wire_env)
+
+
+@pytest.mark.parametrize("write", ["INSERT", "UPDATE"])
+def test_an_error_on_the_last_row_changes_no_row(wire_env, write):  # noqa: F811
+    _seed(wire_env, _HOUR)
+    _sql(wire_env, f"CREATE TRIGGER full_disk BEFORE {write} ON messages WHEN new.tool_call_id = 'call_4' "
+                   "BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+    before = _rows(wire_env)
+    assert _trim(wire_env) is None
+    assert _rows(wire_env) == before
+    assert wire_env[2].get_compression_lock_holder(wire_env[3]) is None
+
+
+def _before_the_commit(monkeypatch, env, statement: str, *params) -> None:
+    """Let another process write once, after the trim has read the stored chat."""
+    _, _, db, sid = env
+    read = db.get_messages
+
+    def read_then_write(*args, **kwargs):
+        found = read(*args, **kwargs)
+        if db.get_compression_lock_holder(sid):
+            monkeypatch.undo()
+            _sql(env, statement, *params)
+        return found
+
+    monkeypatch.setattr(db, "get_messages", read_then_write)
+
+
+@pytest.mark.parametrize("statement", [
+    "UPDATE messages SET active = 0 WHERE tool_call_id = 'call_4'",
+    "UPDATE messages SET content = content || ' more' WHERE tool_call_id = 'call_4' AND role = 'tool'",
+    "UPDATE compression_locks SET holder = 'another process'",
+    "UPDATE compression_locks SET expires_at = 1",
+], ids=["turn undone", "text changed", "lock taken", "lock expired"])
+def test_a_trim_that_was_overtaken_changes_nothing(wire_env, monkeypatch, statement):  # noqa: F811
+    _seed(wire_env, _HOUR)
+    before = _rows(wire_env)
+    _before_the_commit(monkeypatch, wire_env, statement)
+    assert _trim(wire_env) is None
+    after = _rows(wire_env)
+    results = [row_id for row_id, row in before.items() if row["role"] == "tool"]
+    assert after.keys() == before.keys()
+    assert after[results[0]] == before[results[0]] and not _NOTE.search(after[results[4]]["content"])
+
+
+def test_a_message_stored_during_the_trim_stays_live(wire_env, monkeypatch):  # noqa: F811
+    _seed(wire_env, _HOUR)
+    _, _, db, sid = wire_env
+    _before_the_commit(
+        monkeypatch, wire_env, "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, 'user', ?, ?)",
+        sid, "from elsewhere", time.time())
+    ids = [m["id"] for m in db.get_messages(sid)]
+    assert _noted({"messages": _trim(wire_env)}) == [0, 4]
+    stored = db.get_messages(sid)
+    assert [m["id"] for m in stored[:-1]] == ids and stored[-1]["content"] == "from elsewhere"
+
+
+def test_a_stored_result_with_other_text_is_left_alone(wire_env):  # noqa: F811
+    _seed(wire_env, _HOUR)
+    history = wire_env[2].get_messages_as_conversation(wire_env[3])
+    _sql(wire_env, "UPDATE messages SET content = content || ' altered' WHERE role = 'tool'")
+    _assert_untouched(wire_env, history=history)
+
+
+def test_live_messages_keep_naming_their_stored_rows(wire_env):  # noqa: F811
+    _seed(wire_env, _HOUR)
+    _, _, db, sid = wire_env
+    history = db.get_messages_as_conversation(sid, include_row_ids=True)
+    [request], result = _run(wire_env, history=history)
+    assert _noted(request) == [0, 4]
+    named = {m["_row_id"]: (m["role"], m["content"]) for m in result["messages"] if "_row_id" in m}
+    assert len(named) >= len(history)
+    assert named.items() <= {m["id"]: (m["role"], m["content"]) for m in db.get_messages(sid)}.items()
+
+
+def test_an_agent_built_from_a_toolset_can_trim(wire_env):  # noqa: F811
+    """The other tests set the tool names by hand."""
+    _seed(wire_env, 2 * _HOUR)
+    agent = wire_env[0](**_UNMARKED, enabled_toolsets=["file", "session_search"])
+    built = type(agent)(
+        **_UNMARKED, enabled_toolsets=["file", "session_search"], base_url=agent.base_url, api_key="test-key",
+        quiet_mode=True, skip_context_files=True, skip_memory=True, platform="cli", session_db=wire_env[2],
+        session_id=wire_env[3])
+    [request], _ = _run(wire_env, agent=built)
+    assert _noted(request) == [0, 4]
 
 
 @_ROUTES
