@@ -26,6 +26,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from hermes_state_common import (
     KEPT_ORIGINAL, UNDONE_ORIGINAL, _id_chunks, _placeholders as _session_ids_placeholders, raise_message_sequence)
+from hermes_state_trim import is_live_trim_note
 
 logger = logging.getLogger(__name__)
 
@@ -191,7 +192,8 @@ class SessionProfileRepairMixin:
         session_id = session["id"]
         messages = payload.get("messages") or []
         has_trim = any(m.get("compacted") in (KEPT_ORIGINAL, UNDONE_ORIGINAL)
-                       or '"trimmed_original"' in (m.get("display_metadata") or "") for m in messages)
+                       or is_live_trim_note({**m, "display_metadata": self._decode_display_metadata(
+                           m.get("display_metadata"))}) for m in messages)
 
         def _do(conn) -> str:
             if conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone():

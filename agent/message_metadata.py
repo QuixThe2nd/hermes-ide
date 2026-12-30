@@ -12,8 +12,17 @@ from typing import Any, Mapping, MutableMapping, Optional, TypeVar
 # content. They must not influence context-pressure decisions.
 PERSISTENCE_ONLY_MESSAGE_FIELDS = frozenset({"timestamp"})
 
-# ``display_metadata`` key of a cold-cache trim note: the stored row that keeps the original.
+# ``display_metadata`` keys that only a cold-cache trim writes, all on its notes. The stored row that keeps the
+# original:
 TRIMMED_ORIGINAL_KEY = "trimmed_original"
+# The negated id of that row, as the note's text names it:
+TRIMMED_ANCHOR_KEY = "trimmed_anchor"
+# The original's own timestamp. History builders drop or restamp the note's, so that one identifies nothing:
+TRIMMED_TIME_KEY = "trimmed_timestamp"
+# Set when an archived copy of the original already shows in this session, so showing the original at the note as
+# well would repeat it:
+COPY_SHOWN_KEY = "copy_shown"
+TRIM_NOTE_KEYS = (TRIMMED_ORIGINAL_KEY, TRIMMED_ANCHOR_KEY, TRIMMED_TIME_KEY, COPY_SHOWN_KEY)
 
 # A note's text up to the session id, and what follows the id. The id of a kept original is written negated,
 # so no link can be read as the id of an ordinary message.
@@ -55,9 +64,15 @@ def wire_sidecar(message: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
+def has_trim_note_keys(metadata: Any) -> bool:
+    """Whether a tool result with this ``display_metadata`` is a trim note. One key is enough: a note that lost
+    others is damaged, not a result. Its text may be the model's only way back to the original, so nothing may
+    shorten or replace it."""
+    return isinstance(metadata, dict) and any(key in metadata for key in TRIM_NOTE_KEYS)
+
+
 def trimmed_original_id(metadata: Any) -> Optional[int]:
-    """The row a trim note stands for, from the note's ``display_metadata``. The note's text holds the
-    model's only way back to that row, so nothing may shorten or replace it."""
+    """The row a trim note stands for, from the note's ``display_metadata``, or ``None`` if it names none."""
     value = metadata.get(TRIMMED_ORIGINAL_KEY) if isinstance(metadata, dict) else None
     return value if type(value) is int and abs(value) < 2**63 else None  # no row has a larger id
 

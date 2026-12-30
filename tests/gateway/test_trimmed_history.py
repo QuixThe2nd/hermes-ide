@@ -99,7 +99,7 @@ def test_a_gateway_turn_that_compacts_itself_keeps_every_original(gateway, monke
     assert [hit["session_id"] for hit in env[2].search_messages('"old skill"')] == [again[3]]
 
 
-@pytest.mark.parametrize("key", ["trimmed_anchor", "trimmed_timestamp"])
+@pytest.mark.parametrize("key", ["trimmed_original", "trimmed_anchor", "trimmed_timestamp"])
 def test_a_note_without_a_required_key_names_no_original(gateway, key):
     _, env = gateway
     _seed(env, _HOUR)

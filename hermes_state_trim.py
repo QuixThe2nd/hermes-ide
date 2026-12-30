@@ -15,8 +15,9 @@ import time
 from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Set
 
 from agent.message_metadata import (
-    RECOVERY_LINK, RECOVERY_LINK_AFTER_ID, RECOVERY_LINK_START, TRIMMED_ORIGINAL_KEY as _ORIGINAL_KEY,
-    read_recovery_link, recovery_call, trimmed_original_id)
+    COPY_SHOWN_KEY as _COPY_SHOWN_KEY, RECOVERY_LINK, RECOVERY_LINK_AFTER_ID, RECOVERY_LINK_START, TRIM_NOTE_KEYS,
+    TRIMMED_ANCHOR_KEY as _ANCHOR_KEY, TRIMMED_ORIGINAL_KEY as _ORIGINAL_KEY, TRIMMED_TIME_KEY as _ORIGINAL_TIME_KEY,
+    has_trim_note_keys, read_recovery_link, recovery_call, trimmed_original_id)
 from hermes_state_common import (
     KEPT_ORIGINAL, NOT_AN_ORIGINAL_SQL, UNDONE_ORIGINAL, _COMPRESSION_LOCK_ROW_SQL, _RESET_CHILD_SQL, _id_chunks,
     _placeholders, _sql_json_extract, _sql_json_type, _sql_literal)
@@ -35,20 +36,12 @@ def newest_message_ids_sql(sessions: int) -> str:
                 ORDER BY id DESC LIMIT 1) FROM (VALUES {','.join(['(?)'] * sessions)}) AS listed"""
 
 
-_ANCHOR_KEY = "trimmed_anchor"
-# The original's own timestamp. History builders drop or restamp the note's, so that one identifies nothing.
-_ORIGINAL_TIME_KEY = "trimmed_timestamp"
-# Set when an archived copy of the original already shows in this session, so showing the original at
-# the note as well would repeat it.
-_COPY_SHOWN_KEY = "copy_shown"
-_NOTE_KEYS = frozenset({_ORIGINAL_KEY, _ANCHOR_KEY, _ORIGINAL_TIME_KEY, _COPY_SHOWN_KEY})
 # SQLite may read a JSON number one rounding step beside the stored float (0.24 µs today). Rows of one batch
 # are 1 µs apart, so this still tells them from each other.
 _SAME_TIME_S = 5e-7
-# NULL-safe, so ``NOT`` of it keeps rows without display fields.
-IS_NOTE_SQL = (
-    "(role = 'tool' AND display_kind IS 'hidden' "
-    f"""AND IFNULL(display_metadata, '') LIKE '%"{_ORIGINAL_KEY}"%')""")
+# The SQL twin of ``_is_trim_note``. NULL-safe, so ``NOT`` of it keeps rows without display fields.
+IS_NOTE_SQL = "(role = 'tool' AND display_kind IS 'hidden' AND ({}))".format(
+    " OR ".join(f"""IFNULL(display_metadata, '') LIKE '%"{key}"%'""" for key in TRIM_NOTE_KEYS))
 
 _TRIM_ANCESTORS_SQL = f"""WITH RECURSIVE parents(id) AS (
     SELECT {{session}}
@@ -123,7 +116,7 @@ class TrimTarget(NamedTuple):
 
 def _is_trim_note(row, metadata) -> bool:
     """Whether *row* stands for an original, even one its metadata no longer names correctly."""
-    return row["role"] == "tool" and row["display_kind"] == "hidden" and _ORIGINAL_KEY in (metadata or {})
+    return row["role"] == "tool" and row["display_kind"] == "hidden" and has_trim_note_keys(metadata)
 
 
 def is_live_trim_note(message: Dict[str, Any]) -> bool:
@@ -151,7 +144,7 @@ def trimmed_original_time(message: Dict[str, Any]) -> Any:
 
 def without_trim_link(metadata: Dict[str, Any]) -> Dict[str, Any]:
     """*metadata* of a note as it was before the trim, for a row that holds the original again."""
-    return {key: value for key, value in metadata.items() if key not in _NOTE_KEYS}
+    return {key: value for key, value in metadata.items() if key not in TRIM_NOTE_KEYS}
 
 
 class SessionTrimMixin:
@@ -267,11 +260,24 @@ class SessionTrimMixin:
     def _live_originals(self, conn, session_id: str) -> Set[int]:
         return self._originals_of_notes(conn, "session_id = ? AND active = 1", (session_id,))
 
+    def _spared_originals(self, conn, session_id: str) -> Set[int]:
+        """Originals that no hiding or deleting may touch: those the live notes name, and for a live note that lost
+        the row id all of its call. This only spares rows, it never links the note to one of them."""
+        calls = {row["tool_call_id"] for row in conn.execute(
+            f"SELECT tool_call_id, display_metadata FROM messages WHERE session_id = ? AND active = 1 AND {IS_NOTE_SQL}",
+            (session_id,)) if trimmed_original_id(self._decode_display_metadata(row["display_metadata"])) is None}
+        spared = self._live_originals(conn, session_id)
+        for call in calls:
+            spared.update(row[0] for row in conn.execute(
+                "SELECT id FROM messages WHERE session_id = ? AND tool_call_id IS ? AND active = 0 "
+                f"AND compacted = {KEPT_ORIGINAL}", (session_id, call)))
+        return spared
+
     def _hide_undone_originals(self, conn, session_id: str, originals: Set[int]) -> None:
         """Call after the notes of *originals* left the live chat: an original no live note names is hidden."""
         if originals:
             self._mark_originals(
-                conn, session_id, originals - self._live_originals(conn, session_id), KEPT_ORIGINAL, UNDONE_ORIGINAL)
+                conn, session_id, originals - self._spared_originals(conn, session_id), KEPT_ORIGINAL, UNDONE_ORIGINAL)
 
     def _restore_undone_originals(self, conn, session_id: str, note_ids: List[int]) -> None:
         """Unlike hiding and deleting, which spare what even a damaged note names, this needs a valid note."""
@@ -341,7 +347,7 @@ class SessionTrimMixin:
         kept = {row[0] for row in conn.execute(
             f"SELECT id FROM messages WHERE session_id = ? AND active = 0 AND compacted = {KEPT_ORIGINAL}",
             (session_id,))}
-        for chunk in _id_chunks(sorted(kept - self._live_originals(conn, session_id))):
+        for chunk in _id_chunks(sorted(kept - self._spared_originals(conn, session_id))):
             conn.execute(f"DELETE FROM messages WHERE id IN ({_placeholders(chunk)})", chunk)
 
     # ── Display ────────────────────────────────────────────────────────────

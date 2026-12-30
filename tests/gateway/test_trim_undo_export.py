@@ -135,6 +135,7 @@ async def test_a_lost_undone_original_still_stops_the_export_and_is_named(chats,
 # What a note's metadata may look like, and whether it still names the original. ``None`` removes the key.
 _LINKS = {
     "as written": ({}, True),
+    "no id": ({"trimmed_original": None}, False),
     "no anchor": ({"trimmed_anchor": None}, False),
     "no time": ({"trimmed_timestamp": None}, False),
     "text id": ({"trimmed_original": str}, False),

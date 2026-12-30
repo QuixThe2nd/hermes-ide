@@ -117,7 +117,11 @@ deleted the only usable copy.
 
 A note names its original in its own `display_metadata`: row id (`trimmed_original`), negative recovery anchor
 (`trimmed_anchor`) and the original's timestamp (`trimmed_timestamp`). All three are required; without one the note
-is damaged and leads to no row. One rule matches the two, in Python (`_note_reference`, `_with_originals_shown`) and SQL
+is damaged and leads to no row. Any key of `message_metadata.TRIM_NOTE_KEYS` that is left on a hidden tool row still
+marks it as a note (`has_trim_note_keys`, SQL `IS_NOTE_SQL`), so exports and moves refuse it instead of taking the
+note for the result. Its text alone never does: a result may quote a note.
+
+One rule matches note and original, in Python (`_note_reference`, `_with_originals_shown`) and SQL
 (`_KEPT_FOR_DISPLAY_SQL`): the session in the note's link, that id, that time and the `tool_call_id`, all with the
 types the trim writes. A live note needs a kept original; an archived or undone copy may also name an undone one,
 so archives show what they show without a trim, while exports leave that row out. Change the two sides together;

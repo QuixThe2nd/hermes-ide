@@ -16,7 +16,7 @@ import uuid
 from contextlib import suppress
 from typing import Any, Dict, List, Optional
 
-from agent.message_metadata import text_digest, trimmed_original_id
+from agent.message_metadata import has_trim_note_keys, text_digest
 from agent.turn_context import drop_stale_api_content
 
 try:
@@ -149,7 +149,7 @@ def _cap_history_tool_outputs(history: List[Dict[str, Any]], max_chars: int) -> 
             continue
         content = msg.get("content")
         if (msg.get("role") == "tool" and isinstance(content, str) and len(content) > max_chars
-                and trimmed_original_id(msg.get("display_metadata")) is None):
+                and not has_trim_note_keys(msg.get("display_metadata"))):
             msg = {**msg, "content": _cap_text(content, max_chars)}
             drop_stale_api_content(msg)
         tool_calls = msg.get("tool_calls")

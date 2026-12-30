@@ -25,7 +25,7 @@ from agent.auxiliary_client import (
 from agent.context_engine import ContextEngine, sanitize_memory_context
 from agent.context_compressor_summary import SummaryDispatchMixin
 from agent.error_classifier import FailoverReason, classify_api_error
-from agent.message_metadata import recovery_call, trimmed_original_id, wire_sidecar
+from agent.message_metadata import has_trim_note_keys, recovery_call, wire_sidecar
 from agent.micro_compaction import MicroCompactionMixin
 from agent.prompt_builder import STEER_DISPLAY_KIND
 from agent.model_metadata import (
@@ -521,7 +521,7 @@ def _salvage_reduce_todo_snapshot(out: List[Dict[str, Any]]) -> None:
 
 
 def _is_trim_note(message: Dict[str, Any]) -> bool:
-    return trimmed_original_id(message.get("display_metadata")) is not None
+    return has_trim_note_keys(message.get("display_metadata"))
 
 
 def salvage_grown_transcript(
