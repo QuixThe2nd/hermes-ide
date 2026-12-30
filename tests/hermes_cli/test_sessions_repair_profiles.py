@@ -259,6 +259,35 @@ def test_profile_move_keeps_trim_recovery_and_restores_undone_results(homes, mon
         target.close()
 
 
+def test_a_moved_chat_looks_the_same_and_can_still_undo_and_restore_a_trimmed_turn(homes, monkeypatch):
+    from tests.agent.test_cold_cache_trim import _recover, _seed, _shown, _trim, _RESULTS
+
+    monkeypatch.setattr("hermes_cli.sessions_cmd_repair_profiles.default_snapshot", lambda store: "snapshot")
+    sid = "stray-trim"
+
+    def shown(env):  # moved rows get new ids
+        return [[{k: v for k, v in m.items() if k != "_row_id"} for m in messages] for messages in _shown(env)]
+
+    with SessionDB(homes["default"] / "state.db") as source, SessionDB(homes["acme"] / "state.db") as target:
+        _session(source, sid, ACME_KEY, profile="acme", messages=0)
+        _session(target, "unrelated", "agent:acme:discord:dm:299", profile="acme", messages=5)
+        env, moved = (None, None, source, sid), (None, None, target, sid)
+        _seed(env, 3600)
+        assert _trim(env)
+        before = shown(env)
+        assert _run(apply=True) == 0
+        assert source.get_session(sid) is None and shown(moved) == before
+
+        notes = [m["content"] for m in target.get_messages(sid) if m["display_kind"] == "hidden"]
+        assert [_recover(moved, note) for note in notes] == [_RESULTS[0], _RESULTS[4]]
+        start = next(m["id"] for m in target.get_messages(sid) if m["content"] == "question 4")
+        target.rewind_user_turn(sid, 4)
+        assert _recover(moved, notes[0]) == _RESULTS[0] and _recover(moved, notes[1])["success"] is False
+        target.restore_rewound(sid, start)
+        assert shown(moved) == before
+        assert [_recover(moved, note) for note in notes] == [_RESULTS[0], _RESULTS[4]]
+
+
 def test_profile_move_keeps_compression_child_note_and_retries_only_verified_copies(homes, monkeypatch):
     from tests.agent.test_cold_cache_trim import _recover, _seed, _trim, _RESULTS
 

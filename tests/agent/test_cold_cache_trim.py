@@ -846,45 +846,73 @@ def _assert_untouched(env, **kwargs) -> None:
 def test_a_failed_commit_sends_the_originals(wire_env, monkeypatch, breakage):  # noqa: F811
     _, _, db, sid = wire_env
     _seed(wire_env, _HOUR)
+    reached = []
 
     def fail(*_args, **_kwargs):
+        reached.append(True)
         raise RuntimeError("disk full")
 
     if breakage == "compression in progress":
         assert db.try_acquire_compression_lock(sid, "other-process")
+        acquire = db.try_acquire_compression_lock
+
+        def refused(*args, **kwargs):
+            reached.append(not acquire(*args, **kwargs))
+            return not reached[-1]
+
+        monkeypatch.setattr(db, "try_acquire_compression_lock", refused)
     else:
         monkeypatch.setattr(db, "trim_tool_results", fail if breakage == "trim raises" else None)
     _assert_untouched(wire_env)
+    assert reached == ([] if breakage == "store cannot trim" else [True])
 
 
 @pytest.mark.parametrize("write", ["INSERT", "UPDATE"])
-def test_an_error_on_the_last_row_changes_no_row(wire_env, write):  # noqa: F811
+def test_an_error_on_the_last_row_changes_no_row(wire_env, monkeypatch, write):  # noqa: F811
     _seed(wire_env, _HOUR)
     _sql(wire_env, f"CREATE TRIGGER full_disk BEFORE {write} ON messages WHEN new.tool_call_id = 'call_4' "
                    "BEGIN SELECT RAISE(ABORT, 'disk full'); END")
     before = _rows(wire_env)
+    errors = _failed_commits(monkeypatch, wire_env[2])
     _assert_untouched(wire_env)
+    assert [str(error) for error in errors] == ["disk full"]
     after = _rows(wire_env)
     assert {key: after[key] for key in before} == before
     assert all(row["compacted"] not in (-1, 2) for row in after.values())
     assert wire_env[2].get_compression_lock_holder(wire_env[3]) is None
 
 
-def _before_the_commit(monkeypatch, env, statement: str, *params) -> None:
-    """Let another process write once, after the trim has read the stored chat."""
+def _before_the_commit(monkeypatch, env, statement: str, *params) -> list:
+    """Let another process write once, after the trim has read the stored chat. Returns whether it did."""
     from hermes_state import SessionDB
     _, _, db, sid = env
-    read = db.get_messages
+    read, reached = db.get_messages, []
 
     def read_then_write(*args, **kwargs):
         found = read(*args, **kwargs)
-        if db.get_compression_lock_holder(sid):
-            monkeypatch.undo()
+        if not reached and db.get_compression_lock_holder(sid):
+            reached.append(True)
             with SessionDB(db.db_path) as concurrent:
                 concurrent._execute_write(lambda conn: conn.execute(statement, params))
         return found
 
     monkeypatch.setattr(db, "get_messages", read_then_write)
+    return reached
+
+
+def _failed_commits(monkeypatch, db) -> list:
+    """The errors with which the store refuses the trims from here on."""
+    commit, errors = db.trim_tool_results, []
+
+    def wrapped(*args, **kwargs):
+        try:
+            return commit(*args, **kwargs)
+        except Exception as exc:
+            errors.append(exc)
+            raise
+
+    monkeypatch.setattr(db, "trim_tool_results", wrapped)
+    return errors
 
 
 @pytest.mark.parametrize("statement", [
@@ -896,23 +924,26 @@ def _before_the_commit(monkeypatch, env, statement: str, *params) -> None:
 def test_a_trim_that_was_overtaken_changes_nothing(wire_env, monkeypatch, statement):  # noqa: F811
     _seed(wire_env, _HOUR)
     before = _rows(wire_env)
-    _before_the_commit(monkeypatch, wire_env, statement)
-    assert _trim(wire_env) is None
+    errors = _failed_commits(monkeypatch, wire_env[2])
+    reached = _before_the_commit(monkeypatch, wire_env, statement)
+    [request], _ = _run(wire_env)
+    assert reached and len(errors) == 1
+    assert _results(request) == [_whole(r) for r in _RESULTS]
     after = _rows(wire_env)
     results = [row_id for row_id, row in before.items() if row["role"] == "tool"]
-    assert after.keys() == before.keys()
     assert after[results[0]] == before[results[0]] and not _NOTE.search(after[results[4]]["content"])
+    assert before.keys() <= after.keys() and all(row["compacted"] not in (-1, 2) for row in after.values())
 
 
 def test_a_message_stored_during_the_trim_stays_live(wire_env, monkeypatch):  # noqa: F811
     _seed(wire_env, _HOUR)
     _, _, db, sid = wire_env
     before = _rows(wire_env)
-    _before_the_commit(
+    reached = _before_the_commit(
         monkeypatch, wire_env, "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, 'user', ?, ?)",
         sid, "from elsewhere", time.time())
     ids = [m["id"] for m in db.get_messages(sid)]
-    assert _noted({"messages": _trim(wire_env)}) == [0, 4]
+    assert _noted({"messages": _trim(wire_env)}) == [0, 4] and reached
     stored = db.get_messages(sid)
     assert [m["id"] for m in stored[:-1]] == ids and stored[-1]["content"] == "from elsewhere"
     after = _rows(wire_env)
