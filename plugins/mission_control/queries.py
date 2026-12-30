@@ -235,7 +235,7 @@ FEED_CATCHUP_MAX = 300
 # recomputed from this bounded tail on its own, independent of the feed
 # cursor, so a pending call stays pending on every poll until its
 # result row lands (a delta poll alone would forget the carrier).
-ACTIVITY_SQL = """
+ACTIVITY_SQL = f"""
 SELECT role, tool_name, tool_call_id, finish_reason,
        substr(IFNULL(content, ''), 1, 200),
        substr(IFNULL(tool_calls, ''), 1, 2000), id, timestamp
@@ -243,7 +243,7 @@ FROM messages
 WHERE session_id = ?
   AND IFNULL(active, 1) = 1
   AND role != 'session_meta'
-  AND IFNULL(display_kind, '') != 'hidden'
+  AND {SessionDB.SHOWN_ROW_SQL}
 ORDER BY timestamp DESC, id DESC
 LIMIT ?
 """

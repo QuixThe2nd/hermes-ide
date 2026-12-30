@@ -310,6 +310,26 @@ class TestTrimmedToolResults(FeedBarrierCase):
         self.assertEqual(
             [self.feed(after)["messages"] for after in (0, first)], before)
 
+    def test_trim_does_not_revive_a_completed_tool(self):
+        from tests.agent.test_cold_cache_trim import _ROUNDS, _store, _trim
+
+        with SessionDB(Path(self.db)) as db:
+            env = (None, None, db, SID)
+            _store(env, [[(f"call_{n}", *call) for n, call in enumerate(_ROUNDS)]])
+            # Same user turn, one unanswered call. An arbitrary hidden result is not completion.
+            pending = {"id": "pending", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}
+            db.append_message(SID, "assistant", "", tool_calls=[pending])
+            db.append_message(SID, "tool", "hidden scaffolding", tool_call_id="pending", tool_name="terminal",
+                              display_kind="hidden")
+            self.assertEqual(self.feed()["activity"]["names"], ["terminal"])
+            self.assertIsNotNone(_trim(env))
+            self.assertEqual(self.feed()["activity"]["names"], ["terminal"])
+            db.append_message(SID, "user", "follow-up")
+            self.assertEqual(self.feed()["activity"]["pending_count"], 0)
+            db.rewind_user_turn(SID, 1)
+            self.assertEqual(self.feed()["activity"]["names"], ["terminal"])
+
+
 
 if __name__ == "__main__":
     unittest.main()
