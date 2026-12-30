@@ -586,22 +586,6 @@ def test_a_trimmed_file_can_be_read_again(wire_env, tmp_path):  # noqa: F811
     assert _NOTE.search(_results(first)[0])
     assert "line 899 of the file" in _results(second)[-1]
 
-def test_insights_ignores_trim_storage_rows(wire_env):
-    from agent.insights import InsightsEngine
-
-    _seed(wire_env, _HOUR)
-    _, _, db, sid = wire_env
-    engine = InsightsEngine(db)
-
-    def reports():
-        return [engine.generate(source=source) for source in (None, "cli")]
-
-    before = reports()
-    assert _noted({"messages": _trim(wire_env)}) == [0, 4]
-    assert reports() == before
-    db.rewind_user_turn(sid, 4)
-    assert [(report["overview"]["tool_messages"], report["tools"]) for report in reports()] == [
-        (report["overview"]["tool_messages"], report["tools"]) for report in before]
 
 def _assert_untouched(env, **kwargs) -> None:
     _, _, db, sid = env
@@ -611,6 +595,23 @@ def _assert_untouched(env, **kwargs) -> None:
     assert [m["id"] for m in db.get_messages(sid)][:len(before)] == before
     return result
 
+def test_insights_ignores_trim_storage_rows(wire_env):
+    from agent.insights import InsightsEngine
+
+    _seed(wire_env, _HOUR)
+    _, _, db, sid = wire_env
+    engine = InsightsEngine(db)
+
+    def reports():
+        found = [engine.generate(source=source) for source in (None, "cli")]
+        return [{key: value for key, value in report.items() if key != "generated_at"} for report in found]
+
+    before = reports()
+    assert _noted({"messages": _trim(wire_env)}) == [0, 4]
+    assert reports() == before
+    db.rewind_user_turn(sid, 4)
+    assert [(report["overview"]["tool_messages"], report["tools"]) for report in reports()] == [
+        (report["overview"]["tool_messages"], report["tools"]) for report in before]
 
 @pytest.mark.parametrize("breakage", ["trim raises", "store cannot trim", "compression in progress"])
 def test_a_failed_commit_sends_the_originals(wire_env, monkeypatch, breakage):  # noqa: F811
