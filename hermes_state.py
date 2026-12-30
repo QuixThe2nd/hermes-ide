@@ -7060,40 +7060,18 @@ class SessionDB(
                 # watermark, at or below the ceiling — see docstring) into the
                 # child, after the handoff. Column-exact except id/session_id;
                 # originals stay in the (closed) parent for lineage recovery.
-                _ceiling_clause = ""
-                _params: list = [parent_session_id, int(watermark)]
-                if watermark_ceiling is not None:
-                    _ceiling_clause = " AND id <= ?"
-                    _params.append(int(watermark_ceiling))
-                tail_rows = conn.execute(
+                ceiling = "" if watermark_ceiling is None else " AND id <= ?"
+                tail_ids, tail_tool_calls = self._tail_rows_after_watermark(
+                    conn,
                     "SELECT id, tool_calls FROM messages "
-                    "WHERE session_id = ? AND active = 1 AND id > ?"
-                    f"{_ceiling_clause} ORDER BY id",
-                    _params,
-                ).fetchall()
-                if tail_rows:
-                    tail_ids = [int(r["id"]) for r in tail_rows]
-                    placeholders = ",".join("?" for _ in tail_ids)
-                    clone_cols = [
-                        c for c in self._message_column_names(conn)
-                        if c not in ("id", "session_id", "active", "compacted")
-                    ]
-                    col_list = ", ".join(clone_cols)
-                    conn.execute(
-                        f"INSERT INTO messages ({col_list}, session_id, active, compacted) "
-                        f"SELECT {col_list}, ?, 1, 0 FROM messages "
-                        f"WHERE id IN ({placeholders}) ORDER BY id",
-                        [child_session_id, *tail_ids],
-                    )
+                    f"WHERE session_id = ? AND active = 1 AND id > ?{ceiling} ORDER BY id",
+                    (parent_session_id, int(watermark),
+                     *(() if watermark_ceiling is None else (int(watermark_ceiling),))),
+                )
+                if tail_ids:
+                    self._clone_message_rows(conn, tail_ids, session_id=child_session_id)
                     total_messages += len(tail_ids)
-                    for r in tail_rows:
-                        raw = r["tool_calls"]
-                        if raw:
-                            try:
-                                parsed = json.loads(raw) if isinstance(raw, str) else raw
-                                total_tool_calls += len(parsed) if isinstance(parsed, list) else 0
-                            except (TypeError, ValueError):
-                                pass
+                    total_tool_calls += tail_tool_calls
             conn.execute(
                 "UPDATE sessions SET message_count = ?, tool_call_count = ? WHERE id = ?",
                 (total_messages, total_tool_calls, child_session_id),
