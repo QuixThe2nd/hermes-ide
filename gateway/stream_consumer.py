@@ -448,6 +448,10 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
             seen.append(self._visible_prefix())
         return bool(target) and any(sent.strip() == target for sent in seen)
 
+    def note_delivered_commentary(self, text: str) -> None:
+        """Commentary the tool-progress card showed as a batch header: never send it again."""
+        self._delivered_commentary_texts.append(text)
+
     def on_segment_break(self) -> None:
         """Finalize the current stream segment and start a fresh message."""
         self._queue.put(_NEW_SEGMENT)

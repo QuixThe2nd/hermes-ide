@@ -9,6 +9,7 @@ import threading
 from typing import Any, Dict, List
 
 from agent.memory_manager import sanitize_context
+from agent.interrupt_compat import _accepts_keyword
 from agent.message_content import flatten_message_text
 from agent.redact import redact_sensitive_text
 
@@ -160,13 +161,14 @@ class StreamDeliveryMixin:
                 self._delivered_interim_texts = set()
             self._delivered_interim_texts.add(normalized)
 
-    def _deliver_interim(self, visible: str, *, already_streamed: bool, record: List[str]) -> None:
+    def _deliver_interim(self, visible: str, *, already_streamed: bool, record: List[str], tool_names=()) -> None:
         """Hand ``visible`` to ``interim_assistant_callback`` and mark ``record`` delivered; swallows callback errors."""
         cb = getattr(self, "interim_assistant_callback", None)
         if cb is None:
             return
         try:
-            cb(visible, already_streamed=already_streamed)
+            extra = {"tool_names": tool_names} if tool_names and _accepts_keyword(cb, "tool_names") else {}
+            cb(visible, already_streamed=already_streamed, **extra)
             for part in record:
                 self._record_delivered_interim_text(part)
         except Exception:
@@ -200,7 +202,11 @@ class StreamDeliveryMixin:
             return
         already_streamed = self._interim_content_was_streamed(visible)
         self._enqueue_stream_hook("on_interim_message", text=visible, already_streamed=already_streamed)
-        self._deliver_interim(visible, already_streamed=already_streamed, record=undelivered_parts or [visible])
+        # Calls of an unknown tool are refused before they start: they are no part of the batch.
+        known, calls = getattr(self, "valid_tool_names", None), assistant_msg.get("tool_calls") or ()
+        names = [name for name in (call["function"]["name"] for call in calls) if not known or name in known]
+        self._deliver_interim(
+            visible, already_streamed=already_streamed, record=undelivered_parts or [visible], tool_names=names)
 
     def _ensure_stream_writer_state(self) -> None:
         """Lazily create the single-writer guard fields (#65991).

@@ -4,11 +4,17 @@
     "Asserted by internal/progresscard (Go) and by the real pump in tests/gateway/test_progress_live_line.py.",
     "steps: 'row X' = tool row X from the producer; 'llm N' = provider call, attempt N;",
     "'served K' = the response to the K-th provider call of the scenario names another model;",
-    "'flush' = deliver now, not a close; 'reset' / 'hold' = close markers; 'fold' = a raw repeat-counter update of row X.",
+    "'flush' = deliver now, not a close; 'reset' / 'hold' = close markers; 'fold' = a raw repeat-counter update of row X;",
+    "'refuse' = from here on the platform refuses every edit for good.",
+    "'header X' = the response's own text X, accepted as the header of the rows that follow.",
     "Expected bubbles are lists of lines; '' is a batch gap; '<llm>' / '<retry>' are the live line, '<served>' / '<served retry>' the corrected one.",
     "open = bubbles before the turn's cancel drain, closed = after it.",
-    "max_calls = sends + edits the pump made for the same steps before the live line existed (ceiling, never a target).",
-    "A 'served' step that corrects a delivered line may add one edit, any other 'served' step adds none."
+    "max_calls = sends + edits the pump made for the same steps before the live line existed (ceiling, never a target);",
+    "with headers it is the count for the same steps without them, plus one where an unsent header or row is the only reason to write.",
+    "The cancel drain writes only what changes a card: a scenario whose card is complete before it counts no final edit.",
+    "A 'served' step that corrects a delivered line may add one edit, any other 'served' step adds none.",
+    "headers: which response text heads its batch on which surface; a null header keeps the old delivery.",
+    "messages: responses whose text stays one message of its own on the gateway; turn = the turn's settings. Only the pump test reads them."
   ],
   "live": {
     "<llm>": "📤 Sending to gpt-5.2",
@@ -250,6 +256,380 @@
       "open": [["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "<llm>"]],
       "closed": [["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]],
       "max_calls": 3
+    },
+    {
+      "name": "rows of a refused edit go out together, once",
+      "steps": ["row T1", "llm 1", "flush", "refuse", "row T2", "row T3", "row T4", "flush"],
+      "open": [["T1", "<llm>"], ["T2", "T3", "T4"]],
+      "closed": [["T1", "<llm>"], ["T2", "T3", "T4"]],
+      "max_calls": 5
+    },
+    {
+      "name": "after a refused edit every line is a message of its own",
+      "steps": ["row T1", "flush", "refuse", "row T2", "flush", "row T3", "row T4", "flush", "llm 1", "flush"],
+      "open": [["T1"], ["T2"], ["T3"], ["T4"], ["<llm>"]],
+      "closed": [["T1"], ["T2"], ["T3"], ["T4"], ["<llm>"]],
+      "max_calls": 7
+    },
+    {
+      "name": "a repeat whose edit is refused is shown with its count",
+      "steps": ["row T1", "flush", "refuse", "row T1", "flush"],
+      "open": [["T1"], ["T1 (×2)"]],
+      "closed": [["T1"], ["T1 (×2)"]],
+      "max_calls": 4
+    },
+    {
+      "name": "a refused closing edit loses and repeats no row",
+      "steps": ["row T1", "flush", "refuse", "row T2", "row T3", "reset", "row T4", "flush"],
+      "open": [["T1"], ["T2", "T3"], ["T4"]],
+      "closed": [["T1"], ["T2", "T3"], ["T4"]],
+      "max_calls": 5
+    },
+    {
+      "name": "a refused edit of a full bubble leaves its rows in place",
+      "limit": 136,
+      "steps": ["row aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "flush", "refuse", "row T2", "llm 1", "row bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "flush"],
+      "open": [["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], ["T2", "", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]],
+      "closed": [["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], ["T2", "", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]],
+      "max_calls": 5
+    },
+    {
+      "name": "a header whose edit is refused goes out on top of its rows",
+      "steps": ["row T1", "llm 1", "flush", "refuse", "header Checking the upload", "row T2", "row T3", "flush"],
+      "open": [["T1", "<llm>"], ["Checking the upload", "T2", "T3"]],
+      "closed": [["T1", "<llm>"], ["Checking the upload", "T2", "T3"]],
+      "max_calls": 4
+    },
+    {
+      "name": "a header waiting when an edit is refused goes out once",
+      "steps": ["row T1", "llm 1", "flush", "refuse", "header Checking the upload", "flush", "row T2", "row T3", "flush"],
+      "open": [["T1", "<llm>"], ["Checking the upload"], ["T2"], ["T3"]],
+      "closed": [["T1", "<llm>"], ["Checking the upload"], ["T2"], ["T3"]],
+      "max_calls": 6
+    },
+    {
+      "name": "a header is the first line of its batch",
+      "steps": ["llm 1", "flush", "header Checking the upload", "row T1", "row T2", "row T3", "flush"],
+      "open": [["Checking the upload", "T1", "T2", "T3"]],
+      "closed": [["Checking the upload", "T1", "T2", "T3"]],
+      "max_calls": 3
+    },
+    {
+      "name": "two batches each keep their own header",
+      "steps": ["llm 1", "header Checking the upload", "row T1", "row T2", "flush", "llm 1", "flush", "header Restarting the worker", "row T3", "row T4", "llm 1", "flush"],
+      "open": [["Checking the upload", "T1", "T2", "", "Restarting the worker", "T3", "T4", "<llm>"]],
+      "closed": [["Checking the upload", "T1", "T2", "", "Restarting the worker", "T3", "T4"]],
+      "max_calls": 5
+    },
+    {
+      "name": "a batch without a header follows one with a header",
+      "steps": ["llm 1", "header Checking the upload", "row T1", "row T2", "llm 1", "row T3", "flush"],
+      "open": [["Checking the upload", "T1", "T2", "", "T3"]],
+      "closed": [["Checking the upload", "T1", "T2", "", "T3"]],
+      "max_calls": 3
+    },
+    {
+      "name": "a header waiting for its first row changes nothing on the card",
+      "steps": ["row T1", "llm 1", "flush", "header Checking the upload", "flush"],
+      "open": [["T1", "<llm>"]],
+      "closed": [["T1", "", "Checking the upload"]],
+      "max_calls": 4
+    },
+    {
+      "name": "a repeat under a header counts on the row",
+      "steps": ["llm 1", "header Checking the upload", "row T1", "row T1", "flush", "row T1", "flush"],
+      "open": [["Checking the upload", "T1 (×3)"]],
+      "closed": [["Checking the upload", "T1 (×3)"]],
+      "max_calls": 4
+    },
+    {
+      "name": "the same row under the next header is a new row",
+      "steps": ["llm 1", "header Checking the upload", "row T1", "row T2", "llm 1", "header Checking it again", "row T2", "row T2", "flush"],
+      "open": [["Checking the upload", "T1", "T2", "", "Checking it again", "T2 (×2)"]],
+      "closed": [["Checking the upload", "T1", "T2", "", "Checking it again", "T2 (×2)"]],
+      "max_calls": 3
+    },
+    {
+      "name": "a counter update passes a waiting header by",
+      "steps": ["row T1", "llm 1", "header Checking the upload", "fold T1", "row T2", "flush"],
+      "open": [["T1 (×2)", "", "Checking the upload", "T2"]],
+      "closed": [["T1 (×2)", "", "Checking the upload", "T2"]],
+      "max_calls": 3
+    },
+    {
+      "name": "a header that would end a full bubble moves with its first row",
+      "limit": 136,
+      "steps": ["row aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "flush", "llm 1", "header Checking the upload", "row bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "row cccccccccc", "flush", "llm 1", "flush"],
+      "open": [["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], ["Checking the upload", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "cccccccccc", "<llm>"]],
+      "closed": [["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], ["Checking the upload", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "cccccccccc"]],
+      "max_calls": 7
+    },
+    {
+      "name": "a header is not repeated when its batch rolls into the next bubble",
+      "limit": 136,
+      "steps": ["llm 1", "header Checking the upload", "row aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "row bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "flush"],
+      "open": [["Checking the upload", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]],
+      "closed": [["Checking the upload", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]],
+      "max_calls": 4
+    },
+    {
+      "name": "a reset takes a waiting header to the next bubble",
+      "steps": ["row T1", "llm 1", "header Checking the upload", "reset", "row T2", "row T3", "flush"],
+      "open": [["T1"], ["Checking the upload", "T2", "T3"]],
+      "closed": [["T1"], ["Checking the upload", "T2", "T3"]],
+      "max_calls": 5
+    },
+    {
+      "name": "a hold takes a waiting header to the next bubble",
+      "steps": ["row T1", "llm 1", "header Checking the upload", "hold", "row T2", "row T3", "flush"],
+      "open": [["T1"], ["Checking the upload", "T2", "T3"]],
+      "closed": [["T1"], ["Checking the upload", "T2", "T3"]],
+      "max_calls": 5
+    },
+    {
+      "name": "a close inside a batch leaves its header where it was",
+      "steps": ["llm 1", "header Checking the upload", "row T1", "reset", "row T2", "hold", "row T3", "flush"],
+      "open": [["Checking the upload", "T1"], ["T2"], ["T3"]],
+      "closed": [["Checking the upload", "T1"], ["T2"], ["T3"]],
+      "max_calls": 7
+    },
+    {
+      "name": "a header whose batch drew no row stays as a line of its own",
+      "steps": ["row T1", "llm 1", "header Checking the upload", "llm 1", "row T2", "flush"],
+      "open": [["T1", "", "Checking the upload", "", "T2"]],
+      "closed": [["T1", "", "Checking the upload", "", "T2"]],
+      "max_calls": 3
+    },
+    {
+      "name": "a header still waiting at the end of the turn is delivered",
+      "steps": ["row T1", "flush", "llm 1", "header Checking the upload"],
+      "open": [["T1"]],
+      "closed": [["T1", "", "Checking the upload"]],
+      "max_calls": 3
+    },
+    {
+      "name": "an unsent card with a header is delivered at the end of the turn",
+      "steps": ["row T0", "flush", "reset", "llm 1", "header Checking the upload", "row T1", "row T2"],
+      "open": [["T0"]],
+      "closed": [["T0"], ["Checking the upload", "T1", "T2"]],
+      "max_calls": 4
+    },
+    {
+      "name": "a card that is up to date is not written again at the end of the turn",
+      "steps": ["header Checking the upload", "row T1", "row T2", "idle"],
+      "open": [["Checking the upload", "T1", "T2"]],
+      "closed": [["Checking the upload", "T1", "T2"]],
+      "max_calls": 1
+    },
+    {
+      "name": "a live line still unsent when a refused card closes is not sent",
+      "steps": ["row T1", "flush", "refuse", "row T2", "flush", "llm 1", "reset", "row T3", "flush"],
+      "open": [["T1"], ["T2"], ["T3"]],
+      "closed": [["T1"], ["T2"], ["T3"]],
+      "max_calls": 5
+    },
+    {
+      "name": "an unsent card is delivered at the end of the turn",
+      "steps": ["row T0", "flush", "reset", "row T1", "row T2"],
+      "open": [["T0"]],
+      "closed": [["T0"], ["T1", "T2"]],
+      "max_calls": 3
+    },
+    {
+      "name": "rows still unsent on a refused card go out together at the end of the turn, a live line does not",
+      "steps": ["row T1", "flush", "refuse", "row T2", "flush", "row T3", "row T4", "llm 1", "row T5", "llm 1"],
+      "open": [["T1"], ["T2"]],
+      "closed": [["T1"], ["T2"], ["T3", "T4", "", "T5"]],
+      "max_calls": 5
+    }
+  ],
+  "headers": [
+    {
+      "name": "one short line and two rows",
+      "text": "Checking why the upload stalled",
+      "streamed": false, "row_calls": 2, "mode": "describe", "grouping": "accumulate", "editable": true,
+      "header": "Checking why the upload stalled"
+    },
+    {
+      "name": "surrounding whitespace is dropped",
+      "text": "\n Checking why the upload stalled \n\n",
+      "streamed": false, "row_calls": 5, "mode": "describe", "grouping": "accumulate", "editable": true,
+      "header": "Checking why the upload stalled"
+    },
+    {
+      "name": "exactly at the limit",
+      "text": "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "streamed": false, "row_calls": 2, "mode": "describe", "grouping": "accumulate", "editable": true,
+      "header": "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "one character over the limit",
+      "text": "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "streamed": false, "row_calls": 2, "mode": "describe", "grouping": "accumulate", "editable": true,
+      "header": null
+    },
+    {
+      "name": "inline code is plain text",
+      "text": "Checking `worker.log` for the timeout",
+      "streamed": false, "row_calls": 2, "mode": "describe", "grouping": "accumulate", "editable": true,
+      "header": "Checking `worker.log` for the timeout"
+    },
+    {
+      "name": "no text",
+      "text": "",
+      "streamed": false, "row_calls": 3, "mode": "describe", "grouping": "accumulate", "editable": true,
+      "header": null
+    },
+    {
+      "name": "blank text",
+      "text": " \n\t ",
+      "streamed": false, "row_calls": 3, "mode": "describe", "grouping": "accumulate", "editable": true,
+      "header": null
+    },
+    {
+      "name": "no row",
+      "text": "Checking why the upload stalled",
+      "streamed": false, "row_calls": 0, "mode": "describe", "grouping": "accumulate", "editable": true,
+      "header": null
+    },
+    {
+      "name": "a single row",
+      "text": "Checking why the upload stalled",
+      "streamed": false, "row_calls": 1, "mode": "describe", "grouping": "accumulate", "editable": true,
+      "header": null
+    },
+    {
+      "name": "two lines",
+      "text": "The log is empty.\nChecking the worker",
+      "streamed": false, "row_calls": 2, "mode": "describe", "grouping": "accumulate", "editable": true,
+      "header": null
+    },
+    {
+      "name": "two paragraphs",
+      "text": "The log is empty.\n\nChecking the worker",
+      "streamed": false, "row_calls": 2, "mode": "describe", "grouping": "accumulate", "editable": true,
+      "header": null
+    },
+    {
+      "name": "a carriage return breaks the line",
+      "text": "The log is empty.\rChecking the worker",
+      "streamed": false, "row_calls": 2, "mode": "describe", "grouping": "accumulate", "editable": true,
+      "header": null
+    },
+    {
+      "name": "a unicode line separator breaks the line",
+      "text": "The log is empty.\u2028Checking the worker",
+      "streamed": false, "row_calls": 2, "mode": "describe", "grouping": "accumulate", "editable": true,
+      "header": null
+    },
+    {
+      "name": "a backtick fence",
+      "text": "Running ```make``` twice",
+      "streamed": false, "row_calls": 2, "mode": "describe", "grouping": "accumulate", "editable": true,
+      "header": null
+    },
+    {
+      "name": "a tilde fence",
+      "text": "Running ~~~~make twice",
+      "streamed": false, "row_calls": 2, "mode": "describe", "grouping": "accumulate", "editable": true,
+      "header": null
+    },
+    {
+      "name": "already streamed",
+      "text": "Checking why the upload stalled",
+      "streamed": true, "row_calls": 2, "mode": "describe", "grouping": "accumulate", "editable": true,
+      "header": null
+    },
+    {
+      "name": "progress off",
+      "text": "Checking why the upload stalled",
+      "streamed": false, "row_calls": 2, "mode": "off", "grouping": "accumulate", "editable": true,
+      "header": null
+    },
+    {
+      "name": "log mode",
+      "text": "Checking why the upload stalled",
+      "streamed": false, "row_calls": 2, "mode": "log", "grouping": "accumulate", "editable": true,
+      "header": null
+    },
+    {
+      "name": "all mode",
+      "text": "Checking why the upload stalled",
+      "streamed": false, "row_calls": 2, "mode": "all", "grouping": "accumulate", "editable": true,
+      "header": null
+    },
+    {
+      "name": "separate grouping",
+      "text": "Checking why the upload stalled",
+      "streamed": false, "row_calls": 2, "mode": "describe", "grouping": "separate", "editable": true,
+      "header": null
+    },
+    {
+      "name": "a card that cannot be edited",
+      "text": "Checking why the upload stalled",
+      "streamed": false, "row_calls": 2, "mode": "describe", "grouping": "accumulate", "editable": false,
+      "header": null
+    }
+  ],
+  "messages": [
+    {"name": "one call", "text": "Checking why the upload stalled", "tools": ["terminal"]},
+    {"name": "clarify draws no row", "text": "Checking why the upload stalled", "tools": ["terminal", "clarify"]},
+    {
+      "name": "a stage card draws no row",
+      "text": "Checking why the upload stalled",
+      "tools": ["terminal", "delegate_moe_answerers"],
+      "turn": {"_stage_embed_adapter": "any"}
+    },
+    {"name": "a Claude start notice is no row", "text": "Checking why the upload stalled", "tools": ["terminal", "delegate_claude_agent"]},
+    {"name": "an unknown tool draws no row", "text": "Checking why the upload stalled", "tools": ["terminal", "no_such_tool"]},
+    {"name": "two lines", "text": "Found it.\nThe token expired", "tools": ["terminal", "terminal"]},
+    {
+      "name": "a finding longer than the limit",
+      "text": "Found the reason: the token expired and the service kept retrying with the old one, so all uploads since noon have failed.",
+      "tools": ["terminal", "terminal"]
+    },
+    {"name": "a code fence", "text": "Checking why ```upload``` stalled", "tools": ["terminal", "terminal"]},
+    {
+      "name": "a mode without descriptions",
+      "text": "Checking why the upload stalled",
+      "tools": ["terminal", "terminal"],
+      "turn": {"progress_mode": "all"}
+    },
+    {
+      "name": "separate grouping",
+      "text": "Checking why the upload stalled",
+      "tools": ["terminal", "terminal"],
+      "turn": {"progress_grouping": "separate"}
+    },
+    {
+      "name": "progress off",
+      "text": "Checking why the upload stalled",
+      "tools": ["terminal", "terminal"],
+      "turn": {"tool_progress_enabled": false}
+    },
+    {
+      "name": "log mode has no card",
+      "text": "Checking why the upload stalled",
+      "tools": ["terminal", "terminal"],
+      "turn": {"progress_mode": "log", "progress_queue": null}
+    },
+    {
+      "name": "native task cards",
+      "text": "Checking why the upload stalled",
+      "tools": ["terminal", "terminal"],
+      "turn": {"_native_slack_task_cards": true}
+    },
+    {
+      "name": "a card that is deleted after the turn",
+      "text": "Checking why the upload stalled",
+      "tools": ["terminal", "terminal"],
+      "turn": {"_cleanup_progress": true}
+    },
+    {
+      "name": "a platform that cannot edit",
+      "text": "Checking why the upload stalled",
+      "tools": ["terminal", "terminal"],
+      "turn": {"can_edit": false}
     }
   ]
 }

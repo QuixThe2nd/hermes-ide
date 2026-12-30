@@ -12,6 +12,7 @@ import dataclasses
 import inspect
 import json
 import logging
+import math
 import queue
 import re
 import threading
@@ -21,13 +22,15 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.interrupt_compat import _accepts_keyword
+from agent.redact import redact_sensitive_text
 from agent.replay_cleanup import canonicalize_replay_history
 from gateway.config import Platform
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.progress_live_line import (
-    LiveLine, ServedLine, card_lines, freeze_card, open_row, place_live, rename_live, split_card_lines)
+    GAP, HeaderLine, LiveLine, ServedLine, batch_header, card_lines, drop_live_rows, freeze_card, open_row, owed_headers,
+    place_header, place_live, rename_live, settle_header, split_card_lines)
 from gateway.runtime_footer import turn_metrics
-from gateway.platforms.base import BasePlatformAdapter
+from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import ProcessingOutcome, settle_replay_completion
 from gateway.turn_context import TurnContext
 from hermes_cli.config import cfg_get
@@ -82,6 +85,11 @@ class TurnRunner(_TurnRunnerCore):
     # consumer): the pump continues after this many seconds. Named so tests
     # can shrink it; not user-facing config.
     _PROGRESS_HOLD_TIMEOUT_S = 60.0
+    # How long the end of the turn waits for the answer to one progress send, and for all of them together,
+    # counted from its cancel. Cleanup awaits the pump without a limit of its own, and gives the final reply
+    # 5 s on the same delivery lock.
+    _PROGRESS_SEND_TIMEOUT_S = 3.0
+    _PROGRESS_SENDS_TOTAL_S = 5.0
 
 
     # ── shared thread→loop plumbing ─────────────────────────────────────────────────────────
@@ -104,6 +112,8 @@ class TurnRunner(_TurnRunnerCore):
     def _stream_consumer(self):
         holder = self._ctx.stream_consumer_holder
         return holder[0] if holder else None
+
+    _card = None  # the editable card's state while the pump runs it (see _batch_header)
 
     def _drain_progress_queue(self) -> None:
         q = self._ctx.progress_queue
@@ -170,19 +180,6 @@ class TurnRunner(_TurnRunnerCore):
         # name-correlated text events would duplicate cards and mispair concurrent same-tool calls.
         if ctx._native_slack_task_cards and event_type in {"tool.started", "tool.completed"}:
             return
-        # Structured MoA stage embeds (Discord): send_tool_stage_embeds already
-        # renders exactly one self-editing card per
-        # delegate_moe_answerers/delegate_moe_debaters invocation, so the
-        # ordinary plain-text bubble for the same invocation's start would
-        # be a duplicate status message. Skip only the bubble; the stage card
-        # pipeline itself is untouched. Adapters without the stage-embed
-        # capability (every non-card platform) fall through to normal progress.
-        if (
-            ctx._stage_embed_adapter is not None
-            and event_type == "tool.started"
-            and tool_name in ("delegate_moe_answerers", "delegate_moe_debaters")
-        ):
-            return
         # tool_progress off → only _thinking passes (above). Only tool.started renders. clarify:
         # send_clarify IS the user-facing rendering (a bubble would duplicate it, and verbose mode
         # would dump the raw args JSON right under the prompt). Post-`stop`: N parallel tool calls
@@ -199,7 +196,7 @@ class TurnRunner(_TurnRunnerCore):
             # the bounce, so the suppressed bubble left restart turns visibly silent. ``restart``
             # now renders like any other tool (directive 2026-11-09); only ``clarify`` stays
             # suppressed here.
-            or tool_name == "clarify"
+            or self._shown_elsewhere(tool_name)
             or self._agent_interrupted()
         ):
             return
@@ -216,6 +213,33 @@ class TurnRunner(_TurnRunnerCore):
             )
             if not suppress_generic:
                 self._progress_emit(msg)
+
+    def _shown_elsewhere(self, tool_name) -> bool:
+        """True when a call of *tool_name* has a rendering of its own instead of a row."""
+        # Structured MoA stage embeds (Discord): send_tool_stage_embeds already
+        # renders exactly one self-editing card per
+        # delegate_moe_answerers/delegate_moe_debaters invocation, so the
+        # ordinary plain-text bubble for the same invocation's start would
+        # be a duplicate status message. Skip only the bubble; the stage card
+        # pipeline itself is untouched. Adapters without the stage-embed
+        # capability (every non-card platform) fall through to normal progress.
+        staged = tool_name in ("delegate_moe_answerers", "delegate_moe_debaters")
+        return tool_name == "clarify" or (staged and self._ctx._stage_embed_adapter is not None)
+
+    def _batch_header(self, text, already_streamed: bool, tool_names) -> Optional[HeaderLine]:
+        """The line *text* puts above the rows of *tool_names*, or None when it stays a message."""
+        from gateway.run_claude_progress import claude_delegation_single_status
+
+        ctx, card, text = self._ctx, self._card, redact_sensitive_text(str(text or ""))
+        editable = (
+            card is not None and card.can_edit and ctx.tool_progress_enabled and not ctx._native_slack_task_cards
+            and not ctx._cleanup_progress  # that card is deleted after the turn, the text must not be
+            and not self._agent_interrupted() and not getattr(self._stream_consumer(), "accepts_tool_progress", False)
+            and BasePlatformAdapter.strip_media_directives_for_display(text) == text
+        )
+        noticed = "delegate_claude_agent" if claude_delegation_single_status(ctx) else None
+        rows = sum(name != noticed and not self._shown_elsewhere(name) for name in tool_names)
+        return batch_header(text, already_streamed, rows, ctx.progress_mode, ctx.progress_grouping, editable)
 
     def _progress_context_injection(self, args) -> None:
         """Render model-received context through the ordered progress queue."""
@@ -323,7 +347,7 @@ class TurnRunner(_TurnRunnerCore):
         ctx = self._ctx
         ctx.progress_queue.put(line)
         ctx.last_was_terminal_block[0] = False
-        ctx.last_progress_msg[0] = line
+        ctx.last_progress_msg[0] = None
         ctx.repeat_count[0] = 0
 
     def _progress_subagent_notice(self, preview, kwargs: dict) -> None:
@@ -509,6 +533,7 @@ class TurnRunner(_TurnRunnerCore):
         # cannot host a card (no thread anchor). Declared rather than set
         # dynamically so the state is visible where it lives.
         publication_suppressed: bool = False
+        sends_end: float = math.inf  # the fallback text keeps only the limit of each send
         anonymous_seq: int = 0
 
         @staticmethod
@@ -681,6 +706,7 @@ class TurnRunner(_TurnRunnerCore):
         st = self._TaskCardState(adapter)
         try:
             while ctx._run_still_current():
+                await self._raise_turn_end()
                 try:
                     raw = ctx.progress_queue.get_nowait()
                 except queue.Empty:
@@ -732,7 +758,7 @@ class TurnRunner(_TurnRunnerCore):
         _row_tail: bool = False
         _row_head_len: int = 0
         _row_slices: int = 0
-        # Prefix of separate-mode rows whose sends succeeded; flush owns the tail.
+        # Leading lines of progress_lines whose present text is on screen; the rest is still owed.
         _delivered_rows: int = 0
         # Narration hold opened this box: show the row text, not a (×N) rewrite.
         # A content-bubble ``__reset__`` still uses the counted retry form.
@@ -740,6 +766,10 @@ class TurnRunner(_TurnRunnerCore):
         # Live "Sending to <model>" line and the batch it opens (gateway/progress_live_line.py).
         live_line: Any = None
         new_batch: bool = False
+        header: Any = None  # accepted batch header, waiting for its first row
+        shown: Any = None  # text of the open bubble, None while a write to it is unconfirmed
+        publication_suppressed: bool = False  # a send was never answered, or the total ran out (see _settled_send)
+        sends_end: Optional[float] = None  # when the total for sends runs out; None until the pump is cancelled
 
     def _progress_edit_state(self, adapter) -> "TurnRunner._ProgressEditState":
         ctx = self._ctx
@@ -799,6 +829,35 @@ class TurnRunner(_TurnRunnerCore):
             result = await self._send_progress_text(st, text)
         return result
 
+    async def _send_pending_rows(self, st) -> None:
+        """Send each row no message shows yet as its own message; the first failure keeps the rest. Once the
+        turn is over a card's rest is left to _close_progress_bubble, which sends it together."""
+        while st._delivered_rows < len(st.progress_lines):
+            if st.sends_end is not None and self._ctx.progress_grouping != "separate":
+                return
+            row = st.progress_lines[st._delivered_rows]
+            # A gap only separates rows that share a message.
+            if row != GAP and not (await self._send_progress_row(st, row)).success:
+                return
+            self._mark_rows_delivered(st, st._delivered_rows + 1)
+
+    def _mark_rows_delivered(self, st, count: int) -> None:
+        """The first *count* buffered lines are on screen, so a header among them was said to the user."""
+        consumer = self._stream_consumer()
+        for line in st.progress_lines[st._delivered_rows:count]:
+            if isinstance(line, HeaderLine) and consumer is not None:
+                consumer.note_delivered_commentary(line)
+        st._delivered_rows = count
+
+    async def _send_owed_lines(self, st) -> None:
+        """The card refused its last lines: send them together, below it."""
+        for group in self._split_progress_groups(st, st.progress_lines[st._delivered_rows:]):
+            if not (await self._send_progress_text(st, self._progress_text(st, group))).success:
+                return
+            # A gap at the edge of a message is dropped, not owed.
+            self._mark_rows_delivered(
+                st, st._delivered_rows + len(group) + (st.progress_lines[st._delivered_rows] == GAP))
+
     def _split_progress_groups(self, st, lines: list) -> list[list]:
         """Partition progress lines into platform-sized editable bubbles."""
         return split_card_lines(
@@ -810,51 +869,115 @@ class TurnRunner(_TurnRunnerCore):
 
     async def _send_progress_text(self, st, text: str):
         ctx = self._ctx
-        result = await ctx.deliver_visible(lambda: st.adapter.send(
+        if st.publication_suppressed:
+            return SendResult(success=False, error="an earlier progress send was never answered")
+        result = await ctx.deliver_visible(lambda: self._settled_send(st, lambda: st.adapter.send(
             chat_id=ctx.source.chat_id, content=text, reply_to=ctx._progress_reply_to, metadata=ctx._progress_metadata,
-        ))
+        )))
         self._track_progress_result(result)
         return result
+
+    def _send_time_left(self, st) -> float:
+        """Seconds a send may still take now that the pump is cancelled. The first call starts the total."""
+        now = time.monotonic()
+        if st.sends_end is None:
+            st.sends_end = now + self._PROGRESS_SENDS_TOTAL_S
+        return min(self._PROGRESS_SEND_TIMEOUT_S, st.sends_end - now)
+
+    async def _settled_send(self, st, start):
+        """The outcome of the send *start* makes, also when the turn ends while it is in flight: the platform may
+        show the message already, and a drain that does not know sends it again. The cancel is raised at the
+        caller's next wait, once the outcome is recorded. Without an answer in time nothing more is sent this turn."""
+        task, cancelled = asyncio.current_task(), False
+        left = self._send_time_left(st) if task.cancelling() else None
+        if left is not None and left <= 0:
+            st.publication_suppressed = True
+            logger.warning("No time left for progress sends at the end of the turn; sending no more")
+            return SendResult(success=False, error="out of time")
+        send = asyncio.ensure_future(start())
+        send.add_done_callback(lambda sent: sent.cancelled() or sent.exception())  # always retrieved
+        st.publication_suppressed = True  # until the outcome is known, also if a second cancel ends the wait
+        try:
+            await asyncio.wait({send}, timeout=left)
+        except asyncio.CancelledError:
+            cancelled = True
+            await asyncio.wait({send}, timeout=self._send_time_left(st))
+        finally:
+            answered = send.done() and not send.cancelled()
+            send.cancel()
+        if cancelled:
+            task.uncancel()  # keeps the count right for an enclosing asyncio.timeout
+            task.cancel()
+        if not answered:
+            logger.warning("Progress send never answered; sending no more progress this turn")
+            return SendResult(success=False, error="unanswered")
+        st.publication_suppressed = False
+        if task.cancelling() and send.exception():
+            return SendResult(success=False, error=str(send.exception()))
+        return send.result()
+
+    @staticmethod
+    async def _raise_turn_end() -> None:
+        """Raise the cancel that ended the turn if a wait held it back: _settled_send hands it to the next wait, and
+        ``asyncio.wait_for`` can drop it before Python 3.12. Never call it in the drain, where the task stays cancelled."""
+        if asyncio.current_task().cancelling():
+            await asyncio.sleep(0)  # raises a cancel still pending, which would otherwise hit the drain
+            raise asyncio.CancelledError
+
+    async def _write_progress_bubble(self, st, lines: list) -> Any:
+        """Show *lines*, the first ones of the buffer, in the open bubble or else in a new one. An edit
+        refused for good freezes the card and sends what it lacks below it, at the end of the turn on close."""
+        text, editing = self._progress_text(st, lines), st.progress_msg_id is not None
+        st.shown = None
+        if editing:
+            result = await self._edit_progress_message(st, st.progress_msg_id, text)
+        else:
+            result = await self._send_progress_text(st, text)
+            st.progress_msg_id = result.message_id if result.success else None
+        if result.success:
+            st.shown = text
+            self._mark_rows_delivered(st, min(len(lines), len(st.progress_lines)))
+        elif editing and not getattr(result, "retryable", False) and not self._flood_controlled(result):
+            freeze_card(st)
+            if st.sends_end is None:
+                await self._send_owed_lines(st)
+        return result
+
+    @staticmethod
+    def _flood_controlled(result) -> bool:
+        return any(w in (getattr(result, "error", "") or "").lower() for w in ("flood", "retry after"))
 
     async def _roll_progress_overflow_if_needed(self, st) -> bool:
         """Start fresh editable progress bubbles before a bubble exceeds limit.
 
-        Returns True when it delivered/split the buffer or a transient edit failure left it
-        intact for retry — either way the caller skips the normal send/edit path this tick.
+        Returns True when it delivered/split the buffer or a failure left the undelivered part of it
+        intact for the next write — either way the caller skips the normal send/edit path this tick.
         """
         if not st.can_edit:
             return False
         groups = self._split_progress_groups(st, card_lines(st))
         if len(groups) <= 1:
             return False
-        if st.progress_msg_id is not None:
-            result = await self._edit_progress_message(st, st.progress_msg_id, self._progress_text(st, groups[0]))
-            if not result.success:
-                if getattr(result, "retryable", False):
-                    logger.debug("[%s] Transient overflow edit failure — keeping can_edit=True", st.adapter.name)
-                    return True
-                freeze_card(st)
-                # Fall back to the existing non-edit behavior.
-                return False
-            groups = groups[1:]
         for group in groups:
-            result = await self._send_progress_text(st, self._progress_text(st, group))
-            if result.success and result.message_id:
-                st.progress_msg_id = result.message_id
-        # The newest continuation is the only mutable bubble: keep just its lines so later
-        # edits update it instead of replaying the full transcript into new messages.
-        rows = groups[-1][:-1] if st.live_line else groups[-1]
+            if not (await self._write_progress_bubble(st, group)).success:
+                return True
+            if group is not groups[-1]:
+                self._continue_in_new_bubble(st, len(group))
+        return True
+
+    def _continue_in_new_bubble(self, st, shown: int) -> None:
+        """The newest continuation is the only mutable bubble: drop the *shown* lines so later
+        edits update it instead of replaying the full transcript into new messages."""
+        lines = st.progress_lines
         if st._row_tail:
             # Only the current row's slices delivered into earlier groups count
             # towards its head offset — never unrelated preceding rows.
-            kept = min(st._row_slices, len(rows))
-            st._row_head_len += sum(
-                len(line)
-                for line in st.progress_lines[len(st.progress_lines) - st._row_slices : len(st.progress_lines) - kept]
-            )
-            st._row_slices, st._row_tail = kept, kept > 0
-        st.progress_lines = rows
-        return True
+            gone = lines[len(lines) - st._row_slices : shown]
+            st._row_head_len += sum(map(len, gone))
+            st._row_slices -= len(gone)
+            st._row_tail = st._row_slices > 0
+        shown += lines[shown : shown + 1] == [GAP]
+        st.progress_lines, st.progress_msg_id, st._delivered_rows = lines[shown:], None, 0
 
     @staticmethod
     def _is_reset_marker(raw) -> bool:
@@ -884,16 +1007,7 @@ class TurnRunner(_TurnRunnerCore):
         tools just opened — tool rows split across boxes out of order.
         """
         if not self._agent_interrupted():
-            st.live_line = None
-            with suppress(Exception):
-                await self._roll_progress_overflow_if_needed(st)
-                # Unsent rows belong to the box ABOVE the narration. Flush only
-                # edits an existing bubble, so a never-sent buffer has to go out
-                # before the reset or those rows vanish.
-                if st.can_edit and st.progress_lines and st.progress_msg_id is None:
-                    await self._progress_send_or_edit(st, st.progress_lines[-1])
-                else:
-                    await self._flush_progress_edit(st)
+            await self._close_progress_bubble(st)
             self._reset_progress_bubble(st)
         # The new box is the narration's tool rows, not a post-reset retry.
         st.plain_repeats = True
@@ -903,6 +1017,7 @@ class TurnRunner(_TurnRunnerCore):
 
         async def _released():
             while not evt.is_set():
+                await self._raise_turn_end()
                 # A context-card flush marker parked BEHIND this hold must not
                 # starve: the narration send that releases this hold is itself
                 # gated on that flush (cards land above the reply that used
@@ -912,10 +1027,12 @@ class TurnRunner(_TurnRunnerCore):
                 if not await self._service_parked_flush_markers(st):
                     await asyncio.sleep(0.02)
 
+        await self._raise_turn_end()  # before the wait below starts anything new
         try:
             await asyncio.wait_for(_released(), timeout=self._PROGRESS_HOLD_TIMEOUT_S)
         except Exception:
             logger.warning("progress hold marker never released; continuing")
+            st.sends_end = None  # the hold was cancelled, not the turn
 
     @staticmethod
     def _partition_parked_flush_markers(items) -> tuple:
@@ -976,20 +1093,38 @@ class TurnRunner(_TurnRunnerCore):
         gate's waiter. Interrupted turns keep row suppression — release only."""
         if card_lines(st) and not self._agent_interrupted():
             if not st.can_edit:
-                while st._delivered_rows < len(st.progress_lines):
-                    row = st.progress_lines[st._delivered_rows]
-                    result = await self._send_progress_row(st, row)
-                    if not result.success:
-                        break
-                    st._delivered_rows += 1
+                await self._send_pending_rows(st)
             elif not await self._roll_progress_overflow_if_needed(st):
                 await self._progress_send_or_edit(st, card_lines(st)[-1])
         self._signal_flush_marker(raw)
 
+    async def _close_progress_bubble(self, st) -> None:
+        """Last write to the open bubble: other output lands below it, or the turn ends."""
+        from gateway.display_config import chunk_oversized_progress_row
+
+        st.live_line = None
+        if self._ctx.progress_grouping != "separate":
+            drop_live_rows(st)
+        try:
+            if not st.can_edit:
+                await self._send_pending_rows(st)
+                if st.sends_end is not None and self._drain_owes_write(st):  # the turn is over: the rest in one go
+                    st.progress_lines[st._delivered_rows:] = [
+                        part for line in st.progress_lines[st._delivered_rows:]
+                        for part in chunk_oversized_progress_row(line, st._PROGRESS_TEXT_LIMIT, st._progress_len_fn)]
+                    await self._send_owed_lines(st)
+            elif st.progress_lines:
+                if not await self._roll_progress_overflow_if_needed(st):
+                    await self._write_progress_bubble(st, st.progress_lines)
+                await self._send_owed_lines(st)  # no later edit repairs a failed one
+        except Exception:
+            logger.debug("closing the progress bubble failed", exc_info=True)
+
     def _reset_progress_bubble(self, st) -> None:
         """Content bubble landed — close the tool-progress bubble so the next tool starts fresh
         below it; else tool edits hit the ORIGINAL message above (out of order)."""
-        st.progress_msg_id, st.progress_lines = None, []
+        # A header still waiting for its first row (st.header) goes to the next bubble with it.
+        st.progress_msg_id, st.progress_lines = None, owed_headers(st)
         st.live_line, st.new_batch = None, False
         st._delivered_rows = 0
         st._row_tail, st._row_head_len, st._row_slices = False, 0, 0
@@ -999,48 +1134,39 @@ class TurnRunner(_TurnRunnerCore):
         # (describe mode re-renders the same phrase) re-render as a second plain
         # row instead of collapsing into (×N).
 
-    def _claude_progress_delivery(self, st):
+    def _claude_progress_delivery(self, st, close=None):
         """Bind the shared Claude/viewer delivery rail to this bubble state."""
         from gateway.run_claude_progress import ClaudeDelegationDelivery
-
-        async def flush_before_status() -> None:
-            st.live_line = None  # the status notice closes this bubble
-            if not st.progress_lines:
-                return
-            try:
-                if not await self._roll_progress_overflow_if_needed(st):
-                    await self._progress_send_or_edit(st, st.progress_lines[-1])
-            except Exception:
-                logger.debug("progress flush before agent status failed", exc_info=True)
 
         return ClaudeDelegationDelivery(
             ctx=self._ctx,
             adapter=st.adapter,
             deliver_status_marker=self._deliver_agent_status_marker,
-            flush_before_status=flush_before_status,
+            flush_before_status=close or (lambda: self._close_progress_bubble(st)),
             reset_bubble=lambda: self._reset_progress_bubble(st),
             agent_interrupted=self._agent_interrupted,
         )
 
+    def _chunk_progress_row(self, st, row, start: int) -> list:
+        """Buffer lines for *row*, which goes in at *start*. Rows of a frozen card are chunked at send time."""
+        from gateway.display_config import chunk_oversized_progress_row
 
-    def _chunking_active(self, st) -> bool:
-        # Buffer slicing only serves the editable lane; non-editable rows are chunked at send time.
-        return st.can_edit
+        if not st.can_edit:
+            return [row]
+        limit = st._PROGRESS_TEXT_LIMIT
+        if start and isinstance(st.progress_lines[start - 1], HeaderLine):
+            # The first slice shares its bubble with the header above it.
+            limit = max(limit // 2, limit - st._progress_len_fn(st.progress_lines[start - 1]) - 1)
+        return chunk_oversized_progress_row(row, limit, st._progress_len_fn)
 
     def _append_progress_row(self, st, row) -> Any:
         """Buffer one new row, sliced to the platform cap; returns the line to render this tick."""
-        from gateway.display_config import chunk_oversized_progress_row
-
         open_row(st)
-        if self._chunking_active(st):
-            slices = chunk_oversized_progress_row(row, st._PROGRESS_TEXT_LIMIT, st._progress_len_fn)
-            if len(slices) > 1:
-                st.progress_lines.extend(slices)
-                st._row_tail, st._row_head_len, st._row_slices = True, 0, len(slices)
-                return slices[-1]
-        st.progress_lines.append(row)
-        st._row_tail, st._row_slices = False, 0
-        return row
+        slices = self._chunk_progress_row(st, row, len(st.progress_lines))
+        st.progress_lines.extend(slices)
+        st._row_tail = len(slices) > 1
+        st._row_head_len, st._row_slices = 0, len(slices) if st._row_tail else 0
+        return slices[-1]
 
     def _progress_absorb(self, st, raw) -> Any:
         """Fold a queue item into the bubble buffer; returns the line to render this tick.
@@ -1050,7 +1176,7 @@ class TurnRunner(_TurnRunnerCore):
         without this the native adapter split the row and later edits truncated the tail,
         losing repeat counters).
         """
-        from gateway.display_config import chunk_oversized_progress_row, repeat_row_text
+        from gateway.display_config import repeat_row_text
 
         if isinstance(raw, LiveLine) and st.can_edit:
             place_live(st, raw)
@@ -1065,47 +1191,40 @@ class TurnRunner(_TurnRunnerCore):
                 if not st._row_tail and base_msg not in st.progress_lines:
                     self._append_progress_row(st, base_msg)
                 return base_msg
-            if not st.progress_lines:
+            if not st.progress_lines or isinstance(st.progress_lines[-1], HeaderLine):
                 # Bubble was just reset (interim content landed) but the producer's
                 # dedup memory says this row repeats: seed the fresh bubble with the
                 # counted row instead of a plain copy (or a row the buffer dropped).
                 return self._append_progress_row(st, f"{base_msg} (×{count + 1})")
-            if st._row_tail:
-                # The repeated row is already split across chunk messages. Slicing is
-                # prefix-stable, so earlier chunks hold an unchanged prefix — re-render
-                # only the editable tail with the counter instead of duplicating the head.
-                # Only the trailing lines of that row are replaced; earlier pending
-                # rows must stay visible.
-                tail = repeat_row_text(base_msg, count)[st._row_head_len:]
-                if self._chunking_active(st):
-                    slices = chunk_oversized_progress_row(tail, st._PROGRESS_TEXT_LIMIT, st._progress_len_fn)
-                    if len(slices) > 1:
-                        st.progress_lines[-st._row_slices:] = slices
-                        st._row_slices = len(slices)
-                        return slices[-1]
-                st.progress_lines[-st._row_slices:] = [tail]
-                st._row_slices = 1
-                return tail
-            line = f"{base_msg} (×{count + 1})"
-            if self._chunking_active(st):
-                slices = chunk_oversized_progress_row(line, st._PROGRESS_TEXT_LIMIT, st._progress_len_fn)
-                if len(slices) > 1:
-                    st.progress_lines[-1:] = slices
-                    st._row_tail, st._row_head_len, st._row_slices = True, 0, len(slices)
-                    return slices[-1]
-            st.progress_lines[-1] = line
-            return st.progress_lines[-1]
+            # The row may be split across chunk messages. Slicing is prefix-stable:
+            # re-render only its lines still buffered, never the head or an earlier row.
+            start = len(st.progress_lines) - (st._row_slices if st._row_tail else 1)
+            if not st._row_tail:
+                st._row_head_len = 0
+            slices = self._chunk_progress_row(st, repeat_row_text(base_msg, count)[st._row_head_len:], start)
+            st.progress_lines[start:] = slices
+            st._row_tail = st._row_tail or len(slices) > 1
+            st._row_slices = len(slices) if st._row_tail else 0
+            if st.can_edit:  # "separate" never sends a repeat as a second copy of its row
+                st._delivered_rows = min(st._delivered_rows, start)
+            return slices[-1]
         return self._append_progress_row(st, raw)
 
-    async def _flush_progress_edit(self, st) -> None:
-        if st.can_edit and st.progress_lines and st.progress_msg_id:
-            with suppress(Exception):
-                await self._edit_progress_message(st, st.progress_msg_id, self._progress_text(st, st.progress_lines))
+    def _drain_owes_write(self, st) -> bool:
+        """Whether the end of the turn still has to write the card: a line is on no message yet, or the open
+        bubble is out of date. A replaced run starts nothing new, and "separate" rows are not a card."""
+        ctx = self._ctx
+        if st._delivered_rows < len(st.progress_lines) and ctx._run_still_current() and ctx.progress_grouping != "separate":
+            return True
+        if not (st.can_edit and st.progress_msg_id):
+            return False
+        return self._progress_text(st, st.progress_lines) != st.shown or getattr(st.adapter, "REQUIRES_EDIT_FINALIZE", False)
 
     async def _drain_progress_on_cancel(self, st) -> None:
         from gateway.run import _is_agent_status_queue_marker
         from gateway.run_claude_progress import is_claude_delegation_start_marker
 
+        self._send_time_left(st)  # the total also starts when the cancel hits no send
         ctx = self._ctx
         st.adapter = self._runner._delivery_adapter_for(ctx.source) or st.adapter
         claude_delivery = self._claude_progress_delivery(st)
@@ -1124,6 +1243,9 @@ class TurnRunner(_TurnRunnerCore):
                     continue
                 if isinstance(raw, ServedLine):
                     continue
+                if isinstance(raw, HeaderLine):
+                    place_header(st, raw)
+                    continue
                 if is_claude_delegation_start_marker(raw):
                     if not self._agent_interrupted():
                         await claude_delivery.deliver_start(raw)
@@ -1137,20 +1259,24 @@ class TurnRunner(_TurnRunnerCore):
                         self._reset_progress_bubble(st)
                     continue
                 if self._is_reset_marker(raw):
-                    await self._roll_progress_overflow_if_needed(st)
-                    await self._flush_progress_edit(st)
+                    if self._drain_owes_write(st):
+                        await self._close_progress_bubble(st)
                     self._reset_progress_bubble(st)
                 else:
                     self._progress_absorb(st, raw)
                     st.live_line = None
                     await self._roll_progress_overflow_if_needed(st)
-        # Final edit with all remaining tools (only if editing works and the turn is live).
-        if not self._agent_interrupted() and st.can_edit and st.progress_lines and st.progress_msg_id:
-            await self._roll_progress_overflow_if_needed(st)
-            await self._flush_progress_edit(st)
+        settle_header(st)
+        if self._agent_interrupted():
+            st.progress_lines, st._delivered_rows = owed_headers(st) if ctx._run_still_current() else [], 0
+            with suppress(Exception):
+                await self._send_owed_lines(st)
+        elif self._drain_owes_write(st):
+            await self._close_progress_bubble(st)
 
     async def _progress_restore_typing(self, st) -> None:
         ctx = self._ctx
+        await self._raise_turn_end()
         await asyncio.sleep(0.3)
         if ctx._run_still_current():
             await st.adapter.send_typing(ctx.source.chat_id, metadata=ctx._progress_metadata)
@@ -1161,35 +1287,23 @@ class TurnRunner(_TurnRunnerCore):
         Transient network errors (ConnectError, timeouts) must not disable editing; only permanent
         failures (not found, permissions) set can_edit=False. Flood control backs off but keeps editing.
         """
-        if st.can_edit and st.progress_msg_id is not None:
-            result = await self._edit_progress_message(st, st.progress_msg_id, self._progress_text(st, card_lines(st)))
-            if result.success:
-                return True
-            if getattr(result, "retryable", False):
-                logger.debug("[%s] Transient edit failure — keeping can_edit=True", st.adapter.name)
-                return False
-            if any(w in (getattr(result, "error", "") or "").lower() for w in ("flood", "retry after")):
-                logger.info("[%s] Progress edit flood control, backing off", st.adapter.name)
+        if not st.can_edit:
+            if st._delivered_rows < len(st.progress_lines):
+                await self._send_pending_rows(st)
             else:
-                freeze_card(st)
-            if isinstance(msg, LiveLine) and msg.correction:
-                if not st.can_edit:
-                    st._delivered_rows = len(st.progress_lines)
-                return True
-            result = await self._send_progress_row(st, msg)
-            if result.success:
-                st._delivered_rows = len(st.progress_lines)
+                await self._send_progress_row(st, msg)
             return True
-        # First tool: send all accumulated text as a new message; editing unsupported: just this line.
-        result = await (
-            self._send_progress_text(st, self._progress_text(st, card_lines(st)))
-            if st.can_edit else self._send_progress_row(st, msg)
-        )
-        if result.success:
-            if not st.can_edit:
-                st._delivered_rows = len(st.progress_lines)
-            if result.message_id:
-                st.progress_msg_id = result.message_id
+        editing = st.progress_msg_id is not None
+        result = await self._write_progress_bubble(st, card_lines(st))
+        if result.success or not editing:
+            return True
+        if getattr(result, "retryable", False):
+            logger.debug("[%s] Transient edit failure — keeping can_edit=True", st.adapter.name)
+            return False
+        if self._flood_controlled(result):
+            logger.info("[%s] Progress edit flood control, backing off", st.adapter.name)
+            if not (isinstance(msg, LiveLine) and msg.correction):
+                await self._send_progress_row(st, msg)
         return True
 
     async def send_progress_messages(self):
@@ -1218,12 +1332,21 @@ class TurnRunner(_TurnRunnerCore):
                 elif self._is_hold_marker(raw):
                     self._release_hold_marker(raw)
             return
-        st = self._progress_edit_state(adapter)
-        claude_delivery = self._claude_progress_delivery(st)
+        st = self._card = self._progress_edit_state(adapter)
+
+        async def _close_before_notice() -> None:
+            """The notice in hand goes below the card. If the turn ends first, the drain sends the notice."""
+            nonlocal pending
+            pending = raw
+            await self._close_progress_bubble(st)
+            await self._raise_turn_end()
+            pending = None
+
+        claude_delivery = self._claude_progress_delivery(st, _close_before_notice)
         last_edit_ts = 0.0
         EDIT_INTERVAL = 1.5  # Minimum seconds between edits (platform flood control)
         pending = None
-        dirty = False
+        dirty = failed = False
 
         async def _publish(msg) -> bool:
             """Deliver the current buffer. False = transient edit failure, retry."""
@@ -1244,6 +1367,11 @@ class TurnRunner(_TurnRunnerCore):
             # per iteration so remaining sends/edits/typing ride the current transport.
             st.adapter = self._runner._delivery_adapter_for(ctx.source) or st.adapter
             try:
+                await self._raise_turn_end()  # before the next item leaves the queue: the drain delivers it
+                if failed:  # pause here, not in the handler below: a cancel must still reach the drain
+                    failed = False
+                    await asyncio.sleep(1)
+                    continue
                 if not ctx._run_still_current():
                     self._drain_progress_queue()
                     return
@@ -1287,18 +1415,17 @@ class TurnRunner(_TurnRunnerCore):
                     await self._handle_hold_marker(st, raw)
                     dirty = False
                     continue
+                if isinstance(raw, HeaderLine) and (st.can_edit or self._agent_interrupted()):
+                    place_header(st, raw)  # written with its first row, never on its own
+                    continue
                 # Late rows are suppressed after stop. Viewer markers survive:
                 # the spawned agent keeps running and its link remains useful.
                 if self._agent_interrupted() and not _is_agent_status_queue_marker(raw):
                     await asyncio.sleep(0)
                     continue
                 if self._is_reset_marker(raw):
-                    if st.progress_lines and not self._agent_interrupted():
-                        st.live_line = None
-                        if st.progress_msg_id is None:
-                            await _publish(st.progress_lines[-1])
-                        else:
-                            await self._flush_progress_edit(st)
+                    if not self._agent_interrupted():
+                        await self._close_progress_bubble(st)
                     self._reset_progress_bubble(st)
                     dirty = False
                     continue
@@ -1338,6 +1465,9 @@ class TurnRunner(_TurnRunnerCore):
                             if self._rename_live_line(st, nxt) and isinstance(msg, LiveLine):
                                 msg = st.live_line
                             continue
+                        if isinstance(nxt, HeaderLine):
+                            place_header(st, nxt)
+                            continue
                         msg = self._progress_absorb(st, nxt)
                     if pending is not None and not st.progress_lines:
                         continue  # only the live line: a close drops it, a flush sends it
@@ -1350,11 +1480,11 @@ class TurnRunner(_TurnRunnerCore):
                         if st.progress_msg_id is not None and remaining > 0:
                             continue
                     elif remaining > 0:
-                        # Separate: buffer inside the throttle window. The row
-                        # lands via flush_before_status (before a viewer notice)
-                        # or the next tick — never as a second copy of a dedup.
+                        # Separate: one send per throttle window. Rows already queued join it,
+                        # and a repeat only rewrote the buffer: never a second copy of its row.
                         await asyncio.sleep(remaining)
-                        continue
+                        if st._delivered_rows == len(st.progress_lines) or not ctx.progress_queue.empty():
+                            continue
                     if not ctx._run_still_current():
                         return
                     if not await self._progress_send_or_edit(st, msg):
@@ -1380,7 +1510,7 @@ class TurnRunner(_TurnRunnerCore):
                 return
             except Exception as e:
                 logger.error("Progress message error: %s", e)
-                await asyncio.sleep(1)
+                failed = True
 
     # ── ID-bearing lifecycle callbacks (agent thread) ───────────────────────────────────────
 
@@ -1635,8 +1765,12 @@ class TurnRunner(_TurnRunnerCore):
                 if ctx._run_still_current():
                     stream_consumer.on_delta(text)
 
-        def interim_assistant_cb(text: str, *, already_streamed: bool = False) -> None:
+        def interim_assistant_cb(text: str, *, already_streamed: bool = False, tool_names=()) -> None:
             if not ctx._run_still_current():
+                return
+            header = self._batch_header(text, already_streamed, tool_names)
+            if header is not None:
+                self._queue_non_tool_row(header)
                 return
             if stream_consumer is not None:
                 stream_consumer.on_segment_break() if already_streamed else stream_consumer.on_commentary(text)
