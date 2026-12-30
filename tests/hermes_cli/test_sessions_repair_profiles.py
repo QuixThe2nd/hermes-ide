@@ -299,9 +299,12 @@ def test_profile_move_keeps_compression_child_note_and_retries_only_verified_cop
         _seed(env, 3600)
         assert _trim(env)
         note = next(m for m in source.get_messages(sid) if m.get("display_kind") == "hidden")
-        source.publish_compression_child(parent_session_id=sid, child_session_id=child, source="discord",
-                                         messages=[{"role": "user", "content": "summary"}],
-                                         require_compression_lease=False, watermark=note["id"] - 2)
+        # Before a rotation copied the originals into the child, the child's notes named the parent's rows.
+        with monkeypatch.context() as older_version:
+            older_version.setattr(SessionDB, "_localize_trim_notes", lambda *_args: {}, raising=False)
+            source.publish_compression_child(parent_session_id=sid, child_session_id=child, source="discord",
+                                             messages=[{"role": "user", "content": "summary"}],
+                                             require_compression_lease=False, watermark=note["id"] - 2)
         assert _recover(env, note["content"], child) == _RESULTS[0]
         assert any(m["content"] == _RESULTS[0] for m in source.get_messages(child, include_compacted=True))
         original_payload = source.export_session_for_move(sid)
