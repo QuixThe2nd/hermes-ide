@@ -165,6 +165,7 @@ class SessionTrimMixin:
         """When the newest message of any role was stored, or ``None``. Undone and compacted messages
         count, because they were sent too. ``except_message`` is the live message of the turn that is
         starting; its row may be stored already."""
+        # Kept originals need no filter: each has the timestamp of its result, never a later one.
         row = self._read_one(
             "SELECT timestamp FROM messages WHERE session_id = ? AND id IS NOT ? "
             "AND NOT (role = 'user' AND timestamp IS ?) ORDER BY timestamp DESC LIMIT 1",

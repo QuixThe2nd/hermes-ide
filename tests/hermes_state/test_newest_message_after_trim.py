@@ -229,3 +229,15 @@ def test_the_last_tool_of_a_chat_is_not_the_one_whose_result_was_trimmed(wire_en
         assert load_last_tools(conn, [sid]) == {sid: "read_file"}
         assert _trim(wire_env)
         assert load_last_tools(conn, [sid]) == {sid: "read_file"}
+
+
+def test_a_kept_original_never_looks_newer_than_the_newest_message(wire_env):  # noqa: F811
+    """The turn's start asks how long the chat was idle, by time and not by row id."""
+    _, _, db, sid = wire_env
+    _seed(wire_env, _HOUR)
+    current = {"role": "user", "content": "continue"}
+    before = db.newest_message_at(sid, except_message=current)
+    assert _trim(wire_env)
+    newest_row = db._read_one("SELECT compacted, timestamp FROM messages ORDER BY id DESC LIMIT 1", ())
+    assert newest_row["compacted"] == 2 and newest_row["timestamp"] < before
+    assert db.newest_message_at(sid, except_message=current) == before
