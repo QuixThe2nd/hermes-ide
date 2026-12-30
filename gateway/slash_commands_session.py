@@ -930,7 +930,8 @@ class GatewaySessionCommandsMixin:
         session_key = self._session_key_for_source(source)
         current_entry = await self.async_session_store.get_or_create_session(source)
         try:
-            history = await self.async_session_store.load_transcript(current_entry.session_id)
+            history = await self.async_session_store.load_transcript(
+                current_entry.session_id, show_trimmed_originals=True)
         except TranscriptReadError:
             return HISTORY_UNREADABLE
         if not history:

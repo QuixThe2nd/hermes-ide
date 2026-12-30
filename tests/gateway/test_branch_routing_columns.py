@@ -76,6 +76,24 @@ def _make_branch_runner(store: SessionStore):
     return runner
 
 
+@pytest.mark.asyncio
+async def test_gateway_branch_keeps_trimmed_result_after_parent_deletion(store):
+    from tests.agent.test_cold_cache_trim import _store, _small_rounds, _trim, _whole
+
+    parent = store.get_or_create_session(_make_source()).session_id
+    db = store._db
+    env = (None, None, db, parent)
+    text = "\x1b[32mgateway original\x1b[0m " * 1000
+    _store(env, [[("original", "terminal", {}, text)], *_small_rounds(0, 4)])
+    assert _trim(env)
+    runner = _make_branch_runner(store)
+    await runner._handle_branch_command(_make_event("/branch independent"))
+    child = store.get_or_create_session(_make_source()).session_id
+    assert child != parent and db.delete_session(parent)
+    [row] = [m for m in db.get_messages(child) if m.get("tool_call_id") == "original"]
+    assert (row["content"], row["api_content"]) == (text, _whole(text))
+
+
 class TestBranchRoutingColumns:
     @pytest.mark.asyncio
     async def test_branched_session_has_routing_columns_before_switch(self, store):
