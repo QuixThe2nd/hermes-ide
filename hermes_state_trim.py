@@ -261,17 +261,34 @@ class SessionTrimMixin:
         return self._originals_of_notes(conn, "session_id = ? AND active = 1", (session_id,))
 
     def _spared_originals(self, conn, session_id: str) -> Set[int]:
-        """Originals that no hiding or deleting may touch: those the live notes name, and for a live note that lost
-        the row id all of its call. This only spares rows, it never links the note to one of them."""
-        calls = {row["tool_call_id"] for row in conn.execute(
-            f"SELECT tool_call_id, display_metadata FROM messages WHERE session_id = ? AND active = 1 AND {IS_NOTE_SQL}",
-            (session_id,)) if trimmed_original_id(self._decode_display_metadata(row["display_metadata"])) is None}
-        spared = self._live_originals(conn, session_id)
+        """Originals that no hiding or deleting may touch: those the live notes name, and all of its call for a
+        live note that does not lead to its own. This only spares rows, it never links the note to one of them."""
+        owners = self._original_owners(conn, session_id)
+        spared, calls = set(), set()
+        for note in conn.execute(
+            f"SELECT * FROM messages WHERE session_id = ? AND active = 1 AND {IS_NOTE_SQL}", (session_id,)):
+            metadata = self._decode_display_metadata(note["display_metadata"])
+            spared.add(trimmed_original_id(metadata))
+            if self._own_original(conn, note, metadata, owners) is None:
+                calls.add(note["tool_call_id"])
         for call in calls:
             spared.update(row[0] for row in conn.execute(
                 "SELECT id FROM messages WHERE session_id = ? AND tool_call_id IS ? AND active = 0 "
                 f"AND compacted = {KEPT_ORIGINAL}", (session_id, call)))
-        return spared
+        return spared - {None}
+
+    @staticmethod
+    def _original_owners(conn, session_id: str) -> Set[str]:
+        """The sessions whose originals a note of *session_id* may name."""
+        return {row[0] for row in conn.execute(_TRIM_ANCESTORS_SQL.format(session='?'), (session_id,))}
+
+    def _own_original(self, conn, note, metadata, owners: Set[str]):
+        """The kept original that *note* was made from, if one of the sessions *owners* has it."""
+        owner, _, original_id = _note_reference(note, metadata)
+        original = conn.execute(
+            f"SELECT * FROM messages WHERE id = ? AND session_id = ? AND active = 0 AND compacted = {KEPT_ORIGINAL}",
+            (original_id, owner)).fetchone() if owner in owners else None
+        return original if original is not None and self._same_trim_result(note, metadata, original) else None
 
     def _hide_undone_originals(self, conn, session_id: str, originals: Set[int]) -> None:
         """Call after the notes of *originals* left the live chat: an original no live note names is hidden."""
@@ -312,20 +329,17 @@ class SessionTrimMixin:
             (session_id,)).fetchall()
         if not notes:
             return {}
-        owners = {row[0] for row in conn.execute(_TRIM_ANCESTORS_SQL.format(session='?'), (parent_id,))}
+        owners = self._original_owners(conn, parent_id)
         rewritten = {}
         for note in notes:
             metadata = self._decode_display_metadata(note["display_metadata"])
-            owner, _, original_id = _note_reference(note, metadata)
-            original = conn.execute(
-                f"SELECT * FROM messages WHERE id = ? AND session_id = ? AND active = 0 AND compacted = {KEPT_ORIGINAL}",
-                (original_id, owner)).fetchone() if owner in owners else None
-            if original is None or not self._same_trim_result(note, metadata, original):
+            original = self._own_original(conn, note, metadata, owners)
+            if original is None:
                 logger.warning("Session %s: the original behind trimmed tool result %s is unavailable",
                                session_id, note["id"])
                 continue
             self._clone_message_rows(
-                conn, [original_id], session_id=session_id, active=0, compacted=KEPT_ORIGINAL)
+                conn, [original["id"]], session_id=session_id, active=0, compacted=KEPT_ORIGINAL)
             own_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
             link = f"Recover with {recovery_call(session_id, -own_id)}"
             content = RECOVERY_LINK.sub(lambda _: link, note["content"], count=1)

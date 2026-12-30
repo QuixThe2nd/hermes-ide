@@ -119,7 +119,9 @@ A note names its original in its own `display_metadata`: row id (`trimmed_origin
 (`trimmed_anchor`) and the original's timestamp (`trimmed_timestamp`). All three are required; without one the note
 is damaged and leads to no row. Any key of `message_metadata.TRIM_NOTE_KEYS` that is left on a hidden tool row still
 marks it as a note (`has_trim_note_keys`, SQL `IS_NOTE_SQL`), so exports and moves refuse it instead of taking the
-note for the result. Its text alone never does: a result may quote a note.
+note for the result. Its text alone never does: a result may quote a note. A rewrite or undo spares every original a
+live note names and, if that note does not lead to its own, all kept originals of its `tool_call_id`
+(`_spared_originals`). Sparing never links them.
 
 One rule matches note and original, in Python (`_note_reference`, `_with_originals_shown`) and SQL
 (`_KEPT_FOR_DISPLAY_SQL`): the session in the note's link, that id, that time and the `tool_call_id`, all with the
