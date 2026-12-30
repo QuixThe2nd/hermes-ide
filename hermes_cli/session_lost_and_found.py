@@ -21,7 +21,7 @@ from hermes_cli.session_recovery import (
     _AUXILIARY_TABLE_SCHEMAS, _AUXILIARY_TABLES, _CANONICAL_TABLES, _count_rows, _immediate_transaction,
     _placeholder_titles, _quoted_columns, _table_columns,
 )
-from hermes_state_common import NOT_AN_ORIGINAL_SQL
+from hermes_state_common import KEPT_ORIGINAL, NOT_AN_ORIGINAL_SQL, UNDONE_ORIGINAL
 
 logger = logging.getLogger(__name__)
 
@@ -452,13 +452,21 @@ _TEXT_SHAPE_RULES: dict[str, dict[str, Callable[[str], bool]]] = {
     },
     "messages": {
         **dict.fromkeys(("effect_disposition", "finish_reason", "display_kind"), _is_token),
+        # Not api_content: it holds the text a provider was sent, in any shape.
         **dict.fromkeys(("tool_calls", "reasoning_details", "codex_reasoning_items", "codex_message_items",
-                         "api_content", "display_metadata"), _blank_or(_is_json_start)),
+                         "display_metadata"), _blank_or(_is_json_start)),
     },
     "session_model_usage": {
         "billing_base_url": _blank_or(_is_url),
         **dict.fromkeys(("billing_mode", "cost_status", "cost_source"), _blank_or(_is_token)),
     },
+}
+
+# Every value the neighbouring flag columns of messages can hold. Without them a kept original fits several
+# layouts, its flags are left out as ambiguous, and it comes back as a live message.
+_MESSAGE_FLAGS: dict[str, tuple[int, ...]] = {
+    **dict.fromkeys(("observed", "_compressed_summary", "active"), (0, 1)),
+    "compacted": (0, 1, KEPT_ORIGINAL, UNDONE_ORIGINAL),
 }
 
 
@@ -479,6 +487,8 @@ def _cell_fits(kind: str, name: str, value: Any, dest_types: dict[str, str]) -> 
         return True
     if _type_conflicts(value, declared):
         return False
+    if kind == "messages" and name in _MESSAGE_FLAGS:
+        return value in _MESSAGE_FLAGS[name]
     return not isinstance(value, str) or _text_shape_holds(kind, name, value)
 
 
