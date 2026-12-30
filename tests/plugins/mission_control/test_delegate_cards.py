@@ -49,6 +49,7 @@ import unittest
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__)))))
@@ -697,6 +698,94 @@ class TestFeedReconciliation(DispatchCase):
                       r' href="#sa-([^"]+)"', body)
         self.assertIsNotNone(m)
         self.assertEqual(m.group(1), "default-child-p")
+
+
+class TestTrimmedDelegateResults(DispatchCase):
+    """The full text a trim keeps of a delegate result is no second
+    result: the query answers as if the chat had never been trimmed."""
+
+    SID = "20260907_trimmed"
+
+    def results(self, con=None, sids=(SID,)):
+        own = con is None
+        con = con or sqlite3.connect(self.db)
+        try:
+            return con.execute(
+                self.mod.DELEGATE_RESULTS_CHAIN_SQL.format(
+                    placeholders=",".join("?" * len(sids))),
+                [*sids, self.mod.DELEGATE_RESULTS_MAX]).fetchall()
+        finally:
+            if own:
+                con.close()
+
+    def chat(self, db, rounds):
+        from tests.agent.test_cold_cache_trim import _small_rounds, _store
+
+        env = (None, None, db, self.SID)
+        _store(env, [*rounds, *_small_rounds(0, 4)])
+        return env
+
+    def test_a_trim_and_an_undo_leave_one_row_per_result(self):
+        from hermes_state import SessionDB
+        from tests.agent.test_cold_cache_trim import _big, _trim
+
+        with SessionDB(Path(self.db)) as db:
+            # one call id twice: two results, trimmed or not
+            env = self.chat(db, [
+                [(call_id, tool, {"action": "list"}, _big(tool))]
+                for call_id, tool in (("same", "delegate_agent"),
+                                      ("same", "delegate_task"),
+                                      ("own", "delegate_claude_agent"))])
+            before = self.results()
+            self.assertEqual([row[1:3] for row in before], [
+                ("delegate_agent", "same"), ("delegate_task", "same"),
+                ("delegate_claude_agent", "own")])
+            self.assertIsNotNone(_trim(env))
+            self.assertEqual(db._read_one(
+                "SELECT COUNT(*) FROM messages WHERE compacted = 2")[0], 3)
+            self.assertEqual(self.results(), before)
+            self.assertEqual(self.results(sids=("other", self.SID)), before)
+            db.rewind_user_turn(self.SID, 1)
+            self.assertEqual(self.results(), before)
+
+    def test_kept_originals_use_up_none_of_the_limit(self):
+        from hermes_state import SessionDB
+        from tests.agent.test_cold_cache_trim import _big, _trim
+
+        with SessionDB(Path(self.db)) as db:
+            env = self.chat(db, [[
+                ("list-%d" % n, "delegate_agent", {"action": "list"},
+                 _big("listing")) for n in range(70)]])
+            self.assertIsNotNone(_trim(env))
+        self.add_carrier(self.SID, "call-new", "delegate_agent",
+                         GOAL_AGENT, BASE_TS)
+        self.add_tool_result(self.SID, "call-new", "delegate_agent",
+                             BASE_TS + 5)
+        self.assertEqual(len(self.results()), 71)
+        con = sqlite3.connect(self.db)
+        try:
+            [card] = self.mod.delegate_cards(
+                con, "default", self.SID, [])["cards"]
+        finally:
+            con.close()
+        self.assertEqual((card["call_id"], card["state"]),
+                         ("call-new", "done"))
+
+    def test_a_database_without_the_compacted_column_still_answers(self):
+        con = sqlite3.connect(":memory:")
+        self.addCleanup(con.close)
+        con.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY,"
+                    " session_id TEXT, role TEXT, content TEXT,"
+                    " tool_name TEXT, tool_call_id TEXT, timestamp REAL)")
+        con.executemany(
+            "INSERT INTO messages VALUES (?,?,?,'text',?,?,?)", [
+                (1, self.SID, "tool", "delegate_agent", "one", 1.0),
+                (2, self.SID, "tool", "terminal", "two", 2.0),
+                (3, "other", "tool", "delegate_agent", "three", 3.0),
+                (4, self.SID, "tool", "delegate_task", "one", 4.0)])
+        self.assertEqual(self.results(con), [
+            (1, "delegate_agent", "one", 1.0),
+            (4, "delegate_task", "one", 4.0)])
 
 
 if __name__ == "__main__":
