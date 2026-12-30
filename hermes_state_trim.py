@@ -28,6 +28,13 @@ logger = logging.getLogger(__name__)
 _SEND_WRITE_PATIENCE_S = 0.25
 
 
+def newest_message_ids_sql(sessions: int) -> str:
+    """Subquery for the id of the last message of each of *sessions* bound session ids: one backwards seek on
+    ``idx_messages_session_id`` per id. A kept original is stored after the messages that follow its result."""
+    return f"""SELECT (SELECT id FROM messages WHERE session_id = listed.column1 AND {NOT_AN_ORIGINAL_SQL}
+                ORDER BY id DESC LIMIT 1) FROM (VALUES {','.join(['(?)'] * sessions)}) AS listed"""
+
+
 _ANCHOR_KEY = "trimmed_anchor"
 # The original's own timestamp. History builders drop or restamp the note's, so that one identifies nothing.
 _ORIGINAL_TIME_KEY = "trimmed_timestamp"
@@ -143,6 +150,8 @@ def without_trim_link(metadata: Dict[str, Any]) -> Dict[str, Any]:
 class SessionTrimMixin:
     """See module docstring."""
 
+    # For readers that select straight from ``messages`` and may import nothing from the core but SessionDB.
+    NOT_AN_ORIGINAL_SQL = NOT_AN_ORIGINAL_SQL
     # For readers that select straight from ``messages`` and list inactive rows too (Mission Control, which
     # may import nothing from the core but SessionDB): the text a row shows, and whether it shows at all.
     SHOWN_CONTENT_SQL = f"""CASE WHEN {IS_NOTE_SQL} THEN COALESCE((

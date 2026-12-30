@@ -130,6 +130,10 @@ The `session_search(...)` call in a note is written by `message_metadata.recover
 `read_recovery_link`, nowhere else (`internal/coldtrim` `Note` and `_LINK_MATCHES_SQL` are the Go and SQL twins).
 Characters of a session id that would end or change the quoted argument are written as `\u00XX`.
 
+A kept original has a higher row id than the messages after its result, and it is not a message: a query on
+`messages` that picks a chat's newest row or counts its messages needs `active = 1` or `NOT_AN_ORIGINAL_SQL`
+(`SessionDB.NOT_AN_ORIGINAL_SQL` in plugins, `newest_message_ids_sql` for the newest row).
+
 Rotation (`publish_compression_child`) copies every original its notes name into the child and points the
 notes at the copies, so no delete, prune or cascade of an earlier session can take a result from a later one.
 Children rotated by older versions still look their originals up in the sessions they were compacted from.

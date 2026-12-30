@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
 from hermes_state import SessionDB
-from hermes_state_common import FTS_STORAGE_VERSION, SCHEMA_VERSION
+from hermes_state_common import FTS_STORAGE_VERSION, NOT_AN_ORIGINAL_SQL, SCHEMA_VERSION
 from hermes_state_repair import _db_opens_cleanly
 
 
@@ -711,13 +711,14 @@ def _reconstruct_missing_sessions(destination: sqlite3.Connection) -> dict[str, 
     if not (_table_columns(destination, "sessions") and _table_columns(destination, "messages")):
         return result
     orphaned = destination.execute(
-        "SELECT m.session_id, MIN(m.timestamp), COUNT(*) FROM messages AS m WHERE m.session_id IS NOT NULL AND NOT "
-        "EXISTS (SELECT 1 FROM sessions WHERE sessions.id = m.session_id) GROUP BY m.session_id"
+        f"SELECT m.session_id, MIN(m.timestamp), COUNT(*), SUM({NOT_AN_ORIGINAL_SQL}) FROM messages AS m "
+        "WHERE m.session_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.id = m.session_id) "
+        "GROUP BY m.session_id"
     ).fetchall()
     if not orphaned:
         return result
     titles = _placeholder_titles(destination, "recovered")
-    for session_id, first_timestamp, message_count in orphaned:
+    for session_id, first_timestamp, row_count, message_count in orphaned:
         started_at = float(first_timestamp) if first_timestamp is not None else 0.0
         title = next(titles)
         cursor = destination.execute(
@@ -727,7 +728,7 @@ def _reconstruct_missing_sessions(destination: sqlite3.Connection) -> dict[str, 
         if cursor.rowcount != 1:
             raise sqlite3.IntegrityError(f"failed to reconstruct missing session {session_id!r}")
         result["sessions_reconstructed"] += 1
-        result["messages_retained"] += int(message_count)
+        result["messages_retained"] += int(row_count)
     return result
 
 

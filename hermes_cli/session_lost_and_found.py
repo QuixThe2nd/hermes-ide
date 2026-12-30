@@ -21,6 +21,7 @@ from hermes_cli.session_recovery import (
     _AUXILIARY_TABLE_SCHEMAS, _AUXILIARY_TABLES, _CANONICAL_TABLES, _count_rows, _immediate_transaction,
     _placeholder_titles, _quoted_columns, _table_columns,
 )
+from hermes_state_common import NOT_AN_ORIGINAL_SQL
 
 logger = logging.getLogger(__name__)
 
@@ -796,19 +797,20 @@ def stub_missing_parent_sessions(dest: sqlite3.Connection) -> dict[str, Any]:
     result: dict[str, Any] = {"sessions_stubbed": 0, "messages_retained": 0, "usage_rows_retained": 0}
     with _immediate_transaction(dest):
         orphan_ids: dict[str, dict[str, Any]] = {}
-        for session_id, first_ts, count in dest.execute(
-            "SELECT m.session_id, MIN(m.timestamp), COUNT(*) FROM messages AS m WHERE m.session_id IS NOT NULL AND "
-            "NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.id = m.session_id) GROUP BY m.session_id"
+        for session_id, first_ts, count, shown in dest.execute(
+            f"SELECT m.session_id, MIN(m.timestamp), COUNT(*), SUM({NOT_AN_ORIGINAL_SQL}) FROM messages AS m "
+            "WHERE m.session_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.id = m.session_id) "
+            "GROUP BY m.session_id"
         ):
             orphan_ids[str(session_id)] = {
                 "started_at": float(first_ts) if first_ts is not None else 0.0,
-                "message_count": int(count),
+                "message_count": int(shown), "rows": int(count),
             }
         for (session_id,) in dest.execute(
             "SELECT DISTINCT u.session_id FROM session_model_usage AS u WHERE u.session_id IS NOT NULL AND NOT "
             "EXISTS (SELECT 1 FROM sessions WHERE sessions.id = u.session_id)"
         ):
-            orphan_ids.setdefault(str(session_id), {"started_at": 0.0, "message_count": 0})
+            orphan_ids.setdefault(str(session_id), {"started_at": 0.0, "message_count": 0, "rows": 0})
         titles = _placeholder_titles(dest, _STUB_TITLE_LABEL)
         for session_id, info in sorted(orphan_ids.items()):
             title = next(titles)
@@ -818,7 +820,7 @@ def stub_missing_parent_sessions(dest: sqlite3.Connection) -> dict[str, Any]:
                 (session_id, info["started_at"], title, info["message_count"]),
             )
             result["sessions_stubbed"] += 1
-            result["messages_retained"] += info["message_count"]
+            result["messages_retained"] += info["rows"]
         result["usage_rows_retained"] = int(dest.execute("SELECT COUNT(*) FROM session_model_usage").fetchone()[0])
 
         # Repair dangling intra-sessions references without deleting rows.

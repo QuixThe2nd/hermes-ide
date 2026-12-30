@@ -48,8 +48,9 @@ SELECT session_id, role, timestamp, id, preview FROM (
 # Last tool per session: the newest messages row with role 'tool' and
 # a non-empty tool_name, same ROW_NUMBER ordering as last message.
 # Only session_id/tool_name/timestamp/id/role are ever selected — the
-# tool JSON in content/tool_calls never leaves the DB.
-LAST_TOOL_SQL = """
+# tool JSON in content/tool_calls never leaves the DB. The full text a
+# trim keeps is a copy with a late id, so it would win a timestamp tie.
+LAST_TOOL_SQL = f"""
 SELECT session_id, tool_name FROM (
   SELECT session_id, tool_name, timestamp, id, role,
          ROW_NUMBER() OVER (
@@ -58,7 +59,8 @@ SELECT session_id, tool_name FROM (
   FROM messages
   WHERE role = 'tool'
     AND IFNULL(tool_name, '') != ''
-    AND session_id IN ({placeholders})
+    AND {SessionDB.NOT_AN_ORIGINAL_SQL}
+    AND session_id IN ({{placeholders}})
 ) WHERE rn = 1
 """
 

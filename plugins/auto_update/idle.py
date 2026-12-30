@@ -17,6 +17,7 @@ from typing import Callable, Iterable, Optional
 from hermes_constants import get_hermes_home
 from hermes_state import classify_session_status
 from hermes_state_common import _sql_session_last_active
+from hermes_state_trim import newest_message_ids_sql
 
 
 @dataclass(frozen=True)
@@ -59,19 +60,13 @@ def _has_active_streaming(
     ids = list(session_ids)
     if not ids:
         return False
-    placeholders = ",".join("?" for _ in ids)
     cutoff = now - idle_seconds
     row = conn.execute(
         f"""
         SELECT 1
         FROM messages m
-        JOIN (
-            SELECT session_id, MAX(id) AS max_id
-            FROM messages
-            WHERE session_id IN ({placeholders})
-            GROUP BY session_id
-        ) latest ON m.id = latest.max_id
-        WHERE m.role = 'assistant'
+        WHERE m.id IN ({newest_message_ids_sql(len(ids))})
+          AND m.role = 'assistant'
           AND (m.finish_reason IS NULL OR TRIM(m.finish_reason) = '')
           AND m.timestamp >= ?
         LIMIT 1
@@ -91,7 +86,6 @@ def _has_unanswered_user_work(
     ids = list(session_ids)
     if not ids:
         return False
-    placeholders = ",".join("?" for _ in ids)
     cutoff = now - idle_seconds
     rows = conn.execute(
         f"""
@@ -99,13 +93,8 @@ def _has_unanswered_user_work(
                m.tool_calls IS NOT NULL AS has_tool_calls,
                m.finish_reason
         FROM messages m
-        JOIN (
-            SELECT session_id, MAX(id) AS max_id
-            FROM messages
-            WHERE session_id IN ({placeholders})
-            GROUP BY session_id
-        ) latest ON m.id = latest.max_id
-        WHERE m.timestamp >= ?
+        WHERE m.id IN ({newest_message_ids_sql(len(ids))})
+          AND m.timestamp >= ?
         """,
         (*ids, cutoff),
     ).fetchall()

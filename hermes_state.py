@@ -173,7 +173,7 @@ from hermes_state_gateway import SessionGatewayMixin, _COMPRESSION_LINEAGE_CTE
 from hermes_state_maintenance import SessionMaintenanceMixin
 from hermes_state_usage import SessionUsageMixin
 from hermes_state_titles import SessionTitlesMixin
-from hermes_state_trim import SessionTrimMixin, trimmed_original_time
+from hermes_state_trim import SessionTrimMixin, newest_message_ids_sql, trimmed_original_time
 
 try:  # Hard dependency, but tolerate scaffold-phase imports before pip install.
     import psutil
@@ -6617,7 +6617,7 @@ class SessionDB(
                        o.parent_session_id,
                        {orphan_active} AS last_active,
                        (SELECT COUNT(*) FROM messages m
-                         WHERE m.session_id = o.id) AS message_count
+                         WHERE m.session_id = o.id AND {NOT_AN_ORIGINAL_SQL}) AS message_count
                 FROM sessions o
                 WHERE o.session_key IS NULL
                   AND EXISTS (SELECT 1 FROM messages m
@@ -11032,7 +11032,8 @@ class SessionDB(
                         ''
                     ) AS _preview_raw,
                     COALESCE(
-                        (SELECT MAX(m2.timestamp) FROM messages m2 WHERE m2.session_id = s.id),
+                        (SELECT MAX(m2.timestamp) FROM messages m2
+                         WHERE m2.session_id = s.id AND {NOT_AN_ORIGINAL_SQL}),
                         s.started_at
                     ) AS last_active
                 FROM sessions s
@@ -11141,28 +11142,22 @@ class SessionDB(
         - ``'error'``       — last message carries an error finish_reason
         - ``'empty'``       — session has no messages
 
-        Cost-bounded by design: one query that resolves each listed session's
-        newest message id via ``MAX(id)`` (an index seek on
-        ``idx_messages_session_id``) and joins back for that single row's
-        role/tool_calls/finish_reason. Never scans transcripts, so it stays
-        cheap on large databases regardless of total message volume.
+        Cost-bounded by design: one query that seeks each listed session's
+        newest row on ``idx_messages_session_id`` (``newest_message_ids_sql``)
+        and joins back for that single row's role/tool_calls/finish_reason.
+        Never scans transcripts, so it stays cheap on large databases
+        regardless of total message volume.
         """
         ids = [sid for sid in (session_ids or []) if sid]
         if not ids:
             return {}
         statuses: Dict[str, str] = {sid: "empty" for sid in ids}
-        placeholders = ",".join("?" for _ in ids)
         query = f"""
             SELECT m.session_id, m.role,
                    m.tool_calls IS NOT NULL AS has_tool_calls,
                    m.finish_reason
             FROM messages m
-            JOIN (
-                SELECT session_id, MAX(id) AS max_id
-                FROM messages
-                WHERE session_id IN ({placeholders})
-                GROUP BY session_id
-            ) latest ON m.id = latest.max_id
+            WHERE m.id IN ({newest_message_ids_sql(len(ids))})
         """
         with self._read_ctx() as conn:
             rows = conn.execute(query, ids).fetchall()
@@ -13786,15 +13781,17 @@ class SessionDB(
         return {str(row["source"]): int(row["count"] or 0) for row in rows}
 
     def message_count(self, session_id: str = None) -> int:
-        """Count messages, optionally for a specific session."""
+        """Count messages, optionally for a specific session. The full text a trim keeps is not a message."""
         with self._read_ctx() as conn:
             if session_id:
-                cursor = conn.execute(
-                    "SELECT COUNT(*) FROM messages WHERE session_id = ?", (session_id,)
-                )
-            else:
-                cursor = conn.execute("SELECT COUNT(*) FROM messages")
-            return cursor.fetchone()[0]
+                return conn.execute(
+                    f"SELECT COUNT(*) FROM messages WHERE session_id = ? AND {NOT_AN_ORIGINAL_SQL}", (session_id,)
+                ).fetchone()[0]
+            # Originals are inactive, so the index on (session_id, active) finds them without reading the
+            # text of every other message.
+            return conn.execute(
+                "SELECT (SELECT COUNT(*) FROM messages) - (SELECT COUNT(*) FROM sessions AS s CROSS JOIN messages "
+                f"ON session_id = s.id AND active = 0 WHERE NOT ({NOT_AN_ORIGINAL_SQL}))").fetchone()[0]
 
     def has_platform_message_id(
         self, session_id: str, platform_message_id: str
