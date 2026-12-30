@@ -12520,9 +12520,8 @@ class SessionDB(
         if window < 0:
             window = 0
         with self._read_ctx() as conn:
-            resolved = self._resolve_trim_anchor(conn, session_id, around_message_id)
-            if resolved is not None:
-                around_message_id = resolved
+            if around_message_id < 0:
+                around_message_id = self._resolve_trim_anchor(conn, session_id, around_message_id)
             # Confirm the anchor exists in this session.
             anchor = conn.execute(
                 "SELECT * FROM messages WHERE id = ? AND session_id = ?",
@@ -13590,7 +13589,7 @@ class SessionDB(
                     f"UPDATE messages SET active = 1 WHERE id IN ({placeholders})",
                     ids,
                 )
-                self._restore_undone_originals(conn, session_id, self._originals_of_rows(conn, ids))
+                self._restore_undone_originals(conn, session_id, ids)
             return len(ids)
 
         return self._execute_write(_do)

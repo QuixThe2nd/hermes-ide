@@ -14,11 +14,12 @@ PERSISTENCE_ONLY_MESSAGE_FIELDS = frozenset({"timestamp"})
 # ``display_metadata`` key of a cold-cache trim note: the stored row that keeps the original.
 TRIMMED_ORIGINAL_KEY = "trimmed_original"
 
-# A note's text up to the session id, and what follows the id.
+# A note's text up to the session id, and what follows the id. The id of a kept original is written negated,
+# so no link can be read as the id of an ordinary message.
 RECOVERY_LINK_START = "Recover with session_search(session_id='"
 RECOVERY_LINK_AFTER_ID = "', around_message_id="
 RECOVERY_LINK = re.compile(
-    re.escape(RECOVERY_LINK_START) + "(.+?)" + re.escape(RECOVERY_LINK_AFTER_ID) + r"(0|-?[1-9][0-9]*), window=1\)",
+    re.escape(RECOVERY_LINK_START) + "(.+?)" + re.escape(RECOVERY_LINK_AFTER_ID) + r"(-[1-9][0-9]*), window=1\)",
     re.DOTALL)
 _ESCAPED_IN_ID = re.compile(r"[\x00-\x1f'\\]")
 

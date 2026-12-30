@@ -99,17 +99,22 @@ def test_a_gateway_turn_that_compacts_itself_keeps_every_original(gateway, monke
     assert [hit["session_id"] for hit in env[2].search_messages('"old skill"')] == [again[3]]
 
 
-def test_a_note_without_the_recorded_time_is_matched_by_its_own(gateway):
-    """Notes of the first version of the trim; their first rotation records the time."""
+@pytest.mark.parametrize("key", ["trimmed_anchor", "trimmed_timestamp"])
+def test_a_note_without_a_required_key_names_no_original(gateway, key):
     _, env = gateway
     _seed(env, _HOUR)
     assert _trim(env)
-    _sql(env, "UPDATE messages SET display_metadata = json_remove(display_metadata, '$.trimmed_timestamp')")
-    _assert_complete(env)
+    _sql(env, "UPDATE messages SET display_metadata = json_remove(display_metadata, ?)", f"$.{key}")
     after, _ = _compact(env, messages=env[2].get_messages_as_conversation(env[3]), in_place=False)
-    assert env[2].delete_session(env[3])
-    assert all("trimmed_timestamp" in note["display_metadata"] for note in _notes(after))
-    _assert_complete(after)
+    for chat in (env, after):
+        notes = _notes(chat)
+        assert len(notes) == 2 and all(_recover(chat, note["content"])["success"] is False for note in notes)
+        shown = [m["content"] for messages in _shown(chat) for m in messages if m["role"] == "tool"]
+        assert shown and not {_RESULTS[0], _RESULTS[4]} & set(shown)
+    assert not env[2]._read_all("SELECT id FROM messages WHERE session_id = ? AND compacted = 2", (after[3],))
+    left_out: list = []
+    env[2].export_all(unavailable=left_out)
+    assert set(left_out) == {env[3], after[3]}
 
 
 @pytest.mark.asyncio

@@ -109,22 +109,22 @@ branch starts with its parent's send time.
 
 `hermes_state_trim.py` replaces eligible results in one transaction. The note keeps the original
 row's place; a new inactive `compacted = 2` row keeps the exact payload and API sidecar. Undo hides it
-with `compacted = -1`; restore makes it recoverable again. New recovery addresses are negative, separate
-from ordinary scroll row IDs. Profile repair remaps physical pointers and preserves old positive links
-through a per-session alias table. A retry keeps the source when it cannot verify the destination;
-missing or ambiguous originals cannot be synthesized. Restore a pre-move SQLite snapshot if an older
-repair already deleted the only usable copy.
+with `compacted = -1`; restore makes it recoverable again. Recovery addresses are always negative, so none can
+name an ordinary scroll row; a positive `around_message_id` is a plain scroll. Profile repair keeps the address
+and remaps the physical pointer. A retry keeps the source when it cannot verify the destination; missing or
+ambiguous originals cannot be synthesized. Restore a pre-move SQLite snapshot if an older repair already
+deleted the only usable copy.
 
-A note names its original in its own `display_metadata`: row id, recovery anchor and the original's timestamp
-(`trimmed_timestamp`). One rule matches the two, in Python (`_note_reference`, `_with_originals_shown`) and SQL
+A note names its original in its own `display_metadata`: row id (`trimmed_original`), negative recovery anchor
+(`trimmed_anchor`) and the original's timestamp (`trimmed_timestamp`). All three are required; without one the note
+is damaged and leads to no row. One rule matches the two, in Python (`_note_reference`, `_with_originals_shown`) and SQL
 (`_KEPT_FOR_DISPLAY_SQL`): the session in the note's link, that id, that time and the `tool_call_id`, all with the
 types the trim writes. A live note needs a kept original; an archived or undone copy may also name an undone one,
 so archives show what they show without a trim, while exports leave that row out. Change the two sides together;
 `tests/gateway/test_trim_undo_export.py` compares them. A numeric id alone proves nothing, and the note's own
 timestamp may not be used: the gateway's history builder drops it and the next compaction stores a new one. A
 history builder or rewriter must keep the content, `tool_call_id`, `display_kind` and `display_metadata` of a tool
-message, or expand it with `materialize_trimmed_history`. Notes without the recorded time fall back to their row's
-time.
+message, or expand it with `materialize_trimmed_history`.
 
 The `session_search(...)` call in a note is written by `message_metadata.recovery_call` and read by
 `read_recovery_link`, nowhere else (`internal/coldtrim` `Note` and `_LINK_MATCHES_SQL` are the Go and SQL twins).
@@ -133,10 +133,6 @@ Characters of a session id that would end or change the quoted argument are writ
 A kept original has a higher row id than the messages after its result, and it is not a message: a query on
 `messages` that picks a chat's newest row or counts its messages needs `active = 1` or `NOT_AN_ORIGINAL_SQL`
 (`SessionDB.NOT_AN_ORIGINAL_SQL` in plugins, `newest_message_ids_sql` for the newest row).
-
-Lost-and-found recovery (`hermes_cli/session_lost_and_found.py`) restores the `trim_legacy_links` rows it can
-prove. For a session with links it cannot prove it stores anchor 0, which refuses every positive id no note in
-that session still names, rather than open an unrelated row.
 
 Rotation (`publish_compression_child`) copies every original its notes name into the child and points the
 notes at the copies, so no delete, prune or cascade of an earlier session can take a result from a later one.

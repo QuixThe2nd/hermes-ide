@@ -132,15 +132,18 @@ async def test_a_lost_undone_original_still_stops_the_export_and_is_named(chats,
         env[2].export_session(env[3])
 
 
-# What one number of a note's link may look like, and whether it still names the original.
+# What a note's metadata may look like, and whether it still names the original. ``None`` removes the key.
 _LINKS = {
     "as written": ({}, True),
-    "no anchor, no time": ({"trimmed_anchor": None, "trimmed_timestamp": None}, True),
+    "no anchor": ({"trimmed_anchor": None}, False),
+    "no time": ({"trimmed_timestamp": None}, False),
     "text id": ({"trimmed_original": str}, False),
     "float id": ({"trimmed_original": float}, False),
     "text anchor": ({"trimmed_anchor": str}, False),
     "float anchor": ({"trimmed_anchor": float}, False),
+    "positive anchor and link": ({"trimmed_anchor": abs}, False),
     "text time": ({"trimmed_timestamp": str}, False),
+    "integer time": ({"trimmed_timestamp": int}, False),
 }
 
 
@@ -153,14 +156,18 @@ def test_python_and_sql_accept_the_same_originals(wire_env, link, active, compac
     _seed(wire_env, _HOUR)
     assert _trim(wire_env)
     _, _, db, sid = wire_env
+    # Whole seconds, so that a time stored as an integer is still the right time.
+    _sql(wire_env, "UPDATE messages SET timestamp = CAST(timestamp AS INTEGER)")
+    _sql(wire_env, "UPDATE messages SET display_metadata = json_set(display_metadata, '$.trimmed_timestamp', "
+                   "CAST(CAST(json_extract(display_metadata, '$.trimmed_timestamp') AS INTEGER) AS REAL)) "
+                   "WHERE display_kind = 'hidden'")
     _sql(wire_env, "UPDATE messages SET compacted = ? WHERE compacted = ?", original, _KEPT)
     notes = [m for m in db.get_messages(sid) if "trimmed_original" in (m.get("display_metadata") or {})]
     for note in notes:
         metadata = dict(note["display_metadata"])
-        if link.startswith("no anchor"):  # as the first versions wrote it, with the original's id in the text
-            row_id = metadata["trimmed_original"]
-            _sql(wire_env, "UPDATE messages SET content = replace(content, ?, ?) WHERE id = ?",
-                 f"around_message_id={-row_id},", f"around_message_id={row_id},", note["id"])
+        if link.startswith("positive"):
+            _sql(wire_env, "UPDATE messages SET content = replace(content, 'around_message_id=-', 'around_message_id=') "
+                           "WHERE id = ?", note["id"])
         for key, change in changes.items():
             value = metadata.pop(key)
             if change:

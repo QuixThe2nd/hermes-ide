@@ -536,19 +536,14 @@ def _scroll(db, session_id: str, around_message_id: int, window: int = 5,
         return tool_error("scroll requires integer around_message_id", success=False)
     window = _clamp_int(window, 5, 1, 20)
     requested_id = around_message_id
-    resolver = getattr(db, "resolve_trim_anchor", None)
-    resolved = resolver(session_id, requested_id) if callable(resolver) else None
-    if type(resolved) is int:
-        if not resolved:
+    if requested_id < 0:  # the id a trim note gives for its original; ids of stored rows are positive
+        around_message_id = db.resolve_trim_anchor(session_id, requested_id)
+        if around_message_id is None:
             return tool_error("trim original is unavailable", success=False)
-        around_message_id = resolved
-    elif requested_id < 0:
-        return tool_error("trim original is unavailable", success=False)
     # Locate the anchor BEFORE the current-lineage guard (see _anchor_in_live_context).
     anchor_state = _get_message_storage_state(db, around_message_id)
     owning = (anchor_state or {}).get("session_id")
-    marker = (anchor_state or {}).get("compacted")
-    if marker == UNDONE_ORIGINAL or (marker == KEPT_ORIGINAL and owning != session_id):
+    if (anchor_state or {}).get("compacted") == UNDONE_ORIGINAL:
         return tool_error("trim original is unavailable", success=False)
     if current_session_id and _anchor_in_live_context(db, anchor_state, owning or session_id, current_session_id):
         return tool_error("scroll rejected: anchor lives in the current session lineage (already in your active context)", success=False)

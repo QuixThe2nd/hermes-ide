@@ -219,8 +219,7 @@ def test_legacy_main_rekey_adopts_a_standalone_gateways_history(homes, monkeypat
     assert not any(f["kind"] == "legacy_main" for f in _report()["findings"])
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-def test_profile_move_keeps_trim_recovery_and_restores_undone_results(homes, monkeypatch, legacy):
+def test_profile_move_keeps_trim_recovery_and_restores_undone_results(homes, monkeypatch):
     from tests.agent.test_cold_cache_trim import _recover, _seed, _trim, _RESULTS, _whole, _NOTE
     from tools.session_search_tool import session_search
 
@@ -233,11 +232,6 @@ def test_profile_move_keeps_trim_recovery_and_restores_undone_results(homes, mon
         _seed(env, 3600)
         _session(target, "unrelated", "agent:acme:discord:dm:299", profile="acme", messages=1)
         assert _trim(env)
-        if legacy:
-            source._execute_write(lambda conn: conn.execute(
-                "UPDATE messages SET content = replace(content, 'around_message_id=-', 'around_message_id='), "
-                "display_metadata = json_remove(display_metadata, '$.trimmed_anchor') "
-                "WHERE session_id = ? AND display_kind = 'hidden'", (sid,)))
         notes = {m["tool_call_id"]: m for m in source.get_messages(sid) if m["display_kind"] == "hidden"}
         source.rewind_user_turn(sid, 4)
         assert _run(apply=True) == 0
@@ -251,9 +245,8 @@ def test_profile_move_keeps_trim_recovery_and_restores_undone_results(homes, mon
         assert _recover(moved, notes["call_4"]["content"]) == _RESULTS[4]
         tools = [m for m in target.get_messages(sid, include_compacted=True) if m["role"] == "tool"]
         assert [(m["content"], m["api_content"]) for m in tools] == [(s, _whole(s)) for s in _RESULTS]
-        if legacy:
-            target.clear_messages(sid)
-            assert not json.loads(session_search(db=target, session_id=sid, around_message_id=undone_id))["success"]
+        target.clear_messages(sid)
+        assert not json.loads(session_search(db=target, session_id=sid, around_message_id=undone_id))["success"]
     finally:
         source.close()
         target.close()
@@ -286,6 +279,30 @@ def test_a_moved_chat_looks_the_same_and_can_still_undo_and_restore_a_trimmed_tu
         target.restore_rewound(sid, start)
         assert shown(moved) == before
         assert [_recover(moved, note) for note in notes] == [_RESULTS[0], _RESULTS[4]]
+
+
+def test_every_note_opens_its_own_original_when_a_moved_chat_is_trimmed_again(homes, monkeypatch):
+    """The target store has given out fewer ids, so its own new ids could reach those the moved notes name."""
+    from tests.agent.test_cold_cache_trim import _NOTE, _RESULTS, _noted, _recover, _seed, _trim
+
+    monkeypatch.setattr("hermes_cli.sessions_cmd_repair_profiles.default_snapshot", lambda store: "snapshot")
+    sid = "stray-trim"
+    with SessionDB(homes["default"] / "state.db") as source, SessionDB(homes["acme"] / "state.db") as target:
+        _session(source, "unrelated", "agent:main:discord:dm:298", profile="default", messages=40)
+        _session(source, sid, ACME_KEY, profile="acme", messages=0)
+        env, moved = (None, None, source, sid), (None, None, target, sid)
+        _seed(env, 3600)
+        assert _noted({"messages": _trim(env, history=source.get_messages_as_conversation(sid)[:-4])}) == [0]
+        assert _run(apply=True) == 0 and source.get_session(sid) is None
+        assert _trim(moved)
+
+        notes = {m["tool_call_id"]: m["content"] for m in target.get_messages(sid) if m["display_kind"] == "hidden"}
+        assert {call: _recover(moved, note) for call, note in notes.items()} == {
+            "call_0": _RESULTS[0], "call_4": _RESULTS[4]}
+        linked = {_NOTE.search(note)[2] for note in notes.values()}
+        assert len(linked) == 2
+        target.clear_messages(sid)
+        assert all(_recover(moved, note)["success"] is False for note in notes.values())
 
 
 def test_profile_move_keeps_compression_child_note_and_retries_only_verified_copies(homes, monkeypatch):

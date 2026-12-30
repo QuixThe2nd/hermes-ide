@@ -64,13 +64,12 @@ _TRIM_ANCESTORS_SQL = f"""WITH RECURSIVE parents(id) AS (
 _METADATA_SQL = "messages.display_metadata"
 _NOTE_ID_SQL = f"""CASE WHEN {_sql_json_type(_METADATA_SQL, '$.' + _ORIGINAL_KEY)} = 'integer'
     THEN {_sql_json_extract(_METADATA_SQL, '$.' + _ORIGINAL_KEY)} END"""
-# Notes of the first versions lack these two keys. A key that is there must hold a number.
-_NOTE_ANCHOR_SQL = f"""CASE coalesce({_sql_json_type(_METADATA_SQL, '$.' + _ANCHOR_KEY)}, '') WHEN '' THEN kept.id
-    WHEN 'integer' THEN {_sql_json_extract(_METADATA_SQL, '$.' + _ANCHOR_KEY)} END"""
-_NOTE_TIME_SQL = f"""CASE coalesce({_sql_json_type(_METADATA_SQL, '$.' + _ORIGINAL_TIME_KEY)}, 'null')
-    WHEN 'null' THEN messages.timestamp
-    WHEN 'integer' THEN {_sql_json_extract(_METADATA_SQL, '$.' + _ORIGINAL_TIME_KEY)}
-    WHEN 'real' THEN {_sql_json_extract(_METADATA_SQL, '$.' + _ORIGINAL_TIME_KEY)} END"""
+# All three keys are required, with the types the trim writes: any other note is damaged and names nothing.
+_NOTE_ANCHOR_SQL = f"""CASE WHEN {_sql_json_type(_METADATA_SQL, '$.' + _ANCHOR_KEY)} = 'integer'
+    AND {_sql_json_extract(_METADATA_SQL, '$.' + _ANCHOR_KEY)} < 0
+    THEN {_sql_json_extract(_METADATA_SQL, '$.' + _ANCHOR_KEY)} END"""
+_NOTE_TIME_SQL = f"""CASE WHEN {_sql_json_type(_METADATA_SQL, '$.' + _ORIGINAL_TIME_KEY)} = 'real'
+    THEN {_sql_json_extract(_METADATA_SQL, '$.' + _ORIGINAL_TIME_KEY)} END"""
 
 
 def _escaped_id_sql(session_id: str) -> str:
@@ -126,12 +125,13 @@ def _is_trim_note(row, metadata) -> bool:
 
 
 def _note_reference(note, metadata):
+    """The session, link id and row *note* names, or three ``None`` if it is no note or a damaged one."""
     original = trimmed_original_id(metadata)
     if original is None or not _is_trim_note(note, metadata):
         return None, None, None
     owner, anchor = read_recovery_link(note["content"])
-    expected = metadata.get(_ANCHOR_KEY, original)
-    if type(expected) is not int or anchor != expected:
+    if (anchor is None or type(metadata.get(_ANCHOR_KEY)) is not int or metadata[_ANCHOR_KEY] != anchor
+            or type(metadata.get(_ORIGINAL_TIME_KEY)) is not float):
         return None, None, None
     return owner, anchor, original
 
@@ -265,8 +265,16 @@ class SessionTrimMixin:
             self._mark_originals(
                 conn, session_id, originals - self._live_originals(conn, session_id), KEPT_ORIGINAL, UNDONE_ORIGINAL)
 
-    def _restore_undone_originals(self, conn, session_id: str, originals: Set[int]) -> None:
-        self._mark_originals(conn, session_id, originals, UNDONE_ORIGINAL, KEPT_ORIGINAL)
+    def _restore_undone_originals(self, conn, session_id: str, note_ids: List[int]) -> None:
+        """Unlike hiding and deleting, which spare what even a damaged note names, this needs a valid note."""
+        originals = set()
+        for chunk in _id_chunks(note_ids):
+            for note in conn.execute(
+                f"SELECT * FROM messages WHERE id IN ({_placeholders(chunk)}) AND {IS_NOTE_SQL}", chunk).fetchall():
+                owner, anchor, _ = _note_reference(note, self._decode_display_metadata(note["display_metadata"]))
+                if owner == session_id:
+                    originals.add(self._resolve_trim_anchor(conn, owner, anchor, allow_undone=True))
+        self._mark_originals(conn, session_id, originals - {None}, UNDONE_ORIGINAL, KEPT_ORIGINAL)
 
     @staticmethod
     def _mark_originals(conn, session_id: str, originals: Set[int], old: int, new: int) -> None:
@@ -382,13 +390,11 @@ class SessionTrimMixin:
 
     @staticmethod
     def _same_trim_result(note, metadata, original) -> bool:
-        """Whether *original* is the result *note* was made from. A row id alone does not prove it: an import
-        or a copy may have given that id to another row. Only the note's own metadata and the call id, which
-        a valid history cannot lose, count here; a rebuilt history may lack or change the other fields."""
-        stored_at = metadata.get(_ORIGINAL_TIME_KEY)
-        if stored_at is None:  # a note from before the time was recorded
-            stored_at = note["timestamp"]
-        return (type(stored_at) in (int, float) and abs(original["timestamp"] - stored_at) < _SAME_TIME_S
+        """Whether *original* is the result *note*, which ``_note_reference`` accepted, was made from. A row id
+        alone does not prove it: an import or a copy may have given that id to another row. Only the note's own
+        metadata and the call id, which a valid history cannot lose, count here; a rebuilt history may lack or
+        change the other fields."""
+        return (abs(original["timestamp"] - metadata[_ORIGINAL_TIME_KEY]) < _SAME_TIME_S
                 and original["role"] == "tool" and note["tool_call_id"] == original["tool_call_id"])
 
     def _has_external_trim_notes(self, conn, session_id):
@@ -399,7 +405,6 @@ class SessionTrimMixin:
 
     def _remap_trim_move(self, conn, session_id, messages, ids):
         kept = {r["id"]: r for r in messages if r["compacted"] in (KEPT_ORIGINAL, UNDONE_ORIGINAL)}
-        legacy_links = []
         for note in messages:
             metadata = self._decode_display_metadata(note["display_metadata"])
             owner, anchor, original_id = _note_reference(note, metadata)
@@ -419,17 +424,11 @@ class SessionTrimMixin:
             if (original is None or original["session_id"] != owner
                     or not self._same_trim_result(note, metadata, original)):
                 raise ValueError(f"Cannot move {session_id}: missing trim original {original_id}")
-            metadata[_ANCHOR_KEY] = anchor
             metadata[_ORIGINAL_KEY] = new_id
             conn.execute("UPDATE messages SET display_metadata = ? WHERE id = ?",
                          (self._encode_display_metadata(metadata), ids[note["id"]]))
-            if owner == session_id and anchor > 0:
-                legacy_links.append(anchor)
-        for anchor in legacy_links:
-            conn.execute("INSERT OR IGNORE INTO trim_legacy_links(session_id, anchor) VALUES (?, ?)",
-                         (session_id, anchor))
 
-    def _moved_trim_matches(self, conn, session_id, messages, aliases):
+    def _moved_trim_matches(self, conn, session_id, messages):
         from collections import Counter
 
         fields = ("role", "tool_call_id", "tool_name", "timestamp", "content", "api_content", "compacted")
@@ -440,10 +439,6 @@ class SessionTrimMixin:
 
         local = conn.execute("SELECT * FROM messages WHERE session_id = ?", (session_id,)).fetchall()
         if originals(messages) - originals(local):
-            return False
-        local_aliases = {r[0] for r in conn.execute("SELECT anchor FROM trim_legacy_links WHERE session_id = ?",
-                                                  (session_id,))}
-        if set(aliases) - local_aliases:
             return False
         kept = {r["id"]: r for r in messages if r["compacted"] in (KEPT_ORIGINAL, UNDONE_ORIGINAL)}
         for note in messages:
@@ -464,13 +459,7 @@ class SessionTrimMixin:
                 return False
         return True
 
-    def _resolve_trim_anchor(self, conn, session_id, anchor_id, *, allow_undone=False):
-        # Anchor 0 stands for links a recovery saw but could not read: it vouches for no positive id.
-        recognized = anchor_id <= 0 or conn.execute(
-            "SELECT 1 FROM trim_legacy_links WHERE session_id = ? AND anchor IN (?, 0)",
-            (session_id, anchor_id)).fetchone() is not None
-        # Positive links did not have an alias registry before the upgrade. A live note
-        # bearing that address still takes precedence over unrelated physical rows.
+    def _resolve_trim_anchor(self, conn, session_id, anchor_id, *, allow_undone=False) -> Optional[int]:
         notes = conn.execute(
             f"SELECT * FROM messages WHERE session_id = ? AND {IS_NOTE_SQL} AND instr(content, ?) > 0",
             (session_id, f"around_message_id={anchor_id},"))
@@ -478,25 +467,20 @@ class SessionTrimMixin:
         for note in notes:
             if read_recovery_link(note["content"]) != (session_id, anchor_id):
                 continue
-            recognized = True
             metadata = self._decode_display_metadata(note["display_metadata"])
-            owner, anchor, original_id = _note_reference(note, metadata)
-            if (owner, anchor) != (session_id, anchor_id):
-                return 0
-            original = conn.execute("SELECT * FROM messages WHERE id = ? AND session_id = ? AND active = 0",
-                                    (original_id, session_id)).fetchone()
-            if not original or not self._same_trim_result(note, metadata, original):
-                return 0
-            if original["compacted"] not in (KEPT_ORIGINAL, UNDONE_ORIGINAL):
-                return 0
+            _, _, original_id = _note_reference(note, metadata)
+            original = conn.execute(
+                "SELECT * FROM messages WHERE id = ? AND session_id = ? AND active = 0 "
+                f"AND compacted IN ({KEPT_ORIGINAL}, {UNDONE_ORIGINAL})", (original_id, session_id)).fetchone()
+            # Equal links must all lead to an original: one that does not makes the others doubtful.
+            if original is None or not self._same_trim_result(note, metadata, original):
+                return None
             if original["compacted"] == KEPT_ORIGINAL or allow_undone:
                 ids.add(original_id)
-        if not recognized:
-            return None
-        return ids.pop() if len(ids) == 1 else 0
+        return ids.pop() if len(ids) == 1 else None
 
     def resolve_trim_anchor(self, session_id: str, anchor_id: int) -> Optional[int]:
-        """None for ordinary scroll, zero for an unavailable trim original."""
+        """The row of the kept original that the negative id of a note leads to, or ``None`` if there is none."""
         with self._read_ctx() as conn:
             return self._resolve_trim_anchor(conn, session_id, anchor_id)
 
@@ -539,6 +523,7 @@ class SessionTrimMixin:
                 f"SELECT * FROM messages WHERE session_id = ? AND tool_call_id IS ? AND {IS_NOTE_SQL} "
                 f"AND {_NOTE_ID_SQL} = ? ORDER BY active DESC, id DESC",
                 (row["session_id"], row["tool_call_id"], row["id"])):
-                if self._same_trim_result(note, self._decode_display_metadata(note["display_metadata"]), row):
+                metadata = self._decode_display_metadata(note["display_metadata"])
+                if _note_reference(note, metadata)[2] is not None and self._same_trim_result(note, metadata, row):
                     return note["id"]
         return row["id"]

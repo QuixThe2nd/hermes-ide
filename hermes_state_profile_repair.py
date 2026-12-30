@@ -177,10 +177,9 @@ class SessionProfileRepairMixin:
                 "SELECT * FROM messages WHERE session_id = ? ORDER BY id", (session_id,))]
             usage = [dict(r) for r in conn.execute(
                 "SELECT * FROM session_model_usage WHERE session_id = ?", (session_id,))]
-            aliases = [r[0] for r in conn.execute("SELECT anchor FROM trim_legacy_links WHERE session_id = ?", (session_id,))]
             seq = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'messages'").fetchone()
             return {"session": dict(session), "system_prompt": prompt, "messages": messages,
-                    "usage": usage, "trim_legacy_links": aliases, "message_sequence": seq[0] if seq else 0}
+                    "usage": usage, "message_sequence": seq[0] if seq else 0}
         return self._read_retrying_ioerr(_read)
 
     def import_moved_session(self, payload: Dict[str, Any], *, profile_name: str) -> str:
@@ -191,13 +190,12 @@ class SessionProfileRepairMixin:
         session = dict(payload["session"])
         session_id = session["id"]
         messages = payload.get("messages") or []
-        aliases = payload.get("trim_legacy_links") or []
-        has_trim = bool(aliases) or any(m.get("compacted") in (KEPT_ORIGINAL, UNDONE_ORIGINAL)
-                                       or '"trimmed_original"' in (m.get("display_metadata") or "") for m in messages)
+        has_trim = any(m.get("compacted") in (KEPT_ORIGINAL, UNDONE_ORIGINAL)
+                       or '"trimmed_original"' in (m.get("display_metadata") or "") for m in messages)
 
         def _do(conn) -> str:
             if conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone():
-                if has_trim and not self._moved_trim_matches(conn, session_id, messages, aliases):
+                if has_trim and not self._moved_trim_matches(conn, session_id, messages):
                     return "copied_incomplete"
                 return "present"
             session["profile_name"] = profile_name
@@ -207,7 +205,7 @@ class SessionProfileRepairMixin:
             session["system_prompt_hash"] = self._store_system_prompt(conn, payload.get("system_prompt"))
             self._insert_row(conn, "sessions", session, skip=frozenset())
             # AUTOINCREMENT history includes deleted notes and originals, whose addresses cannot be reused.
-            floor = max([payload.get("message_sequence", 0), *aliases, *(message["id"] for message in messages)])
+            floor = max([payload.get("message_sequence", 0), *(message["id"] for message in messages)])
             conn.execute("INSERT INTO sqlite_sequence(name, seq) SELECT 'messages', ? WHERE NOT EXISTS "
                          "(SELECT 1 FROM sqlite_sequence WHERE name = 'messages')", (floor,))
             conn.execute("UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = 'messages'", (floor,))
@@ -216,8 +214,6 @@ class SessionProfileRepairMixin:
                 ids[message["id"]] = self._insert_row(
                     conn, "messages", {**message, "session_id": session_id}, skip=_MESSAGE_MOVE_SKIP)
             self._remap_trim_move(conn, session_id, messages, ids)
-            conn.executemany("INSERT OR IGNORE INTO trim_legacy_links(session_id, anchor) VALUES (?, ?)",
-                             [(session_id, anchor) for anchor in aliases])
             for usage in payload.get("usage") or []:
                 self._insert_row(conn, "session_model_usage", {**usage, "session_id": session_id}, skip=frozenset())
             return "imported"
@@ -245,10 +241,6 @@ class SessionProfileRepairMixin:
                     rows = conn.execute(f"SELECT * FROM {table} WHERE session_id = ?{order}", (session_id,))
                     if [dict(row) for row in rows] != expected[key]:
                         return False
-                aliases = {row[0] for row in conn.execute(
-                    "SELECT anchor FROM trim_legacy_links WHERE session_id = ?", (session_id,))}
-                if aliases != set(expected.get("trim_legacy_links", ())):
-                    return False
                 # A child left in this store can still carry a live note into this parent's archive.
                 if self._has_external_trim_notes(conn, session_id):
                     return False

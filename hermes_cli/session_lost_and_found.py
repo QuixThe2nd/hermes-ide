@@ -11,7 +11,6 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
-from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
@@ -834,61 +833,6 @@ def stub_missing_parent_sessions(dest: sqlite3.Connection) -> dict[str, Any]:
             "(SELECT 1 FROM system_prompts WHERE system_prompts.hash = sessions.system_prompt_hash)"
         )
     return result
-
-
-def restore_trim_links(lf_conn: sqlite3.Connection, dest: sqlite3.Connection, report: dict[str, Any]) -> None:
-    """Restore ``trim_legacy_links``, the message ids that name a trimmed result instead of a stored row, and add
-    the counts to the mapping *report*. Call after the stubs exist: only a recovered session can be scrolled.
-
-    A link is an ``(id text, number)`` record, but so are the rows of ``sqlite_sequence`` and
-    ``gateway_hygiene_state``. Only a link also has a ``(session_id, anchor, rowid)`` record of its primary key,
-    and one such link identifies the b-tree of all of them. A record outside such a tree proves nothing if its
-    text can be a table name or a session key. That session gets anchor 0, which makes scrolling refuse every
-    positive message id of it."""
-    trees: dict[tuple[str, int, int], set[tuple[str, int]]] = {}  # (id, number, rowid) -> table, root page
-    key_records: Counter = Counter()
-    tables = []
-    for name in report["lost_and_found_tables"]:
-        columns = _table_columns(lf_conn, name)
-        if columns[:3] == ["rootpgno", "pgno", "nfield"] and len(columns) >= 6:
-            tables.append((f'"{name}"', [f'"{column}"' for column in columns[3:7]]))
-    for table, (rowid, text, number, *_) in tables:
-        for root, *record in lf_conn.execute(
-            f"SELECT rootpgno, {text}, {number}, {rowid} FROM {table} WHERE nfield = 2 AND {rowid} IS NOT NULL "
-            f"AND typeof({text}) = 'text' AND typeof({number}) = 'integer' AND {number} > 0"):
-            trees.setdefault(tuple(record), set()).add((table, root))
-    for table, (rowid, *key) in tables:
-        if trees and len(key) == 3:
-            key_records.update(record for record in map(tuple, lf_conn.execute(
-                f"SELECT {', '.join(key)} FROM {table} WHERE nfield = 3 AND {rowid} IS NULL")) if record in trees)
-    # ``idx_messages_session_id`` holds ``(session_id, id, id)``, so equal numbers need a second record.
-    link_trees = set().union(*(
-        trees[record] for record, count in key_records.items() if count > (record[1] == record[2])))
-
-    links: set[tuple[str, int]] = set()
-    refused: set[tuple[str, int]] = set()
-    unmapped = 0
-    with _immediate_transaction(dest):
-        sessions = {row[0] for row in dest.execute("SELECT id FROM sessions")}
-        other_names = {row[0] for row in dest.execute(
-            "SELECT session_key FROM sessions UNION SELECT name FROM sqlite_master WHERE type = 'table'")}
-        for (session_id, anchor, _), found_in in trees.items():
-            certain = not link_trees.isdisjoint(found_in) or not (
-                session_id in other_names or _SESSION_KEY_PATTERN.match(session_id))
-            if certain and session_id in sessions:
-                links.add((session_id, anchor))
-            elif certain or session_id in sessions:
-                unmapped += 1
-                if not certain:
-                    refused.add((session_id, 0))
-        # Rows the shell put into the real table are links for certain, but their session may be lost.
-        unmapped += dest.execute(
-            "DELETE FROM trim_legacy_links WHERE session_id NOT IN (SELECT id FROM sessions)").rowcount
-        dest.executemany(
-            "INSERT OR IGNORE INTO trim_legacy_links (session_id, anchor) VALUES (?, ?)", sorted(links | refused))
-        restored = dest.execute("SELECT COUNT(*) FROM trim_legacy_links WHERE anchor <> 0").fetchone()[0]
-    report["trim_links"] = {"restored": int(restored), "unmapped": unmapped}
-    report["unmapped_rows"] -= len(links)
 
 
 def rebuild_fts_indexes(dest: sqlite3.Connection) -> dict[str, str]:
