@@ -122,6 +122,7 @@ def aux_probe_mode():
 
 from agent.credential_pool import load_pool
 from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, get_model_context_length
+from agent.turn_usage_metrics import RequestRetiredError
 from hermes_cli.config import get_hermes_home
 from hermes_cli.config_providers import _canonical_api_mode
 from agent.auxiliary_health import (
@@ -318,13 +319,15 @@ _aux_provider_response = threading.local()
 _aux_stream_deadline = threading.local()
 
 
-def _tick_hook(local: threading.local, label: str) -> None:
-    """Call the thread-local hook installed on ``local``, if any. Never raises."""
+def _tick_hook(local: threading.local, label: str, *, let_through: Tuple[type, ...] = ()) -> None:
+    """Call the thread-local hook installed on ``local``, if any. Raises nothing but ``let_through``."""
     hook = getattr(local, "hook", None)
     if hook is None:
         return
     try:
         hook()
+    except let_through:
+        raise
     except Exception:
         logger.debug("aux %s hook failed", label, exc_info=True)
 
@@ -335,10 +338,8 @@ def _notify_aux_progress() -> None:
 
 
 def _notify_aux_dispatch() -> None:
-    """Record an actual provider dispatch without claiming response progress."""
-    hook = getattr(_aux_dispatch, "hook", None)
-    if hook is not None:
-        hook()  # A required before-send callback can veto dispatch.
+    """Record an actual provider dispatch without claiming response progress. A retired request is not sent."""
+    _tick_hook(_aux_dispatch, "dispatch", let_through=(RequestRetiredError,))
 
 
 def _notify_aux_timing_response() -> None:
