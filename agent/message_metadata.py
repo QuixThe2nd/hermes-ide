@@ -10,6 +10,9 @@ from typing import Any, Mapping, MutableMapping, Optional, TypeVar
 # content. They must not influence context-pressure decisions.
 PERSISTENCE_ONLY_MESSAGE_FIELDS = frozenset({"timestamp"})
 
+# ``display_metadata`` key of a cold-cache trim note: the stored row that keeps the original.
+TRIMMED_ORIGINAL_KEY = "trimmed_original"
+
 _Message = TypeVar("_Message", bound=MutableMapping[str, Any])
 
 
@@ -39,6 +42,13 @@ def wire_sidecar(message: Mapping[str, Any]) -> Optional[str]:
     if role in ("user", "assistant") or (role == "tool" and isinstance(message.get("content"), str)):
         return sidecar
     return None
+
+
+def trimmed_original_id(metadata: Any) -> Optional[int]:
+    """The row a trim note stands for, from the note's ``display_metadata``. The note's text holds the
+    model's only way back to that row, so nothing may shorten or replace it."""
+    value = metadata.get(TRIMMED_ORIGINAL_KEY) if isinstance(metadata, dict) else None
+    return value if type(value) is int else None
 
 
 def with_sent_tool_text(messages: list[Any]) -> list[Any]:

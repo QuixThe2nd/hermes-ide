@@ -14,6 +14,7 @@ import sqlite3
 import time
 from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Set
 
+from agent.message_metadata import TRIMMED_ORIGINAL_KEY as _ORIGINAL_KEY, trimmed_original_id
 from hermes_state_common import _COMPRESSION_LOCK_ROW_SQL, _RESET_CHILD_SQL, _id_chunks, _placeholders, _sql_json_extract
 from hermes_state_errors import CompressionSessionBusyError, StateDbReplacedError
 
@@ -30,7 +31,6 @@ UNDONE_ORIGINAL = -1
 NOT_AN_ORIGINAL_SQL = f"compacted NOT IN ({KEPT_ORIGINAL}, {UNDONE_ORIGINAL})"
 
 _RECOVERY_LINK = re.compile(r"Recover with session_search\(session_id='([^']+)', around_message_id=(-?\d+), window=1\)")
-_ORIGINAL_KEY = "trimmed_original"
 _ANCHOR_KEY = "trimmed_anchor"
 # Set when an archived copy of the original already shows in this session, so showing the original at
 # the note as well would repeat it.
@@ -79,11 +79,6 @@ class TrimTarget(NamedTuple):
     note: Callable[[int], str]
 
 
-def _original_id(metadata: Optional[Dict[str, Any]]) -> Optional[int]:
-    value = metadata.get(_ORIGINAL_KEY) if isinstance(metadata, dict) else None
-    return value if type(value) is int else None
-
-
 def _trim_link(content):
     match = _RECOVERY_LINK.search(content) if isinstance(content, str) else None
     if match:
@@ -92,7 +87,7 @@ def _trim_link(content):
 
 
 def _note_reference(note, metadata):
-    original = _original_id(metadata)
+    original = trimmed_original_id(metadata)
     if original is None or note["role"] != "tool" or note["display_kind"] != "hidden":
         return None, None, None
     owner, anchor = _trim_link(note["content"])
@@ -198,7 +193,7 @@ class SessionTrimMixin:
     def _originals_of_notes(self, conn, where: str, params: Iterable[Any]) -> Set[int]:
         """Ids of the originals behind the notes that match *where*."""
         rows = conn.execute(f"SELECT display_metadata FROM messages WHERE {where} AND {IS_NOTE_SQL}", tuple(params))
-        found = {_original_id(self._decode_display_metadata(row[0])) for row in rows}
+        found = {trimmed_original_id(self._decode_display_metadata(row[0])) for row in rows}
         return {original for original in found if original is not None}
 
     def _originals_of_rows(self, conn, row_ids: List[int]) -> Set[int]:
@@ -265,7 +260,7 @@ class SessionTrimMixin:
 
     def _require_resolved_trim_notes(self, rows):
         if any(row["role"] == "tool" and row["display_kind"] == "hidden" and
-               _original_id(self._decode_display_metadata(row["display_metadata"])) is not None for row in rows):
+               trimmed_original_id(self._decode_display_metadata(row["display_metadata"])) is not None for row in rows):
             raise ValueError("Cannot copy a history with an unavailable trim original")
 
     def _compression_ancestors(self, session_id):
@@ -289,7 +284,7 @@ class SessionTrimMixin:
             metadata = self._decode_display_metadata(note["display_metadata"])
             owner, anchor, original_id = _note_reference(note, metadata)
             if original_id is None:
-                if _original_id(metadata) is not None and note["display_kind"] == "hidden":
+                if trimmed_original_id(metadata) is not None and note["display_kind"] == "hidden":
                     raise ValueError(f"Cannot move {session_id}: invalid trim note {note['id']}")
                 continue
             if owner == session_id:
@@ -334,7 +329,7 @@ class SessionTrimMixin:
             metadata = self._decode_display_metadata(note["display_metadata"])
             owner, anchor, row_id = _note_reference(note, metadata)
             if row_id is None:
-                if note["display_kind"] == "hidden" and _original_id(metadata) is not None:
+                if note["display_kind"] == "hidden" and trimmed_original_id(metadata) is not None:
                     return False
                 continue
             original = kept.get(row_id)
@@ -384,7 +379,7 @@ class SessionTrimMixin:
 
     def materialize_trimmed_history(self, session_id: str, history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Expand durable notes in a CLI branch without discarding unsaved messages."""
-        if not any(_original_id(m.get("display_metadata")) is not None for m in history):
+        if not any(trimmed_original_id(m.get("display_metadata")) is not None for m in history):
             return history
         rows = self._read_all(
             f"SELECT * FROM messages WHERE session_id = ? AND active = 1 AND {IS_NOTE_SQL}", (session_id,))
@@ -396,12 +391,12 @@ class SessionTrimMixin:
         replacements = {identity(note): original for note, original in zip(rows, shown) if note is not original}
         result = []
         for msg in history:
-            if (_original_id(msg.get("display_metadata")) is not None and msg.get("role") == "tool"
+            if (trimmed_original_id(msg.get("display_metadata")) is not None and msg.get("role") == "tool"
                     and msg.get("display_kind") == "hidden" and (row := replacements.get(identity(msg)))):
                 msg = {**msg, **{key: row[key] for key in ("api_content", "display_kind")},
                        "content": self._decode_content(row["content"]),
                        "display_metadata": self._decode_display_metadata(row["display_metadata"])}
-            elif _original_id(msg.get("display_metadata")) is not None and msg.get("display_kind") == "hidden":
+            elif trimmed_original_id(msg.get("display_metadata")) is not None and msg.get("display_kind") == "hidden":
                 raise ValueError("Cannot branch a history with an unavailable trim original")
             result.append(msg)
         return result
@@ -413,6 +408,6 @@ class SessionTrimMixin:
                 "SELECT id, display_metadata FROM messages WHERE session_id = ? AND timestamp = ? "
                 f"AND tool_call_id IS ? AND {IS_NOTE_SQL} ORDER BY active DESC, id DESC",
                 (row["session_id"], row["timestamp"], row["tool_call_id"])):
-                if _original_id(self._decode_display_metadata(note["display_metadata"])) == row["id"]:
+                if trimmed_original_id(self._decode_display_metadata(note["display_metadata"])) == row["id"]:
                     return note["id"]
         return row["id"]

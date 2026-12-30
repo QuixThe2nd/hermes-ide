@@ -25,7 +25,7 @@ from agent.auxiliary_client import (
 from agent.context_engine import ContextEngine, sanitize_memory_context
 from agent.context_compressor_summary import SummaryDispatchMixin
 from agent.error_classifier import FailoverReason, classify_api_error
-from agent.message_metadata import wire_sidecar
+from agent.message_metadata import trimmed_original_id, wire_sidecar
 from agent.micro_compaction import MicroCompactionMixin
 from agent.prompt_builder import STEER_DISPLAY_KIND
 from agent.model_metadata import (
@@ -520,6 +520,10 @@ def _salvage_reduce_todo_snapshot(out: List[Dict[str, Any]]) -> None:
         return
 
 
+def _is_trim_note(message: Dict[str, Any]) -> bool:
+    return trimmed_original_id(message.get("display_metadata")) is not None
+
+
 def salvage_grown_transcript(
     original: List[Dict[str, Any]], candidate: List[Dict[str, Any]], budget: Optional[int] = None,
 ) -> Optional[List[Dict[str, Any]]]:
@@ -542,7 +546,7 @@ def salvage_grown_transcript(
         if msg.get("role") == "assistant" and index != last_assistant_idx:
             for key in salvage_reasoning_keys:
                 msg.pop(key, None)
-        if msg.get("role") == "tool" and index not in keep_tools:
+        if msg.get("role") == "tool" and index not in keep_tools and not _is_trim_note(msg):
             content = msg.get("content")
             if isinstance(content, str) and len(content) > _PRUNE_MIN_CHARS:
                 msg["content"] = _PRUNED_TOOL_PLACEHOLDER
@@ -3025,7 +3029,7 @@ class ContextCompressor(SummaryDispatchMixin, MicroCompactionMixin, ContextEngin
         """Replace the tool result at ``idx`` with a 1-line summary; True if modified.
         ``protected_skills`` (lower-cased) spares matching skill_view bodies; None (pressure pass) overrides the guard."""
         msg = result[idx]
-        if msg.get("role") != "tool":
+        if msg.get("role") != "tool" or _is_trim_note(msg):
             return False
         content = msg.get("content", "")
         if isinstance(content, list) or (isinstance(content, dict) and content.get("_multimodal")):
