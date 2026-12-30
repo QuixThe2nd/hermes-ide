@@ -335,6 +335,12 @@ CREATE TABLE IF NOT EXISTS system_prompts (
     prompt TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS trim_legacy_links (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    anchor INTEGER NOT NULL,
+    PRIMARY KEY (session_id, anchor)
+);
+
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     source TEXT NOT NULL,

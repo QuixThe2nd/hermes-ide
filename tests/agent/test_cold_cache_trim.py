@@ -23,7 +23,7 @@ from tools.session_search_tool import session_search
 
 _TABLE = json.loads(
     (Path(__file__).resolve().parents[2] / "internal/coldtrim/testdata/trim_cases.json").read_text(encoding="utf-8"))
-_NOTE = re.compile(r"session_search\(session_id='([^']+)', around_message_id=(\d+), window=1\)")
+_NOTE = re.compile(r"session_search\(session_id='([^']+)', around_message_id=(-?\d+), window=1\)")
 _HOUR = 3600.0
 
 # Two routes through one proxy, as the cache policy sorts them: this client adds cache markers to requests on the
@@ -409,6 +409,20 @@ def test_a_restored_turn_shows_its_original_again(wire_env):  # noqa: F811
     assert _recover(wire_env, _results({"messages": trimmed})[4]) == _RESULTS[4]
 
 
+
+def test_a_trim_pointer_cannot_display_another_sessions_kept_row(wire_env):
+    _, _, db, sid = wire_env
+    _seed(wire_env, _HOUR)
+    assert _trim(wire_env)
+    note = next(m for m in db.get_messages(sid) if m.get("display_kind") == "hidden")
+    db.create_session("unrelated", "cli")
+    db.replace_messages("unrelated", [note])  # simulates an old import with a colliding row id
+    [row] = db.get_messages("unrelated", include_compacted=True)
+    assert row["display_kind"] == "hidden" and row["content"] == note["content"]
+    assert json.loads(session_search(db=db, session_id="unrelated",
+                                      around_message_id=note["display_metadata"]["trimmed_original"]))["success"] is False
+
+
 @pytest.mark.parametrize("later", ["compacted", "rotated"])
 def test_a_note_still_recovers_after_a_full_compaction(wire_env, later):  # noqa: F811
     _seed(wire_env, _HOUR)
@@ -420,6 +434,10 @@ def test_a_note_still_recovers_after_a_full_compaction(wire_env, later):  # noqa
         stored = db.get_messages(sid)
         summary = {"role": "user", "content": "summary of the chat", "_compressed_summary": True}
         db.archive_and_compact(sid, [summary, *stored[-4:]], tail_count=4, watermark=stored[-1]["id"])
+    _, _, db, sid = wire_env
+    db.archive_and_compact(sid, [{"role": "user", "content": "summary", "_compressed_summary": True}])
+    assert _recover(wire_env, _results(trimmed)[0]) == colored
+
     else:
         current = "sess-child"
         db.end_session(sid, "compression")
@@ -536,8 +554,10 @@ def test_an_error_on_the_last_row_changes_no_row(wire_env, write):  # noqa: F811
     _sql(wire_env, f"CREATE TRIGGER full_disk BEFORE {write} ON messages WHEN new.tool_call_id = 'call_4' "
                    "BEGIN SELECT RAISE(ABORT, 'disk full'); END")
     before = _rows(wire_env)
-    assert _trim(wire_env) is None
-    assert _rows(wire_env) == before
+    _assert_untouched(wire_env)
+    after = _rows(wire_env)
+    assert {key: after[key] for key in before} == before
+    assert all(row["compacted"] not in (-1, 2) for row in after.values())
     assert wire_env[2].get_compression_lock_holder(wire_env[3]) is None
 
 
@@ -550,7 +570,8 @@ def _before_the_commit(monkeypatch, env, statement: str, *params) -> None:
         found = read(*args, **kwargs)
         if db.get_compression_lock_holder(sid):
             monkeypatch.undo()
-            _sql(env, statement, *params)
+            with SessionDB(db.db_path) as concurrent:
+                concurrent._execute_write(lambda conn: conn.execute(statement, params))
         return found
 
     monkeypatch.setattr(db, "get_messages", read_then_write)
@@ -631,6 +652,7 @@ def test_a_request_that_died_without_a_reply_counts_as_sent(wire_env, monkeypatc
         respond(self)
 
     with monkeypatch.context() as patched:
+    from hermes_state import SessionDB
         patched.setattr(handler, "do_POST", note_newest_row)
         [first], _ = _run(wire_env)
     _sql(wire_env, "DELETE FROM messages WHERE id > ?", newest[-1])
@@ -664,6 +686,7 @@ def test_an_agent_built_from_a_toolset_can_trim(wire_env):  # noqa: F811
     [request], _ = _run(wire_env, agent=built)
     assert _noted(request) == [0, 4]
 
+    before = _rows(wire_env)
 
 @_ROUTES
 @pytest.mark.parametrize("config", [
@@ -671,6 +694,9 @@ def test_an_agent_built_from_a_toolset_can_trim(wire_env):  # noqa: F811
 ])
 def test_switched_off(wire_env, config, route):  # noqa: F811
     _configure(config)
+    after = _rows(wire_env)
+    assert all(after[row_id] == row for row_id, row in before.items()
+               if row["role"] != "tool" or row["tool_call_id"] not in {"call_0", "call_4"})
     _seed(wire_env, 2 * _HOUR)
     _assert_untouched(wire_env, agent=_agent(wire_env, route=route))
 

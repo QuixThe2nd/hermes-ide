@@ -217,3 +217,82 @@ def test_legacy_main_rekey_adopts_a_standalone_gateways_history(homes, monkeypat
     finally:
         acme.close()
     assert not any(f["kind"] == "legacy_main" for f in _report()["findings"])
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_profile_move_keeps_trim_recovery_and_restores_undone_results(homes, monkeypatch, legacy):
+    from tests.agent.test_cold_cache_trim import _recover, _seed, _trim, _RESULTS, _whole, _NOTE
+    from tools.session_search_tool import session_search
+
+    monkeypatch.setattr("hermes_cli.sessions_cmd_repair_profiles.default_snapshot", lambda store: "snapshot")
+    sid = "stray-trim"
+    source, target = (SessionDB(homes[name] / "state.db") for name in ("default", "acme"))
+    try:
+        _session(source, sid, ACME_KEY, profile="acme", messages=0)
+        env = (None, None, source, sid)
+        _seed(env, 3600)
+        _session(target, "unrelated", "agent:acme:discord:dm:299", profile="acme", messages=1)
+        assert _trim(env)
+        if legacy:
+            source._execute_write(lambda conn: conn.execute(
+                "UPDATE messages SET content = replace(content, 'around_message_id=-', 'around_message_id='), "
+                "display_metadata = json_remove(display_metadata, '$.trimmed_anchor') "
+                "WHERE session_id = ? AND display_kind = 'hidden'", (sid,)))
+        notes = {m["tool_call_id"]: m for m in source.get_messages(sid) if m["display_kind"] == "hidden"}
+        source.rewind_user_turn(sid, 4)
+        assert _run(apply=True) == 0
+        assert source.get_session(sid) is None
+        moved = (None, None, target, sid)
+        assert _recover(moved, notes["call_0"]["content"]) == _RESULTS[0]
+        undone_id = int(_NOTE.search(notes["call_4"]["content"])[2])
+        assert not json.loads(session_search(db=target, session_id=sid, around_message_id=undone_id))["success"]
+        start = next(m["id"] for m in target.get_messages(sid, include_inactive=True) if m["content"] == "question 4")
+        target.restore_rewound(sid, start)
+        assert _recover(moved, notes["call_4"]["content"]) == _RESULTS[4]
+        tools = [m for m in target.get_messages(sid, include_compacted=True) if m["role"] == "tool"]
+        assert [(m["content"], m["api_content"]) for m in tools] == [(s, _whole(s)) for s in _RESULTS]
+        if legacy:
+            target.clear_messages(sid)
+            assert not json.loads(session_search(db=target, session_id=sid, around_message_id=undone_id))["success"]
+    finally:
+        source.close()
+        target.close()
+
+
+def test_profile_move_keeps_compression_child_note_and_retries_only_verified_copies(homes, monkeypatch):
+    from tests.agent.test_cold_cache_trim import _recover, _seed, _trim, _RESULTS
+
+    monkeypatch.setattr("hermes_cli.sessions_cmd_repair_profiles.default_snapshot", lambda store: "snapshot")
+    sid, child = "stray-trim-parent", "stray-trim-child"
+    with SessionDB(homes["default"] / "state.db") as source, SessionDB(homes["acme"] / "state.db") as target:
+        _session(source, sid, ACME_KEY, profile="acme", messages=0)
+        env = (None, None, source, sid)
+        _seed(env, 3600)
+        assert _trim(env)
+        note = next(m for m in source.get_messages(sid) if m.get("display_kind") == "hidden")
+        source.publish_compression_child(parent_session_id=sid, child_session_id=child, source="discord",
+                                         messages=[{"role": "user", "content": "summary"}],
+                                         require_compression_lease=False, watermark=note["id"] - 2)
+        assert _recover(env, note["content"], child) == _RESULTS[0]
+        assert any(m["content"] == _RESULTS[0] for m in source.get_messages(child, include_compacted=True))
+        original_payload = source.export_session_for_move(sid)
+        target.import_moved_session(original_payload, profile_name="acme")
+        assert not source.delete_moved_session(sid, expected=original_payload)
+        assert _recover(env, note["content"], child) == _RESULTS[0]
+        target._execute_write(lambda conn: conn.execute(
+            "UPDATE messages SET display_metadata = json_set(display_metadata, '$.trimmed_original', 1) "
+            "WHERE session_id = ? AND content = ?", (sid, note["content"])))
+        _run(apply=True)
+        assert source.get_session(sid) is not None
+        assert source.get_session(child)["parent_session_id"] == sid
+        target.delete_session(sid)
+        target.import_moved_session(original_payload, profile_name="acme")
+        assert _run(apply=True) == 0
+        assert source.get_session(sid) is None and source.get_session(child) is None
+        moved = (None, None, target, sid)
+        assert _recover(moved, note["content"], child) == _RESULTS[0]
+        assert any(m["content"] == _RESULTS[0] for m in target.get_messages(child, include_compacted=True))
+        row = target._read_one(
+            f"SELECT {target.SHOWN_CONTENT_SQL} FROM messages WHERE session_id = ? AND content = ? "
+            f"AND {target.SHOWN_ROW_SQL}", (child, note["content"]))
+        assert row[0] == _RESULTS[0]

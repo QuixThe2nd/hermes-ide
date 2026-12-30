@@ -344,17 +344,27 @@ class _MoveBatch:
         result: Dict[str, Dict[str, int]] = {sid: {"missing": 1} for sid, p in payloads.items() if p is None}
         for payload in ordered:
             sid = payload["session"]["id"]
+            if "copied_incomplete" in result.get(payload["session"].get("parent_session_id"), {}):
+                result[sid] = {"copied_incomplete": 1}
+                continue
             outcome = dst_db.import_moved_session(payload, profile_name=self.dst.profile)
-            if dst_db.count_messages_all(sid) < len(payload["messages"]):
-                logger.warning("repair-profiles: %s copied into %s with fewer messages than the source; "
-                               "source row kept", sid, self.dst.profile)
+            if outcome == "copied_incomplete" or dst_db.count_messages_all(sid) < len(payload["messages"]):
+                logger.warning("repair-profiles: %s copy in %s could not be verified; source row kept",
+                               sid, self.dst.profile)
                 result[sid] = {"copied_incomplete": 1}
                 continue
             result[sid] = {outcome: 1}
-        for payload in ordered:
+        # Delete children first so we never detach a source child that did not move.
+        retained = set()
+        for payload in reversed(ordered):
             sid = payload["session"]["id"]
-            if "copied_incomplete" not in result[sid] and src_db.delete_moved_session(sid):
+            if (sid not in retained and "copied_incomplete" not in result[sid]
+                    and src_db.delete_moved_session(sid, expected=payload)):
                 result[sid]["moved"] = 1
+            else:
+                result[sid]["copied_incomplete"] = 1
+                retained.add(payload["session"].get("parent_session_id"))
+                logger.warning("repair-profiles: %s still needs its source copy", sid)
         self._result = result
         return result
 

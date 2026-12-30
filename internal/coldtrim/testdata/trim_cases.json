@@ -126,11 +126,11 @@
   "notes": [
     {
       "name": "tool result", "tool": "read_file", "skill": "", "chars": 1234567, "session_id": "S1", "message_id": 42,
-      "expect": "[read_file output demoted at compaction — 1,234,567 chars preserved in session history. Recover with session_search(session_id='S1', around_message_id=42, window=1)]"
+      "expect": "[read_file output demoted at compaction — 1,234,567 chars preserved in session history. Recover with session_search(session_id='S1', around_message_id=-42, window=1)]"
     },
     {
       "name": "skill body", "tool": "skill_view", "skill": "deploy", "chars": 6000, "session_id": "S1", "message_id": 7,
-      "expect": "[skill_view output demoted at compaction — 6,000 chars preserved in session history. Recover with session_search(session_id='S1', around_message_id=7, window=1)]\n[SKILL_PRUNED: content lost in compression; reload with skill_view(name='deploy')]"
+      "expect": "[skill_view output demoted at compaction — 6,000 chars preserved in session history. Recover with session_search(session_id='S1', around_message_id=-7, window=1)]\n[SKILL_PRUNED: content lost in compression; reload with skill_view(name='deploy')]"
     }
   ]
 }

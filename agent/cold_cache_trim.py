@@ -123,7 +123,7 @@ def worth_committing(saved_tokens: int) -> bool:
 
 def note(tool: str, skill: str, chars: int, session_id: str, message_id: int) -> str:
     """Replacement text; the call it names returns the full original from stored row ``message_id``."""
-    text = _lean_recovery_stub(tool, chars, session_id, message_id=message_id)
+    text = _lean_recovery_stub(tool, chars, session_id, message_id=-message_id)
     return f"{text}\n{_skill_pruned_marker(skill)}" if tool == _SKILL_TOOL and skill else text
 
 

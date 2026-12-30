@@ -168,7 +168,7 @@ from hermes_state_gateway import SessionGatewayMixin, _COMPRESSION_LINEAGE_CTE
 from hermes_state_maintenance import SessionMaintenanceMixin
 from hermes_state_usage import SessionUsageMixin
 from hermes_state_titles import SessionTitlesMixin
-from hermes_state_trim import NOT_AN_ORIGINAL_SQL, SessionTrimMixin
+from hermes_state_trim import NOT_AN_ORIGINAL_SQL, UNDONE_ORIGINAL, SessionTrimMixin
 
 try:  # Hard dependency, but tolerate scaffold-phase imports before pip install.
     import psutil
@@ -12580,10 +12580,13 @@ class SessionDB(
         with self._read_ctx() as conn:
             # Confirm the anchor exists in this session.
             anchor = conn.execute(
+            resolved = self._resolve_trim_anchor(conn, session_id, around_message_id)
+            if resolved is not None:
+                around_message_id = resolved
                 "SELECT * FROM messages WHERE id = ? AND session_id = ?",
                 (around_message_id, session_id),
             ).fetchone()
-            if anchor is None:
+            if anchor is None or anchor["compacted"] == UNDONE_ORIGINAL:
                 return {"window": [], "messages_before": 0, "messages_after": 0}
 
             position = self._display_position(conn, anchor)
@@ -12764,7 +12767,7 @@ class SessionDB(
         with self._read_ctx() as conn:
             placeholders = ",".join("?" for _ in session_ids)
             rows = conn.execute(
-                f"SELECT {self._CONVERSATION_ROW_COLUMNS} "
+                f"SELECT session_id, {self._CONVERSATION_ROW_COLUMNS} "
                 f"FROM messages WHERE session_id IN ({placeholders})"
                 # Order by AUTOINCREMENT id (true insertion order), NOT timestamp:
                 # append_message stamps rows with time.time(), which is not

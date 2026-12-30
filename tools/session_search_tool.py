@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Union
 
 from hermes_state_common import _BOUNDARY_END_REASONS
-from hermes_state_trim import KEPT_ORIGINAL
+from hermes_state_trim import KEPT_ORIGINAL, UNDONE_ORIGINAL
 
 # Hidden from browsing/searching — integrations (HERMES_SESSION_SOURCE=tool), delegate
 # subagent runs and historical kanban workers are not the user's history.
@@ -536,15 +536,27 @@ def _scroll(db, session_id: str, around_message_id: int, window: int = 5,
     except (TypeError, ValueError):
         return tool_error("scroll requires integer around_message_id", success=False)
     window = _clamp_int(window, 5, 1, 20)
+    requested_id = around_message_id
+    resolver = getattr(db, "resolve_trim_anchor", None)
+    resolved = resolver(session_id, requested_id) if callable(resolver) else None
+    if type(resolved) is int:
+        if not resolved:
+            return tool_error("trim original is unavailable", success=False)
+        around_message_id = resolved
+    elif requested_id < 0:
+        return tool_error("trim original is unavailable", success=False)
     # Locate the anchor BEFORE the current-lineage guard (see _anchor_in_live_context).
     anchor_state = _get_message_storage_state(db, around_message_id)
     owning = (anchor_state or {}).get("session_id")
+    marker = (anchor_state or {}).get("compacted")
+    if marker == UNDONE_ORIGINAL or (marker == KEPT_ORIGINAL and owning != session_id):
+        return tool_error("trim original is unavailable", success=False)
     if current_session_id and _anchor_in_live_context(db, anchor_state, owning or session_id, current_session_id):
         return tool_error("scroll rejected: anchor lives in the current session lineage (already in your active context)", success=False)
     session_meta = _get_session_meta(db, session_id)
     if not session_meta:
         return tool_error(f"session_id not found: {session_id}", success=False)
-    view, err = _loud(lambda: db.get_messages_around(session_id, around_message_id, window=window),
+    view, err = _loud(lambda: db.get_messages_around(session_id, requested_id, window=window),
                       "get_messages_around failed: %s", "failed to load messages")
     if err:
         return err
@@ -567,9 +579,10 @@ def _scroll(db, session_id: str, around_message_id: int, window: int = 5,
     # The note of a trimmed tool result promises its exact text, so that text keeps its ANSI codes.
     exact = {m["id"]: m["content"] for m in messages if m.get("compacted") == KEPT_ORIGINAL}
     return _ok(
-        mode="scroll", session_id=session_id, around_message_id=around_message_id,
+        mode="scroll", session_id=session_id, around_message_id=requested_id,
         session_meta=_session_meta_block(session_meta), window=window,
-        messages=[{**m, "content": exact.get(m["id"], m["content"])} for m in shaped],
+        messages=[{**m, "content": exact.get(m["id"], m["content"]),
+                   "id": requested_id if m["id"] == around_message_id else m["id"]} for m in shaped],
         messages_before=view.get("messages_before", 0), messages_after=view.get("messages_after", 0),
         hint=("Scroll forward: re-call with around_message_id = the LAST message's "
               "id; backward: the FIRST message's id (the boundary message repeats "

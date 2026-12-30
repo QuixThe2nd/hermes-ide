@@ -9,10 +9,11 @@ Plain mixin for ``hermes_state.SessionDB``. Must never import hermes_state (cycl
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Set
 
-from hermes_state_common import _COMPRESSION_LOCK_ROW_SQL, _id_chunks, _placeholders, _sql_json_extract
+from hermes_state_common import _COMPRESSION_LOCK_ROW_SQL, _RESET_CHILD_SQL, _id_chunks, _placeholders, _sql_json_extract
 from hermes_state_errors import CompressionSessionBusyError
 
 # ``messages.compacted`` values of a kept original, always with ``active = 0``. They differ from the 1
@@ -24,7 +25,9 @@ UNDONE_ORIGINAL = -1
 # Kept originals are found through their note, never as somebody's neighbour.
 NOT_AN_ORIGINAL_SQL = f"compacted NOT IN ({KEPT_ORIGINAL}, {UNDONE_ORIGINAL})"
 
+_RECOVERY_LINK = re.compile(r"Recover with session_search\(session_id='([^']+)', around_message_id=(-?\d+), window=1\)")
 _ORIGINAL_KEY = "trimmed_original"
+_ANCHOR_KEY = "trimmed_anchor"
 # Set when an archived copy of the original already shows in this session, so showing the original at
 # the note as well would repeat it.
 _COPY_SHOWN_KEY = "copy_shown"
@@ -32,6 +35,29 @@ _COPY_SHOWN_KEY = "copy_shown"
 IS_NOTE_SQL = (
     "(role = 'tool' AND display_kind IS 'hidden' "
     f"""AND IFNULL(display_metadata, '') LIKE '%"{_ORIGINAL_KEY}"%')""")
+
+_TRIM_ANCESTORS_SQL = f"""WITH RECURSIVE parents(id) AS (
+    SELECT {{session}}
+    UNION
+    SELECT parent.id FROM parents
+    JOIN sessions AS child ON child.id = parents.id
+    JOIN sessions AS parent ON parent.id = child.parent_session_id
+    WHERE parent.end_reason = 'compression' AND coalesce(child.source, '') <> 'tool'
+      AND {_sql_json_extract('child.model_config', '$._branched_from')} IS NULL
+      AND {_sql_json_extract('child.model_config', '$._delegate_from')} IS NULL
+      AND NOT ({_RESET_CHILD_SQL.format(a='child')})
+) SELECT id FROM parents"""
+_NOTE_ID_SQL = _sql_json_extract('messages.display_metadata', '$.' + _ORIGINAL_KEY)
+_NOTE_ANCHOR_SQL = _sql_json_extract('messages.display_metadata', '$.' + _ANCHOR_KEY)
+_KEPT_FOR_DISPLAY_SQL = f"""FROM messages AS kept
+    WHERE kept.id = {_NOTE_ID_SQL} AND kept.active = 0
+      AND kept.role = 'tool' AND kept.timestamp IS messages.timestamp
+      AND kept.tool_call_id IS messages.tool_call_id AND kept.tool_name IS messages.tool_name
+      AND instr(messages.content, 'Recover with session_search(session_id=' || quote(kept.session_id) ||
+        ', around_message_id=' || coalesce({_NOTE_ANCHOR_SQL}, kept.id) || ', window=1)') > 0
+      AND (kept.session_id = messages.session_id OR
+           kept.session_id IN ({_TRIM_ANCESTORS_SQL.format(session='messages.session_id')}))
+      AND (kept.compacted = {KEPT_ORIGINAL} OR (messages.active = 0 AND kept.compacted = {UNDONE_ORIGINAL}))"""
 
 _VISIBLE_COPY_SQL = """SELECT 1 FROM messages AS x JOIN messages AS copy
     ON copy.session_id = x.session_id AND copy.timestamp = x.timestamp
@@ -50,8 +76,25 @@ class TrimTarget(NamedTuple):
 
 
 def _original_id(metadata: Optional[Dict[str, Any]]) -> Optional[int]:
-    value = (metadata or {}).get(_ORIGINAL_KEY)
+    value = metadata.get(_ORIGINAL_KEY) if isinstance(metadata, dict) else None
     return value if type(value) is int else None
+
+
+def _trim_link(content):
+    match = _RECOVERY_LINK.search(content) if isinstance(content, str) else None
+    if match:
+        return match[1], int(match[2])
+    return None, None
+
+
+def _note_reference(note, metadata):
+    original = _original_id(metadata)
+    if original is None or note["role"] != "tool" or note["display_kind"] != "hidden":
+        return None, None, None
+    owner, anchor = _trim_link(note["content"])
+    if anchor != metadata.get(_ANCHOR_KEY, original):
+        return None, None, None
+    return owner, anchor, original
 
 
 class SessionTrimMixin:
@@ -60,10 +103,9 @@ class SessionTrimMixin:
     # For readers that select straight from ``messages`` and list inactive rows too (Mission Control, which
     # may import nothing from the core but SessionDB): the text a row shows, and whether it shows at all.
     SHOWN_CONTENT_SQL = f"""CASE WHEN {IS_NOTE_SQL} THEN COALESCE((
-    SELECT kept.content FROM messages AS kept
-    WHERE kept.id = {_sql_json_extract('messages.display_metadata', '$.' + _ORIGINAL_KEY)}
-      AND kept.compacted IN ({KEPT_ORIGINAL}, {UNDONE_ORIGINAL})), content) ELSE content END"""
-    SHOWN_ROW_SQL = f"(IFNULL(display_kind, '') != 'hidden' OR {IS_NOTE_SQL}) AND {NOT_AN_ORIGINAL_SQL}"
+    SELECT kept.content {_KEPT_FOR_DISPLAY_SQL}), content) ELSE content END"""
+    SHOWN_ROW_SQL = (f"(IFNULL(display_kind, '') != 'hidden' OR "
+                     f"({IS_NOTE_SQL} AND EXISTS (SELECT 1 {_KEPT_FOR_DISPLAY_SQL}))) AND {NOT_AN_ORIGINAL_SQL}")
 
     def newest_message_at(self, session_id: str, *, except_message: Dict[str, Any]) -> Optional[float]:
         """When the newest message of any role was stored, or ``None``. Undone and compacted messages
@@ -117,6 +159,7 @@ class SessionTrimMixin:
         rows = conn.execute(f"SELECT display_metadata FROM messages WHERE {where} AND {IS_NOTE_SQL}", tuple(params))
         found = {_original_id(self._decode_display_metadata(row[0])) for row in rows}
         return {original for original in found if original is not None}
+        metadata[_ANCHOR_KEY] = -original_id
 
     def _originals_of_rows(self, conn, row_ids: List[int]) -> Set[int]:
         found: Set[int] = set()
@@ -135,6 +178,120 @@ class SessionTrimMixin:
 
     def _restore_undone_originals(self, conn, session_id: str, originals: Set[int]) -> None:
         self._mark_originals(conn, session_id, originals, UNDONE_ORIGINAL, KEPT_ORIGINAL)
+    def _compression_ancestors(self, session_id):
+        return {row[0] for row in self._read_all(_TRIM_ANCESTORS_SQL.format(session='?'), (session_id,))}
+
+    @staticmethod
+    def _same_trim_result(note, original) -> bool:
+        return all(note[key] == original[key] for key in (
+            "role", "tool_call_id", "tool_name", "timestamp"))
+
+    def _has_external_trim_notes(self, conn, session_id):
+        return conn.execute(f"""SELECT 1 FROM messages
+            WHERE session_id <> ? AND {IS_NOTE_SQL}
+            AND EXISTS (SELECT 1 {_KEPT_FOR_DISPLAY_SQL} AND kept.session_id = ?) LIMIT 1""",
+                            (session_id, session_id)).fetchone() is not None
+
+    def _remap_trim_move(self, conn, session_id, messages, ids):
+        kept = {r["id"]: r for r in messages if r["compacted"] in (KEPT_ORIGINAL, UNDONE_ORIGINAL)}
+        legacy_links = []
+        for note in messages:
+            metadata = self._decode_display_metadata(note["display_metadata"])
+            owner, anchor, original_id = _note_reference(note, metadata)
+            if original_id is None:
+                if _original_id(metadata) is not None and note["display_kind"] == "hidden":
+                    raise ValueError(f"Cannot move {session_id}: invalid trim note {note['id']}")
+                continue
+            if owner == session_id:
+                original = kept.get(original_id)
+                new_id = ids.get(original_id)
+            elif conn.execute(f"SELECT 1 WHERE ? IN ({_TRIM_ANCESTORS_SQL.format(session='?')})",
+                              (owner, session_id)).fetchone():
+                new_id = self._resolve_trim_anchor(conn, owner, anchor, allow_undone=True)
+                original = conn.execute("SELECT * FROM messages WHERE id = ?", (new_id,)).fetchone()
+            else:
+                original = None
+            if original is None or original["session_id"] != owner or not self._same_trim_result(note, original):
+                raise ValueError(f"Cannot move {session_id}: missing trim original {original_id}")
+            metadata[_ANCHOR_KEY] = anchor
+            metadata[_ORIGINAL_KEY] = new_id
+            conn.execute("UPDATE messages SET display_metadata = ? WHERE id = ?",
+                         (self._encode_display_metadata(metadata), ids[note["id"]]))
+            if owner == session_id and anchor > 0:
+                legacy_links.append(anchor)
+        for anchor in legacy_links:
+            conn.execute("INSERT OR IGNORE INTO trim_legacy_links(session_id, anchor) VALUES (?, ?)",
+                         (session_id, anchor))
+
+    def _moved_trim_matches(self, conn, session_id, messages, aliases):
+        from collections import Counter
+
+        fields = ("role", "tool_call_id", "tool_name", "timestamp", "content", "api_content", "compacted")
+
+        def originals(rows):
+            return Counter(tuple(row[f] for f in fields) for row in rows
+                           if row["compacted"] in (KEPT_ORIGINAL, UNDONE_ORIGINAL))
+
+        local = conn.execute("SELECT * FROM messages WHERE session_id = ?", (session_id,)).fetchall()
+        if originals(messages) - originals(local):
+            return False
+        local_aliases = {r[0] for r in conn.execute("SELECT anchor FROM trim_legacy_links WHERE session_id = ?",
+                                                  (session_id,))}
+        if set(aliases) - local_aliases:
+            return False
+        kept = {r["id"]: r for r in messages if r["compacted"] in (KEPT_ORIGINAL, UNDONE_ORIGINAL)}
+        for note in messages:
+            metadata = self._decode_display_metadata(note["display_metadata"])
+            owner, anchor, row_id = _note_reference(note, metadata)
+            if row_id is None:
+                if note["display_kind"] == "hidden" and _original_id(metadata) is not None:
+                    return False
+                continue
+            original = kept.get(row_id)
+            if original is None or owner != session_id or not self._same_trim_result(note, original):
+                return False  # Cannot attest a prior copy of a foreign original from this payload.
+            target_id = self._resolve_trim_anchor(conn, owner, anchor, allow_undone=True)
+            target = conn.execute("SELECT * FROM messages WHERE id = ?", (target_id,)).fetchone()
+            if not target or not all(target[key] == original[key] for key in (
+                "session_id", "role", "tool_call_id", "tool_name", "timestamp", "content", "api_content", "compacted",
+            )):
+                return False
+        return True
+
+    def _resolve_trim_anchor(self, conn, session_id, anchor_id, *, allow_undone=False):
+        recognized = anchor_id <= 0 or conn.execute(
+            "SELECT 1 FROM trim_legacy_links WHERE session_id = ? AND anchor = ?",
+            (session_id, anchor_id)).fetchone() is not None
+        # Positive links did not have an alias registry before the upgrade. A live note
+        # bearing that address still takes precedence over unrelated physical rows.
+        notes = conn.execute(
+            f"SELECT * FROM messages WHERE session_id = ? AND {IS_NOTE_SQL} AND instr(content, ?) > 0",
+            (session_id, f"around_message_id={anchor_id},"))
+        ids = set()
+        for note in notes:
+            if _trim_link(note["content"]) != (session_id, anchor_id):
+                continue
+            recognized = True
+            owner, anchor, original_id = _note_reference(note, self._decode_display_metadata(note["display_metadata"]))
+            if (owner, anchor) != (session_id, anchor_id):
+                return 0
+            original = conn.execute("SELECT * FROM messages WHERE id = ? AND session_id = ? AND active = 0",
+                                    (original_id, session_id)).fetchone()
+            if not original or not self._same_trim_result(note, original):
+                return 0
+            if original["compacted"] not in (KEPT_ORIGINAL, UNDONE_ORIGINAL):
+                return 0
+            if original["compacted"] == KEPT_ORIGINAL or allow_undone:
+                ids.add(original_id)
+        if not recognized:
+            return None
+        return ids.pop() if len(ids) == 1 else 0
+
+    def resolve_trim_anchor(self, session_id: str, anchor_id: int) -> Optional[int]:
+        """None for ordinary scroll, zero for an unavailable trim original."""
+        with self._read_ctx() as conn:
+            return self._resolve_trim_anchor(conn, session_id, anchor_id)
+
 
     @staticmethod
     def _mark_originals(conn, session_id: str, originals: Set[int], old: int, new: int) -> None:
@@ -146,32 +303,34 @@ class SessionTrimMixin:
 
     # ── Display ────────────────────────────────────────────────────────────
 
-    def _with_originals_shown(self, rows: List[Any], *, collapses_copies: bool) -> List[Any]:
+    def _with_originals_shown(self, rows: List[Any], *, collapses_copies: bool,
+                              show_archived_copies: bool = False) -> List[Any]:
         """*rows* with every note that still names its original replaced by that original, at the note's
         place and under the note's id. ``collapses_copies``: the caller merges equal rows afterwards, so a
         copy that already shows cannot repeat."""
         notes: Dict[int, tuple] = {}
         for index, row in enumerate(rows):
-            if row["role"] != "tool" or row["display_kind"] != "hidden" or not row["display_metadata"]:
-                continue
             metadata = self._decode_display_metadata(row["display_metadata"])
-            original_id = _original_id(metadata)
-            # A later pass may have replaced the note's text; the row then no longer stands for the original.
-            if original_id is None or f"around_message_id={original_id}," not in str(row["content"]):
+            owner, _, original_id = _note_reference(row, metadata)
+            if original_id is None:
                 continue
-            if collapses_copies or not metadata.get(_COPY_SHOWN_KEY):
+            if collapses_copies or show_archived_copies or not metadata.get(_COPY_SHOWN_KEY):
                 notes[index] = (original_id, metadata)
         originals: Dict[int, Any] = {}
         for chunk in _id_chunks({original_id for original_id, _ in notes.values()}):
             originals.update({row["id"]: row for row in self._read_all(
-                f"SELECT * FROM messages WHERE compacted = {KEPT_ORIGINAL} AND id IN ({_placeholders(chunk)})", chunk)})
+                f"SELECT * FROM messages WHERE active = 0 AND compacted = {KEPT_ORIGINAL} "
+                f"AND id IN ({_placeholders(chunk)})", chunk)})
         shown = list(rows)
         for index, (original_id, metadata) in notes.items():
             note, original = rows[index], originals.get(original_id)
-            # A session imported from another store carries ids that name unrelated rows here.
-            if original is None or any(note[key] != original[key] for key in ("role", "tool_call_id", "timestamp")):
+            owner, _ = _trim_link(note["content"])
+            if original is None or owner != original["session_id"] or not self._same_trim_result(note, original):
                 continue
-            own = {key: value for key, value in metadata.items() if key not in (_ORIGINAL_KEY, _COPY_SHOWN_KEY)}
+            if owner != note["session_id"] and owner not in self._compression_ancestors(note["session_id"]):
+                continue
+            own = {key: value for key, value in metadata.items()
+                   if key not in (_ORIGINAL_KEY, _ANCHOR_KEY, _COPY_SHOWN_KEY)}
             kept = {"id", "session_id", "active", "compacted"}
             shown[index] = {
                 **{key: (note if key in kept else original)[key] for key in note.keys()},

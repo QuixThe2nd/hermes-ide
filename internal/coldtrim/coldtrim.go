@@ -181,7 +181,7 @@ func Note(tool, skill string, chars int, sessionID string, messageID int64) stri
 	note := fmt.Sprintf(
 		"[%s output demoted at compaction — %s chars preserved in session history."+
 			" Recover with session_search(session_id='%s', around_message_id=%d, window=1)]",
-		tool, thousands(chars), sessionID, messageID)
+		tool, thousands(chars), sessionID, -messageID)
 	if tool == skillTool && skill != "" {
 		note += fmt.Sprintf(
 			"\n[SKILL_PRUNED: content lost in compression; reload with skill_view(name='%s')]", skill)
