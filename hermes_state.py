@@ -171,7 +171,7 @@ from hermes_state_gateway import SessionGatewayMixin, _COMPRESSION_LINEAGE_CTE
 from hermes_state_maintenance import SessionMaintenanceMixin
 from hermes_state_usage import SessionUsageMixin
 from hermes_state_titles import SessionTitlesMixin
-from hermes_state_trim import NOT_AN_ORIGINAL_SQL, UNDONE_ORIGINAL, SessionTrimMixin
+from hermes_state_trim import NOT_AN_ORIGINAL_SQL, UNDONE_ORIGINAL, SessionTrimMixin, trimmed_original_time
 
 try:  # Hard dependency, but tolerate scaffold-phase imports before pip install.
     import psutil
@@ -11927,10 +11927,14 @@ class SessionDB(
             role = msg.get("role", "unknown")
             tool_calls = msg.get("tool_calls")
             message_timestamp = now_ts
-            if msg.get("timestamp") is not None:
+            stored_at = msg.get("timestamp")
+            if stored_at is None:
+                # With its old time a trim note stays the same message as its archived copy, so it shows once.
+                stored_at = trimmed_original_time(msg)
+            if stored_at is not None:
                 # Same write-side window guard as append_message: a corrupt
                 # explicit timestamp degrades to now, never persists.
-                message_timestamp = _coerce_timestamp(msg.get("timestamp"), now_ts)
+                message_timestamp = _coerce_timestamp(stored_at, now_ts)
             reasoning_details = msg.get("reasoning_details") if role == "assistant" else None
             codex_reasoning_items = (
                 msg.get("codex_reasoning_items") if role == "assistant" else None

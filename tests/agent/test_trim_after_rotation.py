@@ -1,7 +1,8 @@
 """A rotated chat owns the originals behind its trim notes.
 
 With ``compression.in_place: false`` a compaction continues the chat in a child session, and the parent is
-deleted later: by hand, by auto-prune or with its own parent. The rotations here run through a real agent.
+deleted later: by hand, by auto-prune or with its own parent. The rotations here run through a real agent, once
+with the history the store loads and once with the one the gateway builds from it.
 """
 
 from __future__ import annotations
@@ -10,6 +11,9 @@ import json
 
 import pytest
 
+from gateway.config import GatewayConfig
+from gateway.run import _build_gateway_agent_history
+from gateway.session import SessionStore
 from hermes_state_sessions import _delete_delegate_children
 from tests.agent.test_api_content_sidecar import wire_env  # noqa: F401
 from tests.agent.test_cold_cache_trim import (
@@ -17,6 +21,24 @@ from tests.agent.test_cold_cache_trim import (
     _seed, _shown, _sql, _trim, _whole,
 )
 from tools.session_search_tool import session_search
+
+
+def _stored_history(db, sid) -> list:
+    return db.get_messages_as_conversation(sid, include_row_ids=True)
+
+
+_load_history = _stored_history
+
+
+@pytest.fixture(autouse=True, params=["stored history", "gateway history"])
+def _history_source(request, monkeypatch, tmp_path):
+    def built_by_the_gateway(db, sid):
+        store = SessionStore(sessions_dir=tmp_path / "gateway", config=GatewayConfig())
+        monkeypatch.setattr(store, "_db_for_session_id", lambda _sid: db)
+        return _build_gateway_agent_history(store.load_transcript(sid))[0]
+
+    if request.param == "gateway history":
+        monkeypatch.setattr(f"{__name__}._load_history", built_by_the_gateway)
 
 
 def _drop_the_middle(messages, *_args, **_kwargs):
@@ -31,19 +53,25 @@ def _seen(messages, text) -> bool:
     return any(m["content"] == text for m in messages)
 
 
-def _rotate(env, agent=None, messages=None, compress=_drop_the_middle):
-    """Compact the chat of ``env`` into a child session; returns the child's env and the live messages."""
+def _compact(env, agent=None, messages=None, compress=_drop_the_middle, *, in_place):
+    """Compact the chat of ``env``; returns the env of the chat it continues in and the live messages."""
     make_agent, handler, db, sid = env
     if agent is None:
         agent = _agent(env)
         agent.session_id = sid
         agent._session_init_model_config = json.loads(db.get_session(sid).get("model_config") or "{}")
-    agent.compression_in_place = False
+    agent.compression_in_place = in_place
     agent.context_compressor.compress = compress
-    live, _ = agent._compress_context(
-        messages or db.get_messages_as_conversation(sid, include_row_ids=True), "sys", approx_tokens=120_000, force=True)
-    assert agent.session_id != sid and db.get_session(sid)["end_reason"] == "compression"
+    live, _ = agent._compress_context(messages or _load_history(db, sid), "sys", approx_tokens=120_000, force=True)
+    assert (agent.session_id == sid) is in_place
     return (make_agent, handler, db, agent.session_id), live
+
+
+def _rotate(env, agent=None, messages=None, compress=_drop_the_middle):
+    """Compact the chat of ``env`` into a child session; returns the child's env and the live messages."""
+    child, live = _compact(env, agent, messages, compress, in_place=False)
+    assert env[2].get_session(env[3])["end_reason"] == "compression"
+    return child, live
 
 
 def _trimmed_and_rotated(env, *, marker=None):
@@ -173,7 +201,7 @@ def test_a_running_chat_continues_with_exactly_what_was_stored(wire_env):  # noq
     """The turn trims, the same agent rotates, and the next request must match a restarted one."""
     _seed(wire_env, _HOUR)
     agent = _agent(wire_env)
-    [sent], result = _run(wire_env, agent=agent)
+    [sent], result = _run(wire_env, agent=agent, history=_load_history(wire_env[2], wire_env[3]))
     assert _noted(sent) == [0, 4]
     child, live = _rotate(wire_env, agent, result["messages"])
     db = wire_env[2]
@@ -250,6 +278,14 @@ def test_undo_and_restore_work_on_the_rotated_chat(wire_env):  # noqa: F811
     _assert_complete(child)
 
 
+def _without_repeats(shown) -> list:
+    """A chat built by the gateway shows a carried tool result twice, trimmed or not: once where it was archived
+    and once in the compacted chat, where the copy got a new time. The trim stores the old time again, so its
+    results show once. Only the last copy is compared."""
+    last = {text: index for index, (role, text) in enumerate(shown) if role == "tool"}
+    return [(role, text) for index, (role, text) in enumerate(shown) if role != "tool" or last[text] == index]
+
+
 @pytest.mark.parametrize("deleted", [False, True])
 def test_a_trimmed_chat_looks_like_an_untrimmed_one_after_a_rotation(wire_env, deleted):  # noqa: F811
     from agent.insights import InsightsEngine
@@ -269,8 +305,8 @@ def test_a_trimmed_chat_looks_like_an_untrimmed_one_after_a_rotation(wire_env, d
                  for word, more in (("answer", {}), ("old", {"role_filter": "tool"}))]
         report = InsightsEngine(db).generate()
         seen.append((
-            [_roles_and_texts(shown) for shown in _shown(child)],
-            _roles_and_texts([m for m in history if m.get("display_kind") != "hidden"]),
+            [_without_repeats(_roles_and_texts(shown)) for shown in _shown(child)],
+            _without_repeats(_roles_and_texts([m for m in history if m.get("display_kind") != "hidden"])),
             [sorted((hit["role"], hit["session_id"] == child[3]) for hit in db.search_messages(word))
              for word in ("old", "answer", '"old skill"')],
             [[_roles_and_texts(result["messages"]) for result in answer["results"]] for answer in found],

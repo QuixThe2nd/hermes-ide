@@ -115,6 +115,13 @@ through a per-session alias table. A retry keeps the source when it cannot verif
 missing or ambiguous originals cannot be synthesized. Restore a pre-move SQLite snapshot if an older
 repair already deleted the only usable copy.
 
+A note names its original in its own `display_metadata`: row id, recovery anchor and the original's timestamp
+(`trimmed_timestamp`). One rule matches the two, in Python and SQL: the session in the note's link, that id,
+that time and the `tool_call_id`. A numeric id alone proves nothing, and the note's own timestamp may not be
+used: the gateway's history builder drops it and the next compaction stores a new one. A history builder or
+rewriter must keep the content, `tool_call_id`, `display_kind` and `display_metadata` of a tool message, or
+expand it with `materialize_trimmed_history`. Notes without the recorded time fall back to their row's time.
+
 Rotation (`publish_compression_child`) copies every original its notes name into the child and points the
 notes at the copies, so no delete, prune or cascade of an earlier session can take a result from a later one.
 Children rotated by older versions still look their originals up in the sessions they were compacted from.

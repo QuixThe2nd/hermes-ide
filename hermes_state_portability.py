@@ -16,7 +16,7 @@ from hermes_state_ids import new_session_id
 from hermes_state_common import (SCHEMA_SQL, _PREVIEW_RAW_SUBQUERY_SQL, _id_chunks,
                                  _placeholders, _shape_preview, _sql_json_extract, _sql_session_last_active)
 from hermes_state_errors import TrimOriginalUnavailableError
-from hermes_state_trim import IS_NOTE_SQL, KEPT_ORIGINAL
+from hermes_state_trim import IS_NOTE_SQL, KEPT_ORIGINAL, without_trim_link
 
 # Pre-split logger identity so log filtering/capture is unchanged.
 logger = logging.getLogger("hermes_state")
@@ -538,10 +538,9 @@ class SessionPortabilityMixin:
         ]
         archived = []
         for msg in sanitized_messages:
-            meta = self._decode_display_metadata(msg.get("display_metadata")) or {}
-            meta.pop("trimmed_original", None)  # Never import another database's row pointer.
-            meta.pop("trimmed_anchor", None)
-            msg["display_metadata"] = meta
+            # Never import another database's row pointer.
+            msg["display_metadata"] = meta = without_trim_link(
+                self._decode_display_metadata(msg.get("display_metadata")) or {})
             if msg.get("role") == "tool" and msg.get("active") == 0 and msg.get("compacted") == 1:
                 meta[_PORTABLE_TRIM_ARCHIVE] = True
                 archived.append(msg)
