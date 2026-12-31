@@ -291,12 +291,13 @@ class SubdirectoryHintTracker:
             return None
         for filename in _HINT_FILENAMES:
             hint_path = directory / filename
+            shown_path = self._display_path(hint_path)
             try:
                 content = _read_text_with_timeout(hint_path) if hint_path.is_file() else None
                 if content and content.strip():
-                    # Same security scan as startup context loading.
-                    return Guide(_scan_context_content(content, filename), self._display_path(hint_path),
-                                 filename, _MAX_HINT_CHARS)
+                    # Same security scan as startup context loading. A blocked guide leaves only the notice, so
+                    # the notice carries the path: two of them are two guides the agent did not get.
+                    return Guide(_scan_context_content(content, shown_path), shown_path, filename, _MAX_HINT_CHARS)
             except Exception as exc:
                 logger.debug("Could not read %s: %s", hint_path, exc)
         return None
