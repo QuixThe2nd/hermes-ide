@@ -331,10 +331,6 @@ Applies to TypeScript across Hermes: desktop, TUI, and future TS packages.
 - `src/store` owns shared atoms.
 - `src/lib` owns shared pure helpers.
 
-## File Dependency Chain
-
-```
-
 ## Facade + Siblings Layout (Sep 2026 decomposition)
 
 Every former god file is a **facade** (public entry points + the names other packages import)
@@ -369,6 +365,9 @@ families: `hermes_state.py` (21), `gateway/run.py` (15), `tools/mcp_tool.py` (15
   after the refactor). `evals/codebase_navigability/static_metrics.py <tree> <label>` measures
   file/function/CC/elif distributions before/after a large PR in ~2 min.
 
+## File Dependency Chain
+
+```
 tools/registry.py  (no deps — imported by all tool files)
        ↑
 tools/*.py  (each calls registry.register() at import time)
