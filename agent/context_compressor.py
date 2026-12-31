@@ -25,7 +25,7 @@ from agent.auxiliary_client import (
 from agent.context_engine import ContextEngine, sanitize_memory_context
 from agent.context_compressor_summary import SummaryDispatchMixin
 from agent.error_classifier import FailoverReason, classify_api_error
-from agent.message_metadata import wire_sidecar
+from agent.message_metadata import has_trim_note_keys, recovery_call, wire_sidecar
 from agent.micro_compaction import MicroCompactionMixin
 from agent.prompt_builder import STEER_DISPLAY_KIND
 from agent.model_metadata import (
@@ -363,6 +363,20 @@ def stamp_db_persisted_markers(messages: List[Dict[str, Any]]) -> None:
             msg[_DB_PERSISTED_MARKER] = True
 
 
+def commit_transcript_rewrite(
+    session_db: Any, session_id: str, messages: List[Dict[str, Any]], what: str, **commit_args: Any,
+) -> bool:
+    """Archive the stored transcript, make ``messages`` the live one and stamp them (#98450).
+    ``False`` after a logged failure: nothing was stored, so the caller keeps the original list."""
+    try:
+        session_db.archive_and_compact(session_id, messages, **commit_args)
+    except Exception as exc:
+        logger.warning("%s DB commit failed; keeping the original transcript: %s", what, exc)
+        return False
+    stamp_db_persisted_markers(messages)
+    return True
+
+
 def _is_checkpoint_item(item: Any) -> bool:
     return isinstance(item, dict) and item.get("type") == "compaction"
 
@@ -506,6 +520,10 @@ def _salvage_reduce_todo_snapshot(out: List[Dict[str, Any]]) -> None:
         return
 
 
+def _is_trim_note(message: Dict[str, Any]) -> bool:
+    return has_trim_note_keys(message.get("display_metadata"))
+
+
 def salvage_grown_transcript(
     original: List[Dict[str, Any]], candidate: List[Dict[str, Any]], budget: Optional[int] = None,
 ) -> Optional[List[Dict[str, Any]]]:
@@ -528,7 +546,7 @@ def salvage_grown_transcript(
         if msg.get("role") == "assistant" and index != last_assistant_idx:
             for key in salvage_reasoning_keys:
                 msg.pop(key, None)
-        if msg.get("role") == "tool" and index not in keep_tools:
+        if msg.get("role") == "tool" and index not in keep_tools and not _is_trim_note(msg):
             content = msg.get("content")
             if isinstance(content, str) and len(content) > _PRUNE_MIN_CHARS:
                 msg["content"] = _PRUNED_TOOL_PLACEHOLDER
@@ -878,9 +896,10 @@ _LEAN_TAIL_KEEP_TOOL_ROUNDS = 6
 _LEAN_TAIL_DEMOTE_MIN_CHARS = 1_500
 
 
-def _lean_recovery_stub(tool_name: str, content_len: int, session_id: str) -> str:
-    """One-line replacement for a demoted tail tool result."""
-    hint = f" Recover with session_search(query=..., session_id='{session_id}')" if session_id else ""
+def _lean_recovery_stub(tool_name: str, content_len: int, session_id: str, message_id: int | None = None) -> str:
+    """One-line replacement for a tool result; ``message_id`` names the stored row that holds the original."""
+    call = recovery_call(session_id, message_id, query="..." if message_id is None else "") if session_id else ""
+    hint = f" Recover with {call}" if call else ""
     return (
         f"[{tool_name or 'tool'} output demoted at compaction — {content_len:,} "
         f"chars preserved in session history.{hint}]"
@@ -943,7 +962,7 @@ def _build_recovery_footer(session_id: str, region_len: int) -> str:
         "session history. If you need any detail this summary does not carry "
         "(exact command output, file contents, error text, earlier "
         "reasoning), recover it with: "
-        f"session_search(query='<keywords>', session_id='{session_id}') — "
+        f"""{recovery_call(session_id, query="'<keywords>'")} — """
         "do not guess at lost specifics when you can look them up."
     )
 
@@ -2974,7 +2993,10 @@ class ContextCompressor(SummaryDispatchMixin, MicroCompactionMixin, ContextEngin
             msg = result[i]
             content = msg.get("content") or ""
             # Non-string/multimodal-envelope shapes can't be hashed by text.
-            if msg.get("role") != "tool" or not isinstance(content, str) or len(content) < _PRUNE_MIN_CHARS:
+            if (
+                msg.get("role") != "tool" or _is_trim_note(msg) or not isinstance(content, str)
+                or len(content) < _PRUNE_MIN_CHARS
+            ):
                 continue
             h = hashlib.md5(content.encode("utf-8", errors="replace")).hexdigest()[:12]
             if h in content_hashes:
@@ -3007,7 +3029,7 @@ class ContextCompressor(SummaryDispatchMixin, MicroCompactionMixin, ContextEngin
         """Replace the tool result at ``idx`` with a 1-line summary; True if modified.
         ``protected_skills`` (lower-cased) spares matching skill_view bodies; None (pressure pass) overrides the guard."""
         msg = result[idx]
-        if msg.get("role") != "tool":
+        if msg.get("role") != "tool" or _is_trim_note(msg):
             return False
         content = msg.get("content", "")
         if isinstance(content, list) or (isinstance(content, dict) and content.get("_multimodal")):
@@ -3238,18 +3260,11 @@ class ContextCompressor(SummaryDispatchMixin, MicroCompactionMixin, ContextEngin
         # Require a full trigger-sized regrowth before the next cache-breaking rewrite.
         runway = max(reclaimed, self.proactive_prune_tokens, self.proactive_prune_min_reclaim_tokens)
         next_rearm_tokens = after + runway
-        if session_db and session_id:
-            try:
-                session_db.archive_and_compact(
-                    session_id, pruned_msgs,
-                    model_config_patch={PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY: next_rearm_tokens},
-                )
-            except Exception as exc:
-                logger.warning("Proactive tool-result prune DB commit failed; keeping the original transcript: %s", exc)
-                return messages, 0
-            # Shared post-commit stamp site with the in-place commit and micro-compaction sync.
-            # See #98450.
-            stamp_db_persisted_markers(pruned_msgs)
+        if session_db and session_id and not commit_transcript_rewrite(
+            session_db, session_id, pruned_msgs, "Proactive tool-result prune",
+            model_config_patch={PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY: next_rearm_tokens},
+        ):
+            return messages, 0
         self._proactive_prune_rearm_tokens = next_rearm_tokens
         # Reclamation just ran: let a future lockout warn again.
         self._last_reclaim_block_warn = None
@@ -3455,7 +3470,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         for i in range(tail_start, len(messages)):
             msg = messages[i]
             content = msg.get("content")
-            if msg.get("role") != "tool" or i in protected or not isinstance(content, str):
+            if msg.get("role") != "tool" or _is_trim_note(msg) or i in protected or not isinstance(content, str):
                 continue
             if len(content) < _LEAN_TAIL_DEMOTE_MIN_CHARS or SKILL_PRUNED_MARKER_PREFIX in content or _is_summary_stub(content):
                 continue

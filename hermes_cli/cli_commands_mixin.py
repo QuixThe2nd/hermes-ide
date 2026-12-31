@@ -178,8 +178,8 @@ _WORKTREE_SUBCOMMANDS = {
     **dict.fromkeys(("new", "add", "create"), "_worktree_new")}
 
 # Message fields copied verbatim onto a /branch row (plus role / tool_name / api_content).
-_BRANCH_COPY_KEYS = ("content", "tool_calls", "tool_call_id", "reasoning", "reasoning_details",
-                     "codex_reasoning_items", "codex_message_items", "timestamp")
+_BRANCH_COPY_KEYS = ("content", "tool_calls", "tool_call_id", "finish_reason", "reasoning", "reasoning_content",
+                     "reasoning_details", "codex_reasoning_items", "codex_message_items", "timestamp")
 
 # /diff argument -> mode (anything else is a path; --stat/stat is the stat flag).
 _DIFF_MODES = {
@@ -1156,6 +1156,10 @@ class CLICommandsMixin:
         branch_title = branch_name or self._session_db.get_next_title_in_lineage(
             self._session_db.get_session_title(self.session_id) or "branch")
         parent_session_id = self.session_id
+        try:
+            history = self._session_db.materialize_trimmed_history(parent_session_id, self.conversation_history)
+        except ValueError as exc:
+            return _cp(f"  Failed to copy branch history: {exc}")
         # Create the child BEFORE ending the parent: a failed create_session must leave the session the
         # user is still on open, not ended with end_reason="branched" and no branch (#11030).
         # The stable ``_branched_from`` marker keeps the branch visible in /resume + /sessions
@@ -1176,11 +1180,13 @@ class CLICommandsMixin:
                 {"role": msg.get("role", "user"), "tool_name": msg.get("tool_name") or msg.get("name"),
                  "api_content": extract_api_content_sidecar(msg),
                  **{k: msg.get(k) for k in _BRANCH_COPY_KEYS}}
-                for msg in self.conversation_history], chunk_rows=500)
+                for msg in history], chunk_rows=500)
         with suppress(Exception):
             self._session_db.set_session_title(new_session_id, branch_title)
         # Switch to the new session
         self.session_id, self.session_start, self._pending_title = new_session_id, now, None
+        self.conversation_history = [{k: v for k, v in msg.items() if k not in ("_row_id", "_session_id")}
+                                     for msg in history]
         self._resumed = True  # Prevents auto-title generation
         _sync_process_session_id(new_session_id)
         if self.agent:

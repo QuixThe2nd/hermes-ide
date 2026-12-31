@@ -154,6 +154,7 @@ def get_session_messages_around(db, session_id, row_id, *, limit=120):
                             WHERE sort_id >= :start ORDER BY sort_id LIMIT :limit) AS page
             JOIN messages m ON m.id = page.row_id ORDER BY page.sort_id
         """, params).fetchall()
+    rows = db._with_originals_shown(rows, collapses_copies=False)
     messages = [db._row_to_message_dict(row, warn_context="timeline jump", summary_flag=True) for row in rows]
     return {"messages": messages, "pagination": {
         "row_id": row_id, "limit": limit, "returned": len(messages), "order": "oldest",

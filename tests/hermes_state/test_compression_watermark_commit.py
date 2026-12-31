@@ -291,6 +291,28 @@ class TestRotationPathWatermark:
         parent_info = db.get_session("sess1")
         assert parent_info["end_reason"] == "compression"
 
+    def test_a_cloned_tail_is_displayed_after_the_handoff(self, db: SessionDB) -> None:
+        """The clone takes its place in the child, not the place of its source row in the parent."""
+        _seed(db)
+        watermark = db.get_active_message_watermark("sess1")
+        assert db.try_acquire_compression_lock("sess1", "rotator") is True
+        db.append_message("sess1", role="user", content="mid-rotation steer")
+        db.get_messages("sess1", include_compacted=True)  # numbers the parent's rows for display
+
+        db.publish_compression_child(
+            parent_session_id="sess1",
+            child_session_id="child1",
+            source="test",
+            messages=SUMMARY,
+            compression_lock_holder="rotator",
+            require_compression_lease=True,
+            watermark=watermark,
+            watermark_ceiling=db.get_active_message_watermark("sess1"),
+        )
+
+        shown = [m["content"] for m in db.get_messages("child1", include_compacted=True)]
+        assert shown == [SUMMARY[0]["content"], SUMMARY[1]["content"], "mid-rotation steer"]
+
     def test_ceiling_excludes_the_rotators_own_flush(self, db: SessionDB) -> None:
         """Rows the rotation path flushes AFTER the ceiling (its own input
         transcript, already inside the handoff) must NOT be cloned."""

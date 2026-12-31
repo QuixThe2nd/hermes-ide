@@ -116,6 +116,52 @@ async def test_session_messages_default_to_latest_bounded_page(adapter, session_
     ]
 
 
+@pytest.fixture
+def trimmed_parent(session_db):
+    from tests.agent.test_cold_cache_trim import _store, _small_rounds, _trim
+
+    env = (None, None, session_db, "parent")
+    text = "\x1b[32mHTTP original\x1b[0m " * 1000
+    _store(env, [[("original", "terminal", {}, text)], *_small_rounds(0, 4)])
+    assert _trim(env)
+    return text
+
+
+@pytest.mark.asyncio
+async def test_http_history_expands_notes_without_changing_page(adapter, session_db, trimmed_parent):
+    row = session_db.get_messages("parent")[2]
+    async with TestClient(TestServer(_create_session_app(adapter))) as cli:
+        resp = await cli.get("/api/sessions/parent/messages?limit=1&offset=2")
+        assert resp.status == 200
+        payload = await resp.json()
+    [message] = payload["data"]
+    assert (message["id"], message["content"]) == (row["id"], trimmed_parent)
+    assert message.get("display_kind") != "hidden"
+    assert payload["pagination"] == {"limit": 1, "offset": 2, "order": "oldest", "returned": 1}
+    assert session_db.get_messages("parent")[2]["display_kind"] == "hidden"
+
+
+@pytest.mark.asyncio
+async def test_http_fork_keeps_trimmed_result_after_parent_deletion(adapter, session_db, trimmed_parent):
+    from tests.agent.test_cold_cache_trim import _whole
+
+    async with TestClient(TestServer(_create_session_app(adapter))) as cli:
+        assert (await cli.post("/api/sessions/parent/fork", json={"id": "child"})).status == 201
+        assert (await cli.delete("/api/sessions/parent")).status in (200, 204)
+    [row] = [m for m in session_db.get_messages("child") if m.get("tool_call_id") == "original"]
+    assert (row["content"], row["api_content"]) == (trimmed_parent, _whole(trimmed_parent))
+
+
+@pytest.mark.asyncio
+async def test_http_fork_refuses_an_unavailable_trim_original(adapter, session_db, trimmed_parent):
+    session_db._execute_write(lambda conn: conn.execute("DELETE FROM messages WHERE compacted = 2"))
+    async with TestClient(TestServer(_create_session_app(adapter))) as cli:
+        resp = await cli.post("/api/sessions/parent/fork", json={"id": "child"})
+        assert resp.status == 409
+    assert session_db.get_session("child") is None
+    assert session_db.get_session("parent")["ended_at"] is None
+
+
 @pytest.mark.asyncio
 async def test_forked_session_stays_listable_and_parent_survives_failed_fork(adapter, session_db):
     """A fork is created before the parent is ended (#11030) and carries the explicit branch

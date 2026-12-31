@@ -217,3 +217,131 @@ def test_legacy_main_rekey_adopts_a_standalone_gateways_history(homes, monkeypat
     finally:
         acme.close()
     assert not any(f["kind"] == "legacy_main" for f in _report()["findings"])
+
+
+def test_profile_move_keeps_trim_recovery_and_restores_undone_results(homes, monkeypatch):
+    from tests.agent.test_cold_cache_trim import _recover, _seed, _trim, _RESULTS, _whole, _NOTE
+    from tools.session_search_tool import session_search
+
+    monkeypatch.setattr("hermes_cli.sessions_cmd_repair_profiles.default_snapshot", lambda store: "snapshot")
+    sid = "stray-trim"
+    source, target = (SessionDB(homes[name] / "state.db") for name in ("default", "acme"))
+    try:
+        _session(source, sid, ACME_KEY, profile="acme", messages=0)
+        env = (None, None, source, sid)
+        _seed(env, 3600)
+        _session(target, "unrelated", "agent:acme:discord:dm:299", profile="acme", messages=1)
+        assert _trim(env)
+        notes = {m["tool_call_id"]: m for m in source.get_messages(sid) if m["display_kind"] == "hidden"}
+        source.rewind_user_turn(sid, 4)
+        assert _run(apply=True) == 0
+        assert source.get_session(sid) is None
+        moved = (None, None, target, sid)
+        assert _recover(moved, notes["call_0"]["content"]) == _RESULTS[0]
+        undone_id = int(_NOTE.search(notes["call_4"]["content"])[2])
+        assert not json.loads(session_search(db=target, session_id=sid, around_message_id=undone_id))["success"]
+        start = next(m["id"] for m in target.get_messages(sid, include_inactive=True) if m["content"] == "question 4")
+        target.restore_rewound(sid, start)
+        assert _recover(moved, notes["call_4"]["content"]) == _RESULTS[4]
+        tools = [m for m in target.get_messages(sid, include_compacted=True) if m["role"] == "tool"]
+        assert [(m["content"], m["api_content"]) for m in tools] == [(s, _whole(s)) for s in _RESULTS]
+        target.clear_messages(sid)
+        assert not json.loads(session_search(db=target, session_id=sid, around_message_id=undone_id))["success"]
+    finally:
+        source.close()
+        target.close()
+
+
+def test_a_moved_chat_looks_the_same_and_can_still_undo_and_restore_a_trimmed_turn(homes, monkeypatch):
+    from tests.agent.test_cold_cache_trim import _recover, _seed, _shown, _trim, _RESULTS
+
+    monkeypatch.setattr("hermes_cli.sessions_cmd_repair_profiles.default_snapshot", lambda store: "snapshot")
+    sid = "stray-trim"
+
+    def shown(env):  # moved rows get new ids
+        return [[{k: v for k, v in m.items() if k != "_row_id"} for m in messages] for messages in _shown(env)]
+
+    with SessionDB(homes["default"] / "state.db") as source, SessionDB(homes["acme"] / "state.db") as target:
+        _session(source, sid, ACME_KEY, profile="acme", messages=0)
+        _session(target, "unrelated", "agent:acme:discord:dm:299", profile="acme", messages=5)
+        env, moved = (None, None, source, sid), (None, None, target, sid)
+        _seed(env, 3600)
+        assert _trim(env)
+        before = shown(env)
+        assert _run(apply=True) == 0
+        assert source.get_session(sid) is None and shown(moved) == before
+
+        notes = [m["content"] for m in target.get_messages(sid) if m["display_kind"] == "hidden"]
+        assert [_recover(moved, note) for note in notes] == [_RESULTS[0], _RESULTS[4]]
+        start = next(m["id"] for m in target.get_messages(sid) if m["content"] == "question 4")
+        target.rewind_user_turn(sid, 4)
+        assert _recover(moved, notes[0]) == _RESULTS[0] and _recover(moved, notes[1])["success"] is False
+        target.restore_rewound(sid, start)
+        assert shown(moved) == before
+        assert [_recover(moved, note) for note in notes] == [_RESULTS[0], _RESULTS[4]]
+
+
+def test_every_note_opens_its_own_original_when_a_moved_chat_is_trimmed_again(homes, monkeypatch):
+    """The target store has given out fewer ids, so its own new ids could reach those the moved notes name."""
+    from tests.agent.test_cold_cache_trim import _NOTE, _RESULTS, _noted, _recover, _seed, _trim
+
+    monkeypatch.setattr("hermes_cli.sessions_cmd_repair_profiles.default_snapshot", lambda store: "snapshot")
+    sid = "stray-trim"
+    with SessionDB(homes["default"] / "state.db") as source, SessionDB(homes["acme"] / "state.db") as target:
+        _session(source, "unrelated", "agent:main:discord:dm:298", profile="default", messages=40)
+        _session(source, sid, ACME_KEY, profile="acme", messages=0)
+        env, moved = (None, None, source, sid), (None, None, target, sid)
+        _seed(env, 3600)
+        assert _noted({"messages": _trim(env, history=source.get_messages_as_conversation(sid)[:-4])}) == [0]
+        assert _run(apply=True) == 0 and source.get_session(sid) is None
+        assert _trim(moved)
+
+        notes = {m["tool_call_id"]: m["content"] for m in target.get_messages(sid) if m["display_kind"] == "hidden"}
+        assert {call: _recover(moved, note) for call, note in notes.items()} == {
+            "call_0": _RESULTS[0], "call_4": _RESULTS[4]}
+        linked = {_NOTE.search(note)[2] for note in notes.values()}
+        assert len(linked) == 2
+        target.clear_messages(sid)
+        assert all(_recover(moved, note)["success"] is False for note in notes.values())
+
+
+def test_profile_move_keeps_compression_child_note_and_retries_only_verified_copies(homes, monkeypatch):
+    from tests.agent.test_cold_cache_trim import _recover, _seed, _trim, _RESULTS
+
+    monkeypatch.setattr("hermes_cli.sessions_cmd_repair_profiles.default_snapshot", lambda store: "snapshot")
+    sid, child = "stray-trim-parent", "stray-trim-child"
+    with SessionDB(homes["default"] / "state.db") as source, SessionDB(homes["acme"] / "state.db") as target:
+        _session(source, sid, ACME_KEY, profile="acme", messages=0)
+        env = (None, None, source, sid)
+        _seed(env, 3600)
+        assert _trim(env)
+        note = next(m for m in source.get_messages(sid) if m.get("display_kind") == "hidden")
+        # Before a rotation copied the originals into the child, the child's notes named the parent's rows.
+        with monkeypatch.context() as older_version:
+            older_version.setattr(SessionDB, "_localize_trim_notes", lambda *_args: {}, raising=False)
+            source.publish_compression_child(parent_session_id=sid, child_session_id=child, source="discord",
+                                             messages=[{"role": "user", "content": "summary"}],
+                                             require_compression_lease=False, watermark=note["id"] - 2)
+        assert _recover(env, note["content"], child) == _RESULTS[0]
+        assert any(m["content"] == _RESULTS[0] for m in source.get_messages(child, include_compacted=True))
+        original_payload = source.export_session_for_move(sid)
+        target.import_moved_session(original_payload, profile_name="acme")
+        assert not source.delete_moved_session(sid, expected=original_payload)
+        assert _recover(env, note["content"], child) == _RESULTS[0]
+        target._execute_write(lambda conn: conn.execute(
+            "UPDATE messages SET display_metadata = json_set(display_metadata, '$.trimmed_original', 1) "
+            "WHERE session_id = ? AND content = ?", (sid, note["content"])))
+        _run(apply=True)
+        assert source.get_session(sid) is not None
+        assert source.get_session(child)["parent_session_id"] == sid
+        target.delete_session(sid)
+        target.import_moved_session(original_payload, profile_name="acme")
+        assert _run(apply=True) == 0
+        assert source.get_session(sid) is None and source.get_session(child) is None
+        moved = (None, None, target, sid)
+        assert _recover(moved, note["content"], child) == _RESULTS[0]
+        assert any(m["content"] == _RESULTS[0] for m in target.get_messages(child, include_compacted=True))
+        row = target._read_one(
+            f"SELECT {target.SHOWN_CONTENT_SQL} FROM messages WHERE session_id = ? AND content = ? "
+            f"AND {target.SHOWN_ROW_SQL}", (child, note["content"]))
+        assert row[0] == _RESULTS[0]

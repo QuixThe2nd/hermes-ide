@@ -101,6 +101,23 @@ class TestBranchCommandCLI:
         messages = session_db.get_messages_as_conversation(cli_instance.session_id)
         assert len(messages) == 4  # All 4 messages copied
 
+    def test_branch_keeps_trimmed_result_after_parent_deletion(self, cli_instance, session_db):
+        from cli import HermesCLI
+        from tests.agent.test_cold_cache_trim import _store, _small_rounds, _trim, _whole
+
+        parent = cli_instance.session_id
+        env = (None, None, session_db, parent)
+        text = "\x1b[32moriginal\x1b[0m " * 1000
+        _store(env, [[("original", "terminal", {}, text)], *_small_rounds(0, 4)])
+        assert _trim(env)
+        cli_instance.conversation_history = session_db.get_messages_as_conversation(parent)
+        HermesCLI._handle_branch_command(cli_instance, "/branch")
+        assert cli_instance.session_id != parent and session_db.delete_session(parent)
+        for history in (cli_instance.conversation_history,
+                        session_db.get_messages_as_conversation(cli_instance.session_id)):
+            [row] = [m for m in history if m.get("tool_call_id") == "original"]
+            assert (row["content"], row.get("api_content")) == (text, _whole(text))
+
 
 
     def test_branch_with_custom_name(self, cli_instance, session_db):
