@@ -9,6 +9,7 @@ import logging
 import re
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -16,6 +17,7 @@ import pytest
 
 import gateway.run as gateway_run
 import hermes_state
+from agent.secret_scope import set_multiplex_active
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import SendResult
 from gateway.platforms.webhook import _INSECURE_NO_AUTH, WebhookAdapter
@@ -64,6 +66,21 @@ def home(tmp_path, monkeypatch):
     async_delegation._reset_for_tests()
 
 
+@pytest.fixture
+def served(home, monkeypatch):
+    """``home`` as a multiplexing gateway's default profile, next to a served profile ``sec``."""
+    sec = home / "profiles" / "sec"
+    sec.mkdir(parents=True)
+    for profile_home in (home, sec):
+        (profile_home / "config.yaml").write_text(
+            "gateway:\n  multiplex_profiles: true\ndisplay:\n  tool_progress: off\n  streaming: false\n")
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda: home)
+    set_multiplex_active(True)
+    yield {"default": home, "sec": sec}
+    set_multiplex_active(False)
+
+
 def destination():
     return SimpleNamespace(send=AsyncMock(return_value=SendResult(success=True)))
 
@@ -71,7 +88,7 @@ def destination():
 class Gateway:
     """One gateway process: everything in memory is new, everything on disk is what the last one left."""
 
-    def __init__(self, home, monkeypatch, route, *, per_user=True):
+    def __init__(self, home, monkeypatch, route, *, per_user=True, served=None):
         extra = {"host": "127.0.0.1", "port": 0, "group_sessions_per_user": per_user,
                  "routes": {"ci": {"secret": _INSECURE_NO_AUTH, **route}} if route is not None else {}}
         platform = PlatformConfig(enabled=True, typing_indicator=False, extra=extra)
@@ -79,7 +96,8 @@ class Gateway:
         monkeypatch.setattr(process_registry, "process_registry", self.registry)
         async_delegation._reset_for_tests()
         self.runner = gateway_run.GatewayRunner(GatewayConfig(
-            platforms={Platform.WEBHOOK: platform}, sessions_dir=home / "sessions", group_sessions_per_user=per_user))
+            platforms={Platform.WEBHOOK: platform}, sessions_dir=home / "sessions",
+            group_sessions_per_user=per_user, multiplex_profiles=bool(served)))
         monkeypatch.setattr(self.runner, "_resolve_session_agent_runtime",
                             lambda **_kw: ("fake", {"api_key": "x", "provider": "custom", "skip_memory": True}))
         self.webhook = WebhookAdapter(platform)
@@ -87,12 +105,17 @@ class Gateway:
         self.webhook.set_message_handler(self.runner._handle_message)
         self.discord = destination()
         self.runner.adapters = {Platform.WEBHOOK: self.webhook, Platform.DISCORD: self.discord}
+        if served:
+            self.runner._primary_profile_name = "default"
+            self.runner._served_profile_homes = served
+            self.sec_discord = destination()
+            self.runner._profile_adapters = {"sec": {Platform.DISCORD: self.sec_discord}}
 
-    async def post(self):
+    async def post(self, *, profile=None):
         """What an authenticated POST spawns, up to the end of its turn."""
         await self.webhook._spawn_agent_run(
             {"channel": "C-reports"}, "please delegate", "d-1", 0.0, route_config=self.webhook._routes["ci"],
-            route_name="ci", profile=None, event_type="push")
+            route_name="ci", profile=profile, event_type="push")
         await self.idle()
 
     async def finish_delegations(self):
@@ -142,17 +165,20 @@ def warnings_about(caplog, unit):
     return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING and unit in r.getMessage()]
 
 
-async def dispatch_then_restart(home, monkeypatch, route=DESTINATION, *, after=DESTINATION,
-                                per_user=True, per_user_after=None):
+async def dispatch_then_restart(home, monkeypatch, route=DESTINATION, *, after=DESTINATION, profile=None,
+                                per_user=True, per_user_after=None, served=None):
     """The webhook turn dispatches a delegation and ends; the gateway dies before the result is delivered."""
-    first = Gateway(home, monkeypatch, route, per_user=per_user)
+    first = Gateway(home, monkeypatch, route, per_user=per_user, served=served)
     monkeypatch.setattr(async_delegation, "_owner_stamp", lambda: (2 ** 30, None))  # a process that is gone
-    await first.post()
-    assert [chat for chat, _answer, _thread in answers(first.discord)] == (
+    await first.post(profile=profile)
+    assert [chat for chat, _answer, _thread in answers(first.sec_discord if profile else first.discord)] == (
         ["C-reports"] if route.get("deliver") == "discord" else [])
     await first.finish_delegations()
-    second = Gateway(home, monkeypatch, after, per_user=per_user if per_user_after is None else per_user_after)
+    second = Gateway(home, monkeypatch, after, per_user=per_user if per_user_after is None else per_user_after,
+                     served=served)
     second.runner.session_store._ensure_loaded()
+    if profile:  # its session is closed in the root home's database, so only expiry drops this entry
+        second.runner.session_store._entries.clear()
     assert not [key for key in second.runner.session_store._entries if ":webhook:" in key]
     return second
 
@@ -252,3 +278,18 @@ async def test_result_that_never_matches_its_session_ends_after_its_attempts(hom
     await gateway.tick(3)
     assert (row()["delivery_state"], gateway.queued(), len(FakeModel.prompts)) == ("dropped", [], 1)
     assert len(warnings_about(caplog, "deleg_hook")) == 1
+
+
+@pytest.mark.asyncio
+async def test_result_of_a_named_profile_returns_through_the_shared_listener_and_its_own_bot(
+        home, served, monkeypatch):
+    route = {**DESTINATION, "profile": "sec"}
+    gateway = await dispatch_then_restart(home, monkeypatch, route, after=route, profile="sec", served=served)
+
+    await gateway.tick(3)
+
+    assert answers(gateway.sec_discord) == [("C-reports", 2, "T-7")]
+    gateway.discord.send.assert_not_awaited()
+    with gateway_run._profile_runtime_scope(served["sec"]):
+        assert row()["origin_session"].startswith("agent:sec:webhook:")
+        assert row()["delivery_state"] == "delivered"

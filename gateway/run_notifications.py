@@ -1204,7 +1204,12 @@ class GatewayNotificationsMixin:
             _transport = None
         if _transport is not None:
             return _transport.adapter
-        return next((a for p, a in adapters.items() if p.value == platform_name), None)
+        found = next((a for p, a in adapters.items() if p.value == platform_name), None)
+        if found is None and platform_name == Platform.WEBHOOK.value:
+            # The primary's listener serves every profile (``/p/<profile>/webhooks``) and holds no bot of its
+            # own: it answers through the adapters of the source's profile.
+            found = self.adapters.get(Platform.WEBHOOK)
+        return found
 
     async def _inject_watch_notification(
         self, synth_text: str, evt: dict, *, raise_not_accepted: bool = False,

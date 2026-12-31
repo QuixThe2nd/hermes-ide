@@ -89,8 +89,8 @@ A restored webhook session is known by its key alone, so `_parse_session_key` ke
 `webhook:{route}:{delivery}` chat id and `WebhookAdapter.prime_routing_cache` rebuilds the reply
 destination from the route configuration before the turn starts. A destination that was rendered from
 the payload is stored nowhere: its result is dropped, never answered into the log.
-Profile-namespaced process events keep their owning adapter, including raw progress/final notices.
-Adapter acceptance only
+Profile-namespaced process events keep their owning adapter, including raw progress/final notices;
+webhook events of every profile use the primary's listener. Adapter acceptance only
 schedules a turn, so it never acknowledges a durable result. The event carries its settlement
 (`completion_settlement.py`) as `_gateway_replay_completion`. Only three places deliver the row: the
 launch of the agent run that receives the text (`run_turn_runner.py`, or the proxy's accepted
