@@ -391,6 +391,33 @@ def test_section_over_the_ceiling_keeps_head_and_tail_and_loads_once(workspace):
     assert touch(tracker, workspace / "repo/themes/dark.yaml") == ""
 
 
+@pytest.mark.parametrize("end", ["start", "middle", "end"])
+def test_large_section_that_differs_in_another_checkout_is_not_hidden(workspace, end):
+    """Only its two ends are pasted, so a change anywhere, seen or not, has to announce itself."""
+    rules = [f"- theme rule number {i}\n" for i in range(2_000)]
+    marker = "<!-- guide: paths=themes/* -->"
+    make_checkout(workspace / "copy", f"# Guide\n\n## Themes\n{marker}\n\n{''.join(rules)}")
+    rules[{"start": 0, "middle": 1_500, "end": -1}[end]] = "- EDITED-RULE\n"
+    (workspace / "repo/AGENTS.md").write_text(f"# Guide\n\n## Themes\n{marker}\n\n{''.join(rules)}", encoding="utf-8")
+    tracker = SubdirectoryHintTracker(working_dir=str(workspace))
+    assert "theme rule number 1\n" in touch(tracker, workspace / "copy/themes/dark.yaml")
+    text = touch(tracker, workspace / "repo/themes/dark.yaml")
+    assert ("EDITED-RULE" in text) == (end != "middle")
+    assert re.search(r"read_file tool: repo/AGENTS\.md, lines 3-\d+ ", text), "the cut says where the rest is"
+    assert touch(tracker, workspace / "repo/themes/light.yaml") == ""
+
+
+def test_reading_the_start_of_a_large_section_does_not_hide_the_rest(workspace, monkeypatch):
+    from tools.file_tools import read_file_tool
+
+    guide = workspace / "repo/AGENTS.md"
+    guide.write_text("# Rules\n\n" + "".join(f"- rule number {i}\n" for i in range(3_000)) + "LAST-RULE\n", encoding="utf-8")
+    chat, args = Chat(workspace, monkeypatch), {"path": str(guide), "offset": 1, "limit": 60}
+    chat.messages.append({"role": "tool", "tool_name": "read_file", "content": read_file_tool(**args)})
+    assert "LAST-RULE" in chat.read(workspace / "repo/a.py")
+    assert chat.read(workspace / "repo/b.py") == ""
+
+
 def test_matching_sections_past_the_ceiling_are_listed_then_loaded(workspace):
     parts = [f"## Part {i}\n<!-- guide: paths=*.py -->\n\nPART-{i}-RULE\n{FILLER}" for i in range(12)]
     (workspace / "repo/AGENTS.md").write_text("# Guide\n\n" + "\n".join(parts), encoding="utf-8")

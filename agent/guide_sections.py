@@ -26,7 +26,8 @@ from agent.prompt_builder import _truncate_content
 # An unmarked guide up to this size loads whole: guessing at sections would save less than it risks.
 _WHOLE_GUIDE_CHARS = 16_000
 _MAX_LIST_CHARS = 8_000   # neighbouring sections merge until naming all of them fits
-_PROBE_CHARS = 1_000      # how much of a section too large to load uncut identifies it in the chat
+_MIN_CUT_CHARS = 4_000    # less room than this is not worth cutting a section that is too large to load whole
+_PROBE_CHARS = 500        # how much of each end of such a cut must still stand in the chat
 _HEADING_MATCH = 0.7      # share of a heading's (rarity-weighted) words the task must name
 _MAX_HEADING_MATCHES = 3  # best headings per call, so a long task text cannot pull in the whole guide
 
@@ -193,9 +194,10 @@ class Guide:
         return list(dict.fromkeys([*core, *by_path, *by_word]))
 
     def _visible(self, section: Section, visible: Iterable[str]) -> bool:
+        """Whether the chat shows this section: all of it, or the two ends ``render`` cuts one over the ceiling to."""
         text = section.text.strip()
-        probe = f"\n{text}\n" if len(text) <= self._room else f"\n{text[:_PROBE_CHARS]}"
-        return any(probe in seen for seen in visible)
+        ends = (text[:_PROBE_CHARS], f"[{section.digest}]]", text[-_PROBE_CHARS:]) if len(text) > self._room else ()
+        return any(f"\n{text}\n" in seen or ends and all(part in seen for part in ends) for seen in visible)
 
     def render(self, touched: Sequence[str], words: FrozenSet[str], visible: Sequence[str]) -> Optional[str]:
         """Text to add for a call that touched *touched* (paths relative to the guide), or None.
@@ -211,10 +213,12 @@ class Guide:
             text = section.text
             if len(text) > room:
                 # Fits an uncut rendering later, or too little room left to be worth cutting: listed below.
-                if len(text) <= self._room or room < 4 * _PROBE_CHARS:
+                if len(text) <= self._room or room < _MIN_CUT_CHARS:
                     continue
+                # The notice names the section by its content: a copy that differs in the middle is not this one.
                 text = _truncate_content(
-                    text.strip(), self._filename, max_chars=room, read_path=self.path, queue_warning=False)
+                    text.strip(), self._filename, max_chars=room, queue_warning=False,
+                    read_path=f"{self.path}, lines {section.first}-{section.last} [{section.digest}]")
             chosen[index] = text
             room -= len(text)
         skipped = [
