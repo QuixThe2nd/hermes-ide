@@ -225,10 +225,15 @@ def test_the_last_tool_of_a_chat_is_not_the_one_whose_result_was_trimmed(wire_en
     _store(wire_env, [calls])
     _sql(wire_env, "UPDATE messages SET timestamp = (SELECT max(timestamp) FROM messages) - 5 WHERE role = 'tool'")
     _, _, db, sid = wire_env
-    with db._read_ctx() as conn:
-        assert load_last_tools(conn, [sid]) == {sid: "read_file"}
-        assert _trim(wire_env)
-        assert load_last_tools(conn, [sid]) == {sid: "read_file"}
+
+    def last_tools():
+        with db._read_ctx() as conn:
+            return load_last_tools(conn, [sid])
+
+    # The trim runs after the read: without WAL a reader holds the store's only connection, and its lock.
+    assert last_tools() == {sid: "read_file"}
+    assert _trim(wire_env)
+    assert last_tools() == {sid: "read_file"}
 
 
 def test_a_kept_original_never_looks_newer_than_the_newest_message(wire_env):  # noqa: F811
