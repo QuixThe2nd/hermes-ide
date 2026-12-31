@@ -5,6 +5,7 @@ Most capabilities should NOT be core tools. Long-form: the adding-tools develope
 `tools-runtime.md`.
 
 ## Registry and discovery
+<!-- guide: core -->
 
 `tools/registry.py` has no deps and is imported by every tool file; each `tools/*.py` calls
 `registry.register()` at import time; `model_tools.py` imports the registry and triggers discovery
@@ -18,6 +19,7 @@ availability (`check_fn`, TTL-cached process-wide), and error wrapping. **All ha
 string.**
 
 ## Adding a core tool (2 files) — only when the user is explicitly contributing a core tool
+<!-- guide: paths=registry.py -->
 
 For custom/local-only tools do NOT edit core: create `~/.hermes/plugins/<name>/plugin.yaml` +
 `__init__.py` and call `ctx.register_tool(...)`; plugin toolsets are discovered automatically and
@@ -68,6 +70,7 @@ Rules for tool code:
   than a raw env var; secrets go in `OPTIONAL_ENV_VARS` (`hermes_cli/AGENTS.md`).
 
 ## Toolsets (`toolsets.py`)
+<!-- guide: paths=registry.py -->
 
 Single `TOOLSETS` dict. Keys today: `browser, clarify, code_execution, cronjob, debugging,
 delegation, discord, discord_admin, feishu_doc, feishu_drive, file, homeassistant, image_gen,
@@ -77,6 +80,7 @@ video, vision, web, yuanbao` (don't assert the list in tests). Per-platform enab
 Camofox; set `CAMOFOX_URL` and optionally `CAMOFOX_API_KEY` to connect.
 
 ## Backends and providers inside tools/
+<!-- guide: paths=environments/*,terminal_tool*.py,browser_*.py,mcp_*.py,vision_tools*.py,env_passthrough.py,process_registry*.py,skills_hub*.py,code_execution*.py -->
 
 Several tools front pluggable backends: terminal environments in `tools/environments/` (local,
 ssh; `terminal_tool_backends.py`, plugin providers via `agent/terminal_env_registry.py`),
@@ -122,6 +126,7 @@ proven dead/recycled (`session.exited`, `_signal_kill` recycled-PID path, checkp
 it is never the first signal a live parent receives.
 
 ## Delegation (`tools/delegate_tool.py`)
+<!-- guide: paths=*delegat*.py -->
 
 Spawns a subagent with isolated context + terminal session; the parent waits for the summary unless
 `background=true`, which returns a delegation id and re-enters the result via the async-delegation
@@ -156,6 +161,7 @@ add a synthetic turn, or use the gateway's user-turn notes as a fallback. Termin
 still uses the async-delegation completion queue, independently of progress.
 
 ## Tests
+<!-- guide: core -->
 
 `tests/tools/`. Test the handler through the registry (real dispatch), not the bare function only;
 assert contracts ("every registered tool has a toolset", "no schema description names a tool from

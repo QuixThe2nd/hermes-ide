@@ -1034,6 +1034,11 @@ def _commit_tool_result(
     if persisted_result != function_result:
         _record_persisted_path_for_stub(agent, tool_call_id, persisted_result)
 
+    # The tracker reads what the model can already see from the live rows, this result (it may be the guide itself)
+    # and the prompt; it keeps no list of its own.
+    shown_rows = [*messages, {"role": "tool", "tool_name": function_name, "content": persisted_result}] \
+        if isinstance(persisted_result, str) else messages
+    agent._subdirectory_hints.transcript = (shown_rows, getattr(agent, "_cached_system_prompt", None))
     subdir_hints = agent._subdirectory_hints.check_tool_call(function_name, function_args)
     if subdir_hints:
         if _is_multimodal_tool_result(persisted_result):

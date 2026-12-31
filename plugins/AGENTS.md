@@ -5,6 +5,7 @@ the developer guide. Per-kind guides cover memory-provider,
 model-provider, context-engine, and image-gen-provider plugins.
 
 ## Plugins never touch core (Teknium, May 2026)
+<!-- guide: core -->
 
 Plugins live in their own directory and work within the ABCs / hooks / `ctx` surface we provide.
 A plugin MUST NOT modify `run_agent.py`, `cli.py`, `gateway/run.py`, `hermes_cli/main.py`, etc.
@@ -15,6 +16,7 @@ removed 95 lines of hardcoded honcho argparse from `main.py`). Plugin setup goes
 command. A hook with no concrete consumer is speculative infrastructure and is rejected (root).
 
 ## What may live in this tree (policy)
+<!-- guide: paths=*/plugin.yaml -->
 
 - **In-tree memory providers.** `plugins/memory/` ships hindsight; bug fixes welcome.
   Retired names (byterover, holographic, supermemory, retaindb, and the earlier
@@ -44,6 +46,7 @@ search/info/validate, re-pin on `update`, TUI payloads). Never add a second name
 bare names resolve through the catalog or error.
 
 ## Plugin kinds and their discovery systems
+<!-- guide: paths=*/plugin.yaml,*/__init__.py,*/adapter*.py,memory/*,context_engine/*,image_gen/* -->
 
 | Kind | Where | Discovery | Notes |
 |---|---|---|---|
@@ -72,6 +75,7 @@ Platform plugins never mutate `os.environ`: YAML goes to `PlatformConfig.extra` 
 `_shared.apply_yaml_bridge`, gates through `platform_gate_env` (`gateway/AGENTS.md`).
 
 ## Native plugin compatibility contract (summary — canonical text in the docs page)
+<!-- guide: paths=*/plugin.yaml -->
 
 Compatibility is a **behavior contract**, not a monolithic `PLUGIN_API_VERSION`, a manifest-wide
 native `api:` match, or version literals on unrelated payloads. Documented surfaces stay additive:
@@ -105,6 +109,7 @@ unless `plugins.allow_deprecated_imports: true`. **In-tree code and tests never 
 External-plugin compat is handled ONCE here — never add per-PR re-export shims.
 
 ## Tests
+<!-- guide: core -->
 
 `tests/plugins/`. Load through real discovery with a temp `HERMES_HOME`; assert behaviour (tool
 registered, hook fired with expected kwargs), not counts. Opt-in telemetry rule applies to plugins
