@@ -21,8 +21,10 @@ permissions:
   actions: write
   pull-requests: read
 
+# Keyed by label too: every added label starts this workflow, so a per-PR
+# group would let an unrelated label cancel a rerun that is still waiting.
 concurrency:
-  group: label-rerun-${{ github.event.pull_request.number }}
+  group: label-rerun-${{ github.event.pull_request.number }}-${{ github.event.label.name }}
   cancel-in-progress: true
 
 jobs:
