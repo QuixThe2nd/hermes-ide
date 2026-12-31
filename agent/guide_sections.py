@@ -240,10 +240,9 @@ class Guide:
         *visible* is the guide text the model can already see, each entry as ``shown_lines`` gives it.
         """
         room, chosen, repeated = self._room, {}, 0
-        added = set()  # a guide may hold one text twice; under another parent it is another rule
         for index in self._wanted(touched, words):
             section = self._sections[index]
-            if self._visible(section, visible) or (section.digest, section.parents) in added:
+            if self._visible(section, visible):
                 repeated += 1
                 continue
             text = section.text
@@ -256,12 +255,10 @@ class Guide:
                     text.strip(), self._filename, max_chars=room, queue_warning=False,
                     read_path=f"{self.path}, lines {section.first}-{section.last} [{section.digest}]")
             chosen[index] = text
-            added.add((section.digest, section.parents))
             room -= len(text)
         skipped = [
             s.list_line for i, s in enumerate(self._sections)
-            if (s.digest, s.parents) not in added
-            and not any(f"[{s.digest}]" in seen for seen in visible) and not self._visible(s, visible)
+            if i not in chosen and not any(f"[{s.digest}]" in seen for seen in visible) and not self._visible(s, visible)
         ]
         if not chosen and not skipped:
             return None
