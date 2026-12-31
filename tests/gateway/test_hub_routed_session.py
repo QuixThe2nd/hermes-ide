@@ -58,8 +58,8 @@ class _Hub:
         self.key = adapter._source_session_key
         return adapter
 
-    async def say(self, text, source):
-        event = MessageEvent(text=text, source=replace_source(source), message_id=text)
+    async def say(self, text, source, **fields):
+        event = MessageEvent(text=text, source=replace_source(source), message_id=text, **fields)
         await self.router.route(self.key(source), serialize_drain_event(self.key(source), event))
         await asyncio.sleep(0.05)
 
@@ -107,3 +107,18 @@ async def test_a_closing_gateway_hands_a_routed_message_on(platform):
     hub.router.attach("old", hub.router._clients["old"])
     await hub.say("second", hub.thread)
     assert hub.ran == [("new", "second")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", [Platform.DISCORD, Platform.MATRIX])
+async def test_a_routed_edit_that_starts_no_turn_keeps_no_session(platform):
+    hub = _Hub(platform)
+    hub.finish.set()
+    hub.gateway("old")
+    await hub.say("edited", hub.thread, edit_id="edited:1")
+    assert hub.ran == [("old", "edited")]
+    assert hub.router.owners_snapshot() == {}
+
+    hub.gateway("new")
+    await hub.say("next", hub.dm)
+    assert hub.ran[1:] == [("new", "next")]

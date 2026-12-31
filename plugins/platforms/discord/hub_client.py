@@ -161,8 +161,10 @@ class HubOverlapClientMixin(HubControlClientMixin):
             self._decorate_hub_event(event, record)
             await self.handle_message(event)
             accepted = bool(getattr(event, "_gateway_accepted", False))
-            if is_pending_edit(event):  # no turn took the delivery, so nothing else releases the session
+            if is_pending_edit(event):  # no turn took the delivery, so nothing else releases its sessions
                 self._release_if_idle(session_key)
+                if is_routed(event.source):
+                    self._release_if_idle(self._event_session_key(event))
         except Exception:
             logger.exception("[%s] Could not admit %s event", self.name, self._hub_label)
         # Admission is the receipt: once this generation has durably taken the
