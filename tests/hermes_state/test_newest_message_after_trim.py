@@ -37,10 +37,12 @@ _ENDINGS = {
 
 
 @pytest.fixture()
-def gateway_chat(wire_env, tmp_path):  # noqa: F811
+def gateway_chat(wire_env, tmp_path, monkeypatch):  # noqa: F811
     """``open(name)`` returns ``(store, env)`` of a gateway chat in a store of its own."""
     make_agent, handler, _, sid = wire_env
     opened = []
+    # A rotation rebuilds the system prompt, and that runs git on the launch directory: a second each in this checkout.
+    monkeypatch.chdir(tmp_path)
 
     def open_chat(name):
         db = SessionDB(tmp_path / f"{name}.db")
