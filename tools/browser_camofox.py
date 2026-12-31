@@ -458,9 +458,11 @@ def _navigate_tab(task_id: Optional[str], browser_url: str) -> tuple[Dict[str, A
             return session, data
         except (requests.Timeout, requests.HTTPError) as e:
             if (isinstance(e, requests.HTTPError) and e.response is not None
-                    and e.response.status_code == 404):
-                logger.warning("Camofox tab %s returned 404 — tab was garbage collected. Creating a fresh tab.",
-                               session["tab_id"])
+                    and e.response.status_code in (404, 410)):
+                logger.warning(
+                    "Camofox tab %s returned %s — tab is gone. Creating a fresh tab.",
+                    session["tab_id"], e.response.status_code,
+                )
                 session["tab_id"] = None
             elif _is_lost_control_response(e):
                 tab_id = _adopt_tab_for_lost_control_response(session, browser_url)

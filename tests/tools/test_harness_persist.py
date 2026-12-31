@@ -71,6 +71,27 @@ def _can_start_transient_unit() -> tuple[bool, str]:
     return False, probe.stderr.strip() or probe.stdout.strip()
 
 
+def test_launch_detached_service_redacts_env_in_systemd_error(tmp_path, monkeypatch):
+    import subprocess
+    import tools.harness_persist as hp
+
+    def fake_run(cmd, **kwargs):
+        raise subprocess.CalledProcessError(1, cmd, output="", stderr="boom")
+
+    monkeypatch.setattr(hp.subprocess, "run", fake_run)
+    monkeypatch.setattr(hp, "active_service_main_pid", lambda unit: None)
+    with pytest.raises(RuntimeError) as exc:
+        hp.launch_detached_service(
+            ["/bin/true"], cwd=str(tmp_path),
+            env={"LITELLM_API_KEY": "super-secret", "PLAIN": "ok"},
+            stdout_path=tmp_path / "out", stderr_path=tmp_path / "err",
+        )
+    msg = str(exc.value)
+    assert "super-secret" not in msg
+    assert "--setenv=LITELLM_API_KEY=<redacted>" in msg
+    assert "--setenv=PLAIN=<redacted>" in msg
+
+
 def test_detached_harness_survives_caller_unit_stop():
     from tools.harness_persist import active_service_main_pid, launch_detached_service
 

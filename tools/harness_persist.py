@@ -60,6 +60,34 @@ def active_service_main_pid(unit: str) -> Optional[int]:
     return pid or None
 
 
+def _redacted_cmd(cmd: object) -> object:
+    if not isinstance(cmd, (list, tuple)):
+        return cmd
+    redacted = []
+    for part in cmd:
+        text = str(part)
+        if text.startswith("--setenv="):
+            name, _, _value = text[len("--setenv="):].partition("=")
+            redacted.append(f"--setenv={name}=<redacted>")
+        else:
+            redacted.append(text)
+    return type(cmd)(redacted)
+
+
+def _redacted_systemd_error(exc: object) -> str:
+    if isinstance(exc, subprocess.CalledProcessError):
+        cmd = _redacted_cmd(getattr(exc, "cmd", None))
+        stderr = (getattr(exc, "stderr", None) or "").strip()
+        msg = f"Command {cmd!r} returned non-zero exit status {exc.returncode}"
+        if stderr:
+            msg += f": {stderr}"
+        return msg
+    if isinstance(exc, subprocess.TimeoutExpired):
+        cmd = _redacted_cmd(getattr(exc, "cmd", None))
+        return f"Command {cmd!r} timed out after {exc.timeout} seconds"
+    return str(exc)
+
+
 def launch_detached_service(
     argv: list[str],
     *,
@@ -104,8 +132,13 @@ def launch_detached_service(
         cmd.append(f"--setenv={key}={value}")
     cmd.append("--")
     cmd.extend(str(part) for part in argv)
-    subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                   timeout=30)
+    try:
+        subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       timeout=30)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(
+            f"systemd-run could not start {unit_name}: {_redacted_systemd_error(exc)}"
+        ) from None
     deadline = time.time() + 15
     pid = None
     while time.time() < deadline:

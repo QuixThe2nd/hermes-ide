@@ -179,3 +179,32 @@ def test_navigate_timeout_on_existing_tab_adopts_matching_tab(monkeypatch):
         assert "No browser session" not in json.dumps(snap)
     finally:
         bc._drop_session(task_id)
+
+def test_navigate_410_on_existing_tab_recreates_tab(monkeypatch):
+    task_id = "rec-410"
+    monkeypatch.setenv("CAMOFOX_URL", "http://localhost:9377")
+    monkeypatch.setattr(bc, "get_vnc_url", lambda: None)
+    post_mock = MagicMock(side_effect=[
+        {"tabId": "tab-old", "url": TARGET_URL},          # initial create
+        _http_error(410),                                   # navigate on dead tab
+        {"tabId": "tab-new", "url": TARGET_URL},          # recreated tab
+    ])
+    monkeypatch.setattr(bc, "_post", post_mock)
+    monkeypatch.setattr(bc, "_get", MagicMock(return_value={"snapshot": "page snapshot", "refsCount": 2}))
+    try:
+        first = json.loads(camofox_navigate(TARGET_URL, task_id=task_id))
+        assert first["success"] is True
+        assert _stored_session(task_id)["tab_id"] == "tab-old"
+
+        second = json.loads(camofox_navigate(TARGET_URL, task_id=task_id))
+        assert second["success"] is True
+        assert _stored_session(task_id)["tab_id"] == "tab-new"
+        # old dead tab was navigated, then a fresh tab was created
+        assert post_mock.call_args_list[1].args[0] == "/tabs/tab-old/navigate"
+        assert post_mock.call_args_list[2].args[0] == "/tabs"
+
+        snap = json.loads(camofox_snapshot(task_id=task_id))
+        assert "No browser session" not in json.dumps(snap)
+    finally:
+        bc._drop_session(task_id)
+
