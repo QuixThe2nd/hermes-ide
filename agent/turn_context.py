@@ -1227,7 +1227,7 @@ def build_turn_context(
             agent, messages=messages, system_message=system_message,
             active_system_prompt=active_system_prompt, conversation_history=conversation_history,
             current_turn_user_idx=current_turn_user_idx, user_message=user_message,
-            effective_task_id=effective_task_id,
+            effective_task_id=effective_task_id, continue_interrupted_turn=continue_interrupted_turn,
         )
     messages = compaction.messages
     active_system_prompt = compaction.active_system_prompt

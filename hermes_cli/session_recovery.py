@@ -17,8 +17,11 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
 from hermes_state import SessionDB
-from hermes_state_common import FTS_STORAGE_VERSION, SCHEMA_VERSION
+from hermes_state_common import (
+    FTS_STORAGE_VERSION, NOT_AN_ORIGINAL_SQL, SCHEMA_VERSION, count_messages, raise_message_sequence,
+)
 from hermes_state_repair import _db_opens_cleanly
+from hermes_state_trim import NEWEST_LINKED_ID_SQL
 
 
 ProgressCallback = Callable[[dict[str, Any]], None]
@@ -707,17 +710,19 @@ def _reconstruct_missing_sessions(destination: sqlite3.Connection) -> dict[str, 
     would discard the only readable copy of the user's data. Instead synthesize a minimal session per
     orphaned ``session_id`` (``started_at`` = earliest surviving message) so FKs hold.
     """
-    result: dict[str, Any] = {"sessions_reconstructed": 0, "messages_retained": 0}
+    # ``messages_retained`` counts rows, ``message_count`` leaves out the originals that a trim keeps.
+    result: dict[str, Any] = {"sessions_reconstructed": 0, "messages_retained": 0, "message_count": 0}
     if not (_table_columns(destination, "sessions") and _table_columns(destination, "messages")):
         return result
     orphaned = destination.execute(
-        "SELECT m.session_id, MIN(m.timestamp), COUNT(*) FROM messages AS m WHERE m.session_id IS NOT NULL AND NOT "
-        "EXISTS (SELECT 1 FROM sessions WHERE sessions.id = m.session_id) GROUP BY m.session_id"
+        f"SELECT m.session_id, MIN(m.timestamp), COUNT(*), SUM({NOT_AN_ORIGINAL_SQL}) FROM messages AS m "
+        "WHERE m.session_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.id = m.session_id) "
+        "GROUP BY m.session_id"
     ).fetchall()
     if not orphaned:
         return result
     titles = _placeholder_titles(destination, "recovered")
-    for session_id, first_timestamp, message_count in orphaned:
+    for session_id, first_timestamp, row_count, message_count in orphaned:
         started_at = float(first_timestamp) if first_timestamp is not None else 0.0
         title = next(titles)
         cursor = destination.execute(
@@ -727,7 +732,8 @@ def _reconstruct_missing_sessions(destination: sqlite3.Connection) -> dict[str, 
         if cursor.rowcount != 1:
             raise sqlite3.IntegrityError(f"failed to reconstruct missing session {session_id!r}")
         result["sessions_reconstructed"] += 1
-        result["messages_retained"] += int(message_count)
+        result["messages_retained"] += int(row_count)
+        result["message_count"] += int(message_count)
     return result
 
 
@@ -748,7 +754,7 @@ def _cleanup_partial_orphans(destination: sqlite3.Connection) -> dict[str, Any]:
     session row (placeholders are rebuilt first); only rows still orphaned after that are removed."""
     result: dict[str, Any] = {
         "session_prompt_refs_cleared": 0, "system_prompts_removed": 0, "sessions_parent_cleared": 0,
-        "sessions_reconstructed": 0, "messages_retained": 0,
+        "sessions_reconstructed": 0, "messages_retained": 0, "message_count": 0,
         **{f"{table}_removed": 0 for table in _DEPENDENT_TABLES},
     }
     with _immediate_transaction(destination):
@@ -844,6 +850,8 @@ def _verify_row_counts(
             verification["errors"].append(message)
     counts = {table: _count_rows(conn, table) for table in _INVENTORY_TABLES if _table_columns(conn, table)}
     verification["table_counts"] = counts
+    if "messages" in counts and "sessions" in counts:
+        verification["message_count"] = count_messages(conn)
     for table in ("sessions", "messages", *_AUXILIARY_TABLES):
         expected = expected_counts.get(table)
         if expected is not None and counts.get(table) != expected:
@@ -875,7 +883,7 @@ def _verify_row_counts(
             # Not a clean recovery: the conversation text survived but its session metadata did not.
             flag(
                 f"{rebuilt_sessions} session(s) could not be salvaged and were reconstructed as placeholders to "
-                f"retain {retained_messages} message(s); their metadata (title, model, timestamps, cost) is lost",
+                f"retain {cleanup['message_count']} message(s); their metadata (title, model, timestamps, cost) is lost",
                 soft=True,
             )
 
@@ -928,6 +936,28 @@ def _finalize_derived_metadata(destination: sqlite3.Connection) -> dict[str, Any
         )
     result["finalized"] = True
     return result
+
+
+def _reserve_used_message_ids(source: sqlite3.Connection, destination: sqlite3.Connection) -> None:
+    """Keep every message id that *source* ever gave out used in *destination*, as far as it can be read.
+    Otherwise a later trim could store its original under the id of a lost one, and an old link would open it."""
+    queries = ["SELECT max(seq) FROM sqlite_sequence WHERE name = 'messages' AND typeof(seq) = 'integer'"]
+    try:
+        # ``.recover`` cannot name the table of a record: there the sequence is the record ('messages', <id>).
+        for (table,) in source.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'lost_and_found%'"):
+            queries.append(f"SELECT max(c1) FROM \"{table}\" "
+                           "WHERE nfield = 2 AND c0 = 'messages' AND typeof(c1) = 'integer'")
+    except sqlite3.DatabaseError:
+        pass  # A damaged schema page hides the tables after it; those already listed still count.
+    used = [destination.execute(NEWEST_LINKED_ID_SQL).fetchone()[0]]
+    for query in queries:
+        try:
+            used.append(source.execute(query).fetchone()[0])
+        except sqlite3.DatabaseError:
+            continue  # Damaged or absent in this source; the surviving notes still count.
+    with _immediate_transaction(destination):
+        raise_message_sequence(destination, max(value or 0 for value in used))
 
 
 def _lost_and_found_plausibility_errors(
@@ -1014,6 +1044,7 @@ def _recover_via_lost_and_found(
         mapping = map_lost_and_found_rows(lf_conn, destination_conn)
         stubbing = stub_missing_parent_sessions(destination_conn)
         fts = rebuild_fts_indexes(destination_conn)
+        _reserve_used_message_ids(lf_conn, destination_conn)
         derived_metadata = _finalize_derived_metadata(destination_conn)
     finally:
         lf_conn.close()
@@ -1029,6 +1060,7 @@ def _recover_via_lost_and_found(
     }
     orphan_cleanup = {
         "sessions_reconstructed": stubbing["sessions_stubbed"], "messages_retained": stubbing["messages_retained"],
+        "message_count": stubbing["message_count"],
         "messages_removed": 0, "total_removed_or_relinked": 0,
     }
     verification = _verify_recovered_database(
@@ -1151,6 +1183,7 @@ def recover_session_database(
                     progress_cb=progress_cb, source_rows=inspection["tables"][table].get("rows"),
                 )
             orphan_cleanup = _cleanup_partial_orphans(destination_conn) if allow_partial else None
+            _reserve_used_message_ids(source_conn, destination_conn)
             derived_metadata = _finalize_derived_metadata(destination_conn)
         finally:
             source_conn.close()

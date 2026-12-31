@@ -25,10 +25,13 @@ import types
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from hermes_state import SessionDB
 
 from agent.turn_context import build_turn_context
 
+from tests.agent.test_api_content_sidecar import wire_env  # noqa: F401
 from tests.agent.test_compression_concurrent_fork import _build_agent_with_db
 
 
@@ -278,5 +281,19 @@ def test_idle_compaction_respects_anti_thrash_breaker(tmp_path: Path) -> None:
     assert len(ctx.messages) == len(_history()) + 1
 
 
+@pytest.mark.parametrize("idle, compacted", [(7200, True), (5, False)])
+def test_idle_gap_runs_from_the_last_stored_reply(wire_env, idle: int, compacted: bool) -> None:  # noqa: F811
+    """Through the real turn entry, which stamps the activity clock before the idle check runs."""
+    make_agent, _, db, sid = wire_env
+    db.create_session(sid, source="cli")
+    db.replace_messages(sid, [
+        {"role": role, "content": "x" * 8_000, "timestamp": time.time() - idle} for role in ("user", "assistant")])
+    agent = make_agent()
+    agent._last_activity_ts = time.time() - idle
+    agent.compression_idle_compact_after_seconds = 3600
+    agent.context_compressor.threshold_tokens = 20_000
+    seam = _pin_compress_seam(agent)
 
+    agent.run_conversation("hello", conversation_history=db.get_messages_as_conversation(sid))
 
+    assert seam.called is compacted

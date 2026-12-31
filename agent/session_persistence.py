@@ -23,6 +23,7 @@ from agent.memory_manager import sanitize_context
 from agent.tool_dispatch_helpers import _is_multimodal_tool_result, _multimodal_text_summary
 from agent.trajectory import save_trajectory as _save_trajectory_to_file
 from agent.transcript_repair import sync_flushed_message_markers
+from hermes_state_trim import is_live_trim_note
 
 
 logger = logging.getLogger("run_agent")  # origin module's name: log records / caplog filters unchanged
@@ -64,6 +65,24 @@ def _safe_session_filename_component(session_id: str) -> str:
     if raw and sanitized == raw:
         return sanitized
     return f"{sanitized}_{hashlib.sha256(raw.encode('utf-8', errors='surrogatepass')).hexdigest()[:12]}"
+
+
+def full_history_for_file(agent, messages: List[Dict[str, Any]], file_kind: str) -> Optional[List[Dict[str, Any]]]:
+    """*messages* with the full text of every trimmed result, for a file that is read without the store; the
+    live messages stay as they are. ``None`` if a text cannot be read: the call in a note would lead nowhere from
+    such a file. The store still holds the chat, so a warning is enough and the turn goes on."""
+    if not any(map(is_live_trim_note, messages)):
+        return messages
+    reason = "the full text of a shortened tool result is missing from the session store"
+    try:
+        if agent._session_db is not None:
+            return agent._session_db.materialize_trimmed_history(agent.session_id, messages)
+    except ValueError:
+        pass  # an original is missing
+    except Exception as exc:
+        reason = f"the full text of a shortened tool result could not be read: {exc}"
+    logger.warning("Session %s: %s not saved, because %s", agent.session_id, file_kind, reason)
+    return None
 
 
 def _override_replaces_content(msg: Dict, content: Any, override: Any) -> bool:

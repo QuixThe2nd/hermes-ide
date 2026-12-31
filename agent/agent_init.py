@@ -639,10 +639,12 @@ def _init_prompt_cache_config(agent):
     # subscription users where cache writes bill against "extra usage" or for third-party proxies that
     # inject their own cache_control markers (#13477).
     agent._cache_ttl = "5m"
+    agent._automatic_cache_lifetime = None  # as configured; cache_lifetime() validates it
     with suppress(Exception):
         from hermes_cli.config import load_config_readonly as _load_pc_cfg
         from agent.agent_runtime_helpers import cache_ttl_means_disabled
         _pc_cfg = _load_pc_cfg().get("prompt_caching", {}) or {}
+        agent._automatic_cache_lifetime = _pc_cfg.get("automatic_cache_lifetime_seconds")
         _ttl = _pc_cfg.get("cache_ttl", "5m")
         if _ttl in {"5m", "1h"}:
             agent._cache_ttl = _ttl
@@ -1499,6 +1501,7 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
         codex_responses_native=responses_native,
         codex_responses_compact_threshold=compact_threshold,
         idle_compact_after_seconds=idle_compact_after_seconds,
+        trim_after_cache_expiry=_cfg_flag(cfg, "trim_after_cache_expiry", True),
     )
 
 
@@ -1906,6 +1909,7 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
     )
     agent.max_compression_attempts = cs.max_attempts
     agent.compression_idle_compact_after_seconds = cs.idle_compact_after_seconds
+    agent.compression_trim_after_cache_expiry = cs.trim_after_cache_expiry
 
 
 def _enforce_minimum_context(agent):

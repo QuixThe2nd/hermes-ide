@@ -33,7 +33,8 @@ from agent.chat_completion_stream_monitor import StreamingWaitMonitor
 from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
 from agent.fast_mode import effective_request_overrides
 from agent.turn_context import substitute_api_content
-from agent.turn_usage_metrics import mark_request_start, note_request_usage, request_seconds
+from agent.turn_usage_metrics import (mark_request_start, model_send_scope, note_request_usage,
+                                      record_model_send, request_seconds)
 from agent.gemini_native_adapter import is_native_gemini_base_url
 # Remote endpoints must never be fingerprinted: the probe waterfall is only valid for local/LM-Studio/Ollama
 # boxes. Non-Ollama remotes (sglang, vLLM, OpenAI-compat) expose Ollama-compat endpoints that can
@@ -604,6 +605,20 @@ def _cloud_stale_timeout(base: float, api_kwargs: dict) -> float:
     return timeout if floor is None else max(timeout, floor)
 
 
+def _send_chat_request(agent, client, api_kwargs: dict):
+    """Send one chat-completions request and record it for the cold-cache trim.
+
+    The MoA facade records its own sends, once its advisors have answered, and consumes the MoA-internal key;
+    stripping it there forces a duplicate fan-out. After a client replacement ``client`` may be a native
+    OpenAI client while the provider stays "moa". Only the facade exposes ``prepare()`` (#78382).
+    """
+    completions = client.chat.completions
+    if agent.provider != "moa" or not callable(getattr(completions, "prepare", None)):
+        api_kwargs.pop("_moa_prepared_request", None)
+        record_model_send(agent)
+    return completions.create(**api_kwargs)
+
+
 def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client):
     """Run one non-streaming LLM request for the active api_mode and return it.
 
@@ -622,20 +637,14 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client):
         return agent._anthropic_messages_create(api_kwargs, client=request_client)
     if agent.provider == "moa":
         # MoA is a virtual provider backed by the in-process MoAClient facade — never
-        # rebuild a request-local client from the virtual metadata. After a client
-        # replacement agent.client may be a native OpenAI client while provider stays
-        # "moa": pop the MoA-internal key ONLY then (the facade consumes it; stripping
-        # it there forces a duplicate fan-out). Only the facade exposes ``prepare()`` (#78382).
-        _completions = getattr(getattr(agent.client, "chat", None), "completions", None)
-        if not callable(getattr(_completions, "prepare", None)):
-            api_kwargs.pop("_moa_prepared_request", None)
-        return agent.client.chat.completions.create(**api_kwargs)
+        # rebuild a request-local client from the virtual metadata.
+        return _send_chat_request(agent, agent.client, api_kwargs)
     request_client = make_client("chat_completion_request")
     # #93650: keep the bulk wire-format payload out of the SDK's GIL-holding
     # request transform. No-op unless this really is the OpenAI SDK, so the
     # MoA facade above and the suite's stand-in clients are unaffected.
     api_kwargs = bypass_chat_sdk_request_transform(api_kwargs, request_client)
-    return request_client.chat.completions.create(**api_kwargs)
+    return _send_chat_request(agent, request_client, api_kwargs)
 
 
 def should_use_direct_api_call(agent) -> bool:
@@ -882,13 +891,15 @@ def direct_api_call(agent, api_kwargs: dict):
     if hard_timeout is not None and "timeout" not in api_kwargs:
         api_kwargs = {**api_kwargs, "timeout": hard_timeout}
     request = _InlineRequest(agent, api_kwargs, stale_timeout, call_start)
+    send_scope = model_send_scope(agent, lambda: request.cancelled or request.stale)
     request.start_watchdogs()
 
     # Only a clean return reports the reuse reason; errors/interrupts really
     # close the client so the retry builds a fresh pool.
     succeeded = False
     try:
-        response = _dispatch_nonstreaming_api_request(agent, api_kwargs, make_client=request.make_client)
+        with send_scope():
+            response = _dispatch_nonstreaming_api_request(agent, api_kwargs, make_client=request.make_client)
     except Exception:
         if getattr(agent, "_interrupt_requested", False):
             raise InterruptedError("Agent interrupted during API call") from None
@@ -2090,7 +2101,7 @@ def _chat_summary_attempt(agent, api_messages: list, api_request_id: str):
     def _attempt(retry_count: int) -> str:
         summary_client = agent._ensure_primary_openai_client(reason="iteration_limit_summary_retry" if retry_count else "iteration_limit_summary")
         response = _managed_summary_call(
-            agent, api_request_id, summary_kwargs, lambda request: summary_client.chat.completions.create(**request), retry_count=retry_count)
+            agent, api_request_id, summary_kwargs, lambda request: _send_chat_request(agent, summary_client, request), retry_count=retry_count)
         return _summary_text(agent, response)
     return _attempt
 
@@ -2366,6 +2377,7 @@ class _StreamingCall(StreamingWaitMonitor):
         # Request-local cancel flag: the worker recognizes its own interrupt
         # force-close (RemoteProtocolError) and exits instead of retrying (#6600).
         self._request_cancelled = {"value": False}
+        self.send_scope = model_send_scope(agent, lambda: self._request_cancelled["value"])
         self.first_delta_fired = {"done": False}
         self.deltas_were_sent = {"yes": False}  # for the partial-delivery fallback
         self.provider_tool_in_flight = {"yes": False}
@@ -2576,7 +2588,7 @@ class _StreamingCall(StreamingWaitMonitor):
         # #93650: as above — the streaming path carries the same bulk
         # messages/tools payload and pays the same client-side walk.
         stream_kwargs = bypass_chat_sdk_request_transform(stream_kwargs, request_client)
-        return request_client.chat.completions.create(**stream_kwargs)
+        return _send_chat_request(self.agent, request_client, stream_kwargs)
 
     def _chat_stream_created(self, raw_stream: Any) -> None:
         response = self._attempt_stream_response = getattr(raw_stream, "response", None)
@@ -2931,6 +2943,9 @@ class _StreamingCall(StreamingWaitMonitor):
         def _open_anthropic_stream(next_api_kwargs: dict[str, Any]):
             final_kwargs = dict(next_api_kwargs)
             sanitize_anthropic_kwargs(final_kwargs, log_prefix=getattr(self.agent, "log_prefix", ""))
+            # Before the stream exists: this raises for a retired request, and the abort could not
+            # reach the socket of a stream that never got to ``_anthropic_stream_created`` (#98974).
+            record_model_send(self.agent)
             manager = request_client.messages.stream(**final_kwargs)
             _stream_context["manager"] = manager
             return manager.__enter__()
@@ -3162,8 +3177,9 @@ class _StreamingCall(StreamingWaitMonitor):
                     emit_llm_call_retry(self.agent, _stream_attempt)
                     mark_request_start(self.agent)
                 try:
-                    self.result["response"] = _with_stream_emitters(
-                        self.agent, lambda: self._call_wire(stream_attempt_id))
+                    with self.send_scope():
+                        self.result["response"] = _with_stream_emitters(
+                            self.agent, lambda: self._call_wire(stream_attempt_id))
                     return  # success
                 except Exception as e:
                     self._close_managed_stream()

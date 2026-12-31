@@ -16,6 +16,7 @@ import uuid
 from contextlib import suppress
 from typing import Any, Dict, List, Optional
 
+from agent.message_metadata import has_trim_note_keys, text_digest
 from agent.turn_context import drop_stale_api_content
 
 try:
@@ -94,13 +95,25 @@ def _message_item(text: Any) -> Dict[str, Any]:
 _TRANSCRIPT_IDENTITY_KEYS = ("role", "content", "tool_calls", "tool_call_id")
 
 
-def _same_transcript_prefix(agent_messages: List[Any], prefix: List[Any]) -> bool:
+def _is_note_for(got: Dict[str, Any], want: Dict[str, Any], trimmed_results: Dict[str, str]) -> bool:
+    """Whether ``got`` is the note that this turn put in place of the old tool result ``want``."""
+    note, original = got.get("content"), want.get("content")
+    return (want.get("role") == "tool" and isinstance(note, str) and isinstance(original, str)
+            and note in trimmed_results and trimmed_results[note] == text_digest(original))
+
+
+def _same_transcript_prefix(
+    agent_messages: List[Any], prefix: List[Any], trimmed_results: Optional[Dict[str, str]] = None,
+) -> bool:
     """True when ``agent_messages`` starts with ``prefix`` by what each message *says*.
 
     The API layer builds bare ``{"role", "content"}`` dicts while the agent stamps its copies
     with ``timestamp`` / ``_db_persisted`` / ``reasoning`` / ``finish_reason``; whole-dict
     equality therefore never matched and every chained turn re-appended the full prior
-    transcript (#95137, #101644, #82513)."""
+    transcript (#95137, #101644, #82513).
+
+    ``trimmed_results`` maps each note that the turn wrote over an old tool result to the digest of
+    that result (``agent._trimmed_results``). Only this record lets a note match different text."""
     if len(agent_messages) < len(prefix):
         return False
     for got, want in zip(agent_messages, prefix):
@@ -108,7 +121,8 @@ def _same_transcript_prefix(agent_messages: List[Any], prefix: List[Any]) -> boo
             if got != want:
                 return False
             continue
-        if any(got.get(k) != want.get(k) for k in _TRANSCRIPT_IDENTITY_KEYS):
+        changed = [k for k in _TRANSCRIPT_IDENTITY_KEYS if got.get(k) != want.get(k)]
+        if changed and not (changed == ["content"] and _is_note_for(got, want, trimmed_results or {})):
             return False
     return True
 
@@ -121,7 +135,8 @@ def _cap_text(text: str, keep: int) -> str:
 def _cap_history_tool_outputs(history: List[Dict[str, Any]], max_chars: int) -> List[Dict[str, Any]]:
     """Copy of ``history`` with tool outputs and string tool-call arguments longer than
     ``max_chars`` cut down. Only tool rows and ``tool_calls`` blobs change; user/assistant text
-    is left alone, and the agent's own transcript rows are never mutated (rows are copied).
+    is left alone, and so are trim notes: their text is the way back to the stored original. The
+    agent's own transcript rows are never mutated (rows are copied).
     Opt-in via gateway.api_server.history_tool_output_max_chars: a single stored snapshot
     embeds the full cumulative history, so a few large tool outputs pushed one
     response_store.db write to ~677 KB (#82513)."""
@@ -133,7 +148,8 @@ def _cap_history_tool_outputs(history: List[Dict[str, Any]], max_chars: int) -> 
             out.append(msg)
             continue
         content = msg.get("content")
-        if msg.get("role") == "tool" and isinstance(content, str) and len(content) > max_chars:
+        if (msg.get("role") == "tool" and isinstance(content, str) and len(content) > max_chars
+                and not has_trim_note_keys(msg.get("display_metadata"))):
             msg = {**msg, "content": _cap_text(content, max_chars)}
             drop_stale_api_content(msg)
         tool_calls = msg.get("tool_calls")
@@ -1169,13 +1185,14 @@ class OpenAICompatRoutesMixin:
     ) -> int:
         """Detect transcript-shaped result["messages"] and return turn start."""
         agent_messages = result.get("messages") if isinstance(result, dict) else None
+        trimmed_results = result.get("_trimmed_results") if isinstance(result, dict) else None
         if not isinstance(agent_messages, list) or not agent_messages:
             return 0
         prior = list(conversation_history)
         expected_prefix = prior + [{"role": "user", "content": user_message}]
-        if _same_transcript_prefix(agent_messages, expected_prefix):
+        if _same_transcript_prefix(agent_messages, expected_prefix, trimmed_results):
             return len(expected_prefix)
-        if prior and _same_transcript_prefix(agent_messages, prior):
+        if prior and _same_transcript_prefix(agent_messages, prior, trimmed_results):
             return len(prior)
         return 0
 

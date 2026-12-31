@@ -12,7 +12,9 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from aiohttp.test_utils import make_mocked_request
 
+from agent import cold_cache_trim
 from agent.codex_responses_adapter import _chat_messages_to_responses_input
+from agent.message_metadata import read_recovery_link
 from agent.turn_context import substitute_api_content
 from gateway.platforms.api_server import APIServerAdapter
 from gateway.platforms.base import PlatformConfig
@@ -97,3 +99,16 @@ async def test_chained_response_replays_noted_tool_output_with_cap(tmp_path, cap
         assert result["messages"][4]["api_content"] == noted
     finally:
         await adapter.disconnect()
+
+
+def test_cap_leaves_the_note_of_a_trimmed_result_whole():
+    """Its text is the only way back to the original, and it can be longer than a small cap."""
+    result = _result()
+    note = cold_cache_trim.note("write_file", "", len(BIG), "a-chat", 7)
+    result["messages"][4] |= {"content": note, "display_kind": "hidden", "display_metadata": {
+        "trimmed_original": 7, "trimmed_anchor": -7, "trimmed_timestamp": 1.0}}
+    result["messages"].insert(5, {"role": "tool", "tool_call_id": "c2", "name": "read_file", "content": BIG})
+    history = APIServerAdapter._build_response_conversation_history(
+        PRIOR, "read it", result, "done", tool_output_max_chars=50)
+    assert len(note) > 50 and read_recovery_link(history[4]["content"]) == ("a-chat", -7)
+    assert history[5]["content"].endswith("...[19950 more chars]")

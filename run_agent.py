@@ -145,6 +145,7 @@ from agent.session_persistence import SessionPersistenceMixin
 # siblings' helpers — import them here so the names resolve.
 from agent.session_persistence import _safe_session_filename_component  # noqa: F401
 from agent.session_persistence import _PERSIST_AFTER_ADMISSION_INTERRUPT  # noqa: F401
+from agent.session_persistence import full_history_for_file
 from agent.context_compressor import (  # noqa: F401
     COMPRESSED_SUMMARY_METADATA_KEY, ContextCompressor, _DB_PERSISTED_MARKER, user_originated_turn_view)
 from agent.context_compressor import drop_shadowed_checkpoints, _newest_checkpoint_carrier
@@ -1597,7 +1598,10 @@ class AIAgent(
         """
         if not self.save_trajectories:
             return
-        
+
+        messages = full_history_for_file(self, messages, "trajectory")
+        if messages is None:
+            return
         trajectory = self._convert_to_trajectory_format(messages, user_query, completed)
         _save_trajectory_to_file(trajectory, self.model, completed)
 
@@ -2244,6 +2248,9 @@ class AIAgent(
             return
         messages = messages or self._session_messages
         if not messages:
+            return
+        messages = full_history_for_file(self, messages, "session snapshot")
+        if messages is None:
             return
 
         # Re-derive the target path each call so /branch and /compress
@@ -3620,7 +3627,8 @@ class AIAgent(
         """True when the assistant message issued a ``todo`` call with this id."""
         tool_calls = assistant_msg.get("tool_calls")
         return isinstance(tool_calls, list) and any(
-            cls._get_tool_call_id_static(tc) == tool_call_id and cls._get_tool_call_name_static(tc) == "todo"
+            cls._get_tool_call_id_static(tc) == tool_call_id
+            and cls._get_tool_call_name_static(tc) in {"todo", "todo_list"}
             for tc in tool_calls
         )
 

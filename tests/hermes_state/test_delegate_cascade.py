@@ -74,6 +74,16 @@ class TestCollectDelegateChildIds:
 
         assert _collect_delegate_child_ids(conn, ["P"]) == []
 
+    def test_the_continuation_of_a_compacted_subagent_goes_with_its_spawner_only(self):
+        conn = _make_conn()
+        _add_session(conn, "P")
+        _add_session(conn, "C1", parent_session_id="P", delegate_from="P")
+        _add_session(conn, "C2", parent_session_id="C1", delegate_from="P")
+        _add_session(conn, "GRANDCHILD", parent_session_id="C1", delegate_from="C1")
+
+        assert _collect_delegate_child_ids(conn, ["C1"]) == ["GRANDCHILD"]
+        assert set(_collect_delegate_child_ids(conn, ["P"])) == {"C1", "C2", "GRANDCHILD"}
+
     def test_cycle_terminates_and_excludes_parent(self):
         # The #49148 bug: A and B reference each other via _delegate_from.
         # Collection must terminate and never return the seed parent A.

@@ -10,7 +10,8 @@ Full reference: https://hermes-agent.nousresearch.com/docs/user-guide/configurat
 | `model` | `default`, `provider`, `base_url`, `api_key`, `context_length`, `aliases` |
 | `agent` | `max_turns` (512), `tool_use_enforcement`, `service_tier`, `verify_on_stop` |
 | `terminal` | `backend` (local/docker/ssh/modal/daytona/singularity), `cwd`, `timeout` (180) |
-| `compression` | `enabled`, `threshold` (0.50), `target_ratio` (0.20) |
+| `compression` | `enabled`, `threshold` (0.50), `target_ratio` (0.20), `trim_after_cache_expiry` (true) |
+| `prompt_caching` | `cache_ttl` (5m/1h/off), `automatic_cache_lifetime_seconds` (3600; for providers that cache without markers) |
 | `display` | `skin`, `interface` (cli/tui), `language`, `show_reasoning`, `show_cost` |
 | `approvals` | `mode` (smart/manual/off), `timeout`, `cron_mode` |
 | `memory` | `memory_enabled`, `user_profile_enabled`, `provider`, `write_approval` |

@@ -1,5 +1,6 @@
 """Regression coverage for #110173: observational `hermes sessions` readers stay read-only."""
 
+import sqlite3
 from argparse import Namespace
 from unittest.mock import MagicMock
 
@@ -39,3 +40,14 @@ def test_sessions_observational_commands_on_missing_store_stay_empty(monkeypatch
     assert sessions_cmd.cmd_sessions(pinned_args) is None
     assert "No pinned sessions" in capsys.readouterr().out
     assert not db_path.exists()
+
+
+def test_stats_of_a_store_without_the_current_tables_asks_for_a_migration(monkeypatch, tmp_path, capsys):
+    import hermes_state
+
+    db_path = tmp_path / "state.db"
+    sqlite3.connect(db_path).execute("CREATE TABLE sessions (id TEXT)").connection.close()
+    monkeypatch.setattr(hermes_state, "_default_db_path", lambda: db_path)
+
+    assert sessions_cmd.cmd_sessions(Namespace(sessions_action="stats")) == 1
+    assert "session database needs migration" in capsys.readouterr().out

@@ -23,6 +23,7 @@ from gateway.session import (
     SessionSource, build_session_key, has_participant_session, is_shared_multi_user_session, recorded_origin)
 from gateway.session_transcript import TranscriptReadError
 from gateway.slash_commands_status import HISTORY_UNREADABLE
+from hermes_state_errors import TrimOriginalUnavailableError
 
 logger = logging.getLogger("gateway.run")  # log-record parity with gateway/run.py
 
@@ -670,7 +671,10 @@ class GatewaySessionCommandsMixin:
         # Never trust path separators from chat input; the filename is only echoed to the platform.
         filename = parts[1] if len(parts) > 1 else default_save_filename(session_id, fmt)
         filename = os.path.basename(filename) or default_save_filename(session_id, fmt)
-        export_data = await self._session_db.export_session(session_id)
+        try:
+            export_data = await self._session_db.export_session(session_id)
+        except TrimOriginalUnavailableError as exc:
+            return f"{exc}."
         if not export_data:
             return f"No stored messages found for this session ({session_id})."
         if redact:
@@ -938,7 +942,8 @@ class GatewaySessionCommandsMixin:
         session_key = self._session_key_for_source(source)
         current_entry = await self.async_session_store.get_or_create_session(source)
         try:
-            history = await self.async_session_store.load_transcript(current_entry.session_id)
+            history = await self.async_session_store.load_transcript(
+                current_entry.session_id, show_trimmed_originals=True)
         except TranscriptReadError:
             return HISTORY_UNREADABLE
         if not history:

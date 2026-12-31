@@ -229,7 +229,7 @@ def load_session_messages(session_id: str, db_path=None) -> Tuple[List[Dict[str,
     try:
         resolved = db.resolve_session_id(session_id) or session_id
         meta = db.get_session(resolved) or {}
-        return db.get_messages_as_conversation(resolved), meta
+        return db.get_messages_as_conversation(resolved, show_trimmed_originals=True), meta
     finally:
         release_or_close(db)
 

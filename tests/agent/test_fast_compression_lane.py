@@ -4,6 +4,8 @@ import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 
 def _resolve(config, *, provider="ollama", model="qwen3:8b", requested_model=None):
     from agent.auxiliary_client import resolve_compression_fast_lane
@@ -393,6 +395,30 @@ def test_timing_hooks_propagate_to_protected_call_worker_thread():
     assert result == "ok"
     assert "dispatch" in seen
     assert "response" in seen
+
+
+def test_only_a_retired_request_stops_an_auxiliary_send():
+    from agent.auxiliary_client import _aux_dispatch, _aux_thread_local_hook, _notify_aux_dispatch
+    from agent.turn_usage_metrics import model_send_scope, record_model_send
+
+    called = []
+
+    def failing(error):
+        called.append(error)
+        raise error
+
+    for error in (RuntimeError("bookkeeping"), OSError("disk"), InterruptedError("not about this request")):
+        with _aux_thread_local_hook(_aux_dispatch, lambda: failing(error)):
+            _notify_aux_dispatch()
+    assert len(called) == 3
+
+    agent = SimpleNamespace(_session_db=None, session_id="s")
+    with (
+        _aux_thread_local_hook(_aux_dispatch, lambda: record_model_send(agent)),
+        model_send_scope(agent, lambda: True)(),
+        pytest.raises(InterruptedError),
+    ):
+        _notify_aux_dispatch()
 
 
 def test_explicit_caller_max_tokens_keeps_provider_quirk_handling():
