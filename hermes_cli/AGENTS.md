@@ -3,6 +3,7 @@
 Applies on top of the root `AGENTS.md`.
 
 ## CLI architecture
+<!-- guide: core -->
 
 `cli.py` holds `HermesCLI` (REPL loop, config, slash dispatch); behaviour lives in mixins
 `hermes_cli/cli_commands_mixin.py`, `cli_stream_mixin.py`, `cli_status_bar_mixin.py`,
@@ -22,6 +23,7 @@ it leaks as literal `?[K` under prompt_toolkit's `patch_stdout`; space-pad inste
 (see the extending-the-cli developer guide), not by overriding `run()`.
 
 ## Slash command registry (`hermes_cli/commands.py`)
+<!-- guide: paths=commands*.py,cli_*.py -->
 
 `COMMAND_REGISTRY` (list of `CommandDef`) is the single source; everything derives from it: CLI
 dispatch (`resolve_command()`), gateway `GATEWAY_KNOWN_COMMANDS` + dispatch, `gateway_help_lines()`,
@@ -44,6 +46,7 @@ surface updates automatically. Commands that mutate system-prompt state default 
 invalidation with `--now` opt-in (root invariant).
 
 ### Shared goal commands
+<!-- guide: paths=goal*.py,subcommands/goals.py -->
 
 `hermes_cli/goal_command.py::dispatch_goal_command` owns `/goal` parsing and manager
 mutations. CLI, messaging gateway, and TUI all delegate there; adapters only resolve sessions, authorize gate creation, render
@@ -52,6 +55,7 @@ when running dispatch off-loop (drafting uses profile-scoped auxiliary credentia
 Do not add a surface-specific goal parser. ACP has no goal command or goal loop yet.
 
 ## Config system (`hermes_cli/config.py`)
+<!-- guide: paths=*config*.py,setup*.py,*env*.py -->
 
 - **config.yaml option:** add to `DEFAULT_CONFIG`. Bump `_config_version` ONLY to actively
   migrate/transform existing config (rename keys, restructure); new keys deep-merge automatically.
@@ -86,6 +90,7 @@ Do not add a surface-specific goal parser. ACP has no goal command or goal loop 
   `TERMINAL_CWD` for child tools.
 
 ## Skin engine (`hermes_cli/skin_engine.py`)
+<!-- guide: paths=skin_*.py,banner.py,subcommands/skin.py -->
 
 Skins are **pure data** (`SkinConfig`); no code change to add one. `init_skin_from_config()` reads
 `display.skin` at startup; `get_active_skin()` (cached), `set_active_skin(name)` (`/skin`),
@@ -97,6 +102,7 @@ response_label, prompt_symbol). Consumers: `banner.py`, `display.py`, `cli.py`. 
 and YAML template (see the skins user guide).
 
 ## Update pipeline (`hermes update`) — transactional; every stage guards a real field failure
+<!-- guide: paths=*update*.py,backup*.py,gateway*restart*.py,process_*.py -->
 
 Fleet-update campaign #91277 (Aug 2026). A PR that weakens a stage must answer for the failure class
 it guards. `plan → snapshot → apply → restart-per-kind → verify → report`
@@ -151,6 +157,7 @@ matchers; parser-derived flag sets; never blanket-exclude gateway ancestors, #87
 `AGENTS.md`.
 
 ## Profiles (multi-instance)
+<!-- guide: paths=*profile*.py,*gateway*.py,*scope*.py,*identity*.py,mcp_startup.py,main.py,model_switch.py -->
 
 `_apply_profile_override()` in `hermes_cli/main.py` sets `HERMES_HOME` before any module import for
 single-profile commands (`hermes -p x <cmd>`), so there `get_hermes_home()` scopes to the active

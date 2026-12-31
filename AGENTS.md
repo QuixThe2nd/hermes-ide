@@ -2,8 +2,11 @@
 
 Instructions for AI coding assistants and developers working on the Mesmer (hermes-agent) codebase.
 This root file holds only what applies everywhere. Each area has its own `AGENTS.md` (aim for
-~8k chars; `agent/subdirectory_hints.py` delivers up to 32k and truncates head/tail with a warning
-past that); see the **routing table** at the end and read the area file before editing in that area.
+~8k chars); see the **routing table** at the end and read the area file before editing in that area.
+Guides below the working directory reach a chat section by section (`agent/guide_sections.py`): put
+`<!-- guide: core -->` or `<!-- guide: paths=gateway/*,cron/* -->` on the line below a heading to say when
+that section loads. Sections that stay out are listed with their line range. The content scan reads markers too:
+one with "secret" or "system" in a path blocks the whole guide, so use a glob there (`*_scope.py`).
 
 **Never give up on the right solution.**
 
@@ -49,6 +52,7 @@ Two invariants shape almost every design decision and are the lens for reviewing
   the top).
 
 ## Codebase ownership
+<!-- guide: core -->
 
 This codebase is yours: what it's for and how it's built are your call, and you'll keep building on it.
 In the area your change touches, act as an owner, not a guest: merge duplicate code into one
@@ -58,6 +62,7 @@ report them instead. The full coding conventions live in `skills/dev-lanes/SOUL.
 coding lane and delegated agent receives automatically; read it before your first change.
 
 ## Go-only feature implementation
+<!-- guide: core -->
 
 Every coding agent and subagent implementing a new Mesmer feature writes
 the new functionality in Go — never production Python. Existing Python may be
@@ -220,6 +225,7 @@ rationale. When unsure about intent, asking is cheaper than shipping a fix that 
 design.
 
 ### The Footprint Ladder (new capability decision)
+<!-- guide: paths=toolsets.py,model_tools.py -->
 
 Choose the highest (least-footprint) rung that correctly solves the problem:
 
@@ -241,6 +247,7 @@ Choose the highest (least-footprint) rung that correctly solves the problem:
    browser_navigate).
 
 ### Surface capability is a property of the SESSION, never of the process env
+<!-- guide: paths=toolsets.py,model_tools.py,tools/registry.py -->
 
 A tool that works only because of *who is on the other end* (desktop panes, in-app browser,
 message reactions, Projects) must resolve availability from the **session's own source**, not
@@ -309,6 +316,7 @@ hermes-agent/
 Browse with `hermes logs [--follow] [--level ...] [--session ...]`.
 
 ## TypeScript Style
+<!-- guide: paths=*.ts* -->
 
 Applies to TypeScript across Hermes: desktop, TUI, and future TS packages.
 
@@ -332,6 +340,7 @@ Applies to TypeScript across Hermes: desktop, TUI, and future TS packages.
 - `src/lib` owns shared pure helpers.
 
 ## Facade + Siblings Layout (Sep 2026 decomposition)
+<!-- guide: paths=*.py -->
 
 Every former god file is a **facade** (public entry points + the names other packages import)
 plus **siblings** `<stem>_<topic>.py` in the same directory, each owning one topic. Largest
@@ -366,6 +375,7 @@ families: `hermes_state.py` (21), `gateway/run.py` (15), `tools/mcp_tool.py` (15
   file/function/CC/elif distributions before/after a large PR in ~2 min.
 
 ## File Dependency Chain
+<!-- guide: paths=run_agent.py,model_tools.py,toolsets.py -->
 
 ```
 tools/registry.py  (no deps — imported by all tool files)
@@ -380,6 +390,7 @@ run_agent.py, cli.py, batch_runner.py, environments/
 ---
 
 ## AIAgent Class (run_agent.py)
+<!-- guide: paths=run_agent.py -->
 
 The real `AIAgent.__init__` takes ~60 parameters (credentials, routing, callbacks,
 session context, budget, credential pool, etc.). The signature below is the
@@ -440,6 +451,7 @@ Reasoning content is stored in `assistant_msg["reasoning"]`.
 ---
 
 ## CLI Architecture (cli.py)
+<!-- guide: paths=cli.py -->
 
 - **Rich** for banner/panels, **prompt_toolkit** for input with autocomplete
 - **KawaiiSpinner** (`agent/display.py`) — animated faces during API calls, `┊` activity feed for tool results
@@ -449,6 +461,7 @@ Reasoning content is stored in `assistant_msg["reasoning"]`.
 - Skill slash commands: `agent/skill_commands.py` scans `~/.hermes/skills/`, injects as **user message** (not system prompt) to preserve prompt caching
 
 ### Slash Command Registry (`hermes_cli/commands.py`)
+<!-- guide: paths=cli.py,gateway/slash_commands*.py,gateway/run_busy.py -->
 
 All slash commands are defined in a central `COMMAND_REGISTRY` list of `CommandDef` objects. Every downstream consumer derives from this registry automatically:
 
@@ -460,6 +473,7 @@ All slash commands are defined in a central `COMMAND_REGISTRY` list of `CommandD
 - **CLI help** — `COMMANDS_BY_CATEGORY` dict feeds `show_help()`
 
 ### Adding a Slash Command
+<!-- guide: paths=cli.py,gateway/slash_commands*.py,gateway/run_busy.py -->
 
 1. Add a `CommandDef` entry to `COMMAND_REGISTRY` in `hermes_cli/commands.py`:
 ```python
@@ -546,6 +560,7 @@ npm test          # vitest
 ---
 
 ## Adding New Tools
+<!-- guide: paths=toolsets.py,model_tools.py -->
 
 Before adding any tool, settle the footprint question first (see "The
 Footprint Ladder" in the Contribution Rubric): most capabilities should NOT
@@ -596,6 +611,7 @@ The registry handles schema collection, dispatch, availability checking, and err
 ---
 
 ## Dependency Pinning Policy
+<!-- guide: paths=pyproject.toml,uv.lock,.github/* -->
 
 All dependencies must have upper bounds to limit supply-chain attack surface.
 This policy was established after the litellm compromise (PR #2796, #2810) and
@@ -619,6 +635,7 @@ Reference: #2810 (bounds pass), #9801 (SHA pinning + audit CI).
 ---
 
 ## Adding Configuration
+<!-- guide: paths=gateway/config*.py,cli-config.yaml.example,.env.example -->
 
 ### config.yaml options:
 1. Add to `DEFAULT_CONFIG` in `hermes_cli/config.py`
@@ -683,6 +700,7 @@ versa), you're on the wrong loader. Check `DEFAULT_CONFIG` coverage.
 ---
 
 ## Skin/Theme System
+<!-- guide: paths=hermes_cli/skin_*.py,hermes_cli/banner.py,agent/display*.py -->
 
 The skin engine (`hermes_cli/skin_engine.py`) provides data-driven CLI visual customization. Skins are **pure data** — no code changes needed to add a new skin.
 
@@ -772,6 +790,7 @@ Activate with `/skin cyberpunk` or `display.skin: cyberpunk` in config.yaml.
 ---
 
 ## Plugins
+<!-- guide: paths=hermes_cli/plugin*.py -->
 
 Hermes has two plugin surfaces. Both live under `plugins/` in the repo so
 repo-shipped plugins can be discovered alongside user-installed ones in
@@ -823,6 +842,7 @@ and assert outcomes. Do not replace these with exact registry/catalog counts,
 source-reading tests, or assertions that a global version literal changed.
 
 ### Memory-provider plugins (`plugins/memory/<name>/`)
+<!-- guide: paths=agent/memory_*.py,hermes_cli/memory_*.py -->
 
 Separate discovery system for pluggable memory backends. Current built-in
 provider is **hindsight**. Other names fail closed and are not shipped.
@@ -876,6 +896,7 @@ The maintenance burden is real and accepted knowingly; it buys an
 out-of-box-complete install.
 
 ### Model-provider plugins (`plugins/model-providers/<name>/`)
+<!-- guide: paths=providers/*,hermes_cli/provider*.py -->
 
 Every inference backend (openrouter, anthropic, gmi, deepseek, nvidia, …)
 ships as a plugin here. Each plugin's `__init__.py` calls
@@ -901,6 +922,7 @@ without an explicit `kind:` get auto-coerced via a source-text heuristic
 Full authoring guide: the model-provider plugin page in the developer guide.
 
 ### Dashboard / context-engine / image-gen plugin directories
+<!-- guide: paths=agent/context_engine.py,agent/image_gen_*.py -->
 
 `plugins/context_engine/`, `plugins/image_gen/`, etc. follow the same
 pattern (ABC + orchestrator + per-plugin directory). Context engines
@@ -914,6 +936,7 @@ companion repo, not in this tree.
 ---
 
 ## Skills
+<!-- guide: paths=tools/skill*.py,tests/skills/* -->
 
 Two parallel surfaces:
 
@@ -1026,6 +1049,7 @@ contributor skill PRs.
 ---
 
 ## Toolsets
+<!-- guide: paths=toolsets.py,model_tools.py,hermes_cli/tools_config*.py -->
 
 All toolsets are defined in `toolsets.py` as a single `TOOLSETS` dict.
 Each platform's adapter picks a base toolset (e.g. WhatsApp uses
@@ -1045,6 +1069,7 @@ Enable/disable per platform via `hermes tools` (the curses UI) or the
 ---
 
 ## Delegation (`delegate_agent`)
+<!-- guide: paths=tests/tools/test_delegat*.py -->
 
 `tools/delegate_tool.py` spawns a subagent with an isolated
 context + terminal session. By default the parent waits for the
@@ -1078,6 +1103,7 @@ turn but still process-local. For work that must survive process restart, use
 ---
 
 ## Curator (skill lifecycle)
+<!-- guide: paths=agent/curator*.py,hermes_cli/curator.py,tools/skill_usage.py -->
 
 Background skill-maintenance system that tracks usage on agent-created
 skills and auto-archives stale ones. Users never lose skills; archives
@@ -1112,6 +1138,7 @@ Full user-facing docs: the curator page in the user guide.
 ---
 
 ## Cron (scheduled jobs)
+<!-- guide: paths=tools/cronjob*.py,hermes_cli/cron.py,tests/cron/* -->
 
 `cron/jobs.py` (job store) + `cron/scheduler.py` (tick loop). Agents
 schedule jobs via the `cronjob` tool; users via `hermes cron <verb>`
@@ -1148,6 +1175,7 @@ main conversation's message-role alternation stays intact.
 ---
 
 ## Update Pipeline (`hermes update`)
+<!-- guide: paths=gateway/status.py,scripts/install.sh,tests/hermes_cli/test_update*.py -->
 
 The updater is transactional in shape (fleet-update campaign, #91277 —
 Aug 2026). Every stage exists because its absence was a real field
@@ -1203,6 +1231,7 @@ without checking that design; scans are the fallback layer.
 ---
 
 ## Important Policies
+<!-- guide: core -->
 
 ### Prompt Caching Must Not Break
 
@@ -1219,6 +1248,7 @@ effect next session), with an opt-in `--now` flag for immediate
 invalidation. See `/skills install --now` for the canonical pattern.
 
 ### Background Process Notifications (Gateway)
+<!-- guide: paths=tools/process_registry*.py,tools/terminal_tool*.py -->
 
 When `terminal(background=true, notify_on_complete=true)` is used, the gateway runs a watcher that
 detects process completion and triggers a new agent turn. Control verbosity of background process
@@ -1234,6 +1264,7 @@ in config.yaml (or `HERMES_BACKGROUND_NOTIFICATIONS` env var):
 ---
 
 ## Profiles: Multi-Instance Support
+<!-- guide: paths=cron/*,plugins/platforms/*,agent/*_scope.py,tools/*_scope.py,hermes_constants.py,hermes_cli/profile*.py,scripts/check_profile_scope_patterns.py -->
 
 Hermes supports **profiles** — multiple fully isolated instances, each with its own
 `HERMES_HOME` directory (config, API keys, memory, sessions, skills, gateway, etc.).
@@ -1328,6 +1359,7 @@ automatically scope to the active profile.
 
 
 ## Code Shape Rules (all languages)
+<!-- guide: core -->
 
 - No "defense-in-depth" wrappers, `try/except: pass` around code that cannot fail, or flags
   nobody sets. Docstrings/comments keep the WHY, cut the WHAT.
@@ -1337,6 +1369,7 @@ automatically scope to the active profile.
 ## Known Pitfalls
 
 ### DO NOT infer process identity from argv substrings
+<!-- guide: paths=gateway/status.py,hermes_cli/update_*.py,hermes_cli/gateway*.py,hermes_cli/process_*.py,tools/process_registry*.py -->
 The bug class behind ~10 fleet-update issues (#90778, #87594, #78089,
 #76129, #91964, ...): classifying a process by `"serve" in cmdline` or
 similar. A `--preserve-cache` flag contains "serve"; a flag VALUE can
@@ -1358,23 +1391,29 @@ real subcommand. Rules:
   the fallback layer for old/crashed processes.
 
 ### DO NOT hardcode `~/.hermes` paths
+<!-- guide: paths=*.py -->
 Use `get_hermes_home()` from `hermes_constants` for code paths. Use `display_hermes_home()`
 for user-facing print/log messages. Hardcoding `~/.hermes` breaks profiles — each profile
 has its own `HERMES_HOME` directory. This was the source of 5 bugs fixed in PR #3575.
 
 ### All CLI menu-pickers MUST use curses.
+<!-- guide: paths=cli.py -->
 Interactive menus must use `hermes_cli/curses_ui.py`. See `hermes_cli/tools_config.py` for an example.
 
 ### DO NOT use `\033[K` (ANSI erase-to-EOL) in spinner/display code
+<!-- guide: paths=cli.py,agent/display*.py -->
 Leaks as literal `?[K` text under `prompt_toolkit`'s `patch_stdout`. Use space-padding: `f"\r{line}{' ' * pad}"`.
 
 ### `_last_resolved_tool_names` is a process-global in `model_tools.py`
+<!-- guide: paths=model_tools.py,tools/delegate_*.py -->
 `_run_single_child()` in `delegate_tool.py` saves and restores this global around subagent execution. If you add new code that reads this global, be aware it may be temporarily stale during child agent runs.
 
 ### DO NOT hardcode cross-tool references in schema descriptions
+<!-- guide: paths=model_tools.py,toolsets.py,plugins/* -->
 Tool schema descriptions must not mention tools from other toolsets by name (e.g., `browser_navigate` saying "prefer web_search"). Those tools may be unavailable (missing API keys, disabled toolset), causing the model to hallucinate calls to non-existent tools. If a cross-reference is needed, add it dynamically in `get_tool_definitions()` in `model_tools.py` — see the `browser_navigate` / `execute_code` post-processing blocks for the pattern.
 
 ### The gateway has TWO message guards — both must bypass approval/control commands
+<!-- guide: paths=plugins/platforms/* -->
 When an agent is running, messages pass through two sequential guards:
 (1) **base adapter** (`gateway/platforms/base.py`) queues messages in
 `_pending_messages` when `session_key in self._active_sessions`, and
@@ -1386,6 +1425,7 @@ guards and be dispatched inline, not via `_process_message_background()`
 (which races session lifecycle).
 
 ### Streaming delivery contract (stream-is-the-message adapters) — duplicate-final class
+<!-- guide: paths=plugins/platforms/*,tests/gateway/test_stream*.py -->
 Adapters with `draft_stream_is_message = True` (relay Slack native streaming)
 keep ONE cumulative native stream per turn; the stream IS the final message.
 Four invariants, each learned from a live duplicate-final incident (NS-658
@@ -1435,11 +1475,13 @@ with `git diff HEAD~1..HEAD` after merging — unexpected deletions are a
 red flag.
 
 ### Don't wire in dead code without E2E validation
+<!-- guide: paths=*.py -->
 Unused code that was never shipped was dead for a reason. Before wiring an
 unused module into a live code path, E2E test the real resolution chain
 with actual imports (not mocks) against a temp `HERMES_HOME`.
 
 ### Tests must not write to `~/.hermes/`
+<!-- guide: paths=tests/* -->
 The `_isolate_hermes_home` autouse fixture in `tests/conftest.py` redirects `HERMES_HOME` to a temp dir. Never hardcode `~/.hermes/` paths in tests.
 
 **Profile tests**: When testing profile features, also mock `Path.home()` so that
@@ -1458,6 +1500,7 @@ def profile_env(tmp_path, monkeypatch):
 ---
 
 ## Testing
+<!-- guide: core -->
 
 ### Python
 **ALWAYS use `scripts/run_tests.sh`** — do not call `pytest` directly. The script enforces
@@ -1497,6 +1540,7 @@ subprocess (via `scripts/run_tests_parallel.py`), so module-level state cannot
 leak between files at all.
 
 ### Don't fake the host OS
+<!-- guide: paths=tests/*,scripts/ci/list_os_marked_tests.py -->
 
 Behaviour that genuinely differs per host is tested ON that host with `@pytest.mark.linux_only`
 / `macos_only`, never by patching `sys.platform`. Host-independent things stay
@@ -1563,6 +1607,7 @@ If the logic lives inline in a god-file and extraction feels disruptive, that is
 extract, not to regex around it.
 
 ## Routing Table — working in X → read X/AGENTS.md
+<!-- guide: core -->
 
 | Area | Read | Covers |
 |---|---|---|

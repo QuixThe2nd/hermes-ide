@@ -4,6 +4,7 @@ Applies on top of the root `AGENTS.md`.
 New platform adapter: follow `gateway/platforms/ADDING_A_PLATFORM.md` step by step.
 
 ## Shape
+<!-- guide: core -->
 
 `gateway/run.py` is the facade; phases live in `run_*.py` (startup, adapters, inbound, turn, busy,
 goals, notifications, shutdown, ...), sessions in `session*.py`, slash handlers in
@@ -18,6 +19,7 @@ listed in `_IDLE_COMMANDS` or `_PLAIN_COMMANDS` (works mid-run) in `run_busy.py`
 `if canonical == ...` chains. Registry + adding a command: `hermes_cli/AGENTS.md`.
 
 ## Tool-progress defaults
+<!-- guide: paths=display_config.py,*progress*.py,stream_*.py,run_turn*.py -->
 
 Resolved by `display_config.py` (`_GLOBAL_DEFAULTS` + tiers): `tool_progress` defaults to `describe`
 and `tool_progress: all` (or a bare `true`) is the explicit verbose opt-in. Tool-progress rows ALWAYS
@@ -27,6 +29,7 @@ accumulated bubbles, `separate` per-row messages and non-editable sends (`format
 helpers — never pre-boxed — so nothing double-boxes.
 
 ## The gateway has TWO message guards — both must bypass interactive/control replies
+<!-- guide: core -->
 
 While an agent is running, an inbound message passes two sequential guards: (1) the **base
 adapter** (`platforms/base.py`) queues it in `_pending_messages` when `session_key in
@@ -37,6 +40,7 @@ agent is blocked MUST bypass BOTH guards and be dispatched inline — never via
 `_process_message_background()`, which races session lifecycle.
 
 ## Streaming delivery contract (stream-is-the-message adapters)
+<!-- guide: paths=stream_*.py,delivery*.py,platforms/*,relay/*,run_turn*.py,run_notifications.py -->
 
 Adapters with `draft_stream_is_message = True` (relay Slack native streaming) keep ONE cumulative
 native stream per turn; the stream IS the final message. Four invariants, each from a live
@@ -66,6 +70,7 @@ truth: `chat.*Stream` speaks STANDARD markdown, not mrkdwn; `stopStream.markdown
 MagicMock adapters in older tests auto-create truthy attributes.
 
 ## Background process notifications
+<!-- guide: paths=*notif*.py,completion_settlement.py,run_turn_runner.py -->
 
 `terminal(background=true, notify_on_complete=true)` starts a gateway watcher that detects
 completion and triggers a new agent turn. Verbosity: `display.background_process_notifications`
@@ -136,6 +141,7 @@ briefs are labelled user turns appended at a turn boundary, preserving role alte
 (`cron/AGENTS.md`).
 
 ## Parked goals
+<!-- guide: paths=*goal*.py -->
 
 `_loop_wakeup_watcher` (`run_goals.py`, every 15 s, each served profile's store in its own scope) also
 resumes a `/goal` whose wait has ended (`goal_wake.py`; the decision table is `internal/goalwake`). The
@@ -160,11 +166,13 @@ Independent results use their own settlement. This is not exactly-once delivery:
 claim and send (or between definite rejection and restore) can leave an unparked goal with no turn.
 
 ## Fleet version verification
+<!-- guide: paths=status.py -->
 
 Gateways stamp `code_sha`/`code_version` into `gateway_state.json` (`status.py`) so the updater can
 verify a fleet.
 
 ## Profile scope (adapters, turns, and everything between turns)
+<!-- guide: paths=platforms/*,authz_mixin.py,*identity*.py,*profile*.py,run.py,run_adapters.py,run_inbound.py,run_agent_cache.py,run_shutdown.py,run_turn.py -->
 
 - **One identity per inbound event, canonicalized FIRST.** `gateway/session_identity.py::resolve_identity`
   answers "which bot received it / who may admit it / where does it run" ONCE per event and pins a
@@ -273,6 +281,7 @@ verify a fleet.
   set and cleared at the single writer (`_update_platform_runtime_status`) on the connect path.
 
 ## Tests
+<!-- guide: core -->
 
 `tests/gateway/`. Adapter tests exercise the real delivery path with a fake transport; never
 assert on hardcoded platform lists or command counts (root: no change-detectors). Session-key and

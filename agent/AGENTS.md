@@ -3,6 +3,7 @@
 Applies on top of the root `AGENTS.md` (prompt-caching invariant, facade + siblings rules).
 
 ## Shape
+<!-- guide: core -->
 
 `run_agent.py` is the public facade: `AIAgent` is assembled from mixins (`agent/turn_facade.py`,
 `client_lifecycle.py`, `stream_delivery.py`, `session_persistence.py`, `compression_facade.py`, ...).
@@ -19,6 +20,7 @@ config/provider later), `max_iterations` (default 500, shared with subagents),
 conversation_history=None, task_id=None) -> dict` returns `final_response` + `messages`.
 
 ## Agent loop (`agent/conversation_loop.py` + `agent/turn_*.py`)
+<!-- guide: paths=conversation_loop.py,turn_*.py,*tool_executor*.py,iteration_budget.py -->
 
 Entirely synchronous, with interrupt checks, budget tracking, and a one-turn grace call:
 
@@ -51,14 +53,17 @@ in `assistant_msg["reasoning"]`.
 Adding one: register in that table (no `if name == ...` chain); `tools/todo_tool.py` is the pattern.
 
 ## Message-flow invariants (every change is reviewed against these)
+<!-- guide: core -->
 
 - **Prompt caching must not break.** Never alter past context, change toolsets, reload memories,
   or rebuild the system prompt mid-conversation. The system prompt is byte-stable for the life of
   a conversation; the ONLY context mutation is compression. Anything that must inject content
   mid-conversation rides a **user message or tool result**, never the system prompt: skill slash
   commands (`agent/skill_commands.py`) inject as a user message; subdirectory `AGENTS.md` hints
-  (`agent/subdirectory_hints.py`) append to the tool result (head+tail truncated past `_MAX_HINT_CHARS = 32_000`;
-  the truncation is logged, never queued as a chat status warning — `context_file_max_chars` does not raise that cap).
+  (`agent/subdirectory_hints.py`) append to the tool result, only the sections the call needs and the chat
+  does not show yet (`agent/guide_sections.py`; at most `_MAX_HINT_CHARS` per file, the rest is listed by line
+  range; cutting a single oversized section is logged, never queued as a chat status warning —
+  `context_file_max_chars` does not raise that cap).
 - **Strict role alternation.** Never two same-role messages in a row; never a synthetic user
   message injected mid-loop. The one exception is `/steer`, delivered as a standalone user row
   after a tool result (`assistant(tool_calls) → tool → user` is legal on every provider path) —
@@ -76,6 +81,7 @@ Adding one: register in that table (no `if name == ...` chain); `tools/todo_tool
   a temporarily stale value during child runs.
 
 ## Compression (`agent/compression_facade.py`, `conversation_compression.py`, `turn_context_compaction.py`)
+<!-- guide: paths=*compress*.py,*compaction*.py -->
 
 Manual `/compress` on every surface (CLI, gateway, TUI, ACP) runs through
 `agent/conversation_compression_manual.py::compress_now` (one parser for `here [N]` / focus /
@@ -93,6 +99,7 @@ cache break — keep it the only one. Full detail:
 `website/docs/developer-guide/context-compression-and-caching.md`.
 
 ## Model and provider resolution
+<!-- guide: paths=model_*.py,auxiliary_*.py,provider_*.py,credential_*.py,fallback_*.py -->
 
 - Runtime provider/model resolution and its precedence: `website/docs/developer-guide/provider-runtime.md`.
   Provider profiles are plugins (`plugins/model-providers/<name>/`, see `plugins/AGENTS.md`);
@@ -104,6 +111,7 @@ cache break — keep it the only one. Full detail:
   against a temp `HERMES_HOME`, not mocks (root rubric).
 
 ## Memory, context engines, curator
+<!-- guide: paths=memory_*.py,context_engine.py,curator*.py,image_gen_*.py,*_scope.py,title_generator.py,delegation_context.py -->
 
 `agent/memory_provider.py` (ABC) + `agent/memory_manager.py` (orchestrator) drive memory-provider
 plugins; `agent/context_engine.py` drives context-engine plugins; `agent/image_gen_provider.py`
@@ -125,6 +133,7 @@ providers intentionally do not run during cron.
   DELEGATED_CHILD_ENV_MARKER` to identify their delegated runtime environment.
 
 ## Tests
+<!-- guide: core -->
 
 Loop/phase tests go in `tests/agent/`; patch the binding the phase actually reads (siblings often
 `from run_agent import X` inside the function — root "patch where production reads"). Assert
