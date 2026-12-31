@@ -2943,9 +2943,11 @@ class _StreamingCall(StreamingWaitMonitor):
         def _open_anthropic_stream(next_api_kwargs: dict[str, Any]):
             final_kwargs = dict(next_api_kwargs)
             sanitize_anthropic_kwargs(final_kwargs, log_prefix=getattr(self.agent, "log_prefix", ""))
+            # Before the stream exists: this raises for a retired request, and the abort could not
+            # reach the socket of a stream that never got to ``_anthropic_stream_created`` (#98974).
+            record_model_send(self.agent)
             manager = request_client.messages.stream(**final_kwargs)
             _stream_context["manager"] = manager
-            record_model_send(self.agent)
             return manager.__enter__()
 
         def _anthropic_stream_created(raw_stream: Any) -> None:

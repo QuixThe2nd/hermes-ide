@@ -6,12 +6,14 @@ A send that goes unrecorded lets the next turn shorten old results although the 
 from __future__ import annotations
 
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from agent.background_review import build_cache_parity_fork, spawn_background_review_thread
+from agent.chat_completion_helpers import _StreamingCall
 from agent.side_question import answer_side_question
 from agent.turn_usage_metrics import record_model_send
 from tests.agent.test_cold_cache_trim import (  # noqa: F401
@@ -177,6 +179,74 @@ def test_every_attempt_at_the_iteration_limit_summary_is_recorded(wire_env, monk
     assert agent._handle_max_iterations(db.get_messages_as_conversation(sid), 5) == "summary"
     assert len(writes) == len(replies)
     assert before <= db.last_model_send_at(sid) <= time.time()
+
+
+def _anthropic_stream_call(agent, stream, client_built=lambda: None) -> _StreamingCall:
+    """A streaming request on the Anthropic wire, whose client opens its streams with ``stream``."""
+    def client(**_kwargs):
+        client_built()
+        return SimpleNamespace(messages=SimpleNamespace(stream=stream), close=lambda: None)
+
+    agent.api_mode, agent._create_request_anthropic_client = "anthropic_messages", client
+    return _StreamingCall(agent, {"model": "m", "messages": [{"role": "user", "content": "hi"}]}, None)
+
+
+def test_every_anthropic_stream_attempt_is_recorded_before_it_can_connect(wire_env, monkeypatch):  # noqa: F811
+    """Neither attempt gets a reply, yet the provider may have cached the prompt of both."""
+    _, _, db, sid = wire_env
+    _seed(wire_env, 10)
+    monkeypatch.setenv("HERMES_STREAM_RETRIES", "1")
+    writes = _around_send_writes(monkeypatch, db, nullcontext)
+    stored_when_opened = []
+
+    class NoReply:
+        def __enter__(self):
+            raise httpx.ConnectError("no reply")
+
+        def __exit__(self, *_exc):
+            return False
+
+    def stream(**_kwargs):
+        stored_when_opened.append(len(writes))
+        return NoReply()
+
+    before = time.time()
+    with pytest.raises(httpx.ConnectError):
+        _anthropic_stream_call(_agent(wire_env), stream).run()
+    assert stored_when_opened == [1, 2]
+    assert before <= db.last_model_send_at(sid) <= time.time()
+
+
+@pytest.mark.parametrize("retired_by", ["stop", "session move"])
+@pytest.mark.parametrize("during", ["client creation", "send time write"])
+def test_an_anthropic_request_retired_before_dispatch_opens_no_stream(  # noqa: F811
+        wire_env, monkeypatch, retired_by, during):
+    """A stream opened for it would be unknown to the interrupt code, which then could not stop it (#98974)."""
+    _seed(wire_env, 10)
+    agent, opened = _agent(wire_env), []
+
+    def retire():
+        if retired_by == "session move":
+            agent.session_id = "next"
+            return
+        agent._interrupt_requested = True
+        deadline = time.monotonic() + 10
+        while not call._request_cancelled["value"] and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    @contextmanager
+    def retire_after_write():
+        yield
+        retire()
+
+    if during == "send time write":
+        _around_send_writes(monkeypatch, wire_env[2], retire_after_write)
+    call = _anthropic_stream_call(
+        agent, lambda **_kwargs: opened.append(True), retire if during == "client creation" else lambda: None)
+    with pytest.raises(InterruptedError):
+        call.run()
+    assert call._call_done.wait(10)
+    assert opened == []
 
 
 @pytest.mark.parametrize("streaming", [False, True])
