@@ -61,13 +61,26 @@ coding lane and delegated agent receives automatically; read it before your firs
 
 Every coding agent and subagent implementing a new Mesmer feature writes
 the new functionality in Go — never production Python. Existing Python may be
-migrated or deleted while moving toward a 100% Go codebase; do not grow it.
+migrated or deleted while moving toward a 100% Go codebase; do not grow it,
+except for the small bug fixes described below.
 `.github/workflows/go-line-balance.yml` enforces this mechanically: every PR
 must keep `python added lines <= go added lines`, and a violating diff cannot
 merge (the check is required via "All required checks pass").
 Net Python deletions — where deleted `.py` lines are at least 10x the added
 `.py` lines — pass, so removal/cleanup PRs whose dedented leftovers git
 counts as added lines aren't blocked.
+
+**Small bug fixes in existing Python** may stay in Python. All of these must hold:
+
+- The change only fixes a bug. New functionality is still written in Go, however small.
+- The PR carries the `python-bugfix` label, which records that judgement. The owner has approved this
+  exception in general, so an agent may add the label to a PR that meets every condition here without
+  asking again. The PR title and body count for nothing.
+- It adds at most 50 Python lines outside `tests/`, and adds or renames no Python file there.
+  Regression tests under `tests/` do not use up the 50 lines.
+
+The label affects only the line-balance check. On `main`, the push run reads the label from the
+merged PR.
 
 ## Contribution Rubric — What We Want / What We Don't
 

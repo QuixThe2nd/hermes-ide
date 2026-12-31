@@ -7,20 +7,37 @@ name: Go Line Balance
 # it counts lines ADDED between the change's merge-base and its head,
 # classifies them by path suffix (.py vs .go), and fails the build when
 # pythonLineDiff > golangLineDiff. Added lines only — deletions never
-# offset additions — there are no path filters, and one exemption: a net
-# Python deletion (python deleted lines >= 10x python added lines) passes.
+# offset additions — there are no path filters, and two exceptions:
+#
+# - Net Python deletion: python deleted lines >= 10x python added lines.
+# - Small Python bug fix: a maintainer put the ``python-bugfix`` label on
+#   the PR, AND the diff adds at most 50 Python lines outside tests/, AND it
+#   adds or renames no Python file outside tests/. The label records the
+#   human judgement that this is a bug fix and not new functionality; the
+#   checker enforces the rest. It affects this check only.
 #
 # Runs unconditionally from ci.yaml (no change-classifier gate) so every
 # PR and every push to main is measured.
 #
-# SECURITY: same posture as the other called workflows — contents: read
-# only, no secrets.
+# The label is read from the API, not from the event payload: a rerun
+# replays the original payload, which predates the label. label-rerun.yml
+# reruns the failed jobs when the label is added. Removing the label reruns
+# nothing, so rerun this job by hand to withdraw an approval.
+#
+# A push has no labels of its own. The approval was given on the PR, so the
+# push run looks up the PR that produced the pushed commit and uses that
+# PR's label. An approved squash stays green on main, and a commit without
+# an approved PR is still held to the ordinary balance.
+#
+# SECURITY: same posture as the other called workflows — read-only token,
+# no secrets.
 
 on:
   workflow_call:
 
 permissions:
   contents: read
+  pull-requests: read # read the python-bugfix label
 
 jobs:
   go-line-balance:
@@ -40,6 +57,34 @@ jobs:
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.24'
+
+      - name: Read the Python bug-fix approval
+        id: approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PUSHED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -n "${PR_NUMBER}" ]; then
+            query=(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.labels[].name')
+          else
+            query=(gh api "repos/${REPO}/commits/${PUSHED_SHA}/pulls"
+              --jq '.[] | select(.merged_at != null and .merge_commit_sha == env.PUSHED_SHA) | .labels[].name')
+          fi
+          # No answer means no approval. Diffs that pass the ordinary
+          # balance do not need one, so only warn here.
+          if ! labels=$("${query[@]}"); then
+            echo "::warning::Could not read PR labels; treating the change as not approved. Rerun this job to retry."
+            labels=""
+          fi
+          approved=false
+          if grep -Fxq 'python-bugfix' <<<"${labels}"; then
+            approved=true
+          fi
+          echo "python-bugfix approved: ${approved}"
+          echo "approved=${approved}" >> "${GITHUB_OUTPUT}"
 
       - name: Test the checker
         working-directory: scripts/go-line-balance
@@ -61,6 +106,7 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           BEFORE_SHA: ${{ github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PYTHON_BUGFIX_APPROVED: ${{ steps.approval.outputs.approved }}
         run: |
           set -eu
           # PR: diff from the merge-base with the PR's base branch.
@@ -76,4 +122,5 @@ jobs:
             base="${HEAD_SHA}^1"
           fi
           cd scripts/go-line-balance
-          go run . --repo "${GITHUB_WORKSPACE}" --base "${base}" --head "${HEAD_SHA}"
+          go run . --repo "${GITHUB_WORKSPACE}" --base "${base}" --head "${HEAD_SHA}" \
+            --python-bugfix-approved="${PYTHON_BUGFIX_APPROVED}"
