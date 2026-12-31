@@ -36,7 +36,6 @@ _TASK_ARG_KEYS = ("command", "pattern", "goal", "task")  # what a call says it i
 _TASK_MESSAGES = 3           # newest user messages describing the task ("do it" needs the ones before it)
 _TASK_TEXT_CHARS = 2_000     # read from the start of each task text
 _COMMAND_TOOLS = {"terminal"}
-_MAX_COMMAND_PATHS = 200     # per shell command; a heredoc body can hold thousands of path-like words
 _MAX_ANCESTOR_WALK = 5  # ancestor levels walked per path — bounds deep-path scans
 
 # Shared with broad recursive search probes so context discovery and search never drift into
@@ -47,12 +46,6 @@ _EXCLUDED_DIR_NAMES = SEARCH_PRUNE_DIR_NAMES
 _HINT_HEADER = "[Subdirectory context discovered: "
 _LINE_NUMBER = re.compile(r"^\d+\|", re.M)
 _FILE_TEXT_KEYS = {"read_file": "content", "terminal": "output"}  # where a tool's JSON result shows a file's text
-
-
-def _ends(items: Sequence[Any]) -> List[Any]:
-    """At most ``_MAX_COMMAND_PATHS`` items, from both ends: a command's arguments stand before and after a heredoc body."""
-    half = _MAX_COMMAND_PATHS // 2
-    return [*items[:half], *items[-half:]] if len(items) > _MAX_COMMAND_PATHS else list(items)
 
 
 def _file_state(path: Path) -> Optional[Tuple[int, ...]]:
@@ -81,29 +74,30 @@ def _guide_text(content: str, tool_name: Optional[str]) -> str:
     return f"\n{strip_markers(shown)}\n" if shown else ""
 
 
-_NAV_COMMANDS = frozenset({"cd", "pushd"})
-_SHELL_OPERATORS = frozenset({"&&", "||", "|", ";", "&", ";;", "|&", "(", ")"})
+_NAV_COMMANDS = ("cd", "pushd")
+_SHELL_OPERATOR = re.compile(r"[();&|]+")  # the lexer returns a run such as `);` as one token
 
 
-def _nav_targets(cmd: str) -> list:
+def _nav_targets(cmd: str) -> List[str]:
     """Operands of `cd` / `pushd` that begin a shell segment. `cd -` and bare `cd` yield nothing."""
-    lexer = shlex.shlex(cmd, posix=True, punctuation_chars=True)
-    lexer.whitespace_split = True
-    tokens = []
-    try:
-        tokens.extend(lexer)
-    except ValueError:
-        pass  # an unbalanced quote in a heredoc body does not undo the `cd` before it
-    targets, segment_start = [], True
-    for idx, token in enumerate(tokens):
-        if token in _SHELL_OPERATORS:
-            segment_start = True
+    targets = []
+    for line in cmd.replace("\\\n", " ").splitlines():
+        if not any(command in line for command in _NAV_COMMANDS):
             continue
-        if segment_start and token in _NAV_COMMANDS:
-            operand = next((t for t in tokens[idx + 1:] if t in _SHELL_OPERATORS or not t.startswith("-")), None)
-            if operand and operand not in _SHELL_OPERATORS:
-                targets.append(operand)
-        segment_start = False
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = []
+        try:
+            tokens.extend(lexer)
+        except ValueError:
+            pass  # an unbalanced quote does not undo the `cd` before it
+        segment_start = True
+        for idx, token in enumerate(tokens):
+            if segment_start and token in _NAV_COMMANDS:
+                operand = next((t for t in tokens[idx + 1:] if not t.startswith("-")), None)
+                if operand and not _SHELL_OPERATOR.fullmatch(operand):
+                    targets.append(operand)
+            segment_start = bool(_SHELL_OPERATOR.fullmatch(token))
     return targets
 
 
@@ -149,7 +143,8 @@ class SubdirectoryHintTracker:
         if not self.enabled:
             return None
         touched = self._touched_paths(tool_name, tool_args)
-        directories = {d for path in touched for d in self._guide_directories(path)}
+        folders = {path.parent if path.suffix or os.path.isfile(path) else path for path in touched}
+        directories = {d for folder in folders for d in self._guide_directories(folder)}
         directories = [d for d in directories if self._guide(d)]
         if not directories:
             return None
@@ -192,26 +187,25 @@ class SubdirectoryHintTracker:
         """Every path the call's arguments name, in order."""
         touched: Dict[Path, None] = {}
         for raw in (*map(args.get, _PATH_ARG_KEYS), *_extract_file_mutation_targets(tool_name, args)):
-            if isinstance(raw, str) and raw.strip():
-                self._add_path(raw, self.working_dir, touched)
+            if isinstance(raw, str) and raw.strip() and (path := self._resolve(raw, self.working_dir)):
+                touched[path] = None
         cmd = args.get("command")
         if tool_name in _COMMAND_TOOLS and isinstance(cmd, str):
             workdir = args.get("workdir")
-            base = self._add_path(workdir, self.working_dir, {}) if isinstance(workdir, str) and workdir else None
+            base = self._resolve(workdir, self.working_dir) if isinstance(workdir, str) and workdir else None
             self._add_command_paths(cmd, base or self.working_dir, touched)
         return list(touched)
 
-    def _add_path(self, raw_path: str, base: Path, touched: Dict[Path, None]) -> Optional[Path]:
+    @staticmethod
+    def _resolve(raw_path: str, base: Path) -> Optional[Path]:
         try:
-            path = (base / Path(raw_path).expanduser()).resolve()
+            return (base / Path(raw_path).expanduser()).resolve()
         except (OSError, ValueError, RuntimeError):
             return None
-        touched[path] = None
-        return path
 
     def _add_command_paths(self, cmd: str, base: Path, touched: Dict[Path, None]) -> None:
-        """Add path-like tokens (contain / or .; not flags or URLs) of a shell command. A relative one counts
-        from the command's start directory and from every directory it changes to."""
+        """Add path-like tokens (contain / or .; not flags or URLs) of a shell command. A relative one counts from
+        the command's start directory, and from each directory it changes to that holds the file or its folder."""
         try:
             tokens = shlex.split(cmd)
         except ValueError:
@@ -220,30 +214,41 @@ class SubdirectoryHintTracker:
         # it; the operand of a navigation command is a path by construction (#11032). Only a `cd` at the
         # START of a shell segment counts (`echo cd backend` is prose); punctuation-aware tokenizing keeps
         # a quoted `'backend;'` literal while splitting bare `backend;ls` at the operator.
-        tokens = _ends([
+        tokens = [
             token for token in dict.fromkeys(tokens)
             if not token.startswith(("-", "http://", "https://", "git@")) and ("/" in token or "." in token)
-        ])
-        bases = [base]
-        for target in _ends(list(_nav_targets(cmd))):
-            if moved := self._add_path(target, bases[-1], touched):
-                bases.append(moved)
-        for token, start in _ends([
-            (token, start) for token in tokens
-            for start in (bases[:1] if token.startswith(("/", "~")) else dict.fromkeys(bases))
-        ]):
-            self._add_path(token, start, touched)
+        ]
+        # Subshells, `cd -` and `popd` return to an earlier directory, so each `cd` may start from any of them.
+        starts = {base: None}
+        for target in _nav_targets(cmd):
+            for start in list(starts):
+                moved = self._resolve(target, start)
+                if moved and os.path.isdir(moved):
+                    starts[moved] = touched[moved] = None
+        # A long file list or a heredoc body holds thousands of tokens in few folders: resolve each folder once.
+        folders: Dict[Tuple[Path, str], Optional[Path]] = {}
+        for token in tokens:
+            folder, name = os.path.split(token)
+            if name == "..":
+                folder, name = token, ""
+            for start in [base] if token.startswith(("/", "~")) else starts:
+                if (start, folder) not in folders:
+                    found = self._resolve(folder, start)
+                    folders[start, folder] = found if found and (start == base or os.path.isdir(found)) else None
+                if (found := folders[start, folder]) is None:
+                    continue
+                path = found / name
+                if os.path.islink(path):
+                    path = self._resolve(str(path), start)
+                if path and (folder or start == base or os.path.lexists(path)):
+                    touched[path] = None
 
-    def _guide_directories(self, path: Path) -> List[Path]:
-        """Directories whose guide applies to *path*: its own and its ancestors (up to
+    def _guide_directories(self, folder: Path) -> List[Path]:
+        """Directories whose guide applies in *folder*: itself and its ancestors (up to
         ``_MAX_ANCESTOR_WALK`` levels, below the working dir), so reading
         ``project/src/main.py`` still discovers ``project/AGENTS.md``."""
-        try:
-            directory = path.parent if path.suffix or path.is_file() else path
-        except OSError:
-            return []
         found = []
-        for candidate in (directory, *directory.parents)[:_MAX_ANCESTOR_WALK]:
+        for candidate in (folder, *folder.parents)[:_MAX_ANCESTOR_WALK]:
             if candidate == self.working_dir:
                 break
             if self._is_valid_subdir(candidate):

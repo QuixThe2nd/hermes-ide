@@ -175,6 +175,41 @@ def test_paths_around_a_huge_heredoc_still_count_and_its_body_does_not_stall_the
     assert len(resolved) < 1_500
 
 
+@pytest.mark.parametrize("command", [
+    "(cd repo && ls); (cd other && ls)",
+    "pushd repo; ls; popd; pushd other; ls",
+    "cd repo && ls; cd - ; cd other && ls",
+    "cd repo; ls; cd ../other; ls",
+    "cd repo/web && ls; cd ../gateway; cd ../../other && ls",
+    "(cd repo && ls); cd other && ls",
+    "ls repo/web\ncd other\nls",
+])
+def test_every_directory_a_command_changes_to_counts(workspace, command):
+    make_checkout(workspace / "other", "# Other\n\nOTHER-RULE\n")
+    text = SubdirectoryHintTracker(working_dir=str(workspace)).check_tool_call("terminal", {"command": command})
+    assert "OWNERSHIP-RULE" in text and "OTHER-RULE" in text
+
+
+def test_a_file_name_after_two_cds_counts_only_where_the_file_is(workspace):
+    make_checkout(workspace / "other", MARKED.replace("-RULE", "-OTHER"))
+    (workspace / "repo/app.tsx").write_text("", encoding="utf-8")
+    text = SubdirectoryHintTracker(working_dir=str(workspace)).check_tool_call(
+        "terminal", {"command": "(cd other && ls); cd repo && cat app.tsx"})
+    assert "CLIENT-RULE" in text
+    assert "OWNERSHIP-OTHER" in text and "CLIENT-OTHER" not in text
+
+
+def test_every_path_of_a_long_command_counts(workspace):
+    make_checkout(workspace / "other", "# Other\n\nOTHER-RULE\n")
+    files = [f"repo/web/f{i}.html" for i in range(4_000)]
+    files.insert(2_000, "other/a.py")
+    tracker = SubdirectoryHintTracker(working_dir=str(workspace))
+    started = time.monotonic()
+    text = tracker.check_tool_call("terminal", {"command": f"cd repo && cd .. && git add {' '.join(files)}"})
+    assert "OTHER-RULE" in text
+    assert time.monotonic() - started < 10
+
+
 def test_patch_headers_count_as_touched_files(workspace):
     patch = f"*** Begin Patch\n*** Update File: {workspace}/repo/web/app.tsx\n@@\n-a\n+b\n*** End Patch"
     text = SubdirectoryHintTracker(working_dir=str(workspace)).check_tool_call("patch", {"mode": "patch", "patch": patch})
