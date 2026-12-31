@@ -450,6 +450,17 @@ def test_parallel_calls_touching_one_guide_load_it_once(workspace, monkeypatch):
 # ── Guides without markers ─────────────────────────────────────────────────
 
 
+def test_a_section_written_twice_loads_once_unless_it_belongs_to_another_topic(workspace):
+    """``Tests`` under Go and under Web are two rules, even with the same text."""
+    guide = "# Rules\n\n## Style\n\nTABS-RULE\n\n## Style\n\nTABS-RULE\n\n" + "".join(
+        f"## {topic}\n\n### Tests\n\nMAKE-RULE\n\n" for topic in ("Go", "Web"))
+    (workspace / "repo/AGENTS.md").write_text(guide, encoding="utf-8")
+    tracker = SubdirectoryHintTracker(working_dir=str(workspace))
+    text = touch(tracker, workspace / "repo/x.py")
+    assert (text.count("TABS-RULE"), text.count("MAKE-RULE"), listed(text)) == (1, 2, {})
+    assert touch(tracker, workspace / "repo/y.py") == ""
+
+
 def test_small_unmarked_guide_loads_whole(workspace):
     body = "# Rules\n\nIntro.\n\n## One\n\n- a\n\n## Two\n\n- b"
     (workspace / "repo/AGENTS.md").write_text(body, encoding="utf-8")
