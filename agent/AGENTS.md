@@ -82,7 +82,7 @@ Adding one: register in that table (no `if name == ...` chain); `tools/todo_tool
   a temporarily stale value during child runs.
 
 ## Compression (`agent/compression_facade.py`, `conversation_compression.py`, `turn_context_compaction.py`)
-<!-- guide: paths=*compress*.py,*compaction*.py -->
+<!-- guide: paths=*compress*.py,*compaction*.py,*trim*.py -->
 
 Manual `/compress` on every surface (CLI, gateway, TUI, ACP) runs through
 `agent/conversation_compression_manual.py::compress_now` (one parser for `here [N]` / focus /

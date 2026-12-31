@@ -653,3 +653,16 @@ def test_shipped_guide_loads_its_core_everywhere_and_area_rules_where_they_apply
         assert any(topic in name for name in loaded["gateway/run.py"][1]), topic
     assert any("TypeScript Style" in heading for heading in loaded["ui-tui/src/app.tsx"][0])
     assert any("Cron" in heading for heading in loaded["cron/jobs.py"][0])
+
+
+@pytest.mark.parametrize("path, topic", [
+    ("agent/cold_cache_trim.py", "Compression"),
+    ("gateway/run.py", "Streaming delivery contract"),
+    ("gateway/run_busy.py", "Streaming delivery contract"),
+    ("gateway/run_goals.py", "Streaming delivery contract"),
+    ("gateway/restart_preflight.py", "Streaming delivery contract"),
+])
+def test_files_a_shipped_section_has_rules_for_load_it(path, topic):
+    text = touch(SubdirectoryHintTracker(working_dir=str(REPO.parent)), REPO / path)
+    own = text[text.index(f"/{path.partition('/')[0]}/AGENTS.md]"):]
+    assert any(line.startswith("#") and topic in line for line in own.splitlines())

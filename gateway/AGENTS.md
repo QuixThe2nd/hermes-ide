@@ -40,7 +40,7 @@ agent is blocked MUST bypass BOTH guards and be dispatched inline — never via
 `_process_message_background()`, which races session lifecycle.
 
 ## Streaming delivery contract (stream-is-the-message adapters)
-<!-- guide: paths=stream_*.py,delivery*.py,platforms/*,relay/*,run_turn*.py,run_notifications.py -->
+<!-- guide: paths=stream_*.py,delivery*.py,platforms/*,relay/*,run.py,run_turn*.py,run_busy.py,run_goals.py,run_notifications.py,restart_preflight.py -->
 
 Adapters with `draft_stream_is_message = True` (relay Slack native streaming) keep ONE cumulative
 native stream per turn; the stream IS the final message. Four invariants, each from a live
