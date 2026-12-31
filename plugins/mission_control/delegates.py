@@ -54,17 +54,20 @@ DELEGATE_CALLS_CHARS = 16384
 # call reads Done). Bounded by the same per-conversation delegate count.
 # The full text a trim keeps is a copy of its result, not another one.
 # A database from before trims has no compacted column. The name then
-# falls through to the constant of the outer query, so every row stays.
+# falls through to the constant around the filter, so every row stays.
+# The constant must stay out of the main FROM: joined there, SQLite reads
+# and sorts every result before LIMIT, on each feed poll.
 DELEGATE_RESULTS_CHAIN_SQL = f"""
 SELECT id, tool_name, tool_call_id, timestamp
-FROM (SELECT 0 AS compacted) CROSS JOIN messages
+FROM messages
 WHERE session_id IN ({{placeholders}})
   AND role = 'tool'
   AND tool_name IN ('delegate_agent', 'delegate_task',
                     'delegate_claude_agent')
-  AND EXISTS (SELECT 1 FROM messages AS own
-              WHERE own.id = messages.id
-                AND {SessionDB.NOT_AN_ORIGINAL_SQL})
+  AND EXISTS (SELECT 1 FROM (SELECT 0 AS compacted)
+              WHERE EXISTS (SELECT 1 FROM messages AS own
+                            WHERE own.id = messages.id
+                              AND {SessionDB.NOT_AN_ORIGINAL_SQL}))
 ORDER BY id ASC
 LIMIT ?
 """

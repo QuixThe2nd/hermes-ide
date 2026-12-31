@@ -787,6 +787,49 @@ class TestTrimmedDelegateResults(DispatchCase):
             (1, "delegate_agent", "one", 1.0),
             (4, "delegate_task", "one", 4.0)])
 
+    def add_results(self, sid, count):
+        con = sqlite3.connect(self.db)
+        con.executemany(
+            "INSERT INTO messages (session_id, role, content, timestamp,"
+            " tool_name, tool_call_id)"
+            " VALUES (?,'tool','ok',?,'delegate_agent',?)",
+            [(sid, BASE_TS + n, "call-%d" % n) for n in range(count)])
+        con.commit()
+        con.close()
+
+    def rows_and_steps(self, sids):
+        """The rows of one query, and how many virtual machine steps
+        SQLite took for them: its work, whatever else the host does."""
+        steps = []
+        con = sqlite3.connect(self.db)
+        try:
+            con.set_progress_handler(lambda: steps.append(1), 1)
+            return self.results(con, sids), len(steps)
+        finally:
+            con.close()
+
+    def assert_work_ends_at_the_limit(self, sids):
+        limit = self.mod.DELEGATE_RESULTS_MAX
+        for sid in sids:
+            self.add_session(sid)
+            self.add_results(sid, 2 * limit)
+        rows, steps = self.rows_and_steps(sids)
+        self.assertEqual(len(rows), limit)
+        self.assertGreater(steps, limit)
+        self.add_results(sids[-1], 10 * limit)
+        more_rows, more_steps = self.rows_and_steps(sids)
+        self.assertEqual(more_rows, rows)
+        self.assertLessEqual(
+            more_steps, steps,
+            "results after the limit made the query work longer")
+
+    def test_results_after_the_limit_cost_one_session_no_work(self):
+        self.assert_work_ends_at_the_limit([self.SID])
+
+    def test_results_after_the_limit_cost_a_chain_no_work(self):
+        self.assert_work_ends_at_the_limit(
+            ["%s_%d" % (self.SID, n) for n in range(3)])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
