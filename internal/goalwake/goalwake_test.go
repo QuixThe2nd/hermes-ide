@@ -58,6 +58,29 @@ func TestTimedWait(t *testing.T) {
 	}
 }
 
+func TestAutomaticGoalIsNeverWoken(t *testing.T) {
+	hold := onClock(now)
+	hold.DelegationHold = true
+	for name, stored := range map[string]StoredGoal{
+		"workers": hold, "clock": onClock(now), "session": onSession("gone", now-1), "pid": onPID(7, now-1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			for origin, want := range map[string]Action{"automatic": Wait, "explicit": Wake} {
+				stored.Origin = origin
+				late := Request{Now: now + 2*maxHold}
+				if got := decide(t, late, Goal{Stored: stored}); got.Action != want || got.Next != nil && want == Wait {
+					t.Fatalf("%s goal: got %q (%s), want %q", origin, got.Action, got.Reason, want)
+				}
+				late.Now = now + 1
+				working := Goal{Stored: stored, Workers: map[string]float64{"worker": now}}
+				if got := decide(t, late, working); got.Action != Park {
+					t.Fatalf("%s goal with a live worker: got %q (%s)", origin, got.Action, got.Reason)
+				}
+			}
+		})
+	}
+}
+
 func TestProcessWait(t *testing.T) {
 	notifying := Process{ID: "ci", PID: 7, Status: "exited", NotifyOnComplete: true}
 	with := func(change func(*Process)) []Process {

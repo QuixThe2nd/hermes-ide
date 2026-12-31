@@ -614,6 +614,31 @@ class TestGoalMixing:
             assert goal_blocks_loop_tick("g5") is True
             assert load_goal("g5") == gm.state
 
+    @pytest.mark.parametrize("last_decision, blocks", [(None, True), ("continue", True), ("wait", False)])
+    def test_automatic_goal_lets_the_loop_run_while_its_work_runs(self, hermes_home, last_decision, blocks):
+        """It waits without a barrier, so its last decision is all that tells it apart from a goal in progress."""
+        from hermes_cli.goals import GoalManager, load_goal
+        from hermes_cli.loops import goal_blocks_loop_tick
+
+        gm = GoalManager(session_id="g6")
+        gm.set("run the build", origin="automatic")
+        gm.state.last_verdict = last_decision
+        gm._save()
+        assert goal_blocks_loop_tick("g6") is blocks
+        assert load_goal("g6") == gm.state
+
+    @pytest.mark.parametrize("last_verdict", ["wait", "continue"])
+    def test_unparked_explicit_goal_blocks_whatever_its_last_verdict(self, hermes_home, last_verdict):
+        """The verdict outlives the wait it led to: the goal is unparked once that wait has ended."""
+        from hermes_cli.goals import GoalManager
+        from hermes_cli.loops import goal_blocks_loop_tick
+
+        gm = GoalManager(session_id="g7")
+        gm.set("finish it")
+        gm.state.last_verdict = last_verdict
+        gm._save()
+        assert goal_blocks_loop_tick("g7") is True
+
 
 # ──────────────────────────────────────────────────────────────────────
 # dispatch_loop_command (shared slash handler)

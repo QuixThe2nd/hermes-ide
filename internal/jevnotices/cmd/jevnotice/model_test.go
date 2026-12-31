@@ -15,7 +15,7 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// TestRunSendsJEVModelOnEveryAttempt drives both classifying operations
+// TestRunSendsJEVModelOnEveryAttempt drives every classifying operation
 // through the production client: the first attempt and the retry must both
 // carry the configured model.
 func TestRunSendsJEVModelOnEveryAttempt(t *testing.T) {
@@ -36,6 +36,12 @@ func TestRunSendsJEVModelOnEveryAttempt(t *testing.T) {
 			input:  `{"op":"detect_friction","message":"the deploy failed","final_response":"I edited the unit file by hand.","credential":"k"}`,
 			reply:  `{"answers":{"friction":{"choice":"tool","confidence":0.91},"severity":{"choice":"major"}}}`,
 			output: `"category":"tool"`,
+		},
+		{
+			name:   "goal delivery",
+			input:  `{"op":"evaluate_goal_delivery","user_messages":["fix the proxy"],"final_response":"The proxy is fixed.","credential":"k"}`,
+			reply:  `{"answers":{"finished":{"type":"noul","noul":0.9},"wait_user":{"type":"noul","noul":0.1},"wait_bg":{"type":"noul","noul":0}}}`,
+			output: `"decision":"done","finished":0.9,"wait_user":0.1,"wait_bg":0}`,
 		},
 	}
 	for _, test := range tests {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared runner for external coding-agent CLIs (claude-glm / claude-kimi).
+"""Shared runner for external coding-agent CLIs (claude-glm).
 
 One implementation of spawn / stream-to-log / watchdog used by
 ``delegate_claude_agent`` and the dev-pipeline

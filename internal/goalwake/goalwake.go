@@ -132,6 +132,11 @@ func (req Request) decide(goal Goal) (Decision, error) {
 	if held != nil {
 		return answer(Park, "delegated work is still running", held)
 	}
+	if goal.Stored.Origin == "automatic" {
+		// A wake would be a forced turn on top of the one its delivery check may
+		// grant. The turn that its work's own result starts is checked instead.
+		return answer(Wait, "an automatic goal is never woken", nil)
+	}
 	owner := req.resumedElsewhere(goal, process)
 	switch {
 	case owner == "":

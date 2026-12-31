@@ -8,7 +8,9 @@
 // contract before encoding). op=summarize_tool_activity assembles the
 // friction classifier's evidence string from raw tool records, and
 // op=draft_friction_papercut assembles the papercut fields for a detected
-// candidate. Classification and formatting stay in Go.
+// candidate. op=evaluate_goal_delivery reads one completed turn of an automatic
+// goal and writes a GoalDeliveryResult saying whether to continue it.
+// Classification and formatting stay in Go.
 //
 // The production gateway resolves this binary from a content-hash-keyed cache
 // under $HERMES_HOME/cache/jevnotices and builds it from the repo checkout when
@@ -58,6 +60,8 @@ func run(stdin io.Reader, stdout, stderr io.Writer) int {
 		return runToolActivity(data, stdout, stderr)
 	case "draft_friction_papercut":
 		return runFrictionDraft(data, stdout, stderr)
+	case "evaluate_goal_delivery":
+		return runGoalDelivery(data, stdout, stderr)
 	default:
 		fmt.Fprintln(stderr, "jevnotice: unsupported operation")
 		return 2
@@ -101,6 +105,22 @@ func runFriction(data []byte, stdout, stderr io.Writer) int {
 	))
 	if err := json.NewEncoder(stdout).Encode(result); err != nil {
 		fmt.Fprintln(stderr, "jevnotice: could not encode friction result")
+		return 2
+	}
+	return 0
+}
+
+func runGoalDelivery(data []byte, stdout, stderr io.Writer) int {
+	var request jevnotices.GoalDeliveryRequest
+	if err := json.Unmarshal(data, &request); err != nil {
+		fmt.Fprintf(stderr, "jevnotice: unreadable goal delivery request: %v\n", err)
+		return 2
+	}
+	result := jevnotices.EvaluateGoalDelivery(
+		context.Background(), jevnotices.DefaultRetrospectiveClient(), jevnotices.JEVDecisionsURL, request,
+	)
+	if err := json.NewEncoder(stdout).Encode(result); err != nil {
+		fmt.Fprintln(stderr, "jevnotice: could not encode goal delivery result")
 		return 2
 	}
 	return 0

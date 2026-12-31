@@ -11,12 +11,12 @@ keeps the required status visible without attempting classification.
 
 from __future__ import annotations
 
-import json
 import logging
 import math
 import re
-import subprocess
 from typing import Any, Dict
+
+from gateway.jev_friction import _run_bridge
 
 logger = logging.getLogger(__name__)
 
@@ -97,35 +97,26 @@ def classify_retrospective(
 ) -> Dict[str, Any]:
     """Classify one completed exchange through the real Go binary; never raises."""
     try:
-        from gateway.jev_notice import go_formatter_binary
         from hermes_cli.goal_intent import _litellm_credential
 
-        binary = go_formatter_binary()
-        if binary is None:
-            return _bridge_failure("bridge_unavailable")
-        request = {
+        credential = _litellm_credential()
+    except Exception as exc:
+        logger.debug("retrospective classifier credential failed: %s", type(exc).__name__)
+        return _bridge_failure("bridge_error")
+    decoded, failure = _run_bridge(
+        {
             "op": "classify_retrospective",
             "message": str(message_text or ""),
             "final_response": str(final_response or ""),
             "initial_label": str(initial_label or "unknown"),
             "initial_confidence": float(initial_confidence),
             # The scoped key crosses only over stdin, never argv or logs.
-            "credential": _litellm_credential(),
-        }
-        completed = subprocess.run(
-            [binary],
-            input=json.dumps(request, ensure_ascii=False),
-            capture_output=True,
-            text=True,
-            timeout=40,
-        )
-        if completed.returncode != 0:
-            logger.debug("retrospective classifier exited %s", completed.returncode)
-            return _bridge_failure("bridge_exit")
-        decoded = json.loads(completed.stdout)
-    except Exception as exc:
-        logger.debug("retrospective classifier bridge failed: %s", type(exc).__name__)
-        return _bridge_failure("bridge_error")
+            "credential": credential,
+        },
+        timeout=40,
+    )
+    if failure is not None:
+        return _bridge_failure(failure)
     result = _valid_result(
         decoded,
         initial_label=str(initial_label or "unknown").strip().lower(),

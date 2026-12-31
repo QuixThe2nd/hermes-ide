@@ -703,8 +703,7 @@ DELEGATE_TASK_SCHEMA = {
             ),
             "model": _p(
                 "string",
-                "backend=claude only: model for the run. Names containing 'kimi' route to the "
-                "claude-kimi wrapper, everything else to claude-glm (omit for the wrapper's pinned "
+                "backend=claude only: model for the run (omit for the claude-glm wrapper's pinned "
                 "model).",
             ),
             "timeout_seconds": {
@@ -880,8 +879,8 @@ def _external_backend_handler(backend: str):
     )
     if not check_claude_agent_requirements():
         return None, tool_error(
-            "backend=claude requires the Claude Code wrapper binary (claude-glm / claude-kimi at "
-            "~/.local/bin, on PATH, or via CLAUDE_GLM_BIN / CLAUDE_KIMI_BIN); none was found."
+            "backend=claude requires the Claude Code wrapper binary (claude-glm at "
+            "~/.local/bin, on PATH, or via CLAUDE_GLM_BIN); none was found."
         )
     return _handle_delegate_claude_agent, None
 

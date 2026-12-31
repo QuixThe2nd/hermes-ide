@@ -37,6 +37,32 @@ def _prompt_preview(db, content, display_kind, summary):
     return text if len(text) <= 120 else text[:119].rstrip() + "…"
 
 
+def recent_user_rows(db, session_id, *, limit=20):
+    """The newest *limit* user rows across compactions, oldest first.
+
+    Rows stored under a notice kind and other people's observed messages are skipped. ``hidden`` rows
+    stay, because a compaction carrier can hold the live human message. Compaction copies the tail it
+    keeps under new ids with the original timestamps, so rows are ordered by time and one message can
+    come back several times.
+    """
+    rows = []
+    for part in reversed(db.get_compression_lineage(session_id) or [session_id]):
+        with db._read_ctx() as conn:
+            rows += conn.execute(
+                "SELECT id, content, timestamp, display_kind, display_metadata, _compressed_summary "
+                "FROM messages WHERE session_id = ? AND role = 'user' AND (active = 1 OR compacted = 1) "
+                "AND COALESCE(observed, 0) = 0 AND COALESCE(display_kind, '') IN ('', 'steer', 'hidden') "
+                "ORDER BY timestamp DESC, id DESC LIMIT ?", (part, limit)).fetchall()
+        if len(rows) >= limit:
+            break
+    rows.sort(key=lambda row: (row["timestamp"], row["id"]))
+    return [{
+        "role": "user", "content": db._decode_content(row["content"]), "timestamp": row["timestamp"],
+        "display_kind": row["display_kind"], "_compressed_summary": bool(row["_compressed_summary"]),
+        "display_metadata": db._decode_display_metadata(row["display_metadata"]) or {},
+    } for row in rows[-limit:]]
+
+
 @contextmanager
 def _snapshot(db):
     # The count and page must see the same compaction/rewind generation.

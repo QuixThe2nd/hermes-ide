@@ -259,6 +259,25 @@ async def test_live_worker_takes_over_a_wait_that_ended(env):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("recorded", [True, False], ids=["automatic", "stored before goals had an origin"])
+async def test_automatic_goal_is_not_woken_when_its_worker_goes_silent(env, recorded):
+    """A wake would be a forced turn outside the one its delivery check may grant."""
+    gateway = Gateway()
+    manager = gateway.goal()
+    manager.set("ship it", origin="automatic")
+    async_delegation.register_background_delegation(delegation_id="worker", parent_session_id=manager.session_id)
+    manager.evaluate_after_turn("The worker has started.")
+    if not recorded:
+        manager.state.origin = ""
+        goals.save_goal(manager.session_id, manager.state)
+    held = goals.load_goal(manager.session_id)
+    assert held.delegation_hold and held.is_automatic
+    env.ahead += goals._MAX_BARRIER_WAIT_S + 60
+    await gateway.tick()
+    assert gateway.turns == [] and goals.load_goal(manager.session_id) == held
+
+
+@pytest.mark.asyncio
 async def test_each_goal_resumes_under_its_own_profile_and_bot(env, tmp_path, monkeypatch):
     homes = {"default": tmp_path, "alpha": tmp_path / "profiles" / "alpha"}
     homes["alpha"].mkdir(parents=True)

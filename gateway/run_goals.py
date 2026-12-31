@@ -239,7 +239,7 @@ class GatewayGoalsMixin:
         auto_decision: Any = None,
         delegation_events=(),
     ) -> None:
-        """Run the goal judge after a gateway turn and, if still active,
+        """Check the goal after a gateway turn and, if it should go on,
         enqueue a continuation prompt for the same session.
 
         Called from ``_handle_message_with_agent`` at turn boundary, AFTER
@@ -249,8 +249,8 @@ class GatewayGoalsMixin:
         user message that arrives simultaneously is handled by the same
         queue and takes priority naturally.
 
-        ``auto_decision`` is applied FIRST — before the judge — so a goal minted
-        by this turn's message is judged against this turn's response in the
+        ``auto_decision`` is applied FIRST — before the check — so a goal minted
+        by this turn's message is checked against this turn's response in the
         same boundary.
         """
         try:
@@ -289,8 +289,8 @@ class GatewayGoalsMixin:
         if not (mgr.is_active() or (delegation_events and mgr.has_goal())):
             return
 
-        # evaluate_after_turn calls judge_goal() which makes a synchronous
-        # HTTP request to the auxiliary LLM.  Running it on the event-loop
+        # evaluate_after_turn makes a synchronous HTTP request (the delivery
+        # check or the judge LLM).  Running it on the event-loop
         # thread would block Discord heartbeats for 10-40 s and cause
         # connection flaps, so we offload it to a thread-pool executor.
         # _run_in_executor_with_context (not bare run_in_executor): the
@@ -298,13 +298,14 @@ class GatewayGoalsMixin:
         # and a default-executor hop would drop them — aux-client provider
         # resolution would then read credentials unscoped and fail under
         # multiplexing (same pattern as compression in slash_commands.py).
+        defer = mgr.state.is_automatic and self._human_message_queued(source)
         decision = await self._run_in_executor_with_context(
-            lambda: mgr.evaluate_after_turn(final_response or "", delegation_events=delegation_events),
+            lambda: mgr.evaluate_after_turn(final_response or "", delegation_events=delegation_events, defer=defer),
         )
         msg = decision.get("message") or ""
 
         # Defer the status line until after the adapter has delivered the
-        # agent's visible final response. The judge runs after the response is
+        # agent's visible final response. The check runs after the response is
         # produced but before BasePlatformAdapter sends it, so sending here
         # would show "✓ Goal achieved" before the answer itself. Registering
         # an awaited post-delivery callback preserves delivery reliability

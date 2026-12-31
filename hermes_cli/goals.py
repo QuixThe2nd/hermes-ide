@@ -261,18 +261,6 @@ def parse_contract(text: str) -> Tuple[str, GoalContract]:
     contract = GoalContract(**{f: " ".join(v).strip() for f, v in fields.items()})
     return " ".join(headline_parts).strip(), contract
 
-def extract_done_when(text: str) -> str:
-    """The first ``done when: <value>`` line's value, verbatim (whitespace-stripped).
-
-    Case-insensitive prefix match on the line. An explicit done-when line in a
-    user message overrides the drafted contract's outcome verbatim.
-    """
-    for raw_line in str(text or "").splitlines():
-        line = raw_line.strip()
-        if line.lower().startswith("done when:"):
-            return line.partition(":")[2].strip()
-    return ""
-
 
 def _render_extra_criteria(subgoals: List[str]) -> str:
     return "\n".join(f"- Extra criterion {i}: {text}" for i, text in enumerate(subgoals, start=1))
@@ -342,7 +330,8 @@ class GoalState:
     max_turns: int = DEFAULT_MAX_TURNS
     created_at: float = 0.0
     last_turn_at: float = 0.0
-    last_verdict: Optional[str] = None        # "done" | "blocked" | "continue" | "wait" | "skipped"
+    # Judge: done | blocked | continue | wait | skipped. Delivery check: done | continue | wait | pause | stop.
+    last_verdict: Optional[str] = None
     last_reason: Optional[str] = None
     paused_reason: Optional[str] = None       # why we auto-paused (budget, etc.)
     consecutive_parse_failures: int = 0       # judge-output parse failures in a row
@@ -373,6 +362,14 @@ class GoalState:
     delegation_hold: bool = False
     goal_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     handled_delegations: List[str] = field(default_factory=list)
+    # "automatic" goals come from a chat message and use the delivery check (goal_delivery.py); every
+    # other goal keeps the judge.
+    origin: str = "explicit"
+    forced_turns: int = 0          # automatic only: continuations spent on the latest human request
+
+    @property
+    def is_automatic(self) -> bool:
+        return self.origin == "automatic"
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False)
@@ -384,7 +381,7 @@ class GoalState:
         deadlines = data.get("delegation_deadlines")
         handled = data.get("handled_delegations")
         goal_id = data.get("goal_id")
-        ints = {k: int(data.get(k) or 0) for k in ("turns_used", "consecutive_parse_failures", "consecutive_transport_failures", "waiting_on_delegations")}
+        ints = {k: int(data.get(k) or 0) for k in ("turns_used", "forced_turns", "consecutive_parse_failures", "consecutive_transport_failures", "waiting_on_delegations")}
         floats = {k: float(data.get(k) or 0.0) for k in ("created_at", "last_turn_at", "waiting_until", "waiting_since")}
         if not isinstance(goal_id, str) or not goal_id:
             # Independent dispatch and turn reads must agree before a legacy goal's first save.
@@ -396,6 +393,7 @@ class GoalState:
             goal_id=goal_id,
             handled_delegations=[i for i in handled if isinstance(i, str) and i] if isinstance(handled, list) else [],
             status=data.get("status", "active"),
+            origin=str(data.get("origin") or ""),   # load_goal() resolves goals stored without one
             max_turns=int(data.get("max_turns") or DEFAULT_MAX_TURNS),
             last_verdict=data.get("last_verdict"),
             last_reason=data.get("last_reason"),
@@ -573,6 +571,15 @@ def _warn_dropped_write(manager: str, kind: str, session_id: str) -> None:
     )
 
 
+def _unmarked_origin(db: Any, session_id: str) -> str:
+    """Origin of a goal stored before goals recorded one. Only messaging sessions create automatic
+    goals and only the interactive CLI takes ``/goal``, so the session's source tells them apart.
+    Unclear cases count as automatic: a paused goal costs one "go ahead", an unneeded judge loop
+    costs a turn budget."""
+    session = db.get_session(session_id) or {}
+    return "explicit" if session.get("source") == "cli" else "automatic"
+
+
 def load_goal(session_id: str) -> Optional[GoalState]:
     """Load the goal for a session, or None if none exists."""
     if not session_id:
@@ -588,7 +595,9 @@ def load_goal(session_id: str) -> Optional[GoalState]:
     if not raw:
         return None
     try:
-        return GoalState.from_json(raw, session_id=session_id)
+        state = GoalState.from_json(raw, session_id=session_id)
+        state.origin = state.origin or _unmarked_origin(db, session_id)
+        return state
     except Exception as exc:
         logger.warning("GoalManager: could not parse stored goal for %s: %s", session_id, exc)
         return None
@@ -625,6 +634,7 @@ def list_parked_goals(db: Any = None) -> List[Tuple[str, str, GoalState]]:
         except Exception:
             continue
         if state.status == "active" and state.parked():
+            state.origin = state.origin or _unmarked_origin(db, session_id)
             parked.append((session_id, row, state))
     return parked
 
@@ -1158,14 +1168,15 @@ class GoalManager:
         self._pause_state(paused_reason)
         return _decision("paused", False, None, verdict, reason, message)
 
-    def set(self, goal: str, *, max_turns: Optional[int] = None, contract: Optional[GoalContract] = None) -> GoalState:
+    def set(self, goal: str, *, max_turns: Optional[int] = None, contract: Optional[GoalContract] = None,
+            origin: str = "explicit") -> GoalState:
         goal = (goal or "").strip()
         if not goal:
             raise ValueError("goal text is empty")
         self._state = GoalState(
             goal=goal, status="active", turns_used=0, created_at=time.time(), last_turn_at=0.0,
             max_turns=int(max_turns) if max_turns else self.default_max_turns,
-            contract=contract if contract is not None else GoalContract(),
+            contract=contract if contract is not None else GoalContract(), origin=origin,
         )
         return self._save()
 
@@ -1191,7 +1202,7 @@ class GoalManager:
         self._state.paused_reason = None
         self._state.clear_wait()   # resuming starts fresh
         if reset_budget:
-            self._state.turns_used = 0
+            self._state.turns_used = self._state.forced_turns = 0
         return self._save()
 
     def clear(self) -> None:
@@ -1211,13 +1222,16 @@ class GoalManager:
 
     # --- /subgoal user controls ---------------------------------------
 
-    def add_subgoal(self, text: str) -> str:
-        """Append a user-added criterion; raises ``RuntimeError`` without ``has_goal()``."""
+    def add_subgoal(self, text: str, *, new_request: bool = False) -> str:
+        """Append a user-added criterion; raises ``RuntimeError`` without ``has_goal()``.
+        ``new_request`` marks a new human message, which renews the forced-turn allowance."""
         state = self._require_goal()
         text = (text or "").strip()
         if not text:
             raise ValueError("subgoal text is empty")
         state.subgoals.append(text)
+        if new_request:
+            state.forced_turns = 0
         self._save()
         return text
 
@@ -1446,8 +1460,11 @@ class GoalManager:
         return still
 
     def parked_goal_ready(self) -> bool:
-        """Idle wakeups must clear both the explicit wait and any underlying work."""
+        """Idle wakeups must clear both the explicit wait and any underlying work. An automatic goal
+        is never woken: the turn the work's own result starts is the one that gets checked."""
         state = self._require_active()
+        if state.is_automatic:
+            return False
         checking_hold = state.delegation_hold
         return not self.is_waiting() and (checking_hold or not self._hold_for_delegations(state, 0))
 
@@ -1545,6 +1562,10 @@ class GoalManager:
             if delegation_events:
                 self._hold_for_delegations(state, active_delegations, delegation_events, explicit=True)
             return self._waiting_decision(state)
+        if state.is_automatic:
+            from hermes_cli.goal_delivery import evaluate_delivery, loop_reply_beside_job
+
+            defer = defer or loop_reply_beside_job(self)
         if self._hold_for_delegations(state, active_delegations, delegation_events) or defer:
             return _decision("active", False, None, "waiting", "delegations", "")
 
@@ -1554,6 +1575,8 @@ class GoalManager:
         # Gates run BEFORE the judge: a failing gate is deterministic evidence the goal is not done,
         # so the judge is skipped and the gate's output drives the next turn (same turn budget).
         gate_decision = self._check_gates()
+        if state.is_automatic:
+            return evaluate_delivery(self, last_response, gate_decision)
         if gate_decision is not None:
             if gate_decision.get("should_continue") and state.turns_used >= state.max_turns:
                 return self._budget_pause(state, "gate_failed", gate_decision.get("reason", ""), note=" (a quality gate is still failing)")
@@ -1651,7 +1674,7 @@ class GoalManager:
 
 
 __all__ = [
-    "GoalState", "GoalContract", "GoalGate", "GoalManager", "parse_contract", "extract_done_when",
+    "GoalState", "GoalContract", "GoalGate", "GoalManager", "parse_contract",
     "draft_contract", "run_gate",
     "CONTINUATION_PROMPT_TEMPLATE", "CONTINUATION_PROMPT_WITH_SUBGOALS_TEMPLATE",
     "CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE", "JUDGE_USER_PROMPT_TEMPLATE",
