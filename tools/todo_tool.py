@@ -6,6 +6,9 @@ a monotonic revision so UI clients can reject stale updates. One ``todo_list`` t
 import json
 from typing import Any, Dict, List, Optional
 
+# Every name this tool has been registered under. Stored transcripts keep the name of their
+# day, so anything that recognises a to-do call in history must accept all of them.
+TODO_TOOL_NAMES = frozenset({"todo_list", "todo"})
 VALID_STATUSES = {"pending", "in_progress", "completed", "cancelled"}
 # The list is re-read after every compression (format_for_injection), so unbounded
 # content/count would defeat the compression it rides through. Caps apply equally to

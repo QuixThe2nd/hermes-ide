@@ -92,6 +92,12 @@ prune committed outside the lease/fence. Compression is the sanctioned
 cache break — keep it the only one. Full detail:
 `website/docs/developer-guide/context-compression-and-caching.md`.
 
+**The to-do list lives in the transcript.** A fresh `AIAgent` rebuilds it from the newest paired
+`todo_list` (or older `todo`) result, never from user-role text or an unpaired tool row
+(GHSA-5g4g-6jrg-mw3g). Code that drops or shortens transcript rows must call
+`agent/todo_history.py::carry_todo_result(source, rows)` afterwards, or leave that result alone as
+`micro_compaction.py` does. Accepted names: `tools/todo_tool.py::TODO_TOOL_NAMES`.
+
 ## Model and provider resolution
 
 - Runtime provider/model resolution and its precedence: `website/docs/developer-guide/provider-runtime.md`.

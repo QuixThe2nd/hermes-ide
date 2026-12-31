@@ -88,6 +88,7 @@ from agent.model_metadata import (
     estimate_request_tokens_rough,
 )
 from agent.session_activity import ActivityProvenance, normalize_activity_provenance
+from agent.todo_history import carry_todo_result
 from agent.usage_anchor import set_usage_anchor
 from hermes_state_ids import new_session_id as mint_session_id
 
@@ -1218,6 +1219,10 @@ def _fold_todo_snapshot(agent: Any, compressed: list) -> None:
     _todo_store_is_authoritative = False
     with contextlib.suppress(Exception):
         _todo_store_is_authoritative = bool(_todo_has_items()) if callable(_todo_has_items) else False
+    if not _todo_store_is_authoritative:
+        # Empty but written to: the list was cleared on purpose, so the old snapshot must go too.
+        with contextlib.suppress(Exception):
+            _todo_store_is_authoritative = agent._todo_store.snapshot()["revision"] > 0
     if _todo_store_is_authoritative:
         for _todo_idx in range(len(compressed) - 1, -1, -1):
             _todo_message = compressed[_todo_idx]
@@ -5955,6 +5960,8 @@ def compress_context(
         _warn_summary_or_aux_fallback(agent)
         _fold_todo_snapshot(agent, compressed)
         compressed_user_turn_outcome = _ensure_compressed_has_user_turn(messages, compressed)
+        # Last edit before the commit, so it also covers plugin context engines.
+        carry_todo_result(messages_before_compression, compressed)
         new_system_prompt = _rebuild_system_prompt_at_boundary(agent, system_message)
         commit = _commit_compaction(
             agent, messages, compressed, in_place=in_place, lease=lease, new_system_prompt=new_system_prompt,
