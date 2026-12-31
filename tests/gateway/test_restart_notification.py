@@ -122,7 +122,7 @@ async def test_send_notification_channel_startup_notification_preserves_thread_m
     assert delivered == {("discord", "parent-42", "777")}
     adapter.send.assert_called_once_with(
         "parent-42",
-        "♻️ Gateway online — Hermes is back and ready.",
+        "♻️ Gateway online — Mesmer is back and ready.",
         metadata={"thread_id": "777", "non_conversational": True},
     )
 
@@ -157,7 +157,7 @@ async def test_relay_fronted_logical_target_gets_startup_notification(tmp_path, 
     assert relay.send_for_platform.await_args.args[:3] == (
         Platform.SLACK,
         "D123",
-        "♻️ Gateway online — Hermes is back and ready.",
+        "♻️ Gateway online — Mesmer is back and ready.",
     )
     assert relay.send_for_platform.await_args.kwargs["metadata"]["user_id"] == "U123"
     assert relay.send_for_platform.await_args.kwargs["metadata"]["scope_id"] == "T123"
@@ -387,6 +387,20 @@ async def test_shutdown_warning_persists_notified_targets(tmp_path, monkeypatch)
     assert "message_id" not in entry  # no reply anchor was available
     assert "user_id" not in entry  # not a relay target
     assert "delivered_via_upstream_relay" not in entry
+
+
+@pytest.mark.asyncio
+async def test_shutdown_warns_every_webhook_session_known_only_by_its_key(tmp_path, monkeypatch):
+    """Two runs whose store entry is gone are two targets, each with its own whole chat id."""
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    runner, adapter = make_restart_runner(platform=Platform.WEBHOOK)
+    for delivery in ("d-1", "d-2"):
+        runner._running_agents[f"agent:main:webhook:webhook:webhook:ci:{delivery}:webhook:ci"] = object()
+    adapter.send = AsyncMock(return_value=SendResult(success=True))
+
+    await runner._notify_active_sessions_of_shutdown()
+
+    assert [call.args[0] for call in adapter.send.await_args_list] == ["webhook:ci:d-1", "webhook:ci:d-2"]
 
 
 @pytest.mark.asyncio

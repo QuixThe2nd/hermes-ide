@@ -59,6 +59,15 @@ _CARD_DESTINATION_REFUSALS = {
 _CLARIFY_EXPIRED_NOTICE = "⏳ This prompt expired — please send a new request."
 
 
+def withdrawn_turn_result(agent: Any = None) -> Dict[str, Any]:
+    """The silent result of a turn its owner took back, with any text that interrupted *agent* before it ran."""
+    text = getattr(agent, "_interrupt_message", None)
+    if text:
+        agent.clear_interrupt()
+    return {"final_response": None, "messages": [], "completed": False, "interrupted": True,
+            "turn_withdrawn": True, "interrupt_message": text}
+
+
 
 class _TurnRunnerCore:
     """Sole owner of the live TurnRunner constructor."""
@@ -514,7 +523,7 @@ class TurnRunner(_TurnRunnerCore):
         def fallback_text(self) -> str:
             labels = {"in_progress": "running", "complete": "complete", "error": "error"}
             lines = [f"- {t['title']} - {labels.get(t['status'], t['status'])}" for t in self.visible_tasks()]
-            return "Hermes is working\n" + "\n".join(lines)
+            return "Mesmer is working\n" + "\n".join(lines)
 
         def _upsert(self, call_id: str, title: str) -> Dict[str, str]:
             if call_id not in self.tasks:
@@ -591,7 +600,7 @@ class TurnRunner(_TurnRunnerCore):
                 return
         if not st.native_failed:
             result = await ctx.deliver_visible(lambda: st.adapter.send_native_task_card_progress(
-                chat_id=ctx.source.chat_id, tasks=st.visible_tasks(), title="Hermes is working",
+                chat_id=ctx.source.chat_id, tasks=st.visible_tasks(), title="Mesmer is working",
                 reply_to=ctx._progress_reply_to, metadata=ctx._progress_metadata, fallback_text=st.fallback_text(),
             ))
             if getattr(result, "success", False):
@@ -1940,13 +1949,17 @@ class TurnRunner(_TurnRunnerCore):
         # or its wording changes. When that record names a different process, a transition note
         # rides beside it: persisted context carried over (not a new task); process-local state
         # (terminals, background processes, kernels, caches, pids) did not and must be revalidated.
-        from gateway.serving_transition import session_turn_notes
+        # Only the main profile's turns get these notes; a named profile's turn never reads or
+        # writes its served-by record.
+        from gateway.serving_transition import active_profile_gets_serving_notes, session_turn_notes
         from gateway.context_injection_labels import join_turn_notes, tag_turn_note
 
         turn_notes = list(runner._consume_pending_turn_sidecar_notes(ctx.session_key))
-        runtime_note, transition_note, delta_note, pending_served_note = session_turn_notes(
-            getattr(runner, "session_store", None),
-            getattr(ctx, "session_id", None), runner)
+        runtime_note = transition_note = delta_note = pending_served_note = None
+        if active_profile_gets_serving_notes():
+            runtime_note, transition_note, delta_note, pending_served_note = session_turn_notes(
+                getattr(runner, "session_store", None),
+                getattr(ctx, "session_id", None), runner)
         if runtime_note:
             # The per-turn serving-identity runtime note is serving-process
             # info, not a restart notice — it names which process serves THIS
@@ -2340,7 +2353,7 @@ class TurnRunner(_TurnRunnerCore):
                 with notification_turn(agent, muted=ctx.mute_notification_reply, session_id=ctx.session_id or ""):
                     # The agent has the text from here on: this delivers a background result.
                     if not settle_replay_completion(ctx.turn_event, ProcessingOutcome.SUCCESS):
-                        return {"final_response": None, "messages": [], "completed": False, "interrupted": True}
+                        return withdrawn_turn_result(agent)
                     return agent.run_conversation(api_message, **kwargs)
         finally:
             # Cancel pending clarify entries so blocked agent threads don't hang past the end of the
@@ -2588,7 +2601,7 @@ class TurnRunner(_TurnRunnerCore):
             "failed": result.get("failed", False), "failure_reason": result.get("failure_reason"),
             "partial": result.get("partial", False), "completed": result.get("completed"),
             "interrupted": result.get("interrupted", False), "interrupt_message": result.get("interrupt_message"),
-            "error": result.get("error"),
+            "error": result.get("error"), "turn_withdrawn": result.get("turn_withdrawn", False),
             "served_model": result.get("served_model"),
             "requested_model": result.get("requested_model"),
             "compression_exhausted": result.get("compression_exhausted", False),

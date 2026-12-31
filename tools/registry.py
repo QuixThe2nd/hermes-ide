@@ -1016,10 +1016,10 @@ class ToolRegistry:
             # Ensure schema always has a "name" field — use entry.name as fallback
             schema_with_name = {**entry.schema, "name": entry.name}
             # Apply runtime-dynamic overrides (e.g. delegate_agent description
-            # depends on current delegation.max_concurrent_children /
-            # max_spawn_depth). Caller side (model_tools.get_tool_definitions)
-            # already keys its memo on config.yaml mtime + size, so changes
-            # to delegation.* in config invalidate the cache automatically.
+            # depends on current delegation.max_spawn_depth). Caller side
+            # (model_tools.get_tool_definitions) already keys its memo on
+            # config.yaml mtime + size, so changes to delegation.* in config
+            # invalidate the cache automatically.
             if entry.dynamic_schema_overrides is not None:
                 try:
                     overrides = entry.dynamic_schema_overrides()

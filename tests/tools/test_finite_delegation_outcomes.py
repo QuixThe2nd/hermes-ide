@@ -107,7 +107,6 @@ def harness(monkeypatch, tmp_path):
 
     monkeypatch.setattr(dt, "_build_child_agent", build_child)
     monkeypatch.setattr(dt, "_load_config", lambda: {})
-    monkeypatch.setattr(dt, "_get_max_concurrent_children", lambda: 2)
     monkeypatch.setattr(dt, "_get_worktree_isolation", lambda: False)
     monkeypatch.setattr(dt, "_get_child_timeout", lambda: 4)
     monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *_a, **_k: {

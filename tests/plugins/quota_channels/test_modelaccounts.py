@@ -1,4 +1,4 @@
-"""Discovery-driven Models wall: linked accounts from native Hermes linking
+"""Discovery-driven Providers wall: linked accounts from native Hermes linking
 plus LiteLLM linking, reconciled to one Discord voice row per account.
 
 Contract under test (binding amendment 2026-12-20): with only
@@ -16,11 +16,9 @@ import json
 import logging
 import shutil
 import struct
-import subprocess
 import time
 import urllib.parse
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
 import pytest
 
@@ -98,22 +96,6 @@ def _iso(in_seconds: float) -> str:
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-@pytest.fixture(scope="session")
-def go_binary(tmp_path_factory):
-    if shutil.which("go") is None:
-        pytest.skip("no Go toolchain available for the modelaccounts bridge")
-    module_dir = Path(__file__).resolve().parents[3] / "internal" / "modelaccounts"
-    dest = tmp_path_factory.mktemp("modelaccounts-bin") / "modelaccounts"
-    build = subprocess.run(
-        ["go", "build", "-o", str(dest), "./cmd/modelaccounts"],
-        cwd=module_dir,
-        capture_output=True,
-        text=True,
-    )
-    assert build.returncode == 0, build.stderr
-    return str(dest)
-
-
 @pytest.fixture
 def bridge(monkeypatch, go_binary):
     monkeypatch.setattr(modelaccounts, "_go_binary", lambda: go_binary)
@@ -156,7 +138,7 @@ class FakeWorld:
                     cid: i for i, cid in enumerate(sorted(self.channel_ids))
                 }
             return 200, json.dumps(
-                [{"id": cid, "position": pos} for cid, pos in self.positions.items()]
+                [{"id": cid, "parent_id": "cat", "position": pos} for cid, pos in self.positions.items()]
             ).encode()
         if method == "POST" and "/guilds/" in path and path.endswith("/channels"):
             self._next_id += 1
@@ -1070,37 +1052,131 @@ class TestWindowLengthRows:
         names = self._names(monkeypatch, tmp_path, stated=True)
         assert len(names) == 6 and all(name.endswith(" left") for name in names), names
 
-    @pytest.mark.parametrize(
-        ("env", "extra"),
-        [
-            pytest.param(f"KIMI_API_KEY={KIMI_LIVE_KEY}", {}, id="direct"),
-            pytest.param(f"LITELLM_ADMIN_KEY={LITELLM_ADMIN_KEY}", {}, id="litellm"),
-            # Proxies deployed with an earlier module still send this field.
-            pytest.param(f"LITELLM_ADMIN_KEY={LITELLM_ADMIN_KEY}", {"kimi_usage": _kimi_usage("r")}, id="old-proxy"),
-            pytest.param(f"LITELLM_ADMIN_KEY={LITELLM_ADMIN_KEY}", {"kimi_usage": "x"}, id="old-proxy-malformed"),
-        ],
-    )
-    def test_kimi_limits_resetting_together_stay_two_limits(self, monkeypatch, tmp_path, bridge, env, extra):
-        """An equal reset time says nothing about the displayed limit's length."""
-        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-        upstream = _kimi_usage(_iso(570))
-        _, reply = litellm_quota_proxy.handle_quota_request(
+    def test_long_label_stays_within_the_discord_limit(self, go_binary):
+        reset = core.WindowedReset(4 * DAY, "anthropic", "seven_day")
+        name = modelaccounts._format_account_name("a" * 88, 61, reset, binary=go_binary)
+        assert name == "a" * 88 + f": 61% {BULLET} 4d/7"
+
+
+# ---------------------------------------------------------------------------
+# Kimi: the reading is the tightest limit, on both paths
+# ---------------------------------------------------------------------------
+
+# Live reply while Kimi refused every request: the month is spent.
+KIMI_SPENT_MONTH = json.loads("""
+{"usage":{"limit":"100","remaining":"100","resetTime":"2027-01-02T05:31:14.278904Z"},"limits":[{"window":{"duration":300,"timeUnit":"TIME_UNIT_MINUTE"},"detail":{"limit":"100","remaining":"100","resetTime":"2026-12-27T16:31:14.278904Z"}}],"usages":{"limit_5h":{"used_ratio":0,"reset_time":"2026-12-27T16:31:14Z"},"limit_month_total":{"used_ratio":1,"reset_time":"2027-01-09T00:00:00Z"},"limit_month_code":{"used_ratio":0.8029,"reset_time":"2027-01-09T00:00:00Z"}}}
+""")
+BOTH_KIMI_PATHS = pytest.mark.parametrize("path", ["direct", "litellm"])
+
+
+def _kimi_tick(monkeypatch, tmp_path, path, upstream, *, now_fn=time.time, reply=None):
+    """One tick over a half-used Claude and a Kimi account whose ``upstream``
+    reply is read directly or through the LiteLLM endpoint (or its ``reply``)."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    world = FakeWorld(litellm_rows=[_litellm_kimi_masked_row()])
+    world.anthropic_usage = {ANTHROPIC_TOKEN_ONE: (200, {"seven_day": {"utilization": 50, "resets_at": _iso(6 * DAY)}})}
+    if path == "direct":
+        world.kimi_usage = {KIMI_LIVE_KEY: (200, upstream)}
+    elif reply is None:
+        world.route_quota["kimi-deploy-1"] = litellm_quota_proxy.handle_quota_request(
             "GET", "/quota/routes/kimi-deploy-1",
             routes={"kimi-deploy-1": {"provider": "kimi", "api_key": "k", "api_base": ""}},
             allowed_tokens=["admin"], authorization="Bearer admin",
             http_get=lambda req, timeout: (200, json.dumps(upstream).encode()),
         )
-        world = FakeWorld(litellm_rows=[_litellm_kimi_masked_row()])
-        world.kimi_usage = {KIMI_LIVE_KEY: (200, upstream)}
-        world.route_quota = {"kimi-deploy-1": (200, {**reply, **extra})}
-        section = _write_home(tmp_path, auth_doc={}, env_lines=[env], litellm=env.startswith("LITELLM"))
-        run_tick(_config(section), force=True, http_fn=world)
-        assert list(world.channel_names.values()) == [f"Kimi: 92% {BULLET} 10m left"]
+    else:
+        world.route_quota["kimi-deploy-1"] = (200, reply)
+    section = _write_home(
+        tmp_path,
+        auth_doc={"credential_pool": {"anthropic": [{"id": "claude-1", "access_token": ANTHROPIC_TOKEN_ONE}]}},
+        env_lines=[f"KIMI_API_KEY={KIMI_LIVE_KEY}" if path == "direct" else f"LITELLM_ADMIN_KEY={LITELLM_ADMIN_KEY}"],
+        litellm=path == "litellm",
+    )
+    result = run_tick(_config(section), force=True, now_fn=now_fn, http_fn=world)
+    wall = [world.channel_names[cid] for cid in sorted(world.positions, key=world.positions.get)]
+    stored = [r for r in core.load_state()["readings"].values() if r["label"] == "Kimi"]
+    return wall, stored, result["providers"]["Kimi"]
 
-    def test_long_label_stays_within_the_discord_limit(self, go_binary):
-        reset = core.WindowedReset(4 * DAY, "anthropic", "seven_day")
-        name = modelaccounts._format_account_name("a" * 88, 61, reset, binary=go_binary)
-        assert name == "a" * 88 + f": 61% {BULLET} 4d/7"
+
+class TestKimiReading:
+    @BOTH_KIMI_PATHS
+    def test_spent_month_is_shown_stored_and_sorted_last(self, monkeypatch, tmp_path, bridge, path):
+        now = datetime(2026, 12, 28, tzinfo=timezone.utc).timestamp()
+        wall, stored, result = _kimi_tick(monkeypatch, tmp_path, path, KIMI_SPENT_MONTH, now_fn=lambda: now)
+        assert wall[-1] == f"Kimi: 0% {BULLET} 12d left"
+        month_resets = datetime(2027, 1, 9, tzinfo=timezone.utc).timestamp()
+        [reading] = stored
+        assert (reading["pct"], now + reading["reset_seconds"]) == (0, month_resets)
+        assert (result["remaining"], now + result["reset_seconds"]) == (0, month_resets)
+
+    @BOTH_KIMI_PATHS
+    @pytest.mark.parametrize(
+        ("used", "usages", "row"),
+        [
+            pytest.param(60, {"month": (0.996, 9), "code": (1, 3)}, "0% {} 3d left", id="nearly-spent-loses-to-spent"),
+            pytest.param(60, {"week": (0.9, 3), "month": (0.5, 9)}, "10% {} 3d left", id="tighter-week"),
+            pytest.param(95, {"month": (0.5, 9)}, "5% {} 6d left", id="tighter-usage"),
+            pytest.param(60, {"month": (0.6, 9)}, "40% {} 9d left", id="tie-takes-the-later-reset"),
+            pytest.param(
+                60, {"bool": (True, 9), "nan": (float("nan"), 9), "null": None, "month": (0.7, 9)},
+                "30% {} 9d left", id="malformed-entries",
+            ),
+            pytest.param(60, None, "40% {} 6d left", id="no-usages"),
+        ],
+    )
+    def test_tightest_limit_is_the_row(self, monkeypatch, tmp_path, bridge, path, used, usages, row):
+        upstream = {"usage": {"limit": "100", "used": str(used), "resetTime": _iso(6 * DAY - 60)}}
+        if usages is not None:
+            upstream["usages"] = {
+                name: entry and {"used_ratio": entry[0], "reset_time": _iso(entry[1] * DAY - 60)}
+                for name, entry in usages.items()
+            }
+        wall, _, _ = _kimi_tick(monkeypatch, tmp_path, path, upstream)
+        assert f"Kimi: {row.format(BULLET)}" in wall
+
+    @BOTH_KIMI_PATHS
+    def test_limits_resetting_together_stay_two_limits(self, monkeypatch, tmp_path, bridge, path):
+        """An equal reset time says nothing about the displayed limit's length."""
+        wall, _, _ = _kimi_tick(monkeypatch, tmp_path, path, _kimi_usage(_iso(570)))
+        assert f"Kimi: 92% {BULLET} 10m left" in wall
+
+    @pytest.mark.parametrize(
+        "extra", [{}, {"kimi_usage": _kimi_usage("r")}, {"kimi_usage": "x"}], ids=["plain", "stray", "malformed-stray"]
+    )
+    def test_old_proxy_reply_still_reads(self, monkeypatch, tmp_path, bridge, extra):
+        """Hermes deploys before the proxy module, whose earlier versions
+        answer with their own reading and may add ``kimi_usage``."""
+        reply = {"remaining": 92, "reset_seconds": 570.0, "route_id": "kimi-deploy-1", **extra}
+        wall, _, _ = _kimi_tick(monkeypatch, tmp_path, "litellm", None, reply=reply)
+        assert f"Kimi: 92% {BULLET} 10m left" in wall
+
+    @BOTH_KIMI_PATHS
+    @pytest.mark.parametrize("fault", ["exit 2", "shift"], ids=["fails", "predates-the-mode"])
+    def test_failed_helper_is_a_read_error(self, monkeypatch, tmp_path, go_binary, path, fault):
+        """Discovery works but the Kimi mode does not: an error, never a guess.
+        A helper without the mode ignores the flag and answers with accounts."""
+        wrapper = tmp_path / "bridge.sh"
+        wrapper.write_text(f'#!/bin/sh\n[ "$1" = -kimi-quota ] && {fault}\nexec "{go_binary}" "$@"\n')
+        wrapper.chmod(0o755)
+        monkeypatch.setattr(modelaccounts, "_go_binary", lambda: str(wrapper))
+        wall, stored, result = _kimi_tick(monkeypatch, tmp_path, path, KIMI_SPENT_MONTH)
+        assert result == {"error": "kimi: quota helper unavailable"}
+        assert stored == [] and not any(name.startswith("Kimi") for name in wall)
+
+    def test_missing_helper_is_a_read_error(self, monkeypatch, tmp_path):
+        """Without Go the legacy tick runs, and its Kimi row stays as it was."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.setattr(modelaccounts, "_go_binary", lambda: None)
+        section = _write_home(tmp_path, auth_doc={}, env_lines=[f"KIMI_API_KEY={KIMI_LIVE_KEY}"], litellm=False)
+        world = FakeWorld()
+        world.kimi_usage = {KIMI_LIVE_KEY: (200, KIMI_SPENT_MONTH)}
+        world.channel_ids.add("c-kimi")
+        world.channel_names["c-kimi"] = f"Kimi: 40% {BULLET} 6d left"
+        config = _config(section, channel_ids={"kimi": "c-kimi"}, enabled_providers=["kimi"])
+        result = run_tick(config, force=True, http_fn=world)
+        assert result["providers"]["Kimi"] == {"error": "kimi: quota helper unavailable"}
+        assert world.channel_names["c-kimi"] == f"Kimi: 40% {BULLET} 6d left"
+        assert "readings" not in core.load_state()
 
 
 # ---------------------------------------------------------------------------
@@ -1489,16 +1565,13 @@ class TestAuthDeadSupersede:
 
 
 # ---------------------------------------------------------------------------
-# Deterministic row order: provider groups by best rank, rows by label number
+# Row order: every row by its own score, whichever provider it belongs to
 # ---------------------------------------------------------------------------
 
 
 class TestRowOrdering:
-    """Live symptom: Grok, Claude 1, Claude 3, Codex, Kimi, Claude 2 — the
-    per-row quota rank interleaved providers and sank the low-quota Claude 2
-    to the bottom. The wall must keep one provider's rows contiguous in
-    label-number order and order the GROUPS by the best rank any row in the
-    group earns."""
+    """Live symptom: one provider's rows were kept together, so a Claude at
+    34% resetting in 45 hours sat below one at 40% resetting in 4 days."""
 
     LABELS = ("Claude 1", "Claude 2", "Claude 3", "Codex", "Grok", "Kimi")
 
@@ -1535,7 +1608,7 @@ class TestRowOrdering:
     def _order_world(self, now):
         """Quota outcomes with clear group separation: Grok 95% resetting
         in 2h > Claude (50% of the binding 5h window) > Codex 50% in 24h
-        > Kimi 30% in 48h — while Claude 2 sits at 1% (the low-quota
+        > Kimi 30% in 48h — while one Claude sits at 1% (the low-quota
         sink)."""
         world = FakeWorld(litellm_rows=[_litellm_kimi_masked_row()])
         world.anthropic_usage = {
@@ -1579,17 +1652,60 @@ class TestRowOrdering:
             (tmp_path / "quota_channels_state.json").read_text(encoding="utf-8")
         )
 
-    def _labels_by_cid(self, world):
-        labeled = {}
-        for cid, name in world.channel_names.items():
-            for label in self.LABELS:
-                if name.startswith(label + ":"):
-                    labeled[cid] = label
-        return labeled
+    def _shown(self, world):
+        """Rows ("Codex: 99%") as Discord shows them: by position, then id."""
+        cids = sorted(world.positions, key=lambda cid: (world.positions[cid], int(cid)))
+        return [world.channel_names[cid].split(f" {BULLET}")[0] for cid in cids]
 
-    def test_provider_groups_by_best_rank_rows_by_label_number(
-        self, monkeypatch, tmp_path, bridge
-    ):
+    def test_live_wall_is_sorted_row_by_row(self, monkeypatch, tmp_path, bridge):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        now = time.time()
+        world = FakeWorld()
+        world.codex_usage = {"rate_limit": {"primary_window": {"used_percent": 1.0, "reset_after_seconds": 7 * DAY}}}
+        world.kimi_usage = {KIMI_LIVE_KEY: (200, (0, 5 * DAY))}
+        pool = []
+        for token, used, hours in (
+            (ANTHROPIC_TOKEN_ONE, 60, 76), (ANTHROPIC_TOKEN_TWO, 66, 70), (ANTHROPIC_TOKEN_THREE, 66, 45),
+        ):
+            world.anthropic_usage[token] = (200, {"seven_day": {"utilization": used, "resets_at": _iso(hours * 3600)}})
+            pool.append({"id": f"claude-{len(pool) + 1}", "access_token": token})
+        # Link in order so the ordinals and channel IDs reflect the live wall.
+        for linked in (1, 2, 3):
+            auth = {
+                "credential_pool": {"anthropic": pool[:linked]},
+                "providers": {"openai-codex": {"tokens": {"access_token": CODEX_TOKEN}}},
+            }
+            config = _config(_write_home(tmp_path, auth_doc=auth, env_lines=[f"KIMI_API_KEY={KIMI_LIVE_KEY}"], litellm=False))
+            self._run_tick(config, core.load_state(), world, now)
+
+        before = ["Claude 1: 40%", "Claude 2: 34%", "Codex: 99%", "Claude 3: 34%", "Kimi: 0%"]
+        cid_of = {name.split(f" {BULLET}")[0]: cid for cid, name in world.channel_names.items()}
+        world.positions = dict(zip((cid_of[row] for row in before), (0, 0, 1, 1, 2)))
+        assert self._shown(world) == before
+        world.reorders.clear()
+
+        assert self._run_tick(config, core.load_state(), world, now)["sorted"] is True
+        assert self._shown(world) == ["Claude 3: 34%", "Codex: 99%", "Claude 1: 40%", "Claude 2: 34%", "Kimi: 0%"]
+        assert self._run_tick(config, core.load_state(), world, now)["sorted"] is False
+        assert len(world.reorders) == 1
+
+    def test_equal_scores_keep_label_number_order(self, monkeypatch, tmp_path, bridge):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        now = time.time()
+        config = _config(self._order_home(tmp_path))
+        world = self._order_world(now)
+        world.anthropic_usage = dict.fromkeys(world.anthropic_usage, world.anthropic_usage[ANTHROPIC_TOKEN_ONE])
+        self._run_tick(config, {}, world, now)
+        # Number them against the account-key order the bridge lists them in.
+        state = core.load_state()
+        ordinals = state["modelaccount_ordinals"]
+        keys = sorted(key for key in ordinals if key.startswith("anthropic:"))
+        ordinals.update(zip(keys, (3, 2, 1)))
+        world.positions = dict.fromkeys(world.channel_ids, 0)
+        self._run_tick(config, state, world, now)
+        assert [row for row in self._shown(world) if "Claude" in row] == [f"Claude {n}: 50%" for n in (1, 2, 3)]
+
+    def test_rows_follow_their_own_rank_across_providers(self, monkeypatch, tmp_path, bridge):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         now = time.time()
         section = self._order_home(tmp_path)
@@ -1602,40 +1718,28 @@ class TestRowOrdering:
         created = [body["name"] for body in world.creates]
         assert len(created) == 6, created
         assert not any(name.startswith("z.ai") for name in created), created
-        labels_by_cid = self._labels_by_cid(world)
-        assert sorted(labels_by_cid.values()) == sorted(self.LABELS), labels_by_cid
+        assert sorted(row.split(":")[0] for row in self._shown(world)) == sorted(self.LABELS)
 
-        # Recreate the live symptom layout: Claude 2's channel was created
-        # last, so it sits at the bottom, providers interleaved.
-        symptom = ["Grok", "Claude 1", "Claude 3", "Codex", "Kimi", "Claude 2"]
-        cid_of = {label: cid for cid, label in labels_by_cid.items()}
-        world.positions = {
-            cid_of[label]: slot for slot, label in enumerate(symptom)
-        }
+        # Start from the grouped wall, two rows to every position.
+        world.positions = {cid: slot // 2 for slot, cid in enumerate(sorted(world.channel_ids))}
         world.reorders.clear()
 
         state = self._saved_state(tmp_path)
         second = self._run_tick(config, state, world, now)
 
-        # Exactly one reorder PATCH; it touches only these channels and
-        # only reuses their existing slots (never other channels, never a
-        # category, never a create/delete).
+        # Exactly one reorder PATCH; it touches only these channels (never
+        # other channels, never a category, never a create/delete).
         assert second["sorted"] is True
         assert len(world.reorders) == 1, world.reorders
         moves = world.reorders[0]
-        assert all(move["id"] in cid_of.values() for move in moves), moves
-        assert all(move["position"] in range(len(symptom)) for move in moves), moves
+        assert all(move["id"] in world.channel_ids for move in moves), moves
         assert len(world.creates) == 6
         assert world.deletes == []
 
-        # Claude rows contiguous and in label-number order; groups ordered
-        # by the best rank any row in the group earns (Claude 2's 1% must
-        # NOT sink the group — it rides between Claude 1 and Claude 3).
-        final = [
-            labels_by_cid[cid]
-            for cid, _ in sorted(world.positions.items(), key=lambda item: item[1])
+        # The 1% Claude is low quota: it goes last, away from its siblings.
+        assert self._shown(world) == [
+            "Grok: 95%", "Claude 2: 50%", "Claude 3: 50%", "Codex: 50%", "Kimi: 30%", "Claude 1: 1%",
         ]
-        assert final == ["Grok", "Claude 1", "Claude 2", "Claude 3", "Codex", "Kimi"]
 
         # Hidden/superseded rows without channels stay without channels.
         native_kimi_key = "kimi:" + hashlib.sha256(

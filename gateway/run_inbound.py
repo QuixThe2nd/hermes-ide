@@ -18,7 +18,8 @@ import time
 from contextlib import suppress
 from gateway.config import Platform
 from gateway.platforms.base import DeferredReply, EphemeralReply
-from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, awaits_turn, settle_replay_completion
+from gateway.platforms.event import (
+    MessageEvent, MessageType, ProcessingOutcome, awaits_turn, is_pending_edit, settle_replay_completion, turn_constraint)
 from gateway.run_common import _UNSET
 from gateway.run_inbound_unauthorized import (
     PAIRING_RATE_LIMITED_REPLY, UnauthorizedOwnerNotifier, pairing_code_reply, pairing_profile_arg,
@@ -493,7 +494,8 @@ class GatewayInboundMixin:
         None when it falls through — a stale pending confirm does NOT block other commands."""
         from tools import slash_confirm as _slash_confirm_mod
         _pending_confirm = _slash_confirm_mod.get_pending(_quick_key)
-        if not _pending_confirm:
+        if (not _pending_confirm or _pending_confirm["user_id"] not in (None, event.source.user_id)
+                or runs_elsewhere(event.source)):  # it was asked in the session's own chat, not in this one
             return None
         # Accept bang-prefixed replies (`!always`, `!cancel`) verbatim: Slack/Matrix show the `!`
         # prefix (typed `/` is blocked in Slack threads) and adapters only rewrite
@@ -1261,16 +1263,20 @@ class GatewayInboundMixin:
         teardown, the same loss the admission exists to prevent. The count
         overlaps the running-agent registration deliberately; only the zero
         crossing matters to the drain.
+
+        An edit is counted for the same reason: until its rerun has started or
+        been handed over, nothing else shows that this process still owes it.
         """
         from gateway.overlap_restart import admits_local_drain_turn
 
-        if not admits_local_drain_turn(self, event.source):
+        edit = is_pending_edit(event)
+        if not edit and not admits_local_drain_turn(self, event.source):
             response = await self._handle_message_pipeline(event)
             self._release_held_goal_intent(event)
             return response
         self._drain_local_turns_inflight = getattr(self, "_drain_local_turns_inflight", 0) + 1
         try:
-            return await self._handle_message_pipeline(event)
+            return await (self._handle_message_edit(event) if edit else self._handle_message_pipeline(event))
         finally:
             self._drain_local_turns_inflight -= 1
 
@@ -1599,43 +1605,11 @@ class GatewayInboundMixin:
                                     exc_info=True,
                                 )
 
-        # Intercept replies to a pending slash-confirm prompt. Recognized replies
-        # include /approve, /always, /cancel and short aliases; the registry rejects
-        # choices not offered by the individual prompt. Anything else falls through
-        # to normal dispatch — a stale pending confirm does NOT block other commands.
-        from tools import slash_confirm as _slash_confirm_mod
-        _pending_confirm = _slash_confirm_mod.get_pending(_quick_key)
-        if allow_gateway_control and _pending_confirm and not runs_elsewhere(source):
-            _raw_reply = (event.text or "").strip()
-            # Accept bang-prefixed replies (`!always`, `!cancel`) verbatim.
-            # Slack/Matrix instruction text shows the `!` prefix (typed `/`
-            # is blocked in Slack threads), but the adapters only rewrite
-            # `!<known-command>` — `always`/`cancel` are confirm keywords,
-            # not registered commands, so the `!` survives to here.
-            _norm_reply = _raw_reply.lstrip("!/").lower()
-            _cmd_reply = event.get_command()
-            _confirm_choice = None
-            if _cmd_reply in {"approve", "yes", "ok", "confirm"}:
-                _confirm_choice = "once"
-            elif _cmd_reply in {"always", "remember"}:
-                _confirm_choice = "always"
-            elif _cmd_reply in {"cancel", "no", "deny", "nevermind"}:
-                _confirm_choice = "cancel"
-            elif _norm_reply in {"approve", "approve once", "once"}:
-                _confirm_choice = "once"
-            elif _norm_reply in {"always", "always approve"}:
-                _confirm_choice = "always"
-            elif _norm_reply in {"cancel", "nevermind", "no"}:
-                _confirm_choice = "cancel"
-            if _confirm_choice is not None:
-                _resolved = await _slash_confirm_mod.resolve(
-                    _quick_key, _pending_confirm.get("confirm_id"), _confirm_choice,
-                )
-                return _resolved or ""
-            # Stale pending + unrelated command: drop the pending state so
-            # the confirm doesn't block normal usage indefinitely.  The user
-            # clearly moved on.
-            _slash_confirm_mod.clear_if_stale(_quick_key)
+        # A stale pending confirm does NOT block other commands.
+        if allow_gateway_control:
+            _confirm_reply = await self._hm_slash_confirm_reply(event, _quick_key)
+            if _confirm_reply is not None:
+                return _confirm_reply
 
         # PRIORITY handling when an agent is already running for this session.
         # Default behavior is to interrupt immediately so user text/stop messages
@@ -1763,6 +1737,8 @@ class GatewayInboundMixin:
             # consumes the claim and falls through to the cold path below —
             # queueing it behind its own sentinel orphaned the resume. A real
             # live agent (not the sentinel) still owns the busy path.
+            if turn_constraint(event, "idle_only"):
+                return None
             # Resolve the command once; every command's mid-run behavior is
             # declared on its CommandDef (busy_policy / busy_handler in
             # hermes_cli/commands.py) and dispatched through the single
@@ -2054,6 +2030,8 @@ class GatewayInboundMixin:
             if await handoff_overlap_event(
                 self, event, _quick_key, require_successor_ready=True,
             ):
+                # No turn of this session will take the next message off the queue.
+                self._fill_queue_slot(_quick_key, self._adapter_for_source(source))
                 return None
             # Plain text / media the gate refused keeps the honest notice: a
             # restart never durably snapshots another chat's drain-window
@@ -2069,21 +2047,6 @@ class GatewayInboundMixin:
         if canonical == "new":
             return await self._handle_reset_command(event)
 
-
-        if canonical == "whoami":
-            return await self._handle_whoami_command(event)
-
-        if canonical == "platform":
-            return await self._handle_platform_command(event)
-
-        if canonical == "stop":
-            return await self._handle_stop_command(event)
-
-        if canonical == "memory":
-            return await self._handle_memory_command(event)
-
-        if canonical == "skills":
-            return await self._handle_skills_command(event)
 
         if canonical == "learn":
             # Open-ended: rewrite the turn to a standards-guided prompt and fall
@@ -2169,12 +2132,6 @@ class GatewayInboundMixin:
             event.text = _init_prompt
             # fall through to agent processing
 
-        if canonical == "codex-runtime":
-            return await self._handle_codex_runtime_command(event)
-
-        if canonical == "suggestions":
-            return await self._handle_suggestions_command(event)
-
         if canonical == "blueprint":
             _blueprint_result = await self._handle_blueprint_command(event)
             _blueprint_seed = getattr(_blueprint_result, "agent_seed", None)
@@ -2203,56 +2160,11 @@ class GatewayInboundMixin:
             else:
                 return getattr(_blueprint_result, "text", "") or None
 
-        if canonical == "save":
-            return await self._handle_save_command(event)
-
-        if canonical == "retry":
-            return await self._handle_retry_command(event)
-
         if canonical == "undo":
             return await self._handle_undo_command(event)
 
         if canonical == "sethomeserver":
             return await self._handle_set_home_server_command(event)
-        if canonical == "setnotify":
-            return await self._handle_set_notify_command(event)
-
-        if canonical == "clearnotify":
-            return await self._handle_clear_notify_command(event)
-
-        if canonical == "compress":
-            return await self._handle_compress_command(event)
-
-        if canonical == "insights":
-            return await self._handle_insights_command(event)
-
-        if canonical == "reload-mcp":
-            return await self._handle_reload_mcp_command(event)
-
-        if canonical == "reload-skills":
-            return await self._handle_reload_skills_command(event)
-
-        if canonical == "debug":
-            return await self._handle_debug_command(event)
-
-        if canonical == "title":
-            return await self._handle_title_command(event)
-
-        if canonical == "resume":
-            return await self._handle_resume_command(event)
-
-        if canonical == "sessions":
-            return await self._handle_sessions_command(event)
-
-        if canonical == "branch":
-            return await self._handle_branch_command(event)
-
-        if canonical == "rollback":
-            return await self._handle_rollback_command(event)
-
-        if canonical == "diff":
-            return await self._handle_diff_command(event)
-
         if canonical == "queue":
             queue_payload = event.get_command_args().strip()
             if not queue_payload:
@@ -2263,13 +2175,12 @@ class GatewayInboundMixin:
                 pass
 
 
-        if canonical == "loop":
-            return await self._handle_loop_command(event)
-
-        if canonical == "refine":
-            return await self._handle_refine_command(event)
-        if canonical == "review":
-            return await self._handle_review_command(event)
+        # Idle-path commands whose handler is dispatched only through the table above.
+        # The table is the single list of them; a command that lives only there (e.g.
+        # /model) previously fell through to the agent and ran as chat text.
+        idle_handler = self._gateway_idle_command_handlers().get(canonical)
+        if idle_handler is not None:
+            return await idle_handler(event)
 
         # User-defined quick commands (bypass agent loop, no LLM call)
         if command:

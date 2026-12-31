@@ -1787,7 +1787,7 @@ class AIAgent(
                 for marker in network_resolution_markers
             ):
                 return (
-                    "Hermes can't reach the model provider. You may be offline. "
+                    "Mesmer can't reach the model provider. You may be offline. "
                     "Check your internet connection and try again."
                 )
             current = current.__cause__ or current.__context__
@@ -2265,17 +2265,13 @@ class AIAgent(
                 # internal retry state, never durable transcript content.
                 if _is_ephemeral_scaffolding(msg):
                     continue
+                msg = dict(msg)
                 if msg.get("role") == "assistant" and msg.get("content"):
-                    msg = dict(msg)
                     msg["content"] = self._clean_session_content(msg["content"])
-                # Defence-in-depth: redact credentials from every message
-                # content before persistence. Catches PATs / API keys / Bearer
-                # tokens that may have leaked into assistant responses, tool
-                # output, or user paste. Respects HERMES_REDACT_SECRETS via
-                # redact_sensitive_text — no-op when disabled. (#19798, #19845)
-                if "content" in msg:
-                    msg = dict(msg)
-                    msg["content"] = self._redact_message_content(msg.get("content"))
+                # Scrub both transcript and replay text in the snapshot, never live history.
+                for field in ("content", "api_content"):
+                    if field in msg:
+                        msg[field] = self._redact_message_content(msg[field])
                 cleaned.append(msg)
 
             # Guard: never overwrite a larger session log with fewer messages.
@@ -3709,43 +3705,6 @@ class AIAgent(
     _drop_thinking_only_and_merge_users = _forward_static("agent.agent_runtime_helpers", "drop_thinking_only_and_merge_users")
 
     @staticmethod
-    def _cap_delegate_agent_calls(tool_calls: list) -> list:
-        """Truncate excess delegate_agent calls to max_concurrent_children.
-
-        The delegate_tool caps the task list inside a single call, but the
-        model can emit multiple separate delegate_agent tool_calls in one
-        turn.  This truncates the excess, preserving all non-delegate calls.
-
-        Returns the original list if no truncation was needed.
-        """
-        from tools.delegate_tool import _get_max_concurrent_children
-        max_children = _get_max_concurrent_children()
-        # Both spellings count: a legacy ``delegate_task`` call is the same spawn.
-        delegate_count = sum(
-            1 for tc in tool_calls
-            if tc.function.name in ("delegate_agent", "delegate_task")
-        )
-        if delegate_count <= max_children:
-            return tool_calls
-        kept_delegates, truncated = 0, []
-        for tc in tool_calls:
-            if tc.function.name in ("delegate_agent", "delegate_task"):
-                if kept_delegates < max_children:
-                    truncated.append(tc)
-                    kept_delegates += 1
-            else:
-                truncated.append(tc)
-        logger.warning(
-            "Truncated %d excess delegate_agent call(s) to enforce "
-            "max_concurrent_children=%d limit",
-            delegate_count - max_children, max_children,
-        )
-        return truncated
-
-    # Upstream's pre-rename alias (agent/turn_tool_round.py still calls this spelling).
-    _cap_delegate_task_calls = _cap_delegate_agent_calls
-
-    @staticmethod
     def _deduplicate_tool_calls(tool_calls: list) -> list:
         """Drop duplicate (tool_name, arguments) pairs in one turn (first wins). Valid JSON arguments are
         canonicalized so key order/whitespace can't evade dedup; returns the original list when nothing was removed."""
@@ -4135,12 +4094,12 @@ class AIAgent(
                     _lease_waited = True
                     if elapsed < 1.0:
                         self._emit_status(
-                            "⏳ Another Hermes process is using this session; "
+                            "⏳ Another Mesmer process is using this session; "
                             "waiting for it to finish before starting your turn..."
                         )
                     else:
                         self._emit_status(
-                            "⏳ Still waiting for the other Hermes process on "
+                            "⏳ Still waiting for the other Mesmer process on "
                             f"this session ({int(elapsed)}s)..."
                         )
 
@@ -4159,7 +4118,7 @@ class AIAgent(
                         )
                         relay_outcome = "cancelled"
                         interrupt_msg = (
-                            "Stopped waiting for another Hermes process on "
+                            "Stopped waiting for another Mesmer process on "
                             "this session. Your message was not processed."
                         )
                         interrupt_result = {
@@ -4212,7 +4171,7 @@ class AIAgent(
                     # enter load/run/flush, and surface a resend notice instead
                     # of a bare TimeoutError that looks like a hang.
                     timeout_msg = (
-                        "⏳ Another Hermes process kept this session busy too "
+                        "⏳ Another Mesmer process kept this session busy too "
                         "long. Your message was not processed - wait for the "
                         "other process to finish, then send it again."
                     )

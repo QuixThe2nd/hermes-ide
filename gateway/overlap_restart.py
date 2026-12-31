@@ -630,14 +630,18 @@ def admits_owned_work(runner: Any, source: Any) -> bool:
     adapter = _overlap_adapter(runner, source)
     if adapter is None:
         return False
-    predicate = getattr(adapter, "admits_owned_work_while_draining", None)
-    if not callable(predicate) or not predicate(source):
-        return False
     session_key_for_source = getattr(runner, "_session_key_for_source", None)
     if not callable(session_key_for_source):
         return False
     session_key = session_key_for_source(source)
-    return (getattr(runner, "_running_agents", None) or {}).get(session_key) is not None
+    running = (getattr(runner, "_running_agents", None) or {}).get(session_key) is not None
+    guard = (getattr(adapter, "_active_sessions", None) or {}).get(session_key)
+    if not running and getattr(guard, "rolling_back", None) is True:
+        # Messages wait here for an edit to be applied. The session's own task then hands over the
+        # edited message and those behind it, in order.
+        return asyncio.current_task() is not adapter._session_tasks.get(session_key)
+    predicate = getattr(adapter, "admits_owned_work_while_draining", None)
+    return running and callable(predicate) and bool(predicate(source))
 
 
 def admits_local_drain_turn(runner: Any, source: Any) -> bool:
@@ -670,6 +674,13 @@ def admits_local_drain_turn(runner: Any, source: Any) -> bool:
     return adapter is not None and getattr(adapter, "supports_overlap_restart", False) is not True
 
 
+def expects_successor(runner: Any) -> bool:
+    """Whether the hub will have a gateway to deliver this one's messages to. A restart can fail to start one."""
+    return not getattr(runner, "_restart_task_started", False) or bool(
+        getattr(runner, "_overlap_restart_successor_started", False)
+        or getattr(runner, "_overlap_successor_spawning", False))
+
+
 async def handoff_overlap_event(
     runner: Any, event: Any, session_key: str, *,
     target_pid: Optional[int] = None,
@@ -691,16 +702,15 @@ async def handoff_overlap_event(
     tick, its recovery record and its Goal Intent. The marks are set after the
     record was serialized and are process-local, so the receiver starts clean.
     """
+    from gateway.platforms.event import turn_constraint
     adapter = _overlap_adapter(runner, event.source)
-    if adapter is None:
+    if adapter is None or turn_constraint(event, "local_only"):
         return False
     if (
         require_successor_ready
         and target_pid is None
         and getattr(runner, "_draining", False)
-        and getattr(runner, "_restart_task_started", False)
-        and not getattr(runner, "_overlap_restart_successor_started", False)
-        and not getattr(runner, "_overlap_successor_spawning", False)
+        and not expects_successor(runner)
     ):
         # Successor-less drain: the hub would exclude this generation and
         # retain the event with no one left to deliver it to. Keep it local.

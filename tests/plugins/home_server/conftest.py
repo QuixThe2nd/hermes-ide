@@ -71,7 +71,7 @@ class FakeDiscord:
     # -- transport ----------------------------------------------------------
 
     def __call__(self, req, timeout=25.0):
-        method = (req.method or "GET").upper()
+        method = req.get_method()
         parsed = urllib.parse.urlsplit(req.full_url)
         path = parsed.path
         if path.startswith("/api/v10"):

@@ -67,8 +67,6 @@ func DecideLaneOutcome(req LaneRequest) LaneReply {
 type FormatKind string
 
 const (
-	FormatCapacityError         FormatKind = "capacity_error"
-	FormatBatchCapacityError    FormatKind = "batch_capacity_error"
 	FormatLaneRejection         FormatKind = "lane_rejection"
 	FormatClaudeRejection       FormatKind = "claude_rejection"
 	FormatMissionRejection      FormatKind = "mission_rejection"
@@ -79,19 +77,14 @@ const (
 
 // FormatRequest is the stdin payload of `workstart format`.
 type FormatRequest struct {
-	Kind    FormatKind `json:"kind"`
-	Running int        `json:"running,omitempty"`
-	Reason  string     `json:"reason,omitempty"`
+	Kind   FormatKind `json:"kind"`
+	Reason string     `json:"reason,omitempty"`
 }
 
 // Format renders one owned string. An unknown kind is an error: the bridge
 // must fall back to its documented degraded posture, never to a guessed text.
 func Format(req FormatRequest) (string, error) {
 	switch req.Kind {
-	case FormatCapacityError:
-		return CapacityError(req.Running), nil
-	case FormatBatchCapacityError:
-		return BatchCapacityError(req.Running), nil
 	case FormatLaneRejection:
 		return LaneRejectionError(req.Reason), nil
 	case FormatClaudeRejection:

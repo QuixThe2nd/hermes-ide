@@ -82,8 +82,16 @@ receipt (the agent's next turn is the report) unless the launching turn is still
 
 The idle completion watcher also drains `watch_match` / `watch_disabled`; no user follow-up is
 required. Notify-off drains these without waking. Transport failures are retried; unavailable
-durable completion owners/transports do not spend delivery attempts. Profile-namespaced process
-events keep their owning adapter, including raw progress/final notices. Adapter acceptance only
+durable completion owners/transports do not spend delivery attempts. A result whose source derives
+another session key than its row names does: it is offered again until its attempts are used up, then
+dropped. One whose `agent:` key cannot be parsed is dropped at once. Each drop logs one warning with
+the delegation id (`WakeNotAccepted.settle_as`).
+A restored webhook session is known by its key alone, so `_parse_session_key` keeps the whole
+`webhook:{route}:{delivery}` chat id and `WebhookAdapter.prime_routing_cache` rebuilds the reply
+destination from the route configuration before the turn starts. A destination that was rendered from
+the payload is stored nowhere: its result is dropped, never answered into the log.
+Profile-namespaced process events keep their owning adapter, including raw progress/final notices;
+webhook events of every profile use the primary's listener. Adapter acceptance only
 schedules a turn, so it never acknowledges a durable result. The event carries its settlement
 (`completion_settlement.py`) as `_gateway_replay_completion`. Only three places deliver the row: the
 launch of the agent run that receives the text (`run_turn_runner.py`, or the proxy's accepted
@@ -112,15 +120,44 @@ restored): a return ends the hold but keeps that start for the next acceptance
 model or the final outbound reply completed. Internal events never interrupt, steer, merge or answer a
 prompt. API-server async completions remain durable delivery rows, never autonomous new model turns.
 Require the `admit_internal_event` receipt for completion/watch injection: a handler returning None is
-not acceptance. Refused admission refunds every claimed batch sibling without spending an attempt;
+not acceptance. Refused admission refunds every claimed batch sibling without spending an attempt,
+except for a session key mismatch;
 actual delivery errors keep their bounded retry policy. Recognized raw API routes resolve after
 persisted messaging origins and defer quietly when unavailable; malformed routes still warn.
+
+Responses history caps apply to the stored replay copy, not to the agent transcript. When
+`history_tool_output_max_chars` rewrites a tool result, the copy drops its `api_content` sidecar
+so `previous_response_id` cannot replay the uncapped text. Unchanged rows retain exact replay text.
 
 Cron execution has its own session. Eligible continuable deliveries may mirror or seed the
 reply-facing conversation: origin, origin-less home fallback, user-written bare-platform home,
 or opted-in explicit targets. `all` expansions do not gain home mirror eligibility. Mirrored
 briefs are labelled user turns appended at a turn boundary, preserving role alternation
 (`cron/AGENTS.md`).
+
+## Parked goals
+
+`_loop_wakeup_watcher` (`run_goals.py`, every 15 s, each served profile's store in its own scope) also
+resumes a `/goal` whose wait has ended (`goal_wake.py`; the decision table is `internal/goalwake`). The
+goal stays parked while the turn is only scheduled. An automatic goal is never woken: that would be a forced
+turn on top of the one its delivery check may grant. The launch of the agent run ends the wait through
+`replace_goal`, a compare-and-swap on the stored row, so a goal that was cleared, paused, replaced or
+already resumed by an overlapping gateway vetoes the turn, which then ends without a word in the chat
+(`turn_withdrawn`): any text would be judged as the goal's reply. `is_waiting()` clears a wait that is
+over, so code that only asks opens the goal with `GoalManager(..., read_only=True)`. A process that still
+owes the chat its completion turn is left to that turn, for at most 30 minutes; so is one that an older
+or newer gateway of this home may own. Without a Go toolchain parked goals wait for the next message.
+
+Go attaches an idle-only, local-only plan to each wake. The adapter and runner check live chat
+ownership; a busy chat refuses the wake without queueing it or merging independent inputs. The
+hub can register session ownership, but never receives the wake payload or its callback.
+
+For proxy turns, the plan claims the goal by compare-and-swap immediately before POST, without
+following redirects. A failed claim sends nothing. Only the native pre-launch drain or concurrency
+error can restore the wait, and only if the released row is still current. A bare status or lost
+connection proves nothing; do not replay a possibly accepted wake or send a synthetic goal reply.
+Independent results use their own settlement. This is not exactly-once delivery: a crash between
+claim and send (or between definite rejection and restore) can leave an unparked goal with no turn.
 
 ## Fleet version verification
 

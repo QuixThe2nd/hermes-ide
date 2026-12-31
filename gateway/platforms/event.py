@@ -89,13 +89,25 @@ class MessageEvent:
     # so the model can tell a re-delivery from a fresh user message and answer it
     # once instead of per copy. Serialized in hub records (_EVENT_FIELDS).
     redelivered: bool = False
+    # Set when this is the author's edit of an earlier message (see gateway/edit_rollback.py). It is a
+    # request to roll the session back until ``edit_applied``, and an ordinary message from then on.
+    edit_id: Optional[str] = None
+    edit_applied: bool = False
+    # Recovery brings it back after a restart: the edited message was never answered.
+    edit_recovered: bool = False
+    # The platform messages this event's text came from, as [message id, digest of what was typed, text].
+    message_parts: List[List[str]] = field(default_factory=list)
+    # Who wrote those messages when the sender did not: /retry repeats someone else's. "" is unknown.
+    message_author: Optional[str] = None
 
     # Process-local admission receipt, never routing metadata or execution acknowledgement.
     _gateway_accepted: bool = field(default=False, init=False, repr=False, compare=False)
+    # Refused because its source derives another session key than the one it was stored with.
+    _gateway_misrouted: bool = field(default=False, init=False, repr=False, compare=False)
     # A queued/deferred handler result is not a delivered answer. Execution admission clears this.
     _gateway_processing_deferred: bool = field(default=False, init=False, repr=False, compare=False)
-    # Came through the runner's FIFO: what is still queued there arrived later than this event.
-    _gateway_from_fifo: bool = field(default=False, init=False, repr=False, compare=False)
+    # First in its session's queue when it was started: only an internal event may still go before it.
+    _gateway_queue_head: bool = field(default=False, init=False, repr=False, compare=False)
     # Session key whose Goal Intent waits until this process, not another, is known to own the event.
     _goal_intent_held: Optional[str] = field(default=None, init=False, repr=False, compare=False)
     # (text, task) of this event's Goal Intent; a merged follow-up changes the text and is classified anew.
@@ -105,6 +117,8 @@ class MessageEvent:
     _gateway_replay_completion: Any = field(default=None, init=False, repr=False, compare=False)
     # The owner took its record back, so another turn will carry it: this event must not run.
     _gateway_replay_returned: bool = field(default=False, init=False, repr=False, compare=False)
+    # Process-local admission constraints, supplied by the event producer's planner.
+    _gateway_turn_plan: Optional[Dict[str, Any]] = field(default=None, init=False, repr=False, compare=False)
     # Original durable inbound ids absorbed by replay dedup/media merges. These move
     # with the completion callback so platform hooks can settle every accepted row.
     _gateway_replay_message_ids: List[str] = field(default_factory=list, init=False, repr=False, compare=False)
@@ -113,6 +127,8 @@ class MessageEvent:
     _incognito_reply_bounded: bool = field(default=False, init=False, repr=False, compare=False)
     # Run-owned final presentation snapshot; never deserialized from ingress metadata.
     _notification_reply_muted: Optional[bool] = field(default=None, init=False, repr=False, compare=False)
+    # What the history looked like when the author was asked to confirm this edit (edit_rollback.Snapshot).
+    _edit_confirmed: Any = field(default=None, init=False, repr=False, compare=False)
 
     def answers_prompts(self) -> bool:
         """Whether this may be the user's reply to a pending question; a background result never is."""
@@ -202,6 +218,16 @@ def settle_replay_completion(event: Optional[MessageEvent], outcome: ProcessingO
 def awaits_turn(event: Optional[MessageEvent]) -> bool:
     """Whether the event carries a background result that no turn has received yet."""
     return getattr(getattr(event, "_gateway_replay_completion", None), "needs_turn", None) is True
+
+
+def turn_constraint(event: Optional[MessageEvent], name: str) -> bool:
+    plan = getattr(event, "_gateway_turn_plan", None)
+    return isinstance(plan, dict) and plan.get(name) is True
+
+
+def is_pending_edit(event: MessageEvent) -> bool:
+    """Whether the event asks for a rollback; it must never run as a message before that has happened."""
+    return isinstance(getattr(event, "edit_id", None), str) and event.edit_applied is not True
 
 
 def settle_finished_event(event: Optional[MessageEvent], outcome: ProcessingOutcome) -> None:

@@ -10,10 +10,16 @@
 //
 // Auxiliary modes: `-quota-label` turns one modelaccounts.QuotaReset on stdin
 // into {"label": "2h/5h"} on stdout, with the exit codes above (2 keeps the
-// adapter's plain countdown). `-check-quota-endpoint -base-url URL -route-id ID
-// -key-env VAR` smoke-tests the proxy's mounted read-only quota endpoint
-// after a deploy (0 ok; 2 usage/transport; 3 auth rejected; 4 unknown
-// route; 5 mounted but not serving the GET contract).
+// adapter's plain countdown). `-kimi-quota` turns one modelaccounts.KimiRequest
+// into {"remaining": 0, "reset_seconds": 7200}, or {"error": "..."} when Kimi's
+// reply is unreadable; exit 2 is a read error to the adapter too. `-wall-moves`
+// turns one modelaccounts.WallRequest into {"moves": [{"id": "1", "position":
+// 0}]}, or {"error": "..."} when a row has no channel; without a reply the
+// adapter leaves the wall as it is.
+// `-check-quota-endpoint -base-url URL -route-id ID -key-env VAR` smoke-tests
+// the proxy's mounted read-only quota endpoint after a deploy (0 ok; 2
+// usage/transport; 3 auth rejected; 4 unknown route; 5 mounted but not serving
+// the GET contract).
 package main
 
 import (
@@ -32,22 +38,47 @@ func main() {
 	os.Exit(dispatch(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
-// dispatch serves the auxiliary modes before the bridge: the adapter calls
-// `-print-env-vars` to learn the registry .env allowlist it filters bridge
-// inputs by, so unrelated secrets never enter this process, and `-quota-label`
-// to render a row's countdown; deploy tooling calls `-check-quota-endpoint` to
-// smoke-test the mounted quota endpoint.
+// modes are the flags the adapter calls on their own: `-print-env-vars` is the
+// registry .env allowlist it filters bridge inputs by, so unrelated secrets
+// never enter this process, `-quota-label` renders a row's countdown,
+// `-kimi-quota` reads Kimi's usage reply and `-wall-moves` orders the wall.
+var modes = map[string]func(stdin io.Reader, stdout, stderr io.Writer) int{
+	"-print-env-vars": func(_ io.Reader, stdout, stderr io.Writer) int {
+		return reply(stdout, stderr, modelaccounts.RegistryEnvVars())
+	},
+	"-quota-label": func(stdin io.Reader, stdout, stderr io.Writer) int {
+		return exchange(stdin, stdout, stderr, func(reset modelaccounts.QuotaReset) any {
+			return map[string]string{"label": reset.Label()}
+		})
+	},
+	"-kimi-quota": func(stdin io.Reader, stdout, stderr io.Writer) int {
+		return exchange(stdin, stdout, stderr, func(request modelaccounts.KimiRequest) any {
+			quota, err := request.Quota()
+			if err != nil {
+				return map[string]string{"error": err.Error()}
+			}
+			return quota
+		})
+	},
+	"-wall-moves": func(stdin io.Reader, stdout, stderr io.Writer) int {
+		return exchange(stdin, stdout, stderr, func(request modelaccounts.WallRequest) any {
+			moves, err := request.Moves()
+			if err != nil {
+				return map[string]string{"error": err.Error()}
+			}
+			return map[string][]modelaccounts.PositionMove{"moves": moves}
+		})
+	},
+}
+
+// dispatch serves the auxiliary modes before the bridge; deploy tooling calls
+// `-check-quota-endpoint` to smoke-test the mounted quota endpoint.
 func dispatch(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) >= 1 && args[0] == "-check-quota-endpoint" {
 		return runQuotaProbe(args[1:], stdout, stderr)
 	}
-	if len(args) == 1 && args[0] == "-print-env-vars" {
-		return reply(stdout, stderr, modelaccounts.RegistryEnvVars())
-	}
-	if len(args) == 1 && args[0] == "-quota-label" {
-		return exchange(stdin, stdout, stderr, func(reset modelaccounts.QuotaReset) any {
-			return map[string]string{"label": reset.Label()}
-		})
+	if len(args) == 1 && modes[args[0]] != nil {
+		return modes[args[0]](stdin, stdout, stderr)
 	}
 	return run(stdin, stdout, stderr)
 }

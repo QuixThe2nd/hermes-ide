@@ -102,7 +102,7 @@ def _batch(parent, *children):
     parent._active_children.extend(children)
     return _Batch(
         task_list=tasks, children=[(i, tasks[i], child) for i, child in enumerate(children)], parent_agent=parent,
-        creds={"model": children[0].model}, context=None, top_role="leaf", max_children=len(children),
+        creds={"model": children[0].model}, context=None, top_role="leaf",
         live_deleg_id=None, live_writers=[], live_paths=[], origin_wake_sid="",
         origin_ui_session_id="", origin_owner_transport=None,
         origin_owner_session_record=None, origin_session_history_delivery=False, overall_start=time.monotonic(),
@@ -114,7 +114,7 @@ def registry_state(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.delenv("HERMES_IGNORE_USER_CONFIG", raising=False)
     (tmp_path / "config.yaml").write_text(
-        "delegation:\n  max_concurrent_children: 1\n  worktree_isolation: false\n",
+        "delegation:\n  worktree_isolation: false\n",
         encoding="utf-8",
     )
     async_delegation._reset_for_tests()
@@ -122,12 +122,13 @@ def registry_state(tmp_path, monkeypatch):
     monkeypatch.setattr(process_registry, "completion_queue", completion_queue)
     yield completion_queue
     # Test bodies release their gates and join their workers before registry teardown.
-    if async_delegation._executor is not None:
-        async_delegation._executor.shutdown(wait=True)
+    for thread in threading.enumerate():
+        if thread.name.startswith("async-delegate-deleg"):
+            thread.join(10)
     async_delegation._reset_for_tests()
 
 
-@pytest.mark.parametrize("rejection", ["capacity", "schedule_failure", "partial_schedule_failure"])
+@pytest.mark.parametrize("rejection", ["schedule_failure", "partial_schedule_failure"])
 @pytest.mark.parametrize("stop_timing", ["running", "during_admission"])
 @pytest.mark.parametrize("stop_kind", ["soft", "hard"])
 def test_rejected_background_child_stops_with_parent(
@@ -137,9 +138,8 @@ def test_rejected_background_child_stops_with_parent(
     background_child = pending_child = None
     if rejection == "partial_schedule_failure":
         # Three independent units: one accepted, one rejected, one not yet submitted.
-        # The model-facing batch width is legal under the configured limit.
         (tmp_path / "config.yaml").write_text(
-            "delegation:\n  max_concurrent_children: 3\n  worktree_isolation: false\n"
+            "delegation:\n  worktree_isolation: false\n"
             "  independent_completions: true\n",
             encoding="utf-8",
         )
@@ -149,46 +149,22 @@ def test_rejected_background_child_stops_with_parent(
         batch = _batch(parent, background_child, child, pending_child)
     else:
         batch = _batch(parent, child)
-    occupied = threading.Event()
-    release_occupier = threading.Event()
     admission_started = threading.Event()
     continue_admission = threading.Event()
     outcome = Future()
 
-    def occupy_slot():
-        occupied.set()
-        assert release_occupier.wait(30)
-        return {"status": "completed", "summary": "slot released"}
+    spawn = async_delegation.spawn_daemon
+    spawned = 0
 
-    if rejection == "capacity":
-        accepted = async_delegation.dispatch_async_delegation(
-            goal="occupy the only slot", context=None, toolsets=None, role="leaf",
-            model=child.model, session_key="other-session", runner=occupy_slot,
-            max_async_children=1,
-        )
-        assert accepted["status"] == "dispatched"
-        assert occupied.wait(5)
-    elif rejection == "schedule_failure":
-        class RejectingExecutor:
-            def submit(self, *_args, **_kwargs):
-                raise RuntimeError("executor shut down")
+    def refuse_one_thread(fn, **kwargs):
+        nonlocal spawned
+        spawned += 1
+        if spawned == rejected_admission:
+            raise RuntimeError("can't start new thread")
+        return spawn(fn, **kwargs)
 
-        monkeypatch.setattr(async_delegation, "_get_executor", lambda _n: RejectingExecutor())
-    else:
-        executor = async_delegation._get_executor(3)
-
-        class PartiallyRejectingExecutor:
-            submitted = 0
-
-            def submit(self, *args, **kwargs):
-                self.submitted += 1
-                if self.submitted == 2:
-                    raise RuntimeError("unit submission failed")
-                return executor.submit(*args, **kwargs)
-
-        partial_executor = PartiallyRejectingExecutor()
-        monkeypatch.setattr(async_delegation, "_get_executor", lambda _n: partial_executor)
-
+    monkeypatch.setattr(async_delegation, "spawn_daemon", refuse_one_thread)
+    rejected_admission = 2 if background_child is not None else 1
     dispatch = async_delegation.dispatch_async_delegation_batch
     admissions = 0
     accepted_ids = []
@@ -196,7 +172,6 @@ def test_rejected_background_child_stops_with_parent(
     def pause_admission(**kwargs):
         nonlocal admissions
         admissions += 1
-        rejected_admission = 2 if background_child is not None else 1
         if admissions == rejected_admission:
             admission_started.set()
             assert continue_admission.wait(5)
@@ -258,7 +233,6 @@ def test_rejected_background_child_stops_with_parent(
             child.hard_interrupt("test teardown")
         child.allow_finish.set()
         worker.join(timeout=5)
-        release_occupier.set()
         if background_child is not None:
             async_delegation.interrupt_for_session(parent_session_id=parent.session_id)
             for extra in (background_child, pending_child):
@@ -269,9 +243,6 @@ def test_rejected_background_child_stops_with_parent(
                 assert not extra.closed_while_running
             completed_ids = {registry_state.get(timeout=5)["delegation_id"] for _ in accepted_ids}
             assert completed_ids == set(accepted_ids)
-        if rejection == "capacity":
-            completion = registry_state.get(timeout=5)
-            assert completion["delegation_id"] == accepted["delegation_id"]
         assert not worker.is_alive()
 
 

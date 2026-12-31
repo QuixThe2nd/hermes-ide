@@ -72,7 +72,6 @@ def test_stale_monitor_force_finalize_updates_origin_profile_ledger(tmp_path, mo
             model="test-model",
             session_key="secondary-session",
             runner=runner,
-            max_async_children=1,
             progress_fn=lambda: ("frozen", False),
         )
     finally:

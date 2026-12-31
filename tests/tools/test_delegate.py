@@ -24,7 +24,6 @@ from tools.delegate_tool import (
     DELEGATE_BLOCKED_TOOLS,
     DELEGATE_TASK_SCHEMA,
     DelegateEvent,
-    _get_max_concurrent_children,
     _load_config,
     delegate_agent,
     _build_child_agent,
@@ -97,7 +96,7 @@ class TestDelegateRequirements(unittest.TestCase):
         self.assertNotIn("acp_args", props)
         self.assertNotIn("acp_command", props["tasks"]["items"]["properties"])
         self.assertNotIn("acp_args", props["tasks"]["items"]["properties"])
-        self.assertNotIn("maxItems", props["tasks"])  # removed — limit is now runtime-configurable
+        self.assertNotIn("maxItems", props["tasks"])  # no limit on the number of tasks
 
     def test_top_level_description_compact_and_complete(self):
         """The top-level description must stay compact while keeping every
@@ -126,15 +125,13 @@ class TestDelegateRequirements(unittest.TestCase):
         # sessions never see (still enforced via DELEGATE_BLOCKED_TOOLS).
         self.assertNotIn("send_message", desc)
 
-    def test_dynamic_limits_moved_to_param_descriptions(self):
-        """Concurrency reaches the model through the tasks parameter
-        description; the depth ceiling lives in the top-level description's
+    def test_depth_ceiling_in_top_level_description(self):
+        """The depth ceiling lives in the top-level description's
         depth-derived recursion rule (role param is gone)."""
         from tools.delegate_tool import _build_dynamic_schema_overrides
         from tools.registry import registry
 
         with (
-            patch("tools.delegate_tool._get_max_concurrent_children", return_value=7),
             patch("tools.delegate_tool._get_max_spawn_depth", return_value=4),
             patch("tools.delegate_tool._get_orchestrator_enabled", return_value=True),
         ):
@@ -142,12 +139,10 @@ class TestDelegateRequirements(unittest.TestCase):
             definition = registry.get_definitions({"delegate_agent"})[0]["function"]
 
         for parameters in (overrides["parameters"], definition["parameters"]):
-            self.assertIn("up to 7", parameters["properties"]["tasks"]["description"])
             self.assertNotIn("role", parameters["properties"])
         # Depth ceiling now rides the depth-derived recursion rule in the
         # top-level text (only rendered when nesting is available).
         self.assertIn("max_spawn_depth=4", overrides["description"])
-        self.assertNotIn("up to 7", overrides["description"])
 
     def test_schema_has_no_background_parameter(self):
         """There is no public ``background`` parameter: the delivery mode is
@@ -1786,8 +1781,7 @@ class TestDelegateEventEnum(unittest.TestCase):
         self.assertFalse(any("⚡" in str(c) for c in calls))
 
 
-class TestConcurrencyDefaults(unittest.TestCase):
-    """Tests for the concurrency default and no hard ceiling."""
+class TestLoadConfig(unittest.TestCase):
 
     def test_load_config_prefers_active_persistent_config_over_cli_defaults(self):
         stale_cli = types.ModuleType("cli")
@@ -1803,7 +1797,6 @@ class TestConcurrencyDefaults(unittest.TestCase):
         active_config = {
             "delegation": {
                 "max_iterations": 50,
-                "max_concurrent_children": 50,
                 "max_spawn_depth": 10,
             }
         }
@@ -1812,31 +1805,7 @@ class TestConcurrencyDefaults(unittest.TestCase):
             with patch(
                 "hermes_cli.config.load_config_readonly", return_value=active_config
             ):
-                self.assertEqual(_load_config()["max_concurrent_children"], 50)
-                self.assertEqual(_get_max_concurrent_children(), 50)
-
-
-    @patch("tools.delegate_tool._load_config",
-           return_value={"max_concurrent_children": 0})
-    def test_zero_clamped_to_one(self, mock_cfg):
-        """Floor of 1 is enforced; zero or negative values raise to 1."""
-        self.assertEqual(_get_max_concurrent_children(), 1)
-
-class TestAsyncCapUnified(unittest.TestCase):
-    """max_async_children is deprecated: the async cap IS max_concurrent_children."""
-
-    @patch("tools.delegate_tool._load_config",
-           return_value={"max_concurrent_children": 15})
-    def test_async_cap_follows_concurrent_children(self, mock_cfg):
-        from tools.delegate_tool import _get_max_async_children
-        self.assertEqual(_get_max_async_children(), 15)
-
-    @patch("tools.delegate_tool._load_config",
-           return_value={"max_concurrent_children": 15, "max_async_children": 3})
-    def test_stale_max_async_children_ignored(self, mock_cfg):
-        """A leftover max_async_children in config must not shrink the cap."""
-        from tools.delegate_tool import _get_max_async_children
-        self.assertEqual(_get_max_async_children(), 15)
+                self.assertEqual(_load_config()["max_iterations"], 50)
 
 # =========================================================================
 # max_spawn_depth clamping

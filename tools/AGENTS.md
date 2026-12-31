@@ -126,16 +126,16 @@ it is never the first signal a live parent receives.
 Spawns a subagent with isolated context + terminal session; the parent waits for the summary unless
 `background=true`, which returns a delegation id and re-enters the result via the async-delegation
 completion queue. Shapes: single (`goal` + optional `context`, `toolsets`) or batch (`tasks: [...]`,
-concurrency capped by `delegation.max_concurrent_children`, default 3). A background batch returns as ONE
+every task runs in parallel). No count of running or requested delegations refuses, delays or inlines one: each
+job gets its own daemon thread (`daemon_pool.spawn_daemon`), and only a real failure to start it rejects the
+dispatch. Never add a cap, queue or bounded pool here. A background batch returns as ONE
 completion by default; with `delegation.independent_completions` it is split into completion **units**
 (`delegate_tool_dispatch._units_of`): tasks sharing a `group` join and report together; each ungrouped
-task reports alone as it finishes. Units of one call share ONE pool slot (`slot_key` in
-`async_delegation._dispatch`) — never count units against capacity; the executor is sized by live UNITS
-and the stall clock arms when the runner starts, so a queued unit is never judged stalled. Roles: `leaf` (default;
+task reports alone as it finishes. The stall clock arms when the runner starts. Roles: `leaf` (default;
 no `delegate_task`, `clarify`, `memory`, `send_message`, `cronjob`; keeps `execute_code`) and
 `orchestrator` (keeps `delegate_task`; gated by `delegation.orchestrator_enabled`, bounded by
 `delegation.max_spawn_depth`, default 2). Config knobs under `delegation:`:
-`max_concurrent_children, independent_completions, max_spawn_depth, child_timeout_seconds, orchestrator_enabled,
+`independent_completions, max_spawn_depth, child_timeout_seconds, orchestrator_enabled,
 inherit_mcp_toolsets, max_iterations`. **Child processes:** a child's background
 processes are killed at its teardown and their notices are suppressed in the parent; `process_manage(action="handoff")`
 (children only) flips `ProcessSession.owner_task_id` to the parent under the registry lock
@@ -148,6 +148,12 @@ idle paths, TUI `session.interrupt`, ACP `cancel`, CLI `/stop` via `interrupt_al
 `async_delegation.interrupt_for_session` too. Depth>0 delegations are always synchronous
 (`_model_background_value`), so the stop recurses through the child's own `_active_children` fan-out; an
 interrupted entry's `summary` is the child's last real assistant text (`_build_result_entry`). API: see the subagent-lifecycle developer guide.
+
+Live delegation progress is best effort: changes ride the `api_content` sidecar of a fresh text
+tool result. Tool-free turns, all-block batches, and failed sidecar backfills leave the state
+unreported until the next eligible result, if the worker is still active. Do not edit sent rows,
+add a synthetic turn, or use the gateway's user-turn notes as a fallback. Terminal completion
+still uses the async-delegation completion queue, independently of progress.
 
 ## Tests
 

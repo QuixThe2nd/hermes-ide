@@ -17,6 +17,7 @@ import logging
 import os
 import socket
 import struct
+import sys
 import tempfile
 import uuid
 from collections import OrderedDict
@@ -26,6 +27,7 @@ from typing import Any, Awaitable, Callable, Dict, Optional
 import psutil
 
 from agent.async_utils import consume_detached_task_result
+from gateway.edit_rollback import event_identity, frame_type
 from gateway.generations import (
     AttachedGeneration,
     RoutingState,
@@ -297,10 +299,7 @@ class DiscordSessionRouter:
         """
         event = record.get("event")
         event = event if isinstance(event, dict) else {}
-        message_id = event.get("message_id")
-        if message_id not in (None, ""):
-            return ("message_id", str(message_id))
-        return ("text", str(event.get("text") or ""))
+        return event_identity(event.get("edit_id"), event.get("message_id"), str(event.get("text") or ""))
 
     def _issued_matches(self, session_key: str, event_version: int,
                         generation_id: str, record: Dict[str, Any]) -> bool:
@@ -654,7 +653,9 @@ class _Client:
     peer_pid: Optional[int] = None
 
     async def deliver(self, session_key: str, record: Dict[str, Any]) -> None:
-        await self.send({"type": "event", "session_key": session_key, "record": record})
+        event = record.get("event") or {}
+        kind = frame_type(event.get("edit_id"), event.get("edit_applied") is True)
+        await self.send({"type": kind, "session_key": session_key, "record": record})
 
     async def send(self, payload: Dict[str, Any]) -> None:
         async with self.write_lock:
@@ -667,13 +668,23 @@ def _socket_peer_pid(writer: asyncio.StreamWriter) -> Optional[int]:
     if peercred:
         return int(peercred[0])
     raw_socket = writer.get_extra_info("socket")
-    if raw_socket is None or not hasattr(socket, "SO_PEERCRED"):
+    return None if raw_socket is None else peer_pid(raw_socket)
+
+
+# macOS <sys/un.h>, which the socket module does not export.
+_SOL_LOCAL, _LOCAL_PEERPID = 0, 0x002
+
+
+def peer_pid(connection: Any) -> Optional[int]:
+    """The process at the other end of a unix socket, or None where that is not reported."""
+    if sys.platform == "darwin":
+        level, option, layout = _SOL_LOCAL, _LOCAL_PEERPID, "i"
+    elif hasattr(socket, "SO_PEERCRED"):
+        level, option, layout = socket.SOL_SOCKET, socket.SO_PEERCRED, "3i"
+    else:
         return None
     try:
-        credentials = raw_socket.getsockopt(
-            socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"),
-        )
-        return struct.unpack("3i", credentials)[0]
+        return struct.unpack(layout, connection.getsockopt(level, option, struct.calcsize(layout)))[0]
     except (OSError, struct.error):
         return None
 
@@ -681,11 +692,12 @@ def _socket_peer_pid(writer: asyncio.StreamWriter) -> Optional[int]:
 class DiscordHubServer:
     """Host shared Discord, Matrix, and browser sidebar transports."""
 
-    def __init__(self, socket_path: Optional[Path] = None) -> None:
+    def __init__(self, socket_path: Optional[Path] = None, *, build_sha: Optional[str] = None) -> None:
         from gateway.overlap_registry import OverlapSuccessorRegistry
         from plugins.platforms.matrix.hub import MatrixHub
 
         self.socket_path = Path(socket_path or default_socket_path())
+        self.build_sha = build_sha
         self.router = DiscordSessionRouter()
         self._rpc_tasks: set[asyncio.Task] = set()
         self._routers: Dict[str, DiscordSessionRouter] = {}
@@ -802,6 +814,7 @@ class DiscordHubServer:
         from gateway.config import PlatformConfig
         from gateway.platforms.helpers import ThreadParticipationTracker
         from gateway.profile_routing import parse_profile_routes
+        from plugins.platforms.discord import outbox_free, outbox_notice
         from plugins.platforms.discord.adapter import DiscordAdapter
 
         if hermes_home is not None:
@@ -874,13 +887,19 @@ class DiscordHubServer:
                     # new watcher's boot reconciliation applies the profile's file.
                     adapter._hub_reaction_gate_reload_scope = next_scope
                     adapter._reaction_gate_start_reload_watcher()
+                # The tracker owner is pinned independently of the reaction-gate
+                # scope so the adoption rule also holds for home-only attaches;
+                # legacy adapters fall back to the gate identity computed above.
+                thread_owner = str(
+                    getattr(adapter, "_hub_thread_scope_profile", "") or ""
+                ).strip() or current_profile
+                adapter._profile_home = outbox_free.pinned_home(
+                    getattr(adapter, "_profile_home", None) or "", thread_owner, incoming_profile, hermes_home or "")
+                # An already connected client reports ready only once, possibly before this home was known.
+                ready = getattr(adapter, "_ready_event", None)
+                if ready is not None and ready.is_set():
+                    outbox_notice.start(adapter)
                 if hermes_home is not None:
-                    # The tracker owner is pinned independently of the reaction-gate
-                    # scope so the adoption rule also holds for home-only attaches;
-                    # legacy adapters fall back to the gate identity computed above.
-                    thread_owner = str(
-                        getattr(adapter, "_hub_thread_scope_profile", "") or ""
-                    ).strip() or current_profile
                     may_adopt_home = thread_owner == incoming_profile or (
                         thread_owner == "default" and incoming_profile != "default"
                     )
@@ -899,6 +918,8 @@ class DiscordHubServer:
                 # supplied, never substitute the hub process's default-profile home.
                 adapter._hub_reaction_gate_reload_scope = dict(reaction_gate_reload)
                 adapter._hub_reaction_gate_reload_scope["profile_name"] = profile_name
+            # Never None here: connect() would then capture the hub process's own home.
+            adapter._profile_home = hermes_home or ""
             if hermes_home is not None:
                 # Pin the thread tracker to the attaching profile's home before
                 # connect(); legacy attaches keep the hub-local default.
@@ -1064,7 +1085,7 @@ class DiscordHubServer:
                         if client.router is not None:
                             await client.router.replay_undelivered()
                         continue
-                    if client is None and method not in {"sync_rpc", "overlap_successors", "browser_sidebar_status"}:
+                    if client is None and method not in {"sync_rpc", "overlap_successors", "browser_sidebar_status", "hub_build"}:
                         raise RuntimeError("attach is required before hub RPC")
                     if client is not None and method in _CONCURRENT_RPC_METHODS:
                         # Platform API calls (Discord REST, Matrix) can sit in a
@@ -1128,6 +1149,8 @@ class DiscordHubServer:
         await writer.drain()
 
     async def _dispatch(self, client: _Client, method: str, params: Dict[str, Any]) -> Any:
+        if method == "hub_build":
+            return {"sha": self.build_sha, "pid": os.getpid()}
         if method == "overlap_successors":
             return {"successors": self._successors.snapshot()}
         if method == "browser_sidebar_status":
@@ -1328,6 +1351,15 @@ class DiscordHubServer:
                     {"picker_id": picker_id, "args": list(callback_args)}, timeout=120)
 
             kwargs[callback_keyword] = invoke_picker
+        elif method == "send_slash_confirm":
+            async def resolve_confirm(*answer: Any) -> Any:
+                if client.generation_id not in self._clients:
+                    from tools.slash_confirm import INACTIVE_PROMPT
+                    return INACTIVE_PROMPT
+                return await self._request_generation_control(
+                    client.generation_id, "resolve_slash_confirm", {"args": list(answer)}, timeout=120)
+
+            kwargs["resolver"] = resolve_confirm
         result = fn(*args, **kwargs)
         if inspect.isawaitable(result):
             result = await result
@@ -1408,13 +1440,16 @@ class _HubProfileResolver:
 
 def main() -> None:
     import argparse
+    from hermes_cli.build_info import get_code_identity
     from hermes_logging import setup_logging
 
-    parser = argparse.ArgumentParser(description="Own shared platform transports for attached Hermes gateways")
+    # Read before anything slow: an update may move the checkout under this process.
+    build_sha = get_code_identity()["sha"]
+    parser = argparse.ArgumentParser(description="Own shared platform transports for attached Mesmer gateways")
     parser.add_argument("--socket", type=Path, default=default_socket_path())
     args = parser.parse_args()
     setup_logging()
-    hub = DiscordHubServer(args.socket)
+    hub = DiscordHubServer(args.socket, build_sha=build_sha)
 
     async def _run() -> None:
         await hub.start()

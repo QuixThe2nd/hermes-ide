@@ -292,8 +292,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.helpers import fence_state_after
+from gateway.edit_rollback import merge_parts
 from gateway.platforms.event import (
-    MessageEvent, MessageType, ProcessingOutcome, awaits_turn, settle_finished_event, settle_replay_completion)
+    MessageEvent, MessageType, ProcessingOutcome, awaits_turn, is_pending_edit,
+    settle_finished_event, settle_replay_completion, turn_constraint)
 from gateway.warning_notifications import diagnostic_wake_muted
 from gateway.session import SessionSource, build_session_key
 from gateway.session_transcript import TranscriptReadError
@@ -1198,6 +1200,13 @@ def _append_text(existing: Optional[str], new: Optional[str]) -> str:
     return f"{existing}\n{new}" if existing else new
 
 
+def _absorb_parts(existing: MessageEvent, event: MessageEvent) -> None:
+    """Remember which messages a merged text came from; call before the texts are joined."""
+    existing.message_parts = merge_parts(
+        getattr(existing, "message_parts", None) or [], existing.text or "",
+        getattr(event, "message_parts", None) or [], event.text or "")
+
+
 @dataclass
 class _ExtractedResponse:
     """Deliverable parts of a handler response (see ``_extract_response_content``)."""
@@ -1211,8 +1220,8 @@ class _ExtractedResponse:
 
 _PLAINTEXT_GATEWAY_RESTART_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^(?:please\s+)?restart\s+(?:the\s+)?gateway[.!?\s]*$", re.IGNORECASE),
-    re.compile(r"^(?:please\s+)?restart\s+(?:the\s+)?hermes\s+gateway[.!?\s]*$", re.IGNORECASE),
-    re.compile(r"^(?:please\s+)?restart\s+hermes[.!?\s]*$", re.IGNORECASE))
+    re.compile(r"^(?:please\s+)?restart\s+(?:the\s+)?(?:hermes|mesmer)\s+gateway[.!?\s]*$", re.IGNORECASE),
+    re.compile(r"^(?:please\s+)?restart\s+(?:hermes|mesmer)[.!?\s]*$", re.IGNORECASE))
 
 
 def coerce_plaintext_gateway_command(event: "MessageEvent") -> None:
@@ -1369,6 +1378,7 @@ def merge_pending_message_event(pending_messages: Dict[str, MessageEvent], sessi
         # A photo burst always absorbs; otherwise merge only when media is involved on either
         # side. Captions merge in every absorbing case.
         if both_photo or existing.media_urls or incoming_has_media:
+            _absorb_parts(existing, event)
             if both_photo or incoming_has_media:
                 existing.media_urls.extend(event.media_urls)
                 existing.media_types.extend(event.media_types)
@@ -1382,6 +1392,7 @@ def merge_pending_message_event(pending_messages: Dict[str, MessageEvent], sessi
             return transfer_replay_completion(existing, event)
         both_text = existing_type == MessageType.TEXT and event.message_type == MessageType.TEXT
         if merge_text and both_text:
+            _absorb_parts(existing, event)
             if event.text:
                 existing.text = _append_text(existing.text, event.text)
             return transfer_replay_completion(existing, event)
@@ -2024,6 +2035,7 @@ class BasePlatformAdapter(ABC):
         if existing is None:
             existing = self._pending_text_batches[key] = event
         else:
+            _absorb_parts(existing, event)
             if event.text:
                 existing.text = _append_text(existing.text, event.text)
             if event.media_urls:
@@ -3270,6 +3282,7 @@ class BasePlatformAdapter(ABC):
         (False)."""
         guard = interrupt_event or asyncio.Event()
         self._active_sessions[session_key] = guard
+        guard.event = event  # what this session is answering, before its turn has claimed the slot
         task = asyncio.create_task(self._process_message_background(event, session_key, guard))
         if not self._track_session_task(session_key, task):
             self._session_tasks.pop(session_key, None)
@@ -3335,6 +3348,10 @@ class BasePlatformAdapter(ABC):
         logger.debug("[%s] Command '/%s' bypassing active-session guard for %s", self.name, cmd, session_key)
         turn, turn_guard = self._session_tasks.get(session_key), self._active_sessions.get(session_key)
         command_guard = self._active_sessions[session_key] = _CommandGuard()
+        if turn_guard is not None:
+            turn_guard.taken_over = True  # an edit being applied must give way, see gateway/edit_rollback.py
+        if (waiting := self._pending_messages.get(session_key)) is not None:
+            waiting._gateway_queue_head = True  # it runs next, ahead of the messages queued behind it
         try:
             # Send BEFORE cancelling so cancellation side effects can't drop the "/new"
             # confirmation.
@@ -3347,6 +3364,7 @@ class BasePlatformAdapter(ABC):
             if self._active_sessions.get(session_key) is command_guard:
                 if turn is not None and not turn.done() and turn_guard is not None:
                     self._active_sessions[session_key] = turn_guard
+                    turn_guard.taken_over = False
                 else:
                     self._session_tasks.pop(session_key, None)
                     await self._drain_pending_after_session_command(session_key, command_guard)
@@ -3388,12 +3406,18 @@ class BasePlatformAdapter(ABC):
         if expected_session_key and session_key != expected_session_key:
             logger.warning("Dropping internally routed event: expected session=%s derived=%s",
                            expected_session_key, session_key)
+            event._gateway_misrouted = True
+            return
+        if is_pending_edit(event):  # runs beside the session it rolls back: a guard would make it wait for itself
+            event._gateway_accepted = True
+            await self._message_handler(event)
             return
         # On-entry self-heal: clear a guard whose owner task already exited.
         if session_key in self._active_sessions:
             self._heal_stale_session_lock(session_key)
         if session_key in self._active_sessions:
-            await self._handle_message_while_active(event, session_key)
+            if not turn_constraint(event, "idle_only"):
+                await self._handle_message_while_active(event, session_key)
             return
         # Guard installed synchronously BEFORE the task spawns so a second message can't race in.
         event._gateway_accepted = self._start_session_processing(event, session_key)
@@ -3742,7 +3766,8 @@ class BasePlatformAdapter(ABC):
         """End-of-task guard/ownership reconciliation. A late ``_pending_messages`` arrival must not
         drop: re-queue it if another task already owns the session (drain handoff), else spawn the
         drain task and leave it the guard. Nothing pending: release the guard only if we still own
-        it. Under a newer guard everything stays, so that a dead holder can still be healed (#48300)."""
+        it. Under a newer guard (/stop, an edit) everything stays: its holder starts what waits, and
+        a dead holder can still be healed (#48300)."""
         if self._held_by_another(session_key, interrupt_event):
             return
         late_pending = self._pending_messages.pop(session_key, None)
@@ -3862,6 +3887,9 @@ class BasePlatformAdapter(ABC):
             # Stop typing BEFORE the post-delivery callback: a stuck callback must not keep it
             # alive.
             await self._stop_typing_refresh(event.source.chat_id, typing_task, metadata=_thread_metadata)
+            if event.edit_applied and getattr(interrupt_event, "taken_over", False):
+                # A command stopped the edited message; recovery runs those that nobody answered.
+                await self._run_processing_hook("settle_messages", [event.message_id])
             await self._fire_post_delivery_callback(session_key, interrupt_event)
             # Callback work or a late refresh may have recreated typing — one final bounded stop.
             await self._stop_typing_refresh(
@@ -3882,9 +3910,13 @@ class BasePlatformAdapter(ABC):
         """Hand the session to a fresh task for a queued follow-up — never recurse (chained
         follow-ups grew the C stack to SIGSEGV). Clearing (not deleting) the Event keeps the guard
         live for concurrent inbound; ownership moves so stale-lock detection works."""
+        pending_event._gateway_queue_head = True
         self._clear_session_guard(session_key)
+        guard = self._active_sessions.get(session_key)
+        if guard is not None:
+            guard.event = pending_event
         self._track_session_task(session_key, asyncio.create_task(
-            self._process_message_background(pending_event, session_key, self._active_sessions.get(session_key))))
+            self._process_message_background(pending_event, session_key, guard)))
 
     def _clear_session_guard(self, session_key: str) -> None:
         """Clear (not delete) the session's interrupt Event so the guard stays live for inbound."""

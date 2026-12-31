@@ -546,7 +546,19 @@ class GatewayAgentCacheMixin:
             logger.debug("Failed to rebind turn lease", exc_info=True)
             return False
 
-    def _clear_conversation_scope(self, session_key: str, *, reason: str) -> None:
+    def _drop_queued_events(self, session_key: str, *, keep_messages: bool = False) -> None:
+        """Empty the queue behind the adapter's slot, but for messages from another chat, which outlive
+        the conversation, and for what people wrote if ``keep_messages``."""
+        if (state := self._peek_session_state(session_key)) is None:
+            return
+        queued, state.conversation.queued_events = state.conversation.queued_events, []
+        for event in queued:
+            if runs_elsewhere(event.source) or keep_messages and not event.internal:
+                state.conversation.queued_events.append(event)
+            else:  # a background result goes back to its ledger row
+                settle_replay_completion(event, ProcessingOutcome.DEFERRED)
+
+    def _clear_conversation_scope(self, session_key: str, *, reason: str, keep_messages: bool = False) -> None:
         """Clear ALL conversation-scoped per-session state for ``session_key``.
 
         THE single conversation-boundary funnel. Call this — and nothing
@@ -585,14 +597,10 @@ class GatewayAgentCacheMixin:
         # call — no per-attribute pop-list to drift.
         state = self._peek_session_state(session_key)
         if state is not None:
-            queued = state.conversation.queued_events
+            self._drop_queued_events(session_key, keep_messages=keep_messages)
+            kept = state.conversation.queued_events
             state.conversation.clear()
-            for event in queued:
-                if runs_elsewhere(event.source):
-                    # Messages from another chat outlive this conversation; each is routed afresh.
-                    state.conversation.queued_events.append(event)
-                else:  # a background result among them goes back to its ledger row
-                    settle_replay_completion(event, ProcessingOutcome.DEFERRED)
+            state.conversation.queued_events = kept
         # Legacy plain-dict stores still registered in
         # _CONVERSATION_SCOPED_STATE (not yet folded into SessionState),
         # e.g. _pending_model_notes.  SessionState-backed names resolve to
@@ -983,10 +991,16 @@ class GatewayAgentCacheMixin:
         The note rides the api_content sidecar of THIS user message only —
         ephemeral for the model context, never stored history, never the
         system prompt — and disappears on the next turn because the flag
-        rides the owner-change delivery only.
+        rides the owner-change delivery only. Only the main profile's turns get it;
+        the turn's scope is not entered yet here, so its owner comes from the source.
         """
+        from gateway.serving_transition import active_profile_gets_serving_notes
         info = getattr(event, "_hub_generation_restart", None)
         if not isinstance(info, dict):
+            return None
+        multiplexed = getattr(getattr(self, "config", None), "multiplex_profiles", False)
+        owner_home = self._resolve_profile_home_for_source(event.source) if multiplexed else None
+        if not active_profile_gets_serving_notes(owner_home):
             return None
         build = ""
         try:
@@ -998,7 +1012,7 @@ class GatewayAgentCacheMixin:
             logger.debug("code identity read failed for restart note", exc_info=True)
         pid = info.get("pid") or os.getpid()
         return (
-            "[System note: Hermes restarted since your last message in this chat — "
+            "[System note: Mesmer restarted since your last message in this chat — "
             f"this turn is running on a new gateway instance ({build}pid {pid}). "
             "Conversation history is intact, but code/config/tool schemas may have "
             "changed; re-verify environment assumptions before claiming anything "

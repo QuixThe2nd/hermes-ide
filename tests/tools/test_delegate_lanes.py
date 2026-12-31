@@ -66,6 +66,26 @@ def test_config_can_override_one_field_without_losing_lane_defaults():
     assert overridden["soul"] == default["soul"]
 
 
+@pytest.mark.parametrize("text", [
+    "Check every boundary twice. " * 20 + "\nThen report.",
+    "Check every boundary twice. " * 20,
+    "Check inputs and/or outputs. " + "Check every boundary twice. " * 20,
+    "Check inputs and/or outputs. " * 200,
+], ids=["multi-line", "single-line", "slash-near-start", "longer-than-any-path"])
+def test_long_literal_soul_is_returned_unchanged(text):
+    assert specs.soul_path(text) is None
+    assert specs.read_soul(text) == text
+
+
+@pytest.mark.parametrize("missing", [
+    "souls/missing.md",
+    "/".join(["nested" * 10] * 6) + "/missing.md",
+], ids=["short", "long-path-of-valid-names"])
+def test_missing_soul_file_is_an_error(missing):
+    with pytest.raises(FileNotFoundError, match="lane soul file does not exist"):
+        specs.read_soul(missing)
+
+
 @pytest.mark.parametrize("lane_name", LANE_NAMES)
 def test_lane_soul_material_contains_single_ownership_guidance(lane_name):
     from tools.delegation_ownership import (
@@ -455,7 +475,7 @@ def _write_profile_config(body):
 
 @pytest.mark.parametrize("config_body", [
     None,
-    "delegation:\n  max_concurrent_children: 3\n",
+    "delegation:\n  max_spawn_depth: 1\n",
     "delegation:\n  lanes: {}\n",
     "delegation:\n  lanes: false\n",
 ], ids=["absent", "delegation-without-lanes", "empty-mapping", "false"])

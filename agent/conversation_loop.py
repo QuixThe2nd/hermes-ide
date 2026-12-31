@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional
 
 from agent.codex_responses_adapter import _summarize_user_message_for_log
 from agent.fast_mode import begin_turn as begin_fast_mode_turn
-from agent.message_metadata import append_message
+from agent.message_metadata import append_message, append_tool_result_text, wire_sidecar
 from agent.turn_context import (
     PreflightCompressionTimedOut,
     _compression_warrants_another_preflight_pass,
@@ -85,9 +85,7 @@ from agent.turn_iteration_prep import (
 )
 from agent.turn_loop_errors import handle_outer_loop_error
 from agent.turn_preflight_gate import run_preflight_gate
-from agent.turn_request_assembly import (
-    assemble_api_request, _send_copy_with_delegation_runtime_note,
-)
+from agent.turn_request_assembly import assemble_api_request
 from agent.turn_response_check import _derive_finish_reason, check_api_response
 from agent.turn_response_intake import normalize_model_response
 from agent.turn_timing import reset_turn_phase_times, timed_setup_exclusive
@@ -204,14 +202,8 @@ def _maybe_inject_run_budget_wrapup(agent: Any, messages: List[Dict[str, Any]]) 
             # cached (same contract as _maybe_inject_iteration_budget_warning).
             if msg.get(_DB_PERSISTED_MARKER):
                 return False
-            existing = msg.get("content", "")
-            if isinstance(existing, str):
-                msg["content"] = existing + f"\n\n{RUN_BUDGET_WRAPUP_NOTICE}"
-            else:  # multimodal content blocks — append a text block
-                try:
-                    msg["content"] = [*(existing or []), {"type": "text", "text": RUN_BUDGET_WRAPUP_NOTICE}]
-                except Exception:
-                    return False
+            if not append_tool_result_text(msg, RUN_BUDGET_WRAPUP_NOTICE, separator="\n\n"):
+                return False
             agent._run_budget_wrapup_injected = True
             logger.info(
                 "Run budget wrap-up notice injected (budget=%.0fs, elapsed=%.0fs)",
@@ -474,10 +466,10 @@ def _ollama_context_limit_error(agent: Any, request_tokens: int) -> Optional[str
         getattr(agent, "session_id", None) or "none",
     )
     return (
-        f"Ollama loaded `{model}` with only {runtime_ctx:,} tokens of runtime context, but Hermes "
+        f"Ollama loaded `{model}` with only {runtime_ctx:,} tokens of runtime context, but Mesmer "
         f"needs at least {MINIMUM_CONTEXT_LENGTH:,} tokens for reliable tool use.\n\n"
         "Increase the Ollama context for this model and restart/reload the model before trying "
-        "again. A known-good starting point is 65,536 tokens. In Hermes config, set "
+        "again. A known-good starting point is 65,536 tokens. In Mesmer config, set "
         "`model.ollama_num_ctx: 65536` (and `model.context_length: 65536` if you also override the "
         "displayed model context). If you manage the model through an Ollama Modelfile, set "
         "`PARAMETER num_ctx 65536` there instead."
@@ -2070,19 +2062,7 @@ def _run_conversation_inlined(
                 _sm = messages[_si]
                 if isinstance(_sm, dict) and _sm.get("role") == "tool":
                     from agent.prompt_builder import format_steer_marker
-                    marker = format_steer_marker(_pre_api_steer)
-                    existing = _sm.get("content", "")
-                    if isinstance(existing, str):
-                        _sm["content"] = existing + marker
-                    else:
-                        # Multimodal content blocks — append text block
-                        try:
-                            blocks = list(existing) if existing else []
-                            blocks.append({"type": "text", "text": marker})
-                            _sm["content"] = blocks
-                        except Exception:
-                            pass
-                    _injected = True
+                    _injected = append_tool_result_text(_sm, format_steer_marker(_pre_api_steer))
                     logger.debug(
                         "Pre-API-call steer drain: injected into tool msg at index %d",
                         _si,
@@ -2251,21 +2231,17 @@ def _run_conversation_inlined(
                     )
                     if _composed is not None:
                         api_msg["content"] = _composed
-            elif (
-                isinstance(_api_content, str)
-                and _api_content
-                and msg.get("role") in ("user", "assistant")
-            ):
+            elif (_sidecar := wire_sidecar(msg)) is not None:
                 # Historical message: replay the exact bytes sent when it was
                 # live, so the provider prompt-cache prefix stays byte-stable
                 # instead of diverging at the injection point and
                 # re-prefilling everything after it. User rows carry the
-                # prefetch/plugin injection sidecar; user AND assistant rows
-                # can carry a sanitize-divergence sidecar (content that
-                # ``get_messages_as_conversation``'s sanitize_context/strip
-                # would rewrite on reload — see the capture in
-                # ``_flush_messages_to_session_db``).
-                api_msg["content"] = _api_content
+                # prefetch/plugin injection sidecar and tool rows the runtime
+                # note; user AND assistant rows can carry a sanitize-divergence
+                # sidecar (content that ``get_messages_as_conversation``'s
+                # sanitize_context/strip would rewrite on reload — see the
+                # capture in ``_flush_messages_to_session_db``).
+                api_msg["content"] = _sidecar
 
             # For ALL assistant messages, pass reasoning back to the API
             # This ensures multi-turn reasoning context is preserved
@@ -2551,12 +2527,6 @@ def _run_conversation_inlined(
             api_messages = _initial_cache_plan.messages
             tools_for_api = _initial_cache_plan.tools
 
-        # NOTE: the delegated-worker runtime note is NOT attached here — the
-        # send path re-renders the cache decoration per attempt
-        # (_redecorate_prompt_cache_for_provider) and attaches one fresh note
-        # to a per-attempt send copy below that final boundary (see
-        # turn_request_assembly._send_copy_with_delegation_runtime_note).
-
         # Build a persistent-MoA request before measuring compression pressure.
         # MoA reference output is injected into the aggregator prompt, but it
         # is deliberately ephemeral and therefore absent from ``messages``.
@@ -2645,7 +2615,7 @@ def _run_conversation_inlined(
             failed = True
             _turn_exit_reason = "ollama_runtime_context_too_small"
             append_message(messages, {"role": "assistant", "content": final_response})
-            agent._emit_status("❌ Ollama runtime context is too small for Hermes tool use")
+            agent._emit_status("❌ Ollama runtime context is too small for Mesmer tool use")
             api_call_count -= 1
             agent._api_call_count = api_call_count
             try:
@@ -3075,19 +3045,11 @@ def _run_conversation_inlined(
                         tools_for_api=tools_for_api,
                     )
                 )
-                # Delegated-worker runtime state rides the OUTGOING REQUEST
-                # only: ``api_messages`` (reused verbatim by retry/failover
-                # attempts) stays note-free, so every attempt rebuilds the
-                # snapshot from CURRENT ownership/runtime facts and legitimate
-                # content quoting the note header survives byte-for-byte.
-                _send_messages = _send_copy_with_delegation_runtime_note(
-                    agent, api_messages,
-                ) if agent.provider != "moa" else api_messages
                 if tools_for_api == agent.tools:
-                    api_kwargs = agent._build_api_kwargs(_send_messages)
+                    api_kwargs = agent._build_api_kwargs(api_messages)
                 else:
                     api_kwargs = agent._build_api_kwargs(
-                        _send_messages,
+                        api_messages,
                         tools_for_api=tools_for_api,
                     )
                 # Outbound-request surrogate chokepoint (#50959): the messages
@@ -3810,7 +3772,7 @@ def _run_conversation_inlined(
                     )
                     _refusal_response = (
                         "⚠️  The model declined to respond to this request "
-                        "(safety refusal — not a Hermes/gateway failure).\n\n"
+                        "(safety refusal — not a Mesmer/gateway failure).\n\n"
                         f"{_refusal_detail}\n\n"
                         f"{CONTENT_POLICY_NEXT_STEPS}"
                     )
@@ -5237,7 +5199,7 @@ def _run_conversation_inlined(
                     print(f"{agent.log_prefix}   Troubleshooting:")
                     from hermes_constants import display_hermes_home as _dhh_fn
                     _dhh = _dhh_fn()
-                    print(f"{agent.log_prefix}     • Check ANTHROPIC_TOKEN in {_dhh}/.env for Hermes-managed OAuth/setup tokens")
+                    print(f"{agent.log_prefix}     • Check ANTHROPIC_TOKEN in {_dhh}/.env for Mesmer-managed OAuth/setup tokens")
                     print(f"{agent.log_prefix}     • Check ANTHROPIC_API_KEY in {_dhh}/.env for API keys or legacy token values")
                     print(f"{agent.log_prefix}     • For API keys: verify at https://platform.claude.com/settings/keys")
                     print(f"{agent.log_prefix}     • For Claude Code: run 'claude /login' to refresh, then retry")
@@ -5834,7 +5796,7 @@ def _run_conversation_inlined(
                         force=True,
                     )
                     agent._vprint(
-                        f"{agent.log_prefix}      request at ~8K tokens. Hermes' system prompt + tool schemas baseline",
+                        f"{agent.log_prefix}      request at ~8K tokens. Mesmer's system prompt + tool schemas baseline",
                         force=True,
                     )
                     agent._vprint(
@@ -6551,7 +6513,7 @@ def _run_conversation_inlined(
                             force=True,
                         )
                         agent._vprint(
-                            f"{agent.log_prefix}        in the OS certificate store — Hermes trusts what the machine trusts.",
+                            f"{agent.log_prefix}        in the OS certificate store — Mesmer trusts what the machine trusts.",
                             force=True,
                         )
                         agent._vprint(
@@ -6587,7 +6549,7 @@ def _run_conversation_inlined(
                     if classified.reason == FailoverReason.content_policy_blocked:
                         _policy_response = (
                             "⚠️  The model provider's safety filter blocked this request "
-                            "(not a Hermes/gateway failure).\n\n"
+                            "(not a Mesmer/gateway failure).\n\n"
                             f"Provider message: {_nonretryable_summary}\n\n"
                             f"{CONTENT_POLICY_NEXT_STEPS}"
                         )
@@ -6774,7 +6736,7 @@ def _run_conversation_inlined(
                             f"{agent.log_prefix}      1. Set "
                             f"`providers.{_provider}.models.{_model}.stale_timeout_seconds: 900` "
                             f"in `~/.hermes/config.yaml` to extend the per-call "
-                            f"timeout. (Hermes's built-in floor is 600s for "
+                            f"timeout. (Mesmer's built-in floor is 600s for "
                             f"known reasoning models — if you still see this "
                             f"after raising, the upstream cap is even shorter.)",
                             force=True,
@@ -7402,10 +7364,7 @@ def _run_conversation_inlined(
                 # Reset retry counter on successful JSON validation
                 agent._invalid_json_retries = 0
 
-                # ── Post-call guardrails ──────────────────────────
-                assistant_message.tool_calls = agent._cap_delegate_agent_calls(
-                    assistant_message.tool_calls
-                )
+                # ── Post-call guardrail ───────────────────────────
                 assistant_message.tool_calls = agent._deduplicate_tool_calls(
                     assistant_message.tool_calls
                 )

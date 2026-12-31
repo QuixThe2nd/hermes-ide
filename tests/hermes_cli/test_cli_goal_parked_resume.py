@@ -46,6 +46,18 @@ def test_idle_hook_queues_the_continuation_when_a_timed_barrier_has_elapsed(herm
     assert mgr.state.waiting_until == 0.0            # barrier cleared
 
 
+def test_idle_hook_never_wakes_an_automatic_goal(hermes_home):
+    """A wake-up here would be a forced turn outside the one-per-request allowance."""
+    mgr = goals.GoalManager(session_id="resume-automatic")
+    mgr.set("finish the thing", origin="automatic")
+    mgr.wait_for_seconds(1, reason="cooldown")
+    mgr.state.waiting_until = time.time() - 1
+    mgr._save()
+    cli = _Cli(mgr)
+    cli._maybe_resume_parked_goal()
+    assert cli._pending_input.empty()
+
+
 def test_explicit_timer_expiry_restores_live_worker_hold(hermes_home, monkeypatch):
     from tools import async_delegation as ad
 

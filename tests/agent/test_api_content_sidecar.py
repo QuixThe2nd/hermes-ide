@@ -1246,4 +1246,73 @@ class TestStaleConfirmationRedactionDropsSidecar:
         assert "api_content" not in cleaned[0]
 
 
+def _sent_text(message):
+    from agent.turn_context import substitute_api_content
 
+    wire = dict(message)
+    substitute_api_content(wire)
+    return wire["content"]
+
+
+class TestToolRowSidecar:
+    """A tool result can carry text for the model that its readers must not see."""
+
+    @staticmethod
+    def _history(output):
+        history = []
+        for call_id in ("a", "b", "c", "d"):
+            history.append({"role": "assistant", "content": "", "tool_calls": [
+                {"id": call_id, "type": "function", "function": {"name": "terminal", "arguments": '{"command": "x"}'}}]})
+            history.append({"role": "tool", "tool_call_id": call_id, "name": "terminal", "content": output,
+                            "api_content": output + "\n\nNOTE"})
+        return [{"role": "user", "content": "go"}, *history]
+
+    @pytest.mark.parametrize("rewrite", ["dedupe", "prune", "salvage", "corrupt_arguments", "interrupted"])
+    def test_replaced_result_is_what_the_model_gets(self, rewrite):
+        """The sidecar wins over ``content`` on the wire, so a rewrite that kept it would never be seen."""
+        from agent.agent_runtime_helpers import sanitize_tool_call_arguments
+        from agent.context_compressor import ContextCompressor, salvage_grown_transcript
+        from agent.replay_cleanup import strip_interrupted_tool_tails
+
+        output = "OLD OUTPUT " * 50 + ("\n[Command interrupted]" if rewrite == "interrupted" else "")
+        history = self._history(output)
+        if rewrite == "dedupe":
+            assert ContextCompressor._dedupe_tool_results(history) == 3
+        elif rewrite == "prune":
+            assert ContextCompressor._demote_tool_result_at(history, 2, {"a": ("terminal", "{}")}, 200)
+        elif rewrite == "salvage":
+            history = salvage_grown_transcript(history, history)
+        elif rewrite == "corrupt_arguments":
+            history[1]["tool_calls"][0]["function"]["arguments"] = '{"command": '
+            assert sanitize_tool_call_arguments(history) == 1
+        else:
+            history = strip_interrupted_tool_tails(history)
+
+        rewritten = history[2]
+        assert rewritten["tool_call_id"] == "a" and rewritten["content"] != output
+        assert _sent_text(rewritten) == rewritten["content"]
+
+    def test_result_made_of_blocks_is_sent_as_it_is(self):
+        blocks = [{"type": "text", "text": "shot"}]
+        assert _sent_text({"role": "tool", "content": blocks, "api_content": "text"}) == blocks
+
+    @pytest.mark.parametrize("measure", ["request_tokens", "tail_budget", "payload_bytes", "native_responses"])
+    def test_size_checks_count_the_sent_text_once(self, measure):
+        from agent.codex_responses_adapter import estimate_native_responses_preflight_tokens
+        from agent.context_compressor import _estimate_msg_budget_tokens
+        from agent.message_sanitization import serialized_messages_bytes
+        from agent.model_metadata import estimate_messages_tokens_rough
+        from tests.agent.test_native_preflight_estimate import _codex_agent
+
+        size = {
+            "request_tokens": estimate_messages_tokens_rough,
+            "tail_budget": lambda rows: sum(map(_estimate_msg_budget_tokens, rows)),
+            "payload_bytes": serialized_messages_bytes,
+            "native_responses": lambda rows: estimate_native_responses_preflight_tokens(_codex_agent(), rows),
+        }[measure]
+        stored = self._history("output " * 500)
+        sent = [{**{k: v for k, v in row.items() if k != "api_content"}, "content": row.get("api_content", "") or row["content"]}
+                for row in stored]
+        assert "NOTE" in sent[2]["content"]
+
+        assert size(stored) == size(sent)

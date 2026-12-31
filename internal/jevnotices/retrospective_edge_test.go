@@ -46,8 +46,8 @@ func TestRetrospectiveRedirectIsNotFollowed(t *testing.T) {
 	if targetCalls.Load() != 0 {
 		t.Fatalf("redirect was followed %d times", targetCalls.Load())
 	}
-	if redirectCalls.Load() != int32(retrospectiveAttempts) {
-		t.Fatalf("redirector calls = %d, want %d", redirectCalls.Load(), retrospectiveAttempts)
+	if redirectCalls.Load() != int32(decisionsAttempts) {
+		t.Fatalf("redirector calls = %d, want %d", redirectCalls.Load(), decisionsAttempts)
 	}
 	if result.Label != "unknown" || result.Recover || result.Error != "http_302" {
 		t.Fatalf("result = %+v", result)
@@ -68,8 +68,8 @@ func TestRetrospectiveNonSuccessStatusesFailClosed(t *testing.T) {
 			if result.Label != "unknown" || result.Recover || result.Error != want {
 				t.Fatalf("result = %+v, want error %q", result, want)
 			}
-			if calls.Load() != int32(retrospectiveAttempts) {
-				t.Fatalf("requests = %d, want %d", calls.Load(), retrospectiveAttempts)
+			if calls.Load() != int32(decisionsAttempts) {
+				t.Fatalf("requests = %d, want %d", calls.Load(), decisionsAttempts)
 			}
 			if result.Notice != "```\n🔍 Retrospective Intent: failed ("+want+")\n```" {
 				t.Fatalf("notice = %q", result.Notice)
@@ -83,15 +83,15 @@ func TestRetrospectiveOversizedResponseFailsClosed(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		calls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, strings.Repeat(" ", retrospectiveBodyLimit+1))
+		fmt.Fprint(w, strings.Repeat(" ", decisionsBodyLimit+1))
 	}))
 	defer server.Close()
 	result := ClassifyRetrospective(context.Background(), server.Client(), server.URL, retrospectiveRequest())
 	if result.Error != "response_too_large" {
 		t.Fatalf("result = %+v", result)
 	}
-	if calls.Load() != int32(retrospectiveAttempts) {
-		t.Fatalf("requests = %d, want %d", calls.Load(), retrospectiveAttempts)
+	if calls.Load() != int32(decisionsAttempts) {
+		t.Fatalf("requests = %d, want %d", calls.Load(), decisionsAttempts)
 	}
 }
 
@@ -105,8 +105,8 @@ func TestRetrospectiveUnreadableResponseBodyFailsClosed(t *testing.T) {
 	if result.Error != "response_read" {
 		t.Fatalf("result = %+v", result)
 	}
-	if calls.Load() != int32(retrospectiveAttempts) {
-		t.Fatalf("round trips = %d, want %d", calls.Load(), retrospectiveAttempts)
+	if calls.Load() != int32(decisionsAttempts) {
+		t.Fatalf("round trips = %d, want %d", calls.Load(), decisionsAttempts)
 	}
 }
 
@@ -120,8 +120,8 @@ func TestRetrospectiveTransportErrorFailsClosed(t *testing.T) {
 	if result.Label != "unknown" || result.Recover || result.Error != "transport_error" {
 		t.Fatalf("result = %+v", result)
 	}
-	if calls.Load() != int32(retrospectiveAttempts) {
-		t.Fatalf("round trips = %d, want %d", calls.Load(), retrospectiveAttempts)
+	if calls.Load() != int32(decisionsAttempts) {
+		t.Fatalf("round trips = %d, want %d", calls.Load(), decisionsAttempts)
 	}
 }
 
@@ -175,8 +175,8 @@ func TestRetrospectiveSchemaMismatchVariants(t *testing.T) {
 			if result.Label != "unknown" || result.Recover || result.Error != "schema_mismatch" {
 				t.Fatalf("result = %+v", result)
 			}
-			if calls.Load() != int32(retrospectiveAttempts) {
-				t.Fatalf("requests = %d, want %d", calls.Load(), retrospectiveAttempts)
+			if calls.Load() != int32(decisionsAttempts) {
+				t.Fatalf("requests = %d, want %d", calls.Load(), decisionsAttempts)
 			}
 		})
 	}

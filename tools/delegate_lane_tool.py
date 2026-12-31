@@ -351,11 +351,11 @@ def _dispatch_lane_background(
     event classification, and the full receipt rides along as
     ``lane_receipt``.
 
-    A dispatch rejection (pool exhausted, no slot) fails CLEARLY with no work
-    started: an interactive work-start must neither block the turn on an
-    inline run nor execute the lane at all — the caller's retry would
+    A dispatch rejection (the worker could not be started) fails CLEARLY with
+    no work started: an interactive work-start must neither block the turn on
+    an inline run nor execute the lane at all — the caller's retry would
     double-run it. (The finite-session inline fallback lives one level up in
-    :func:`delegate_lane`, keyed on the session, never on pool pressure.)
+    :func:`delegate_lane`, keyed on the session, never on a rejection.)
     """
     from tools import async_delegation as _ad
 
@@ -389,7 +389,6 @@ def _dispatch_lane_background(
         }
 
     from tools import workstart_bridge
-    from tools.delegate_tool import _get_max_async_children
 
     dispatch = _ad.dispatch_background_delegation(
         tool=f"delegate_{spec['name']}",
@@ -402,7 +401,6 @@ def _dispatch_lane_background(
         parent_session_id=routing["parent_session_id"],
         origin_ui_session_id=routing["origin_ui_session_id"],
         origin_session_id=routing["origin_session_id"],
-        max_async_children=_get_max_async_children(),
         note=workstart_bridge.lane_acceptance_note(),
     )
     if dispatch.get("status") == "dispatched":

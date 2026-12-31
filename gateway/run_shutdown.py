@@ -1160,9 +1160,9 @@ class GatewayShutdownMixin:
 
             msg = (
                 f"⚠️ Scheduled job '{job.get('name') or job_id}' was cut short because "
-                f"Hermes is {action}; "
+                f"Mesmer is {action}; "
                 "no result this run. It will run again on schedule, or run it now with "
-                f"`hermes cron run {job.get('name') or job_id}` once Hermes is back."
+                f"`hermes cron run {job.get('name') or job_id}` once Mesmer is back."
             )
             for target in targets:
                 try:

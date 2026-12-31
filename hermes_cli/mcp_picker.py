@@ -78,7 +78,7 @@ def _enable_disable(name: str, *, enable: bool) -> None:
     save_config(cfg)
     _say(
         f"  ✓ '{name}' {'enabled' if enable else 'disabled'}. "
-        "Start a new Hermes session for changes to take effect."
+        "Start a new Mesmer session for changes to take effect."
     )
 
 
@@ -179,7 +179,7 @@ def _print_rows_text(rows: List[_Row]) -> None:
     if future:
         print()
         for name, _, _msg in future:
-            _say(f"  ⚠ '{name}' requires a newer Hermes — run `hermes update` to install this entry.", Colors.YELLOW)
+            _say(f"  ⚠ '{name}' requires a newer Mesmer — run `hermes update` to install this entry.", Colors.YELLOW)
         print()
     print()
 

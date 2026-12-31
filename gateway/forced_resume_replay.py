@@ -647,7 +647,7 @@ def orphan_recovery_row(call: ReplayCall) -> Dict[str, Any]:
     """
     disposition = "unknown" if tool_may_have_side_effect(call.name) else "none"
     content = (
-        "[Orphan recovery: this tool may have executed before Hermes stopped; "
+        "[Orphan recovery: this tool may have executed before Mesmer stopped; "
         "its effect is UNKNOWN. Inspect current state before retrying.]"
         if disposition == "unknown"
         else "[Orphan recovery: this read-only tool did not complete and had no effect.]"

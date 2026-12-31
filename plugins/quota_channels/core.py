@@ -90,8 +90,8 @@ CODEX_RESET_STATUS_AVAILABLE = "available"
 
 STATE_FILENAME = "quota_channels_state.json"
 
-# Dynamic category label prefix: "Models • <ts> • Next: <time>".
-CATEGORY_PREFIX = "Models"
+# Dynamic category label prefix: "Providers • <ts> • Next: <time>".
+CATEGORY_PREFIX = "Providers"
 
 # Quota key -> routing provider slug, used to load per-provider reliability
 # from the ledger shared with existing installations.
@@ -537,56 +537,6 @@ def format_codex_name(
     if resets is not None:
         name += f" \u2022 {format_resets_segment(resets)}"
     return name
-
-
-def parse_kimi_usage(text: str, now_fn: NowFn = time.time) -> Tuple[int, float]:
-    """(remaining, reset_secs) of the displayed ``usage`` limit. Kimi does not
-    state its length; a ``limits`` entry resetting with it is another limit."""
-    try:
-        payload = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise QuotaChannelsError("kimi: invalid usage payload JSON") from exc
-    if not isinstance(payload, dict):
-        raise QuotaChannelsError("kimi: invalid usage payload JSON")
-    usage = payload.get("usage")
-    if not usage:
-        raise QuotaChannelsError(f"no usage object in kimi payload: {text[:200]}")
-    if not isinstance(usage, dict):
-        raise QuotaChannelsError("kimi: invalid usage object in payload")
-    if "remaining" in usage:
-        # legacy shape: a ready-made remaining percentage
-        try:
-            remaining = int(usage["remaining"])
-        except (TypeError, ValueError) as exc:
-            raise QuotaChannelsError("kimi: invalid remaining in usage payload") from exc
-    else:
-        # current shape: no `remaining`, derive it from limit/used (numbers or
-        # numeric strings). used beyond the limit clamps to 0% left.
-        try:
-            limit = float(usage["limit"])
-            used = float(usage["used"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise QuotaChannelsError("kimi: invalid limit/used in usage payload") from exc
-        if not (math.isfinite(limit) and math.isfinite(used)) or limit <= 0:
-            raise QuotaChannelsError("kimi: invalid limit/used in usage payload")
-        remaining = min(100, max(0, round((limit - used) / limit * 100)))
-    reset_raw = usage.get("resetTime")
-    if not isinstance(reset_raw, str):
-        raise QuotaChannelsError("kimi: invalid resetTime in usage payload")
-    try:
-        if reset_raw.endswith("Z"):
-            reset_raw = reset_raw[:-1] + "+00:00"
-        reset_at = datetime.fromisoformat(reset_raw)
-    except ValueError as exc:
-        raise QuotaChannelsError("kimi: invalid resetTime in usage payload") from exc
-    if reset_at.tzinfo is None or reset_at.utcoffset() is None:
-        raise QuotaChannelsError("kimi: invalid resetTime in usage payload")
-    now = datetime.fromtimestamp(now_fn(), tz=timezone.utc)
-    try:
-        reset_secs = max(0.0, (reset_at - now).total_seconds())
-    except TypeError as exc:
-        raise QuotaChannelsError("kimi: invalid resetTime in usage payload") from exc
-    return remaining, reset_secs
 
 
 def format_kimi_name(remaining: int, reset_secs: float) -> str:
@@ -1433,7 +1383,9 @@ def _kimi_quota_metrics(
     status, text = fetch_kimi_usage(key, http_fn=http_fn)
     if status != 200:
         raise QuotaChannelsError(f"kimi usage endpoint returned {status}: {text[:200]}")
-    return parse_kimi_usage(text, now_fn=now_fn)
+    from plugins.quota_channels import modelaccounts
+
+    return modelaccounts.read_kimi_quota(text, now_fn)
 
 
 def fetch_anthropic_usage(
@@ -1849,7 +1801,7 @@ def quota_display_ranks(
     """Display rank per quota key: ascending rank = display order (best first).
 
     The quota_channels ordering policy, expressed as a single ascending sort
-    key for plan_position_moves: healthy entries by descending
+    key for sort_voice_channels: healthy entries by descending
     score_provider() (quota_frac * 168/hours_remaining, plus one full wallet
     per pending usage-limit reset on its own expiry clock, all times the
     uptime factors from the shared reliability ledger), entries the shared
@@ -1897,30 +1849,6 @@ def quota_display_ranks(
     return ranks
 
 
-def plan_position_moves(
-    entries: Sequence[Tuple[str, str, float]],
-    guild_channels: Sequence[Mapping[str, Any]],
-) -> List[dict]:
-    ordered = sorted(entries, key=lambda item: item[2])
-    channel_ids = {cid for _, cid, _ in entries}
-    positions: Dict[str, Any] = {}
-    for channel in guild_channels:
-        cid = channel.get("id")
-        if cid in channel_ids:
-            positions[cid] = channel.get("position")
-    if len(positions) != len(entries):
-        raise QuotaChannelsError(
-            f"expected {len(entries)} quota voice channels in guild, "
-            f"found {len(positions)}"
-        )
-    slots = sorted(positions.values())
-    moves: List[dict] = []
-    for (_, cid, _), slot in zip(ordered, slots):
-        if positions[cid] != slot:
-            moves.append({"id": cid, "position": slot})
-    return moves
-
-
 def apply_position_moves(
     guild_id: str,
     moves: Sequence[dict],
@@ -1953,6 +1881,8 @@ def sort_voice_channels(
     headers: dict,
     http_fn: HttpFn = default_http,
 ) -> bool:
+    from plugins.quota_channels.modelaccounts import plan_row_moves
+
     req = urllib.request.Request(
         f"https://discord.com/api/v10/guilds/{config['guild_id']}/channels",
         headers=headers,
@@ -1966,7 +1896,7 @@ def sort_voice_channels(
         guild_channels = json.loads(text)
     except json.JSONDecodeError as exc:
         raise QuotaChannelsError("discord: invalid guild channels response JSON") from exc
-    moves = plan_position_moves(entries, guild_channels)
+    moves = plan_row_moves(config["category_id"], entries, guild_channels)
     return apply_position_moves(
         config["guild_id"], moves, headers, http_fn=http_fn
     )
@@ -2146,6 +2076,7 @@ def _legacy_quota_tick(
     (provider_results, sorted_channels, last_quota_success).
     """
     from plugins.quota_channels import zai_wallets
+    from plugins.quota_channels.modelaccounts import reorder_rows
 
     provider_results: Dict[str, Any] = {}
     sorted_channels = False
@@ -2366,9 +2297,7 @@ def _legacy_quota_tick(
                     entries.append((label, channel_id, _NEVER_SCORED_RANK))
                 else:
                     entries.append((label, channel_id, ranks[key]))
-            sorted_channels = sort_voice_channels(
-                config, entries, headers, http_fn=http_fn
-            )
+            sorted_channels = reorder_rows(config, entries, headers, http_fn)
 
         if successes:
             last = save_state(

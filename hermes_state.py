@@ -523,12 +523,12 @@ _SESSION_DB_CONSEQUENCE = "Sessions will not be saved until this is fixed."
 _NETWORK_DRIVE_HINT = " If the database lives on a network drive, move it to a local disk."
 _NETWORK_DRIVE_GLOSS = "the session database could not be opened; it may be on a network or unsupported drive"
 _NETWORK_DRIVE_ACTION = (
-    "Move it to a local disk (`hermes {profile_arg}doctor` shows where it is), then start Hermes again."
+    "Move it to a local disk (`hermes {profile_arg}doctor` shows where it is), then start Mesmer again."
 )
 
 
 def format_session_db_unavailable(
-    prefix: str = "Hermes can't open its session history right now",
+    prefix: str = "Mesmer can't open its session history right now",
     *,
     details: bool = False,
 ) -> str:
@@ -1120,7 +1120,7 @@ def _ensure_test_isolation(db_path: Path) -> None:
         if _is_production_state_db(resolved, root):
             raise RuntimeError(
                 "live-system guard: test attempted to open production "
-                f"state.db at {resolved} (under real Hermes root {root}). "
+                f"state.db at {resolved} (under real Mesmer root {root}). "
                 "Tests must run against a temporary HERMES_HOME — pass an "
                 "explicit tmp db_path or let the hermetic conftest redirect "
                 "HERMES_HOME. If this test genuinely needs the live "
@@ -2256,7 +2256,7 @@ def preflight_db_writability(
         )
         raise sqlite3.OperationalError(
             f"{db_label} is not writable: {kind} {p} is read-only for this "
-            f"user. Hermes needs read-write access to open the database. "
+            f"user. Mesmer needs read-write access to open the database. "
             f"Fix with: chmod u+rw{'x' if is_dir else ''} '{p}'"
             f" (files owned by another user may need sudo/chown).{wal_note}"
         )
@@ -4095,7 +4095,7 @@ class SessionDB(
         qpath = quarantine_invalid_state_db(self.db_path, already_locked=already_locked)
         where = f"moved aside to {qpath}" if qpath else "left in place (it could not be moved aside)"
         msg = (
-            f"state.db was empty or damaged ({zsize} bytes) and has been {where}; Hermes started with a "
+            f"state.db was empty or damaged ({zsize} bytes) and has been {where}; Mesmer started with a "
             "fresh, empty session database. To bring old sessions back, run "
             f"`hermes sessions recover --source {qpath or self.db_path} --inspect-only`, or restore a "
             "snapshot with `/snapshot list` then `/snapshot restore <id>` (terminal `hermes` chat only)."
@@ -4920,7 +4920,7 @@ class SessionDB(
                     # Patience exhausted — say what actually happened so the
                     # surfaced error doesn't read as disk/permission damage.
                     raise sqlite3.OperationalError(
-                        f"database is locked (another Hermes process held the "
+                        f"database is locked (another Mesmer process held the "
                         f"state.db write lock for over {patience_s:.0f}s — "
                         "likely a long maintenance operation such as VACUUM, "
                         "a large WAL checkpoint, or an older pre-update "
@@ -13843,17 +13843,19 @@ class SessionDB(
     def has_platform_message_id(
         self, session_id: str, platform_message_id: str
     ) -> bool:
-        """Check if a message with the given platform_message_id exists.
+        """Check if the conversation still holds a message with this platform_message_id.
 
         Uses the idx_messages_platform_msg_id partial index for efficient
         lookup. Used by the gateway's transient-failure dedupe guard (#47237)
         to skip re-persisting a user message that was already saved on a
-        prior retry of the same inbound platform message.
+        prior retry of the same inbound platform message. A rewound row
+        (active=0, compacted=0) is gone from the conversation, so it does not count.
         """
         with self._read_ctx() as conn:
             cursor = conn.execute(
                 "SELECT 1 FROM messages "
-                "WHERE session_id = ? AND platform_message_id = ? LIMIT 1",
+                "WHERE session_id = ? AND platform_message_id = ? "
+                "AND (active = 1 OR compacted = 1) LIMIT 1",
                 (session_id, platform_message_id),
             )
             return cursor.fetchone() is not None
@@ -14797,6 +14799,11 @@ class SessionDB(
                 (key, value),
             )
         self._execute_write(_do)
+
+    def replace_meta(self, key: str, old: str, new: str) -> bool:
+        """Write *new* only if the stored value is still *old*. False: another writer was first."""
+        return self._execute_write(lambda conn: conn.execute(
+            "UPDATE state_meta SET value = ? WHERE key = ? AND value = ?", (new, key, old)).rowcount) == 1
 
     def list_meta_prefix(self, prefix: str) -> List[Tuple[str, str]]:
         """Return ``[(key, value), ...]`` for state_meta keys with ``prefix``.

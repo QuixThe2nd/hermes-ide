@@ -11,6 +11,7 @@ Covers:
 
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import sys
@@ -535,6 +536,33 @@ def test_bump_marker_attempts_handles_missing_and_corrupt_bodies(tmp_path):
 
     m.write_text('{"attempts": 2}', encoding="utf-8")
     assert ir.bump_marker_attempts(m) == 3
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_core_install_runs_with_stdout_on_stderr(tmp_path, monkeypatch, capfd, fails):
+    from hermes_cli import _install_repair as ir
+
+    targets = []
+
+    def install(cmd, *, env, root):
+        targets.append(cmd[-1])
+        print("print noise", flush=True)
+        os.write(1, b"child noise\n")
+        if fails:
+            raise subprocess.CalledProcessError(1, cmd)
+
+    monkeypatch.setattr(er, "_run_ensurepip", lambda root: None)
+    monkeypatch.setattr(ir, "_run_install_cmd", install)
+
+    with pytest.raises(subprocess.CalledProcessError) if fails else contextlib.nullcontext():
+        ir.run_core_install(tmp_path)
+    print("protocol print", flush=True)
+    os.write(1, b"protocol fd\n")
+
+    assert targets == ([".[all]", "."] if fails else [".[all]"])
+    out, err = capfd.readouterr()
+    assert out == "protocol print\nprotocol fd\n"
+    assert err.count("print noise\nchild noise\n") == len(targets)
 
 
 

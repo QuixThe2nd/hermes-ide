@@ -190,6 +190,7 @@ def _prepend_corruption_marker(tool_msg: dict, marker: str) -> None:
         except TypeError:
             existing = str(existing)
     tool_msg["content"] = f"{marker}\n{existing}" if existing else marker
+    drop_stale_api_content(tool_msg)
 
 
 def _find_tool_result(messages: list, start: int, tool_call: dict) -> Optional[dict]:

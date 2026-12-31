@@ -122,8 +122,9 @@ class TestEstimateMessagesTokensRough:
         """Only a sidecar shape the wire actually substitutes may displace content.
 
         ``substitute_api_content()`` overwrites ``content`` only for a
-        non-empty STRING sidecar on a user/assistant row; every other shape
-        is popped and discarded, leaving the clean ``content`` on the wire.
+        non-empty STRING sidecar, and on a tool row only when ``content`` is
+        a string too; every other shape is popped and discarded, leaving the
+        clean ``content`` on the wire.
         The shadow must mirror that guard — substituting unconditionally
         would drop the real content from the estimate and UNDERcount, which
         is the dangerous direction (compaction fires too late and the turn
@@ -136,9 +137,9 @@ class TestEstimateMessagesTokensRough:
             msg = {"role": "user", "content": body, "api_content": bad_sidecar}
             assert estimate_messages_tokens_rough([msg]) >= baseline, bad_sidecar
 
-        # Same for a role the substitution never applies to.
-        tool_row = {"role": "tool", "content": body, "api_content": "ignored"}
-        assert estimate_messages_tokens_rough([tool_row]) >= baseline
+        # Same for a role the substitution never applies to, and for a tool result made of blocks.
+        for row in ({"role": "system", "content": body}, {"role": "tool", "content": [{"type": "text", "text": body}]}):
+            assert estimate_messages_tokens_rough([{**row, "api_content": "ignored"}]) >= baseline, row["role"]
 
     def test_image_stripping_survives_shadow_extraction(self):
         """Non-regression for the ``_wire_message_shadow()`` extraction.

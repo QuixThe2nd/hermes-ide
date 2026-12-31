@@ -16,12 +16,6 @@ from pathlib import Path
 
 from hermes_state_dbfile import _is_ephemeral_port_zero_backend
 
-# Cmdline substrings identifying the long-lived server (``serve`` = the headless name Desktop
-# spawns; reaped on update for the same reason).
-_DASHBOARD_PATTERNS = tuple(
-    f"{launcher} {cmd}"
-    for cmd in ("dashboard", "serve")
-    for launcher in ("hermes", "hermes_cli.main", "hermes_cli/main.py"))
 _PS_RUN_KWARGS = dict(capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
@@ -49,6 +43,20 @@ def _iter_process_table() -> list[tuple[int, str]]:
     return rows
 
 
+def _runs_backend(pid: int, command: str) -> bool:
+    """Whether *pid*, shown by ``ps`` as *command*, runs ``serve``/``dashboard``.
+
+    When the text matches only as a path containing spaces, the real argument list decides. Arguments that
+    cannot be read mean no: killing someone else's process is worse than missing a stale server.
+    """
+    from hermes_cli.process_identity import _hermes_holder_subcommand
+    kinds = ("serve", "dashboard")
+    if _hermes_holder_subcommand(command) not in kinds:
+        return False
+    return (_hermes_holder_subcommand(command.split()) in kinds
+            or _hermes_holder_subcommand(_pid_argv(pid) or []) in kinds)
+
+
 def _scan_dashboard_processes(*, exclude_pids: set[int] | None = None) -> list[tuple[int, str]]:
     """``(pid, cmdline)`` of running ``dashboard``/``serve`` processes; empty on any scan error.
 
@@ -64,12 +72,11 @@ def _scan_dashboard_processes(*, exclude_pids: set[int] | None = None) -> list[t
     """
     skip = {os.getpid(), *(exclude_pids or ())}
     try:
-        found = [(pid, cmd) for pid, cmd in _iter_process_table()
-                 if pid not in skip and any(p in cmd for p in _DASHBOARD_PATTERNS)]
+        found = [(pid, cmd) for pid, cmd in _iter_process_table() if pid not in skip and _runs_backend(pid, cmd)]
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         return []
-    # Spawn-ledger augmentation: substring patterns miss profiled launches (`hermes --profile p
-    # serve`); the ledger holds live-verified pids. Unavailable ledger → scan-only.
+    # Spawn-ledger augmentation: ``ps`` text can hide the subcommand (a rewritten process title); the
+    # ledger holds live-verified pids. Unavailable ledger → scan-only.
     with contextlib.suppress(Exception):
         # Every serve/ dashboard registers itself in the machine spawn ledger at startup with live-verified
         # (pid, create_time), so ledger rows are positive identity, not argv guessing. Add any live ledger
@@ -270,12 +277,12 @@ def _exclude_pids_from_env() -> set[int]:
 
 
 #: Executables that only *carry* a hermes command line. A process headed by one of these
-#: never serves traffic itself; when its argv matches the dashboard patterns it is a
+#: never serves traffic itself; when its argv runs a dashboard/serve command it is a
 #: wrapper around the command (``bash -c 'hermes dashboard --stop'``), not a backend.
 _WRAPPER_HEAD_COMMANDS = frozenset({
     "ash", "bash", "csh", "dash", "fish", "ksh", "sh", "tcsh", "zsh",
-    "env", "nohup", "nice", "stdbuf", "timeout", "watch", "xargs",
-    "screen", "tmux", "sudo",
+    "arch", "caffeinate", "env", "nohup", "nice", "setsid", "stdbuf", "timeout", "watch", "xargs",
+    "screen", "tmux", "doas", "sudo", "uv",
 })
 
 
@@ -311,35 +318,29 @@ def _caller_ancestor_pids() -> set[int]:
     return ancestors
 
 
-def _argv_head_command(pid: int) -> str | None:
-    """Basename of *pid*'s first argv token, best-effort; ``None`` when unreadable."""
-    try:
+def _pid_argv(pid: int) -> list[str] | None:
+    """Real argument list of *pid* (psutil, then /proc); ``None`` when unreadable."""
+    with contextlib.suppress(Exception):
         import psutil
-
-        argv = psutil.Process(pid).cmdline()
-        if argv:
-            return os.path.basename(str(argv[0]))
-    except Exception:
-        pass
+        return psutil.Process(pid).cmdline()
     try:
         raw = Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
         return None
-    head = raw.split(b"\x00", 1)[0].decode("utf-8", "replace")
-    return head.rsplit("/", 1)[-1] or None
+    return raw.decode("utf-8", "replace").rstrip("\0").split("\0")
 
 
 def _is_caller_wrapper_shell(pid: int, ancestors: set[int]) -> bool:
     """True when *pid* is a caller ancestor headed by a wrapper executable.
 
-    Root selection is a substring match, so the shell a ``--stop`` was typed into (or a
-    ``bash -c 'hermes dashboard --stop'`` wrapper) matches on its own argv. Ancestor alone
-    is not a spare: the backend hosting a shell-escaped TUI is also the caller's ancestor
-    and must stay stoppable — only a wrapper-headed ancestor is spared.
+    A second guard: the scan does not select wrappers. Ancestor alone is not a spare: the
+    backend hosting a shell-escaped TUI is also the caller's ancestor and must stay
+    stoppable — only a wrapper-headed ancestor is spared.
     """
     if pid not in ancestors:
         return False
-    return (_argv_head_command(pid) or "") in _WRAPPER_HEAD_COMMANDS
+    argv = _pid_argv(pid)
+    return bool(argv) and os.path.basename(argv[0]) in _WRAPPER_HEAD_COMMANDS
 
 
 
@@ -650,7 +651,7 @@ def _is_desktop_local_serve_cmdline(command: str) -> bool:
     """
     from hermes_cli.process_identity import _hermes_holder_subcommand
     # Canonical token matcher, never argv substrings: ``chat --preserve-cache`` contains "serve" and
-    # ``vim notes about hermes serve`` contains both markers — this predicate decides a kill.
+    # ``vim notes about hermes serve`` names the whole command — this predicate decides a kill.
     if _hermes_holder_subcommand(command) != "serve":
         return False
     tokens = command.lower().split()
@@ -902,8 +903,7 @@ def _find_stale_dashboard_pids(*, exclude_pids: set[int] | None = None,
         _scan_dashboard_processes,
     )
     pids = [pid for pid, _cmd in _scan_dashboard_processes(exclude_pids=exclude_pids)]
-    # The argv substring scan also selects the caller's own wrapper shell (``bash -c
-    # 'hermes dashboard --stop'``); killing it takes down the invoking terminal.
+    # Never the shell this command was typed into: killing it takes down the invoking terminal.
     ancestors = _caller_ancestor_pids()
     pids = [pid for pid in pids if not _is_caller_wrapper_shell(pid, ancestors)]
     return _pids_owned_by_hermes_home(pids, scope_home) if scope_home else pids
@@ -911,13 +911,9 @@ def _find_stale_dashboard_pids(*, exclude_pids: set[int] | None = None,
 
 def _parse_dashboard_runtime(command: str) -> tuple[str, str, int] | None:
     """Best-effort parse of a dashboard/server cmdline into mode, host, and port."""
-    mode = None
-    for candidate in ("dashboard", "serve"):
-        patterns = (f"hermes {candidate}", f"hermes_cli.main {candidate}", f"hermes_cli/main.py {candidate}")
-        if any(pattern in command for pattern in patterns):
-            mode = candidate
-            break
-    if mode is None:
+    from hermes_cli.process_identity import _hermes_holder_subcommand
+    mode = _hermes_holder_subcommand(command)
+    if mode not in ("dashboard", "serve"):
         return None
 
     port = 9119
@@ -1140,7 +1136,12 @@ def _loaded_launchd_backend_jobs(
             if not label or not isinstance(args, list) or not args:
                 continue
             argv = [str(a) for a in args]
-            if _parse_dashboard_runtime(shlex.join(argv)) is None:
+            # The backend may sit inside a wrapper (``/bin/sh -c "exec hermes serve"``), so look at every
+            # word behind one. A mere mention is harmless here: this only picks which jobs launchctl is asked
+            # about, and ``_launchd_job_owning_backend`` needs the job's live PID or exact argv to claim a PID.
+            words = " ".join(argv).split()
+            starts = range(len(words)) if os.path.basename(argv[0]) in _WRAPPER_HEAD_COMMANDS else (0,)
+            if not any(_parse_dashboard_runtime(" ".join(words[i:])) for i in starts):
                 continue
             domains = ("system",) if kind == "daemon" else (f"gui/{uid}", f"user/{uid}")
             for domain in domains:

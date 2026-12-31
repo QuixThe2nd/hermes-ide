@@ -29,7 +29,7 @@ logger = logging.getLogger("gateway.run")
 # A failed /update leaves the previous version running; the full pip/git log stays on the host
 # (`hermes update` re-runs it in the terminal) and only a short tail is quoted in chat.
 _UPDATE_FAILED_NOTICE = (
-    "❌ Hermes update failed; the previous version is still running. Run `hermes update` on the "
+    "❌ Mesmer update failed; the previous version is still running. Run `hermes update` on the "
     "host to see the full error, or try /update again later.")
 
 
@@ -609,7 +609,7 @@ class GatewayNotificationsMixin:
                 with _log_suppressed(logging.WARNING, "Update final notification failed: %s"):
                     exit_code = self._update_exit_code(paths)
                     await target.send(
-                        "✅ Hermes update finished." if exit_code == 0 else _UPDATE_FAILED_NOTICE
+                        "✅ Mesmer update finished." if exit_code == 0 else _UPDATE_FAILED_NOTICE
                     )
                     logger.info("Update finished (exit=%s), notified %s", exit_code, session_key)
                 self._clear_update_markers(paths, session_key)
@@ -636,7 +636,7 @@ class GatewayNotificationsMixin:
             paths.exit_code.write_text("124", encoding="utf-8")
             await _flush_buffer()
             with suppress(Exception):
-                await target.send("❌ Hermes update timed out after 30 minutes.")
+                await target.send("❌ Mesmer update timed out after 30 minutes.")
             self._clear_update_markers(paths, session_key)
 
     async def _send_update_notification(self) -> bool:
@@ -686,7 +686,7 @@ class GatewayNotificationsMixin:
                 from tools.ansi_strip import strip_ansi
                 output = strip_ansi(output).strip()
                 if exit_code == 0:
-                    msg = "✅ Hermes update finished successfully."
+                    msg = "✅ Mesmer update finished successfully."
                     if output:
                         msg = f"{msg}\n\n```\n{_update_output_tail(output, 3500)}\n```"
                 else:
@@ -923,7 +923,7 @@ class GatewayNotificationsMixin:
         """
         delivered: set[tuple[str, str, Optional[str]]] = set()
         skipped = skip_targets or set()
-        message = "♻️ Gateway online — Hermes is back and ready."
+        message = "♻️ Gateway online — Mesmer is back and ready."
         any_channel = any(
             (cfg.notification_channel and cfg.notification_channel.chat_id)
             for cfg in self.config.platforms.values()
@@ -1084,7 +1084,8 @@ class GatewayNotificationsMixin:
             )
         return SessionSource(
             platform=platform, chat_id=chat_id, chat_type=chat_type, thread_id=_opt("thread_id"),
-            user_id=_opt("user_id"), user_name=_opt("user_name"), scope_id=scope_id, profile=profile,
+            user_id=_opt("user_id") or derived.get("user_id"), user_name=_opt("user_name"),
+            scope_id=scope_id, profile=profile,
         )
 
     async def _drain_watch_notifications(self, completion_queue) -> None:
@@ -1203,7 +1204,12 @@ class GatewayNotificationsMixin:
             _transport = None
         if _transport is not None:
             return _transport.adapter
-        return next((a for p, a in adapters.items() if p.value == platform_name), None)
+        found = next((a for p, a in adapters.items() if p.value == platform_name), None)
+        if found is None and platform_name == Platform.WEBHOOK.value:
+            # The primary's listener serves every profile (``/p/<profile>/webhooks``) and holds no bot of its
+            # own: it answers through the adapters of the source's profile.
+            found = self.adapters.get(Platform.WEBHOOK)
+        return found
 
     async def _inject_watch_notification(
         self, synth_text: str, evt: dict, *, raise_not_accepted: bool = False,
@@ -1228,6 +1234,8 @@ class GatewayNotificationsMixin:
                     raw_sid,
                 )
                 return False
+            if raise_not_accepted:
+                raise WakeNotAccepted("it has no routing metadata", "drop")
             logger.warning(
                 "Dropping watch notification with no routing metadata for process %s",
                 evt.get("session_id", "unknown"),
@@ -1293,21 +1301,25 @@ class GatewayNotificationsMixin:
             if evt.get("type") == "async_delegation":
                 from tools.process_registry_notifications import delegation_receipt
                 synth_event._goal_results = [delegation_receipt(evt), *evt.get("_sibling_receipts", ())]
+            # Post-restart routing caches are cold (they warm only on inbound). Relay: replies would egress
+            # without tenant discriminators and be declined by the connector. Webhook: the reply would have no
+            # destination, so this refuses the event when none can be found.
+            _prime = getattr(adapter, "prime_routing_cache", None)
+            if callable(_prime):
+                _prime(synth_event)
             logger.info(
                 "Watch pattern notification — injecting for %s chat=%s thread=%s",
                 platform_name, source.chat_id, source.thread_id,
             )
-            # Relay egress priming: post-restart routing caches are cold (they warm only on inbound), so
-            # replies would egress without tenant discriminators and be declined by the connector.
-            _prime = getattr(adapter, "prime_routing_cache", None)
-            if callable(_prime):
-                _prime(synth_event)
             await admit_internal_event(adapter, synth_event)
             return True
-        except WakeNotAccepted:
-            # Durable callers refund the claim; ordinary watch callers just requeue.
+        except WakeNotAccepted as exc:
+            # Durable callers settle the claim; ordinary watch callers just requeue.
             if raise_not_accepted:
                 raise
+            if exc.settle_as == "drop":
+                logger.warning("Dropping watch notification for process %s: %s", evt.get("session_id", "unknown"), exc)
+                return None
             return False
         except Exception as e:
             logger.error("Watch notification injection error: %s", e)
@@ -1427,7 +1439,10 @@ class GatewayNotificationsMixin:
             if adapter is not None and adapter_supports_push(adapter):
                 return False
         if adapter is None:
-            return False
+            # Malformed for good, not an unavailable owner: go on, so that the injection ends it.
+            from gateway.run import _parse_session_key
+            session_key = str(evt.get("session_key") or "")
+            return source is None and session_key.startswith("agent:") and _parse_session_key(session_key) is None
         if not adapter_supports_push(adapter):
             ensure = getattr(adapter, "_ensure_session_db", None)
             try:
@@ -1574,9 +1589,17 @@ class GatewayNotificationsMixin:
             # An accepted event took the settlement along and closes it when its turn starts.
             operation = None if settlement.claims and "_settlement" not in evt else "complete"
             return True
-        except WakeNotAccepted:
-            operation = "defer"
-            return False
+        except WakeNotAccepted as exc:
+            operation = exc.settle_as
+            # Something has to end the retries of a wrong route: the attempts of a claimed row do, and so does
+            # the registry when it forgets a finished process. An interim notice has neither.
+            if operation == "defer" or (
+                    operation == "release" and (settlement.claims or evt.get("type") == "completion")):
+                return False
+            names = ", ".join(unit for unit, _claim_id in settlement.claims)
+            logger.warning("Dropping background result %s: %s (it remains queryable).",
+                           names or evt.get("delegation_id") or evt.get("session_id") or "<unknown>", exc)
+            return None
         finally:
             if operation:
                 settlement.close(operation)

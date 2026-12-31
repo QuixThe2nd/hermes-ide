@@ -3,10 +3,12 @@ package modelaccounts
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 const probeTestKey = "sk-litellm-admin-TESTKEY"
@@ -46,6 +48,23 @@ func TestCheckQuotaEndpointOK(t *testing.T) {
 	}
 }
 
+// The endpoint relays Kimi's own fields, and the probe reports the reading the
+// tick would show: here a spent month behind an untouched `usage`.
+func TestCheckQuotaEndpointReadsRelayedUsage(t *testing.T) {
+	body := `{"usage": {"remaining": "100", "resetTime": "2030-01-02T00:00:00Z"},
+		"usages": {"limit_month_total": {"used_ratio": 1, "reset_time": "2030-01-09T00:00:00Z"}}, "route_id": "dep-kimi-1"}`
+	srv := probeServer(t, 200, body, nil)
+	defer srv.Close()
+	probe := CheckQuotaEndpoint(context.Background(), nil, srv.URL, "dep-kimi-1", probeTestKey)
+	if probe.Verdict != ProbeOK || probe.Remaining != 0 {
+		t.Fatalf("probe = %+v, want ok with 0 left", probe)
+	}
+	want := time.Until(time.Date(2030, 1, 9, 0, 0, 0, 0, time.UTC)).Seconds()
+	if math.Abs(probe.ResetSeconds-want) > 60 {
+		t.Fatalf("reset = %v, want about %v", probe.ResetSeconds, want)
+	}
+}
+
 func TestCheckQuotaEndpointVerdicts(t *testing.T) {
 	// The 422 row carries the exact body FastAPI 0.136 produced in the live
 	// regression: every request to the mounted endpoint answered with it.
@@ -63,6 +82,9 @@ func TestCheckQuotaEndpointVerdicts(t *testing.T) {
 		{"wiring broken 405", 405, `{"detail":"Method Not Allowed"}`, ProbeWiringBroken},
 		{"bad payload json", 200, `not json`, ProbeBadPayload},
 		{"bad payload missing fields", 200, `{"remaining": 92}`, ProbeBadPayload},
+		{"bad payload usage", 200, `{"usage": {"note": "` + probeTestKey + `"}, "route_id": "dep-kimi-1"}`, ProbeBadPayload},
+		{"bad payload empty usage", 200, `{"usage": {}, "note": "` + probeTestKey + `"}`, ProbeBadPayload},
+		{"bad payload usage route echo", 200, `{"usage": {"remaining": 1, "resetTime": "2030-01-01T00:00:00Z"}, "route_id": "other"}`, ProbeBadPayload},
 		{"bad payload route echo", 200, `{"remaining": 92, "reset_seconds": 1, "route_id": "other"}`, ProbeBadPayload},
 		{"unexpected status", 500, `{"error":"boom"}`, ProbeTransportError},
 	}

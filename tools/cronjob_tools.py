@@ -452,7 +452,7 @@ def _manual_run_completion(
 def _try_dispatch_background_run(
     job: Dict[str, Any], session_id: Optional[str] = None, extra_prompt: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Claim ``job`` now, then fire it on the async-delegation daemon executor.
+    """Claim ``job`` now, then fire it in the background on the async-delegation rail.
 
     A manual ``cronjob(action='run')`` used to execute the job synchronously
     on the calling agent's tool thread. A cron job is a full agent run that
@@ -461,8 +461,8 @@ def _try_dispatch_background_run(
     between loop iterations) and serial (a batch of runs executed one by one).
 
     This dispatches the run like ``delegate_agent``'s background mode: the tool
-    returns immediately with a handle, the run executes on the shared async
-    daemon executor, and a ``type="async_delegation"`` completion event
+    returns immediately with a handle, the run executes on its own daemon
+    thread, and a ``type="async_delegation"`` completion event
     re-enters the conversation as a fresh turn when the job finishes — riding
     the existing completion-queue rail (CLI drain + gateway watcher), which
     keeps message-role alternation legal and the prompt cache intact.
@@ -484,8 +484,8 @@ def _try_dispatch_background_run(
         ``{"claimed": True, "dispatched": True, "delegation_id": ...}`` —
         run is executing in the background.
         ``{"claimed": True, "dispatched": False, "success": ..., "error": ...}``
-        — dispatch pool was at capacity; the run executed inline (the claim
-        was already taken and must not be stranded).
+        — the background run could not be started; it executed inline (the
+        claim was already taken and must not be stranded).
     """
     job_id = job["id"]
     job_name = str(job.get("name") or job_id)
@@ -543,12 +543,6 @@ def _try_dispatch_background_run(
         result["dispatched"] = False
         return result
 
-    try:
-        from tools.delegate_tool import _get_max_async_children
-        max_async = _get_max_async_children()
-    except Exception:
-        max_async = 3
-
     started_at = time.time()
     # Scheduler's own normalizer (falsy -> "local", list -> comma string) on the claimed snapshot.
     from cron.scheduler import _normalize_deliver_value
@@ -564,14 +558,13 @@ def _try_dispatch_background_run(
                  "fresh cron session; this block reports its outcome."),
         toolsets=None, role="cron_run", model=job.get("model"), session_key=session_key,
         parent_session_id=str(session_id) if session_id else None, runner=_runner,
-        origin_ui_session_id=origin_ui_session_id, origin_session_id=origin_session_id,
-        max_async_children=max_async)
+        origin_ui_session_id=origin_ui_session_id, origin_session_id=origin_session_id)
     if dispatch.get("status") == "dispatched":
         return {"claimed": True, "dispatched": True, "delegation_id": dispatch.get("delegation_id")}
 
-    # Pool at capacity (or submit failure): the claim is already taken and must not be stranded.
+    # Nothing was started: the claim is already taken and must not be stranded.
     logger.info(
-        "cronjob run: background pool unavailable (%s); running job '%s' inline.",
+        "cronjob run: background dispatch failed (%s); running job '%s' inline.",
         dispatch.get("error", "rejected"), job_name)
     result = _run_claimed_job(job, extra_prompt=extra_prompt)
     result["dispatched"] = False

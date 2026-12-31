@@ -247,7 +247,7 @@
       "names": {
         "111": "Alice"
       },
-      "want": "Hermes"
+      "want": "Mesmer"
     },
     {
       "name": "title: whitespace collapses",
@@ -283,7 +283,7 @@
       "bot_id": "222",
       "bot_name": "Hermes",
       "names": {},
-      "want": "Hermes"
+      "want": "Mesmer"
     },
     {
       "name": "title: hostile later display name is sanitized",
@@ -332,7 +332,7 @@
       "bot_id": "222",
       "bot_name": "Hermes",
       "names": {},
-      "want": "Hermes"
+      "want": "Mesmer"
     },
     {
       "name": "body: raw tokens are never deleted, so text cannot join into a forged token",
@@ -416,7 +416,7 @@
       "bot_id": "222",
       "bot_name": "Hermes",
       "names": {},
-      "want": "Hermes"
+      "want": "Mesmer"
     },
     {
       "name": "body: the id suffix separates a name from the text that follows",

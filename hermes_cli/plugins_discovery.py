@@ -192,7 +192,7 @@ def gate_manifest(
     # Relay lifecycle is core-owned; an old plugin copy would compete for its registries.
     if names & LEGACY_RELAY_PLUGIN_KEYS:
         error = (
-            "removed — Relay lifecycle is owned by Hermes core; configure "
+            "removed — Relay lifecycle is owned by Mesmer core; configure "
             f"{RELAY_PLUGINS_CONFIG_ENV} instead"
         )
         return _placeholder(error, logging.WARNING, "Refusing to load removed Hermes Relay plugin '%s'; %s", error)

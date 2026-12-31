@@ -92,7 +92,7 @@ gateway:
     header:                "**디버그 보고서가 업로드되었습니다:**"
     auto_delete:           "⏱ 페이스트는 6시간 후 자동 삭제됩니다."
     full_logs_hint:        "전체 로그 업로드는 CLI에서 `hermes debug share`를 사용하세요."
-    share_hint:            "지원을 받으려면 이 링크를 Hermes 팀과 공유하세요."
+    share_hint:            "지원을 받으려면 이 링크를 Mesmer 팀과 공유하세요."
 
   goal:
     unavailable:           "이 세션에서는 목표 기능을 사용할 수 없습니다."
@@ -104,7 +104,7 @@ gateway:
     set:                   "⊙ 목표 설정됨 ({budget}회 예산): {goal}\n목표가 완료되거나, 일시정지/삭제하거나, 예산이 소진될 때까지 계속 작업하겠습니다.\n제어: /goal status · /goal pause · /goal resume · /goal clear"
 
   help:
-    header:                "📖 **Hermes 명령**\n"
+    header:                "📖 **Mesmer 명령**\n"
     skill_header:          "\n⚡ **스킬 명령** ({count}개 활성):"
     more_use_commands:     "\n... 외 {count}개 더. 전체 목록은 `/commands`로 확인하세요."
 
@@ -163,7 +163,7 @@ gateway:
 Use quotes around titles with spaces, for example: `/resume \"Project A Plan\"`."
     matrix_no_named_sessions: "No named sessions found for this Matrix room.
 Use `/title My Session` to name the current room session, `/resume --all` to list all Matrix sessions, or `/resume --cross-room <session name>` to explicitly cross room boundaries."
-    matrix_blocked_no_origin: "⚠️ Matrix /resume blocked: this named session has no recorded room origin, so Hermes will not resume it inside the current room by default. Use `/resume --cross-room {name}` if you intentionally want to cross room boundaries."
+    matrix_blocked_no_origin: "⚠️ Matrix /resume blocked: this named session has no recorded room origin, so Mesmer will not resume it inside the current room by default. Use `/resume --cross-room {name}` if you intentionally want to cross room boundaries."
     matrix_blocked_other_room: "⚠️ Matrix /resume blocked: that session belongs to a different Matrix room ({room}). Use `/resume --cross-room {name}` if you intentionally want to resume it here."
     matrix_cross_room_success: "⚠️ Cross-room resume: resumed **{title}** inside Matrix room **{room}**.
 Future messages in this room will use that transcript until `/reset` or another `/resume`.{msg_part}"
@@ -248,7 +248,7 @@ Future messages in this room will use that transcript until `/reset` or another 
     no_data:               "No context data available yet. Send a message to start a session."
 
   status:
-    header:                "📊 **Hermes 게이트웨이 상태**"
+    header:                "📊 **Mesmer 게이트웨이 상태**"
     matrix_scope_header:   "**Matrix scope:**"
     matrix_scope_room:     "  room: {room}"
     matrix_scope_room_id:  "  room_id: {room_id}"
@@ -294,9 +294,9 @@ Future messages in this room will use that transcript until `/reset` or another 
   update:
     platform_not_messaging:  "✗ /update는 메시징 플랫폼에서만 사용할 수 있습니다. 터미널에서 `hermes update`를 실행하세요."
     not_git_repo:            "✗ git 저장소가 아닙니다 — 업데이트할 수 없습니다."
-    hermes_cmd_not_found:    "✗ `hermes` 명령을 찾을 수 없습니다. Hermes는 실행 중이지만 PATH나 현재 Python 인터프리터를 통해 실행 파일을 찾을 수 없습니다. 터미널에서 `hermes update`를 직접 실행해 보세요."
+    hermes_cmd_not_found:    "✗ `hermes` 명령을 찾을 수 없습니다. Mesmer는 실행 중이지만 PATH나 현재 Python 인터프리터를 통해 실행 파일을 찾을 수 없습니다. 터미널에서 `hermes update`를 직접 실행해 보세요."
     start_failed:            "✗ 업데이트 시작 실패: {error}"
-    starting:                "☤ Hermes 업데이트를 시작합니다… 진행 상황을 여기에 스트리밍하겠습니다."
+    starting:                "☤ Mesmer 업데이트를 시작합니다… 진행 상황을 여기에 스트리밍하겠습니다."
 
   verbose:
     not_enabled:           "`/verbose` 명령은 메시징 플랫폼에서 활성화되어 있지 않습니다.\n\n`config.yaml`에서 활성화하세요:\n```yaml\ndisplay:\n  tool_progress_command: true\n```"

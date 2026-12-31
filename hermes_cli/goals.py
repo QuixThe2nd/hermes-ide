@@ -261,18 +261,6 @@ def parse_contract(text: str) -> Tuple[str, GoalContract]:
     contract = GoalContract(**{f: " ".join(v).strip() for f, v in fields.items()})
     return " ".join(headline_parts).strip(), contract
 
-def extract_done_when(text: str) -> str:
-    """The first ``done when: <value>`` line's value, verbatim (whitespace-stripped).
-
-    Case-insensitive prefix match on the line. An explicit done-when line in a
-    user message overrides the drafted contract's outcome verbatim.
-    """
-    for raw_line in str(text or "").splitlines():
-        line = raw_line.strip()
-        if line.lower().startswith("done when:"):
-            return line.partition(":")[2].strip()
-    return ""
-
 
 def _render_extra_criteria(subgoals: List[str]) -> str:
     return "\n".join(f"- Extra criterion {i}: {text}" for i, text in enumerate(subgoals, start=1))
@@ -342,7 +330,8 @@ class GoalState:
     max_turns: int = DEFAULT_MAX_TURNS
     created_at: float = 0.0
     last_turn_at: float = 0.0
-    last_verdict: Optional[str] = None        # "done" | "blocked" | "continue" | "wait" | "skipped"
+    # Judge: done | blocked | continue | wait | skipped. Delivery check: done | continue | wait | pause | stop.
+    last_verdict: Optional[str] = None
     last_reason: Optional[str] = None
     paused_reason: Optional[str] = None       # why we auto-paused (budget, etc.)
     consecutive_parse_failures: int = 0       # judge-output parse failures in a row
@@ -373,6 +362,14 @@ class GoalState:
     delegation_hold: bool = False
     goal_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     handled_delegations: List[str] = field(default_factory=list)
+    # "automatic" goals come from a chat message and use the delivery check (goal_delivery.py); every
+    # other goal keeps the judge.
+    origin: str = "explicit"
+    forced_turns: int = 0          # automatic only: continuations spent on the latest human request
+
+    @property
+    def is_automatic(self) -> bool:
+        return self.origin == "automatic"
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False)
@@ -384,7 +381,7 @@ class GoalState:
         deadlines = data.get("delegation_deadlines")
         handled = data.get("handled_delegations")
         goal_id = data.get("goal_id")
-        ints = {k: int(data.get(k) or 0) for k in ("turns_used", "consecutive_parse_failures", "consecutive_transport_failures", "waiting_on_delegations")}
+        ints = {k: int(data.get(k) or 0) for k in ("turns_used", "forced_turns", "consecutive_parse_failures", "consecutive_transport_failures", "waiting_on_delegations")}
         floats = {k: float(data.get(k) or 0.0) for k in ("created_at", "last_turn_at", "waiting_until", "waiting_since")}
         if not isinstance(goal_id, str) or not goal_id:
             # Independent dispatch and turn reads must agree before a legacy goal's first save.
@@ -396,6 +393,7 @@ class GoalState:
             goal_id=goal_id,
             handled_delegations=[i for i in handled if isinstance(i, str) and i] if isinstance(handled, list) else [],
             status=data.get("status", "active"),
+            origin=str(data.get("origin") or ""),   # load_goal() resolves goals stored without one
             max_turns=int(data.get("max_turns") or DEFAULT_MAX_TURNS),
             last_verdict=data.get("last_verdict"),
             last_reason=data.get("last_reason"),
@@ -422,6 +420,9 @@ class GoalState:
     def render_subgoals_block(self) -> str:
         """Numbered ``- N. text`` block; empty when there are no subgoals."""
         return "\n".join(f"- {i}. {text}" for i, text in enumerate(self.subgoals, start=1))
+
+    def parked(self) -> bool:
+        return self.waiting_on_pid is not None or self.waiting_on_session is not None or bool(self.waiting_until)
 
     def clear_wait(self) -> None:
         self.waiting_on_pid = None
@@ -570,6 +571,15 @@ def _warn_dropped_write(manager: str, kind: str, session_id: str) -> None:
     )
 
 
+def _unmarked_origin(db: Any, session_id: str) -> str:
+    """Origin of a goal stored before goals recorded one. Only messaging sessions create automatic
+    goals and only the interactive CLI takes ``/goal``, so the session's source tells them apart.
+    Unclear cases count as automatic: a paused goal costs one "go ahead", an unneeded judge loop
+    costs a turn budget."""
+    session = db.get_session(session_id) or {}
+    return "explicit" if session.get("source") == "cli" else "automatic"
+
+
 def load_goal(session_id: str) -> Optional[GoalState]:
     """Load the goal for a session, or None if none exists."""
     if not session_id:
@@ -585,7 +595,9 @@ def load_goal(session_id: str) -> Optional[GoalState]:
     if not raw:
         return None
     try:
-        return GoalState.from_json(raw, session_id=session_id)
+        state = GoalState.from_json(raw, session_id=session_id)
+        state.origin = state.origin or _unmarked_origin(db, session_id)
+        return state
     except Exception as exc:
         logger.warning("GoalManager: could not parse stored goal for %s: %s", session_id, exc)
         return None
@@ -603,6 +615,28 @@ def save_goal(session_id: str, state: GoalState) -> None:
         db.set_meta(_meta_key(session_id), state.to_json())
     except Exception as exc:
         logger.debug("GoalManager: set_meta failed: %s", exc)
+
+
+def replace_goal(session_id: str, seen: str, state: GoalState) -> bool:
+    """Save *state* only if the stored row is still *seen*: of several callers, in any process, one wins."""
+    db = _get_session_db()
+    return db is not None and db.replace_meta(_meta_key(session_id), seen, state.to_json())
+
+
+def list_parked_goals(db: Any = None) -> List[Tuple[str, str, GoalState]]:
+    """``(session id, stored row, goal)`` of the active parked goals in *db*, by default the store in
+    scope. A row that cannot be parsed is left out; a failing read is raised."""
+    db, prefix, parked = db or _get_session_db(), _meta_key(""), []
+    for key, row in db.list_meta_prefix(prefix) if db else ():
+        session_id = key[len(prefix):]
+        try:
+            state = GoalState.from_json(row, session_id=session_id)
+        except Exception:
+            continue
+        if state.status == "active" and state.parked():
+            state.origin = state.origin or _unmarked_origin(db, session_id)
+            parked.append((session_id, row, state))
+    return parked
 
 
 def clear_goal(session_id: str) -> None:
@@ -1059,9 +1093,12 @@ class GoalManager:
     canonical user-role message to feed back into ``run_conversation``.
     """
 
-    def __init__(self, session_id: str, *, default_max_turns: int = DEFAULT_MAX_TURNS):
+    def __init__(self, session_id: str, *, default_max_turns: int = DEFAULT_MAX_TURNS, read_only: bool = False):
+        """A ``read_only`` manager answers questions about the goal and never stores what it finds:
+        ``is_waiting`` normally clears a wait that is over, which only whoever resumes the goal may do."""
         self.session_id = session_id
         self.default_max_turns = int(default_max_turns or DEFAULT_MAX_TURNS)
+        self._read_only = read_only
         self._state: Optional[GoalState] = load_goal(session_id)
 
     # --- introspection ------------------------------------------------
@@ -1108,7 +1145,8 @@ class GoalManager:
     # --- mutation -----------------------------------------------------
 
     def _save(self) -> Optional[GoalState]:
-        save_goal(self.session_id, self._state)
+        if not self._read_only:
+            save_goal(self.session_id, self._state)
         return self._state
 
     def _require_goal(self) -> GoalState:
@@ -1130,14 +1168,15 @@ class GoalManager:
         self._pause_state(paused_reason)
         return _decision("paused", False, None, verdict, reason, message)
 
-    def set(self, goal: str, *, max_turns: Optional[int] = None, contract: Optional[GoalContract] = None) -> GoalState:
+    def set(self, goal: str, *, max_turns: Optional[int] = None, contract: Optional[GoalContract] = None,
+            origin: str = "explicit") -> GoalState:
         goal = (goal or "").strip()
         if not goal:
             raise ValueError("goal text is empty")
         self._state = GoalState(
             goal=goal, status="active", turns_used=0, created_at=time.time(), last_turn_at=0.0,
             max_turns=int(max_turns) if max_turns else self.default_max_turns,
-            contract=contract if contract is not None else GoalContract(),
+            contract=contract if contract is not None else GoalContract(), origin=origin,
         )
         return self._save()
 
@@ -1163,7 +1202,7 @@ class GoalManager:
         self._state.paused_reason = None
         self._state.clear_wait()   # resuming starts fresh
         if reset_budget:
-            self._state.turns_used = 0
+            self._state.turns_used = self._state.forced_turns = 0
         return self._save()
 
     def clear(self) -> None:
@@ -1183,13 +1222,16 @@ class GoalManager:
 
     # --- /subgoal user controls ---------------------------------------
 
-    def add_subgoal(self, text: str) -> str:
-        """Append a user-added criterion; raises ``RuntimeError`` without ``has_goal()``."""
+    def add_subgoal(self, text: str, *, new_request: bool = False) -> str:
+        """Append a user-added criterion; raises ``RuntimeError`` without ``has_goal()``.
+        ``new_request`` marks a new human message, which renews the forced-turn allowance."""
         state = self._require_goal()
         text = (text or "").strip()
         if not text:
             raise ValueError("subgoal text is empty")
         state.subgoals.append(text)
+        if new_request:
+            state.forced_turns = 0
         self._save()
         return text
 
@@ -1264,6 +1306,21 @@ class GoalManager:
             lines.append(f"- {i}. $ {g.command}{status}")
         return "\n".join(lines)
 
+    def _adopt_stored(self, state: GoalState) -> Optional[Dict[str, Any]]:
+        """A gate or the judge can run for minutes. If the user cleared, paused, parked or replaced
+        the goal meanwhile, take over what they stored and return the decision that ends this
+        evaluation; saving *state* would undo it. Subgoals and gates edited meanwhile are kept."""
+        stored = load_goal(self.session_id)
+        if stored is None:
+            return None
+        if stored.status == "active" and stored.goal_id == state.goal_id and not stored.parked():
+            checked = {gate.command: gate for gate in state.gates}
+            state.gates = [checked.get(gate.command, gate) for gate in stored.gates]
+            state.subgoals = stored.subgoals
+            return None
+        self._state = stored
+        return _decision(stored.status, False, None, "inactive", "the goal changed during its evaluation", "")
+
     def _check_gates(self) -> Optional[Dict[str, Any]]:
         """Run quality gates in order; return a decision dict on failure.
 
@@ -1279,6 +1336,9 @@ class GoalManager:
 
         for gate in state.gates:
             passed, exit_code, tail = run_gate(gate)
+            changed = self._adopt_stored(state)
+            if changed is not None:
+                return changed
             gate.last_exit_code = exit_code
             gate.last_output_tail = tail
             if passed:
@@ -1358,7 +1418,7 @@ class GoalManager:
     def stop_waiting(self) -> bool:
         """Clear any active wait barrier (pid / session / time). Returns True if one was cleared."""
         s = self._state
-        if s is None or (s.waiting_on_pid is None and s.waiting_on_session is None and not s.waiting_until):
+        if s is None or not s.parked():
             return False
         if s.delegation_hold:
             # /goal unwait and idle timeout release only the workers already seen.
@@ -1400,8 +1460,11 @@ class GoalManager:
         return still
 
     def parked_goal_ready(self) -> bool:
-        """Idle wakeups must clear both the explicit wait and any underlying work."""
+        """Idle wakeups must clear both the explicit wait and any underlying work. An automatic goal
+        is never woken: the turn the work's own result starts is the one that gets checked."""
         state = self._require_active()
+        if state.is_automatic:
+            return False
         checking_hold = state.delegation_hold
         return not self.is_waiting() and (checking_hold or not self._hold_for_delegations(state, 0))
 
@@ -1499,6 +1562,10 @@ class GoalManager:
             if delegation_events:
                 self._hold_for_delegations(state, active_delegations, delegation_events, explicit=True)
             return self._waiting_decision(state)
+        if state.is_automatic:
+            from hermes_cli.goal_delivery import evaluate_delivery, loop_reply_beside_job
+
+            defer = defer or loop_reply_beside_job(self)
         if self._hold_for_delegations(state, active_delegations, delegation_events) or defer:
             return _decision("active", False, None, "waiting", "delegations", "")
 
@@ -1508,6 +1575,8 @@ class GoalManager:
         # Gates run BEFORE the judge: a failing gate is deterministic evidence the goal is not done,
         # so the judge is skipped and the gate's output drives the next turn (same turn budget).
         gate_decision = self._check_gates()
+        if state.is_automatic:
+            return evaluate_delivery(self, last_response, gate_decision)
         if gate_decision is not None:
             if gate_decision.get("should_continue") and state.turns_used >= state.max_turns:
                 return self._budget_pause(state, "gate_failed", gate_decision.get("reason", ""), note=" (a quality gate is still failing)")
@@ -1519,6 +1588,9 @@ class GoalManager:
             state.goal, last_response, subgoals=state.subgoals or None, background_processes=background_processes,
             contract=state.contract if state.has_contract() else None,
         )
+        changed = self._adopt_stored(state)
+        if changed is not None:
+            return changed
         state.last_verdict = verdict
         state.last_reason = reason
         # Parse failures reset on any usable reply INCLUDING transport errors, so a flaky network
@@ -1602,7 +1674,7 @@ class GoalManager:
 
 
 __all__ = [
-    "GoalState", "GoalContract", "GoalGate", "GoalManager", "parse_contract", "extract_done_when",
+    "GoalState", "GoalContract", "GoalGate", "GoalManager", "parse_contract",
     "draft_contract", "run_gate",
     "CONTINUATION_PROMPT_TEMPLATE", "CONTINUATION_PROMPT_WITH_SUBGOALS_TEMPLATE",
     "CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE", "JUDGE_USER_PROMPT_TEMPLATE",

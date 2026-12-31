@@ -227,15 +227,15 @@ class GatewaySessionRouteMixin:
         return True
 
     def _starts_ahead_of_queue(self, session_key: str, event: Any, adapter: Any) -> bool:
-        """Whether *event* runs now although messages are queued, as it or they are routed.
-
-        Orphan rescue would answer the queued one in the chat of *event*. It would also overtake
-        an *event* that came off the queue itself.
+        """Whether *event* runs now although messages are queued: it came first in line, or one of them is
+        routed. Orphan rescue would answer a routed one in the wrong chat, and would overtake an *event*
+        that came off the queue itself.
         """
         overflow = self._overflow_queue(session_key)
-        if not overflow or not (
-                getattr(event, "_gateway_from_fifo", False)
-                or is_routed(event.source) or is_routed(overflow[0].source)):
+        if not overflow:
+            return False
+        if not (is_routed(event.source) or is_routed(overflow[0].source)) and (
+                not getattr(event, "_gateway_queue_head", False) or self._internal_event_is_next(session_key)):
             return False
         if session_key not in adapter._pending_messages:
             self._promote_queued_event(session_key, adapter, event)

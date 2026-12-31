@@ -49,6 +49,7 @@ from agent.turn_control import (
     arm_gateway_restart_control,
     is_gateway_restart_armed,
 )
+from tools.delegation_runtime_note import attach_delegation_note
 from tools.terminal_tool_lifecycle import get_active_env
 from tools.thread_context import propagate_context_to_thread
 from tools.tool_result_storage import (
@@ -719,7 +720,7 @@ def _run_agent_tool_execution_middleware(
     def _authorized_dispatch(final_args: dict[str, Any]) -> Any:
         with dispatch_lock:
             if state.dispatched:
-                raise RuntimeError("Hermes tool execution callback invoked more than once")
+                raise RuntimeError("Mesmer tool execution callback invoked more than once")
             state.dispatched = True
             state.blocked = False
             state.args = final_args
@@ -1097,11 +1098,14 @@ def _persist_multimodal_text_parts(result: dict, tool_name: str, tool_call_id: s
 
 
 def _finalize_tool_batch(agent, messages: list, effective_task_id: str, num_tools: int, budget: BudgetConfig) -> None:
-    """Per-turn aggregate budget enforcement, then /steer injection — in that order, so the
-    steer marker is never truncated/discarded when enforcement replaces a result."""
+    """Per-turn aggregate budget enforcement, then the delegation note, then /steer injection — in
+    that order, so enforcement can replace neither the note nor the steer marker."""
     if num_tools <= 0:
         return
-    enforce_turn_budget(messages[-num_tools:], env=get_active_env(effective_task_id), config=budget)
+    batch = messages[-num_tools:]
+    stored = [row.get("content") for row in batch]  # already flushed: enforcement trims only the live rows
+    enforce_turn_budget(batch, env=get_active_env(effective_task_id), config=budget)
+    attach_delegation_note(agent, messages, batch, stored)
     agent._apply_pending_steer_to_tool_results(messages, num_tools)
 
 

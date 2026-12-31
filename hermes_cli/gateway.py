@@ -20,6 +20,9 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from hermes_cli import setup_platforms
+from hermes_cli.service_checkout import (
+    automatic_refresh, foreign_checkout, refreshing_automatically, refuse_checkout_move,
+)
 
 # UV's bundled Python ships a minimal PATH; ensure launchctl/systemctl are discoverable.
 if os.name == "posix":
@@ -2014,7 +2017,7 @@ def print_legacy_unit_warning() -> None:
     legacy = _find_legacy_hermes_units()
     if not legacy:
         return
-    print_warning("Legacy Hermes gateway unit(s) detected from an older install:")
+    print_warning("Legacy Mesmer gateway unit(s) detected from an older install:")
     for name, path, is_system in legacy:
         print_info(f"    {path}  ({_service_scope_label(is_system)} scope)")
     print_info("  These run alongside the current hermes-gateway service and")
@@ -2028,11 +2031,11 @@ def remove_legacy_hermes_units(interactive: bool = True, dry_run: bool = False) 
     only lists. Returns ``(removed_count, remaining_paths)`` (remaining: e.g. system-scope when not root)."""
     legacy = _find_legacy_hermes_units()
     if not legacy:
-        print("No legacy Hermes gateway units found.")
+        print("No legacy Mesmer gateway units found.")
         return 0, []
 
     print()
-    print("Legacy Hermes gateway unit(s) found:")
+    print("Legacy Mesmer gateway unit(s) found:")
     for name, path, is_system in legacy:
         print(f"  {path}  ({_service_scope_label(is_system)} scope)")
     print()
@@ -2249,7 +2252,8 @@ def ensure_gateway_service(context: str = "setup") -> bool:
                 return False
             print_info("  Installing the gateway background service ...")
             if supports_systemd:
-                systemd_install(force=False, non_interactive=True)
+                with automatic_refresh():
+                    systemd_install(force=False, non_interactive=True)
             else:
                 launchd_install(force=False)
         if supports_systemd:
@@ -2811,7 +2815,10 @@ def _ensure_discord_hub_systemd_unit(
     new_unit = generate_discord_hub_systemd_unit(system=system, run_as_user=run_as_user)
     if _refuse_temp_home_service_write(new_unit, "Discord hub systemd unit"):
         return
-    if not unit_path.exists() or unit_path.read_text(encoding="utf-8-sig") != new_unit:
+    installed = unit_path.read_text(encoding="utf-8-sig") if unit_path.exists() else ""
+    if refreshing_automatically.get() and refuse_checkout_move(installed, new_unit, "Discord hub systemd unit"):
+        return
+    if installed != new_unit:
         unit_path.parent.mkdir(parents=True, exist_ok=True)
         unit_path.write_text(new_unit, encoding="utf-8")
         _run_systemctl(["daemon-reload"], system=system, check=True, timeout=30)
@@ -2923,9 +2930,12 @@ def refresh_systemd_unit_if_needed(system: bool = False) -> bool:
     if _refuse_temp_home_service_write(new_unit, "systemd unit"):
         return False
 
+    if refuse_checkout_move(unit_path.read_text(encoding="utf-8-sig"), new_unit, "systemd unit"):
+        return False
+
     unit_path.write_text(new_unit, encoding="utf-8")
     _run_systemctl(["daemon-reload"], system=system, check=True, timeout=30)
-    print(f"↻ Updated gateway {_service_scope_label(system)} service definition to match the current Hermes install")
+    print(f"↻ Updated gateway {_service_scope_label(system)} service definition to match the current Mesmer install")
     return True
 
 
@@ -3145,13 +3155,23 @@ def systemd_install(
     _ensure_discord_hub_systemd_unit(
         system=system, run_as_user=run_as_user, enable_on_startup=enable_on_startup)
 
+    if unit_path.exists() and not force and not refreshing_automatically.get():
+        installed = unit_path.read_text(encoding="utf-8-sig")
+        installed_user = _read_systemd_user_from_unit(unit_path) if system else None
+        # A refresh refuses to move the unit between checkouts; an explicit install asks for the move.
+        # Generating looks up the target account, so only do it for a unit that names another checkout.
+        if foreign_checkout(installed, "") and foreign_checkout(
+                installed, generate_systemd_unit(system=system, run_as_user=installed_user)):
+            force, run_as_user = True, run_as_user or installed_user
+
     if unit_path.exists() and not force:
         if not systemd_unit_is_current(system=system):
             print(f"↻ Repairing outdated {scope_label} systemd service at: {unit_path}")
-            refresh_systemd_unit_if_needed(system=system)
+            refreshed = refresh_systemd_unit_if_needed(system=system)
             if enable_on_startup:
                 _run_systemctl(["enable", get_service_name()], system=system, check=True, timeout=30)
-            print(f"✓ {scope_label.capitalize()} service definition updated")
+            if refreshed:
+                print(f"✓ {scope_label.capitalize()} service definition updated")
         else:
             print(f"Service already installed at: {unit_path}")
             print("Use --force to reinstall")
@@ -3917,6 +3937,9 @@ def refresh_launchd_plist_if_needed() -> bool:
     if _refuse_temp_home_service_write(new_plist, "launchd plist"):
         return False
 
+    if refuse_checkout_move(plist_path.read_text(encoding="utf-8"), new_plist, "launchd plist"):
+        return False
+
     plist_path.write_text(new_plist, encoding="utf-8")
     label = get_launchd_label()
     domain = _launchd_domain()
@@ -3966,12 +3989,16 @@ def refresh_launchd_plist_if_needed() -> bool:
             target, int(_reload_budget), _launchd_reload_log_path(),
         )
         return False
-    print("↻ Updated gateway launchd service definition to match the current Hermes install")
+    print("↻ Updated gateway launchd service definition to match the current Mesmer install")
     return True
 
 
 def launchd_install(force: bool = False):
     plist_path = get_launchd_plist_path()
+
+    if plist_path.exists() and not force and not refreshing_automatically.get():
+        # A refresh refuses to move the plist between checkouts; an explicit install asks for the move.
+        force = foreign_checkout(plist_path.read_text(encoding="utf-8"), generate_launchd_plist()) is not None
 
     if plist_path.exists() and not force:
         if not launchd_plist_is_current():
@@ -4303,9 +4330,9 @@ def launchd_status(deep: bool = False):
 
     print(f"Launchd plist: {plist_path}")
     if launchd_plist_is_current():
-        print("✓ Service definition matches the current Hermes install")
+        print("✓ Service definition matches the current Mesmer install")
     else:
-        print("⚠ Service definition is stale relative to the current Hermes install")
+        print("⚠ Service definition is stale relative to the current Mesmer install")
         print("  Run: hermes gateway start")
 
     if not service_listed:
@@ -4549,11 +4576,11 @@ def _guard_official_docker_root_gateway() -> None:
     if not _is_official_docker_checkout():
         return
 
-    print_error("Refusing to run the Hermes gateway as root inside the official Docker image.")
+    print_error("Refusing to run the Mesmer gateway as root inside the official Docker image.")
     print(
         "  The image entrypoint normally drops privileges to the 'hermes' user. "
         "If you override entrypoint in Docker Compose, include "
-        "/opt/hermes/docker/entrypoint.sh before the Hermes command."
+        "/opt/hermes/docker/entrypoint.sh before the Mesmer command."
     )
     print(
         "  Running the gateway as root can leave root-owned files in "
@@ -4689,7 +4716,7 @@ def run_gateway(verbose: int = 0, quiet: bool = False, replace: bool = False, fo
 
     from gateway.run import start_gateway
     print("┌─────────────────────────────────────────────────────────┐")
-    print("│           ☤ Hermes Gateway Starting...                 │")
+    print("│           ☤ Mesmer Gateway Starting...                 │")
     print("├─────────────────────────────────────────────────────────┤")
     print("│  Messaging platforms + cron scheduler                    │")
     print("│  Press Ctrl+C to stop                                   │")

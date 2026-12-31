@@ -16,13 +16,11 @@ raises.
 
 from __future__ import annotations
 
-import json
 import logging
 import shutil
-import subprocess
 from typing import Any, Dict, Optional, Tuple
 
-from gateway.gobuild import HelperBinary
+from gateway.gobuild import HelperBinary, ask
 
 logger = logging.getLogger(__name__)
 
@@ -45,18 +43,13 @@ _UNSET = object()
 
 # Degraded strings for the absent-helper posture — deliberately short and
 # generic; the owned, actionable phrasing lives in internal/workstart.
-_FALLBACK_CAPACITY = (
-    "Async delegation capacity reached ({running} running). "
-    "Wait for one to finish, then retry."
-)
 _FALLBACK_REJECTION = (
     "The background dispatch was rejected and NO WORK WAS STARTED. "
-    "Wait for a running delegation to finish, then retry."
+    "Fix the cause, then retry."
 )
 _FALLBACK_MISSION_REJECTION = (
     "The background registration was rejected and the mission was rolled "
-    "back — nothing is running. Wait for a running delegation to finish, "
-    "then retry."
+    "back — nothing is running. Fix the cause, then retry."
 )
 _FALLBACK_ACCEPTANCE_NOTE = (
     "The lane run is underway in the background; its receipt re-enters the "
@@ -126,32 +119,9 @@ def _invoke(command: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if binary is None:
         return None
     try:
-        proc = subprocess.run(
-            [binary, command],
-            input=json.dumps(payload),
-            capture_output=True,
-            text=True,
-            timeout=_HELPER_TIMEOUT_SECONDS,
-        )
+        out = ask(binary, payload, command, timeout=_HELPER_TIMEOUT_SECONDS)
     except Exception:
-        logger.debug(
-            "workstart helper %s invocation failed", command, exc_info=True
-        )
-        return None
-    if proc.returncode != 0:
-        logger.debug(
-            "workstart helper %s exited %s: %s",
-            command,
-            proc.returncode,
-            proc.stderr.strip(),
-        )
-        return None
-    try:
-        out = json.loads(proc.stdout)
-    except ValueError:
-        logger.debug(
-            "workstart helper %s returned non-JSON: %.200r", command, proc.stdout
-        )
+        logger.debug("workstart helper %s failed", command, exc_info=True)
         return None
     return out if isinstance(out, dict) else None
 
@@ -226,28 +196,18 @@ def lane_outcome(
     )
 
 
-def format_string(kind: str, *, running: int = 0, reason: str = "") -> Optional[str]:
+def format_string(kind: str, *, reason: str = "") -> Optional[str]:
     """One owned user/model-visible string. None = helper absent."""
-    out = _invoke("format", {"kind": kind, "running": running, "reason": reason})
+    out = _invoke("format", {"kind": kind, "reason": reason})
     if not out:
         return None
     text = out.get("text")
     return text if isinstance(text, str) and text else None
 
 
-def capacity_error(running: int) -> str:
-    text = format_string("capacity_error", running=running)
-    if text:
-        return text
-    return _FALLBACK_CAPACITY.format(running=running)
-
-
 def _rejection_fallback(reason: str, *, mission: bool = False) -> str:
-    if mission:
-        base = _FALLBACK_MISSION_REJECTION
-        return base if not reason else f"{base[:-1]} — reason: {reason}."
-    base = _FALLBACK_REJECTION
-    return base if not reason else f"{base[:-1]} — reason: {reason}."
+    base = _FALLBACK_MISSION_REJECTION if mission else _FALLBACK_REJECTION
+    return base if not reason else f"{base[:-1]} — reason: {reason.rstrip('.')}."
 
 
 def lane_rejection_error(reason: str = "") -> str:
@@ -282,10 +242,3 @@ def mission_acceptance_note() -> str:
     return format_string("mission_acceptance_note") or _FALLBACK_ACCEPTANCE_NOTES[
         "mission_acceptance_note"
     ]
-
-
-def batch_capacity_error(running: int) -> str:
-    text = format_string("batch_capacity_error", running=running)
-    if text:
-        return text
-    return _FALLBACK_CAPACITY.format(running=running)

@@ -240,7 +240,7 @@ class GatewayGoalsMixin:
         auto_decision: Any = None,
         delegation_events=(),
     ) -> None:
-        """Run the goal judge after a gateway turn and, if still active,
+        """Check the goal after a gateway turn and, if it should go on,
         enqueue a continuation prompt for the same session.
 
         Called from ``_handle_message_with_agent`` at turn boundary, AFTER
@@ -250,8 +250,8 @@ class GatewayGoalsMixin:
         user message that arrives simultaneously is handled by the same
         queue and takes priority naturally.
 
-        ``auto_decision`` is applied FIRST — before the judge — so a goal minted
-        by this turn's message is judged against this turn's response in the
+        ``auto_decision`` is applied FIRST — before the check — so a goal minted
+        by this turn's message is checked against this turn's response in the
         same boundary.
         """
         try:
@@ -290,8 +290,8 @@ class GatewayGoalsMixin:
         if not (mgr.is_active() or (delegation_events and mgr.has_goal())):
             return
 
-        # evaluate_after_turn calls judge_goal() which makes a synchronous
-        # HTTP request to the auxiliary LLM.  Running it on the event-loop
+        # evaluate_after_turn makes a synchronous HTTP request (the delivery
+        # check or the judge LLM).  Running it on the event-loop
         # thread would block Discord heartbeats for 10-40 s and cause
         # connection flaps, so we offload it to a thread-pool executor.
         # _run_in_executor_with_context (not bare run_in_executor): the
@@ -299,13 +299,14 @@ class GatewayGoalsMixin:
         # and a default-executor hop would drop them — aux-client provider
         # resolution would then read credentials unscoped and fail under
         # multiplexing (same pattern as compression in slash_commands.py).
+        defer = mgr.state.is_automatic and self._human_message_queued(source)
         decision = await self._run_in_executor_with_context(
-            lambda: mgr.evaluate_after_turn(final_response or "", delegation_events=delegation_events),
+            lambda: mgr.evaluate_after_turn(final_response or "", delegation_events=delegation_events, defer=defer),
         )
         msg = decision.get("message") or ""
 
         # Defer the status line until after the adapter has delivered the
-        # agent's visible final response. The judge runs after the response is
+        # agent's visible final response. The check runs after the response is
         # produced but before BasePlatformAdapter sends it, so sending here
         # would show "✓ Goal achieved" before the answer itself. Registering
         # an awaited post-delivery callback preserves delivery reliability
@@ -573,14 +574,16 @@ class GatewayGoalsMixin:
         """Fire due /loop wakeups for idle gateway sessions: a coarse ticker scans persisted loops
         (SessionDB ``loop:*`` rows) and injects each due prompt via the synthetic-message path.
         Deferrals: session running a turn (FIFO would race the live turn); active non-parked /goal
-        (goal owns the idle boundary); no routing metadata (one-time warning).
+        (goal owns the idle boundary); no routing metadata (one-time warning). The same pass resumes
+        the goals whose wait has ended (``goal_wake.py``).
 
         Multiplex: one gateway-wide task, so ``list_active_loops`` alone reads only the launch home's
         store — a ``/loop`` set from a secondary profile's chat would never fire. Every served
         profile's store is scanned under its own runtime scope (same shape as ``_handoff_watcher``),
         and each hit is fired against that profile's adapters."""
         from gateway.run import _async_profile_runtime_scope, _handoff_watch_scopes
-        from gateway.run_idle_gates import profile_has_active_loop
+        from gateway.goal_wake import wake_ended_goals
+        from gateway.run_idle_gates import profile_has_wakeup_work
         await asyncio.sleep(5)  # let platforms finish connecting
         warned_no_route: set = set()
 
@@ -594,6 +597,7 @@ class GatewayGoalsMixin:
             # Warm once per scan: the scan reads every persisted loop and a cold cache would
             # run the state.db init on the loop thread before the first read.
             await self._warm_goals_session_db("loop wakeup")
+            await wake_ended_goals(self, profile_name)
             # Off-loop too: the read is lock-free under WAL but convoys on the writer lock without it.
             active_loops = await self._run_in_executor_with_context(list_active_loops)
             now = time.time()
@@ -604,9 +608,9 @@ class GatewayGoalsMixin:
             try:
                 for profile_name, profile_home in _handoff_watch_scopes(self):
                     # Idle gate (run_idle_gates): skip the scope entry when the profile's store holds
-                    # no active loop. The root scan (None) is unscoped and stays cheap.
+                    # no active loop or parked goal. The root scan (None) is unscoped and stays cheap.
                     if profile_home is not None and not await self._run_in_executor_with_context(
-                            profile_has_active_loop, profile_home):
+                            profile_has_wakeup_work, profile_home):
                         continue
                     async with _scope(profile_home):
                         await _scan_one_store(profile_name)

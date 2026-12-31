@@ -18,6 +18,7 @@ from typing import Any, Dict
 
 from agent.display import KawaiiSpinner
 from agent.interrupt_control import interrupt_issuer
+from agent.message_metadata import append_tool_result_text
 from agent.turn_context_compaction import _reanchor
 
 logger = logging.getLogger("agent.conversation_loop")
@@ -54,13 +55,7 @@ def _maybe_inject_iteration_budget_warning(agent: Any, messages: Any) -> bool:
     if (not messages or messages[-1].get("role") != "tool"
             or messages[-1].get(_DB_PERSISTED_MARKER)):
         return False
-    message = messages[-1]
-    content = message.get("content", "")
-    if isinstance(content, str):
-        message["content"] = content + f"\n\n{notice}"
-    elif isinstance(content, list) or content is None:
-        message["content"] = [*(content or []), {"type": "text", "text": notice}]
-    else:
+    if not append_tool_result_text(messages[-1], notice, separator="\n\n"):
         return False
     agent._iteration_budget_warning_injected = True
     return True

@@ -115,7 +115,7 @@ def test_finite_chat_joins_parallel_children_before_final_response(tmp_path, mod
         f"model:\n  provider: custom\n  base_url: {url}\n  api_mode: chat_completions\n"
         "memory:\n  memory_enabled: false\n  user_profile_enabled: false\n"
         "terminal:\n  env: local\n  oneshot_completion_wait_seconds: 1\n"
-        f"delegation:\n  max_concurrent_children: 2\n  base_url: {url}\n"
+        f"delegation:\n  base_url: {url}\n"
         "  api_key: local-test-only\n  model: test-model\n",
         encoding="utf-8",
     )
@@ -178,7 +178,7 @@ def test_tty_seeded_chat_keeps_background_delegation(monkeypatch, query, image):
     })
     dispatched = []
 
-    def dispatch(unit, unit_id, slot_key, routing):
+    def dispatch(unit, unit_id, routing):
         dispatched.append(unit)
         return {"status": "dispatched", "delegation_id": "interactive-delegation"}
 

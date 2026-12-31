@@ -107,7 +107,7 @@ def event_card(kind: str, content: str, detail: str = "") -> Dict[str, Any]:
 SECTION_ROW_LABELS = {
     "identity:soul": "🪪 SOUL.md",
     "identity": "🪪 Default identity",
-    "docs": "📖 Hermes docs pointer",
+    "docs": "📖 Mesmer docs pointer",
     "guidance": "📏 Guidance ({detail} rules)",
     "skills_index": "📚 Skills index",
     "auto_skills": "📚 Auto-loaded skills ({detail})",

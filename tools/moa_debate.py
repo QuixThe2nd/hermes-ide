@@ -752,7 +752,7 @@ def delegate_moe_debaters(
             degraded=False,
             rounds_completed=rounds_completed,
             preset=preset_name,
-            aggregator="the acting Hermes model",
+            aggregator="the acting Mesmer model",
             advisors=[_public_advisor(a, detail) for a in advisors],
             critiques=[_public_critique(c, detail) for c in critiques],
             revisions=[_public_revision(r, detail) for r in revisions],

@@ -562,7 +562,7 @@ async def test_a_reply_that_falls_back_sets_its_goal_on_its_own_session(gateway,
     monkeypatch.setattr("hermes_cli.goal_intent.evaluate_goal_intent",
                         lambda *_: {"label": "task", "confidence": 1.0})
     monkeypatch.setattr(gateway.runner, "_auto_goal_start_or_append",
-                        lambda session_id, message, _decision: goals.append((message, session_id)))
+                        lambda session_id, message: goals.append((message, session_id)))
     await gateway.busy("msg-running")
     await gateway.say("msg-reply", chat=task["thread_id"], wait=False)
     await gateway.say("/new", wait=False)

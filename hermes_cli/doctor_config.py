@@ -17,11 +17,11 @@ def _has_provider_env_config(content: str) -> bool:
     return any(key in content for key in _PROVIDER_ENV_HINTS)
 
 
-# Legacy config keys still read for back-compat: warn-only with the modern replacement, never auto-migrated
-# (migrations live in config.py). (section, key, replacement)
+# Legacy config keys: warn-only with the modern replacement, never auto-migrated here
+# (migrations live in config_migrations.py). (section, key, replacement; "" = retired, nothing reads it)
 _DEPRECATED_CONFIG_KEYS: tuple[tuple[str, str, str], ...] = (
     ("display", "tool_progress_overrides", "display.platforms"),
-    ("delegation", "max_async_children", "delegation.max_concurrent_children"),
+    ("delegation", "max_async_children", ""), ("delegation", "max_concurrent_children", ""),
     ("compression", "summary_model", "auxiliary.compression"),
     ("compression", "summary_provider", "auxiliary.compression"), ("compression", "summary_base_url", "auxiliary.compression"),
 )
@@ -34,6 +34,7 @@ _DEPRECATED_ENV_VARS: tuple[tuple[str, str], ...] = (
     ("HERMES_TOOL_PROGRESS", "display.tool_progress in config.yaml — ignored/unsupported since config floor v12"),
     ("HERMES_TOOL_PROGRESS_MODE", "display.tool_progress in config.yaml"),
     ("TERMINAL_CWD", "terminal.cwd in config.yaml"), ("MESSAGING_CWD", "terminal.cwd in config.yaml"),
+    ("DELEGATION_MAX_CONCURRENT_CHILDREN", ""),
 )
 
 
@@ -87,8 +88,12 @@ def report_deprecated_config_and_env(raw_config: dict | None = None, env_map: di
         check_ok("No deprecated config keys or env vars")
         return findings
     for legacy, replacement in deprecated:
-        check_warn(f"Deprecated: {legacy}", f"(use {replacement} instead)")
-        check_info(f"Replace {legacy} → {replacement} (warn-only; not auto-migrated here)")
+        if replacement:
+            check_warn(f"Deprecated: {legacy}", f"(use {replacement} instead)")
+            check_info(f"Replace {legacy} → {replacement} (warn-only; not auto-migrated here)")
+        else:
+            check_warn(f"Deprecated: {legacy}", "(no longer has any effect)")
+            check_info(f"Delete {legacy}")
     for legacy, replacement in relay_cutover:
         check_warn(f"Breaking Relay migration: {legacy}", f"({replacement})")
         check_info(f"Migrate {legacy}: {replacement}")

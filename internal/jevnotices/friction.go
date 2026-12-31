@@ -1,11 +1,8 @@
 package jevnotices
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"regexp"
@@ -13,8 +10,6 @@ import (
 )
 
 const (
-	frictionAttempts      = 2
-	frictionBodyLimit     = 1 << 20
 	frictionMessageLimit  = 3000
 	frictionResponseLimit = 4000
 	frictionActivityLimit = 2000
@@ -109,14 +104,13 @@ func DetectFriction(ctx context.Context, client *http.Client, endpoint string, r
 		return failedFriction("invalid_transport")
 	}
 
-	payload, err := json.Marshal(map[string]any{
-		"model": JEVModel,
-		"state": map[string]any{
+	result, failure := askDecisions(ctx, client, endpoint, request.Credential,
+		map[string]any{
 			"message":            truncateRetrospective(request.Message, frictionMessageLimit),
 			"assistant_response": truncateRetrospective(request.FinalResponse, frictionResponseLimit),
 			"tool_activity":      truncateRetrospective(request.ToolActivity, frictionActivityLimit),
 		},
-		"questions": map[string]any{
+		map[string]any{
 			"friction": map[string]any{
 				"type":         "choice",
 				"instructions": frictionInstructions,
@@ -128,51 +122,16 @@ func DetectFriction(ctx context.Context, client *http.Client, endpoint string, r
 				"criteria":     frictionSeverityCriteria,
 			},
 		},
-	})
-	if err != nil {
-		return failedFriction("request_encoding")
+		decodeFriction,
+	)
+	if failure != "" {
+		return failedFriction(failure)
 	}
-
-	lastError := "detection_unavailable"
-	for range frictionAttempts {
-		result, failure := detectFrictionAttempt(ctx, client, endpoint, payload, request)
-		if failure == "" {
-			return result
-		}
-		lastError = failure
-	}
-	return failedFriction(lastError)
+	return result
 }
 
-func detectFrictionAttempt(ctx context.Context, client *http.Client, endpoint string, payload []byte, request FrictionRequest) (FrictionResult, string) {
-	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return FrictionResult{}, "invalid_endpoint"
-	}
-	httpRequest.Header.Set("Authorization", "Bearer "+request.Credential)
-	httpRequest.Header.Set("Content-Type", "application/json")
-	response, err := client.Do(httpRequest)
-	if err != nil {
-		return FrictionResult{}, "transport_error"
-	}
-	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return FrictionResult{}, fmt.Sprintf("http_%d", response.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, frictionBodyLimit+1))
-	if err != nil {
-		return FrictionResult{}, "response_read"
-	}
-	if len(body) > frictionBodyLimit {
-		return FrictionResult{}, "response_too_large"
-	}
-	var envelope struct {
-		Answers map[string]json.RawMessage `json:"answers"`
-	}
-	if err := json.Unmarshal(body, &envelope); err != nil {
-		return FrictionResult{}, "invalid_json"
-	}
-	rawFriction, ok := envelope.Answers["friction"]
+func decodeFriction(answers map[string]json.RawMessage) (FrictionResult, string) {
+	rawFriction, ok := answers["friction"]
 	if !ok {
 		return FrictionResult{}, "schema_mismatch"
 	}
@@ -191,15 +150,15 @@ func detectFrictionAttempt(ctx context.Context, client *http.Client, endpoint st
 	if _, ok := frictionCategories[category]; !ok {
 		return FrictionResult{}, "schema_mismatch"
 	}
-	confidence, ok := friction.Confidence.(float64)
-	if !ok || math.IsNaN(confidence) || math.IsInf(confidence, 0) || confidence < 0 || confidence > 1 {
+	confidence, ok := probability(friction.Confidence)
+	if !ok {
 		return FrictionResult{}, "schema_mismatch"
 	}
 	if category == "none" {
 		// A clean turn needs no severity answer at all.
 		return FrictionResult{Friction: false, Confidence: confidence}, ""
 	}
-	rawSeverity, ok := envelope.Answers["severity"]
+	rawSeverity, ok := answers["severity"]
 	if !ok {
 		return FrictionResult{}, "schema_mismatch"
 	}

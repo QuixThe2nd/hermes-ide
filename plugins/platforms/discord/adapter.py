@@ -176,7 +176,7 @@ def _omp_lane_embed_spec(url: str) -> Dict[str, Any]:
         "url": url,
         "description": _format_discord_markdown_link("Watch live session", url),
         "color": 0xF0B429,
-        "footer": "Hermes · OMP lane",
+        "footer": "Mesmer · OMP lane",
     }
 
 
@@ -263,7 +263,7 @@ _NATIVE_SLASH_COMMANDS: tuple = (
     ("new", "Start a new conversation", (), "/new", "New conversation started~"),
     ("retry", "Retry your last message", (), "/retry", "Retrying~"),
     ("undo", "Remove the last exchange", (), "/undo", None),
-    ("status", "Show Hermes session status", (), "/status", "Status sent~"),
+    ("status", "Show Mesmer session status", (), "/status", "Status sent~"),
     ("model", "Show or change the model",
      (("name", str, "", "Model name (e.g. anthropic/claude-sonnet-4). Leave empty to see current.", None),),
      "/model {name}", None),
@@ -272,7 +272,7 @@ _NATIVE_SLASH_COMMANDS: tuple = (
     ("sethomeserver", "Provision and wire the Discord home server",
      (("confirm", str, "", "Type 'confirm' to move an existing home server to this server", None),),
      "/sethomeserver {confirm}", None),
-    ("stop", "Stop the running Hermes agent", (), "/stop", "Stop requested~"),
+    ("stop", "Stop the running Mesmer agent", (), "/stop", "Stop requested~"),
     ("plan", "Write a markdown implementation plan (no execution)",
      (("task", str, "", "What to plan. Leave empty to infer from the conversation.", None),),
      "/plan {task}", None),
@@ -289,10 +289,10 @@ _NATIVE_SLASH_COMMANDS: tuple = (
      "/insights {days}", None),
     ("reload-mcp", "Reload MCP servers from config", (), "/reload-mcp", None),
     ("reload-skills", "Re-scan ~/.hermes/skills/ for new or removed skills", (), "/reload-skills", None),
-    ("update", "Update Hermes Agent to the latest version", (), "/update", "Update initiated~"),
-    ("restart", "Gracefully restart the Hermes gateway", (), "/restart", "Restart requested~"),
+    ("update", "Update Mesmer to the latest version", (), "/update", "Update initiated~"),
+    ("restart", "Gracefully restart the Mesmer gateway", (), "/restart", "Restart requested~"),
     # /thread: template None -> registered by _register_thread_slash (auth-gated defer).
-    ("thread", "Create a new thread and start a Hermes session in it", (), None, None),
+    ("thread", "Create a new thread and start a Mesmer session in it", (), None, None),
     ("queue", "Queue a prompt for the next turn (doesn't interrupt)",
      (("prompt", str, _REQUIRED, "The prompt to queue", None),),
      "/queue {prompt}", "Queued for the next turn."),
@@ -533,7 +533,7 @@ def _format_privileged_intents_guidance(*, needs_members: bool) -> str:
     lines = [
         "Discord rejected the connection because privileged Gateway Intents "
         "are not enabled for this bot in the Developer Portal.",
-        "Hermes is requesting:",
+        "Mesmer is requesting:",
         "  - Message Content Intent (required to read message text)",
     ]
     if needs_members:
@@ -1078,6 +1078,7 @@ def _tool_stage_appearance(
 
 
 from plugins.platforms.discord.adapter_media import DiscordMediaMixin
+from plugins.platforms.discord.message_edits import DiscordMessageEditsMixin
 from plugins.platforms.discord.response_gate import (
     ADDRESSES_BOT_KEY,
     CONTINUES_THREAD_KEY,
@@ -1098,7 +1099,7 @@ from plugins.platforms.discord.reaction_gate_reload import (
 )
 from gateway import auto_thread_errors
 from gateway import bot_allowlist
-from plugins.platforms.discord import mention_render
+from plugins.platforms.discord import mention_render, outbox_free, outbox_notice
 from gateway.jev_notice import (
     format_notice_async,
     reaction_gate_record,
@@ -1109,7 +1110,7 @@ from gateway.jev_notice import (
 _RESPONSE_GATE_SCORE_KEYS = (ADDRESSES_BOT_KEY, CONTINUES_THREAD_KEY, JOINS_BOT_THREAD_KEY, NOISE_KEY)
 
 
-class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
+class DiscordAdapter(DiscordMessageEditsMixin, DiscordMediaMixin, BasePlatformAdapter):
     """
     Discord bot adapter.
 
@@ -1173,6 +1174,10 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         # hold another profile's first-writer-wins values, so the payload is
         # authoritative and os.environ is never consulted (#86905 class).
         self._hub_gate_env: Optional[Dict[str, str]] = None
+        # Home whose home server outbox needs no mention. None ⇒ not captured yet (connect()
+        # takes it from the live profile scope); the hub sets the attaching profile's home,
+        # or "" when the attach named none: no outbox, never the hub process's own.
+        self._profile_home: Optional[str] = None
         # Message ids this adapter's gate enforce-approved, waiting for _handle_message's own
         # mention check. One-shot entries, bounded: approval never outlives the dispatch.
         self._response_gate_admitted_ids: "OrderedDict[str, None]" = OrderedDict()
@@ -1236,6 +1241,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         # off the connect path so a slow Bot API call (e.g. a set_my_commands stall for certain tokens)
         # cannot blow the gateway's connect timeout (#46298).
         self._post_connect_task: Optional[asyncio.Task] = None
+        self._outbox_notice_tasks: set = set()
         # WS liveness probe: REST 200 can't prove Gateway events still arrive, so sample WS
         # ready/open/ACK + heartbeat latency; consecutive failures -> retryable-fatal. 0 disables.
         self._liveness_interval_seconds = self._finite_positive_config_float(
@@ -1417,6 +1423,9 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             # profile's runtime scope under multiplex, so the snapshot holds THIS adapter's values, immune
             # to the first-writer-wins process-global env bridge.
             self._snapshot_gate_env()
+            if self._profile_home is None:
+                from hermes_constants import get_hermes_home
+                self._profile_home = str(get_hermes_home())
             # Capture this profile's judge credential now, inside the owning profile's runtime
             # scope (same discipline as the gate-env snapshot): event callbacks later run outside
             # any scope we can trust, so they use the captured value and can never fall back to
@@ -1490,6 +1499,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                 )
                 if adapter_self._missed_message_backfill_enabled():
                     adapter_self._ensure_missed_message_backfill_task()
+                outbox_notice.start(adapter_self)
 
             @self._client.event
             async def on_socket_event_type(event_type: str):
@@ -1507,7 +1517,12 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
 
             @self._client.event
             async def on_message(message: DiscordMessage):
-                await adapter_self._dispatch_discord_message(message)
+                async with adapter_self._message_order(message.id):
+                    await adapter_self._dispatch_discord_message(message)
+
+            @self._client.event
+            async def on_raw_message_edit(payload):
+                await adapter_self._on_raw_message_edit(payload)
 
             @self._client.event
             async def on_message_edit(before: DiscordMessage, after: DiscordMessage):
@@ -2451,6 +2466,29 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             return
         gate.observe(channel, bot_name, text)
 
+    async def _wait_for_ready(self) -> None:
+        if not self._ready_event.is_set():
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._ready_event.wait(), timeout=30.0)
+
+    def _person_admission(self, message: Any) -> tuple[bool, bool]:
+        """``(allowed, role_authorized)`` for a message a person wrote."""
+        msg_guild = getattr(message, "guild", None)
+        is_dm = isinstance(message.channel, discord.DMChannel) or msg_guild is None
+        msg_channel_ids = None
+        if not is_dm:
+            msg_channel_ids = {str(message.channel.id)}
+            parent_id = self._get_parent_channel_id(message.channel)
+            if parent_id:
+                msg_channel_ids.add(parent_id)
+        if not self._is_allowed_user(
+            str(message.author.id), message.author, guild=msg_guild, is_dm=is_dm,
+            channel_ids=msg_channel_ids,
+        ):
+            self._warn_if_fail_closed_default()
+            return False, False
+        return True, bool(getattr(self, "_allowed_role_ids", set()))
+
     def _discord_message_admission(
         self, message: Any, *, claim: bool, gate_probe: Optional[Dict[str, Any]] = None,
     ) -> tuple[bool, bool]:
@@ -2495,21 +2533,9 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             ):
                 return False, False
         else:
-            msg_guild = getattr(message, "guild", None)
-            is_dm = isinstance(message.channel, discord.DMChannel) or msg_guild is None
-            msg_channel_ids = None
-            if not is_dm:
-                msg_channel_ids = {str(message.channel.id)}
-                parent_id = self._get_parent_channel_id(message.channel)
-                if parent_id:
-                    msg_channel_ids.add(parent_id)
-            if not self._is_allowed_user(
-                str(message.author.id), message.author, guild=msg_guild, is_dm=is_dm,
-                channel_ids=msg_channel_ids,
-            ):
-                self._warn_if_fail_closed_default()
+            allowed, role_authorized = self._person_admission(message)
+            if not allowed:
                 return False, False
-            role_authorized = bool(getattr(self, "_allowed_role_ids", set()))
         raw_self_mention = self._self_is_explicitly_mentioned(message)
         if not isinstance(message.channel, discord.DMChannel) and (
             message.mentions or raw_self_mention
@@ -2525,7 +2551,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                 parent_id = None
                 if hasattr(message.channel, "parent_id") and message.channel.parent_id:
                     parent_id = str(message.channel.parent_id)
-                free_channels = self._discord_free_response_channels()
+                free_channels = self._discord_free_response_channels(message)
                 channel_keys = self._discord_channel_keys(message, parent_id)
                 if "*" not in free_channels and not (channel_keys & free_channels):
                     # Ambient text that pings a human (not us) would be dropped here by the
@@ -2544,11 +2570,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
 
     async def _dispatch_discord_message(self, message: Any) -> bool:
         """Apply Discord ingress policy and dispatch one live event."""
-        if not self._ready_event.is_set():
-            try:
-                await asyncio.wait_for(self._ready_event.wait(), timeout=30.0)
-            except asyncio.TimeoutError:
-                pass
+        await self._wait_for_ready()
         gate_probe = self._response_gate_probe()
         admitted, role_authorized = self._discord_message_admission(
             message, claim=True, gate_probe=gate_probe,
@@ -2942,6 +2964,9 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         # Cancel the bot task before closing: after a connect() timeout client.start() may still run
         # and discord.py's reconnect loop can ignore the closed flag mid-handshake.
         await self._cancel_bot_task()
+        # Before the client closes: a notice claimed on a closed session would be lost.
+        for task in list(self._outbox_notice_tasks):
+            await cancel_task(task)
         if self._client:
             try:
                 await self._client.close()
@@ -3311,7 +3336,8 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                 message_id = str(getattr(message, "id", ""))
                 self._record_discord_message_seen(message, status="discovered")
                 # Live events may race this REST scan: check without claiming; ingress owns the dedup write.
-                if self._dedup.contains(message_id):
+                # An unanswered edit is not in that race: the gateway takes each edit once.
+                if self._dedup.contains(message_id) and message_id not in self._recovering_edits:
                     continue
                 if not await self._should_backfill_discord_message(message):
                     continue
@@ -3359,6 +3385,8 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
 
     async def _dispatch_recovered_message(self, message: Any) -> bool:
         """Run one recovered message through the live Discord ingress gates."""
+        if str(message.id) in self._recovering_edits:
+            return await self._take_recovered_edit(message)
         # Considered before the mention prefilter below: that prefilter's early return
         # would otherwise hide recovered ambient messages from the reaction gate, which
         # must see exactly what the live path sees (independent of the speaking rules).
@@ -3366,7 +3394,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         if not isinstance(message.channel, discord.DMChannel):
             parent_id = self._get_parent_channel_id(message.channel)
             channel_keys = self._discord_channel_keys(message, parent_id)
-            free_channels = self._discord_free_response_channels()
+            free_channels = self._discord_free_response_channels(message)
             if (
                 self._discord_require_mention()
                 and "*" not in free_channels
@@ -3396,6 +3424,8 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             seconds=self._missed_message_backfill_window_seconds()
         )
         limit = self._missed_message_backfill_limit()
+        for message in await self._unanswered_edits(channel_ids, after):
+            yield message
         seen: set[str] = set()
         candidate_channels = []
         if "*" in channel_ids:
@@ -3433,9 +3463,11 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                     item = await iterator.__anext__()
                 except StopAsyncIteration:
                     continue
+                next_round.append(iterator)
+                if str(getattr(item, "id", "")) in self._recovering_edits:
+                    continue  # yielded above
                 yield item
                 yielded += 1
-                next_round.append(iterator)
                 if yielded >= limit:
                     return
             iterators = next_round
@@ -3507,6 +3539,8 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                 ON CONFLICT(channel_id) DO UPDATE SET
                     last_message_id=excluded.last_message_id,
                     updated_at=excluded.updated_at
+                -- The answer to an edited message comes after those to newer ones.
+                WHERE CAST(excluded.last_message_id AS INTEGER) > CAST(discord_recovery_cursors.last_message_id AS INTEGER)
                 """,
                 (channel_id, message_id, now),
             )
@@ -3524,13 +3558,14 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             return False
         if self._discord_message_attempts_exhausted(str(getattr(message, "id", ""))):
             return False
-        # A success reaction is only an ack, not evidence the substantive response completed.
-        return not await self._message_has_non_down_bot_response(message)
+        # A success reaction is only an ack, not evidence the substantive response completed. The reply
+        # an edited message already has answers its old text.
+        return str(message.id) in self._recovering_edits or not await self._message_has_non_down_bot_response(message)
 
     def _is_down_notice_content(self, content: str) -> bool:
-        """Recognize only explicit Hermes/gateway outage notices."""
+        """Recognize only explicit Mesmer/gateway outage notices."""
         text = (content or "").lower()
-        subject = r"(?:hermes|the agent|agent|the gateway|gateway|bmo)"
+        subject = r"(?:hermes|mesmer|the agent|agent|the gateway|gateway|bmo)"
         state = r"(?:is|was|appears to be|is currently|was currently)"
         condition = r"(?:down|offline|unavailable|not running)"
         return re.search(rf"\b{subject}\s+{state}\s+{condition}\b", text) is not None
@@ -3746,12 +3781,14 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                 response_message_id = survivor[0] if survivor else None
                 conn.executemany(
                     """
-                    UPDATE discord_messages
-                       SET status='responded', replied=1,
-                           response_message_id=COALESCE(?, response_message_id), updated_at=?
-                     WHERE message_id=?
+                    INSERT INTO discord_messages (message_id, status, replied, response_message_id, updated_at)
+                    VALUES (?, 'responded', 1, ?, ?)
+                    ON CONFLICT(message_id) DO UPDATE SET
+                        status='responded', replied=1, outage_response=0,
+                        response_message_id=COALESCE(excluded.response_message_id, response_message_id),
+                        updated_at=excluded.updated_at
                     """,
-                    [(response_message_id, now, absorbed_id) for absorbed_id in message_ids],
+                    [(absorbed_id, response_message_id, now) for absorbed_id in message_ids],
                 )
             self._with_discord_recovery_db(_complete)
             return
@@ -5643,7 +5680,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
     def _register_thread_slash(self, tree, name: str, description: str) -> None:
         @tree.command(name=name, description=description)
         @discord.app_commands.describe(
-            name="Thread name", message="Optional first message to send to Hermes in the thread",
+            name="Thread name", message="Optional first message to send to Mesmer in the thread",
             auto_archive_duration="Auto-archive in minutes (60, 1440, 4320, 10080)",
         )
         async def slash_thread(
@@ -5823,7 +5860,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                 _desc, cmd_key = entry
                 await self._run_simple_slash(interaction, f"{cmd_key} {args}".strip())
             cmd = discord.app_commands.Command(
-                name="skill", description="Run a Hermes skill", callback=_skill_handler,
+                name="skill", description="Run a Mesmer skill", callback=_skill_handler,
             )
             tree.add_command(cmd)
             logger.info(
@@ -6265,23 +6302,52 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         )
         return True
 
-    def _discord_free_response_channels(self) -> set:
+    def _discord_free_response_channels(self, message: Any = None) -> set:
         """Channel IDs/names needing no mention; a lone "*" is preserved for wildcard short-circuit."""
+        return self._discord_free_channel_sets(message)[0]
+
+    def _discord_thread_free_response_channels(self, message: Any = None) -> set:
+        """Free-response channels that still auto-thread (``discord.thread_free_response_channels``)."""
+        return self._discord_free_channel_sets(message)[1]
+
+    def _discord_configured_free_channel_sets(self) -> tuple[set, set]:
+        """The owner's own (free, thread-free) channel lists.
+
+        Free reads config before env, thread-free env before config (``_gate_raw``).
+        ``_gate_csv_set`` str()s every scalar so YAML's bare-numeric int channel IDs compare
+        against the string channel keys.
+        """
         raw = self.config.extra.get("free_response_channels")
         if raw is None:
             raw = self._gate_env("DISCORD_FREE_RESPONSE_CHANNELS")
-        return self._gate_csv_set(raw)
-
-    def _discord_thread_free_response_channels(self) -> set:
-        """Free-response channels that still auto-thread (``discord.thread_free_response_channels``).
-
-        Parsed like ``_get_no_thread_channels`` (``_gate_raw`` env-first precedence, then
-        ``config.extra``); ``_gate_csv_set`` str()s every scalar so YAML's bare-numeric int
-        channel IDs compare against the string channel keys.
-        """
-        return self._gate_csv_set(
+        return self._gate_csv_set(raw), self._gate_csv_set(
             self._gate_raw("thread_free_response_channels", "DISCORD_THREAD_FREE_RESPONSE_CHANNELS")
         )
+
+    def _discord_free_channel_sets(self, message: Any) -> tuple[set, set]:
+        """Configured (free, thread-free) channels plus the home server outbox by default: for
+        *message* only when a person wrote it there, without one as part of the channel list.
+        """
+        free, thread_free = self._discord_configured_free_channel_sets()
+        # getattr: test fixtures build the adapter via object.__new__ and skip __init__.
+        home = getattr(self, "_profile_home", None)
+        if home is None:
+            from hermes_constants import get_hermes_home
+            home = str(get_hermes_home())
+        origin = None if message is None else (
+            str(message.channel.id), bool(getattr(message.author, "bot", False)))
+        return outbox_free.resolve(outbox_free.read_outbox(home), free, thread_free, origin)
+
+    def _discord_channel_auto_threads(self, channel_keys: set, free: set, thread_free: set) -> bool:
+        """Whether an ordinary message in a server channel opens its own thread.
+
+        *thread_free* channels need no mention but keep threading (dedicated relay channels
+        where every message is its own task), so only the rest of *free* replies inline.
+        """
+        if not self._discord_auto_thread_enabled() or channel_keys & self._get_no_thread_channels():
+            return False
+        inline = free - thread_free
+        return not ("*" in inline or channel_keys & inline) or self._discord_free_response_auto_thread()
 
     def _raw_mentioned_user_ids(self, message: Any) -> set:
         """Extract user-mention IDs (``<@ID>`` and legacy ``<@!ID>``) from raw content,
@@ -6692,7 +6758,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         content = re.sub(r"<@[!&]?\d+>", "", content)
         content = re.sub(r"<#\d+>", "", content)
         content = re.sub(r"\s+", " ", content).strip()
-        thread_name = content[:80] if content else "Hermes"
+        thread_name = content[:80] if content else "Mesmer"
         if len(content) > 80:
             thread_name = thread_name[:77] + "..."
         return thread_name
@@ -7027,7 +7093,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         if edit is None:
             return False
         try:
-            await edit(name=cleaned, reason="Hermes semantic session title")
+            await edit(name=cleaned, reason="Mesmer semantic session title")
             logger.info(
                 "[%s] Renamed Discord thread %s from %r to %r",
                 self.name, thread_id, current_name, cleaned,
@@ -7063,7 +7129,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             )
             return None
         thread_name = (name or "handoff").strip()[:80] or "handoff"
-        reason = "Hermes session handoff"
+        reason = "Mesmer session handoff"
         try:
             create = getattr(parent, "create_thread", None)
             if create is not None:
@@ -7078,7 +7144,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             send = getattr(parent, "send", None)
             if send is None:
                 return None
-            seed_msg = await send(f"\U0001f9f5 Hermes handoff: **{thread_name}**")
+            seed_msg = await send(f"\U0001f9f5 Mesmer handoff: **{thread_name}**")
             thread = await seed_msg.create_thread(
                 name=thread_name, auto_archive_duration=1440, reason=reason,
             )
@@ -7152,9 +7218,11 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
 
     async def send_slash_confirm(
         self, chat_id: str, title: str, message: str, session_key: str,
-        confirm_id: str, metadata: Optional[dict] = None, include_always: bool = True,
+        confirm_id: str, metadata: Optional[dict] = None, include_always: bool = True, resolver=None,
+        user_id: Optional[str] = None,
     ) -> SendResult:
-        """Send a slash-command confirmation prompt."""
+        """Send a slash-command confirmation prompt. ``resolver`` answers it in another process;
+        ``user_id`` is the only person who may answer."""
         def _build(_channel):
             # Header-only card: the message lives in content only, so embed-rendering
             # clients don't see it twice (#114693).
@@ -7163,6 +7231,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             view = SlashConfirmView(
                 session_key=session_key, confirm_id=confirm_id, include_always=include_always,
                 allowed_user_ids=self._allowed_user_ids, allowed_role_ids=self._allowed_role_ids,
+                resolver=resolver, user_id=user_id,
             )
             return {"content": content, "embed": embed, "view": view}, view
         return await self._send_prompt(chat_id, metadata, _build)
@@ -7207,7 +7276,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
 
             # Header-only card: the question and choices
             # live in content only, so embed-rendering clients don't see them twice (#114693).
-            embed = discord.Embed(title="❓ Hermes needs your input", color=discord.Color.orange())
+            embed = discord.Embed(title="❓ Mesmer needs your input", color=discord.Color.orange())
 
             # Normalise choices: LLMs sometimes emit `[{"description": "..."}]`
             # instead of bare strings, which would render as raw Python repr in
@@ -7287,7 +7356,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             if choice_lines:
                 prompt_body = "\n".join([prompt_body, ""] + choice_lines)
             content = self._self_contained_prompt_content(
-                "❓ **Hermes needs your input**", prompt_body,
+                "❓ **Mesmer needs your input**", prompt_body,
                 tail=f"\n\n{reply_hint}",
             )
             mention_user_id = self._clarify_mention_user_id(metadata)
@@ -7714,8 +7783,12 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
 
     async def _handle_message(
         self, message: DiscordMessage, role_authorized: bool = False, *, recovered: bool = False,
+        edit_id: str = "",
     ) -> bool:
-        """Handle one Discord message and report whether it reached dispatch."""
+        """Handle one Discord message and report whether it reached dispatch.
+
+        An edit skips the mention and thread-creation rules: they decided about the message when it was
+        posted, and the gateway ignores edits of messages it never took."""
         # Server channels (not DMs) require @mention unless free-response or an already-joined thread.
         #
         # Config (discord.* in config.yaml or DISCORD_* env vars):
@@ -7735,6 +7808,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             thread_id = str(message.channel.id)
             parent_channel_id = self._get_parent_channel_id(message.channel)
         # Save stripped text now: create_thread() can clobber message.content (breaks /command detection).
+        message_digest = self._message_digest(message)
         raw_content = message.content.strip()
         normalized_content = raw_content
         mention_prefix = False
@@ -7762,7 +7836,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             if not self._discord_channel_policy_admits(channel_keys):
                 logger.debug("[%s] Ignoring message outside allowed/ignored channel policy: %s", self.name, channel_keys)
                 return False
-            free_channels = self._discord_free_response_channels()
+            free_channels = self._discord_free_response_channels(message)
             require_mention = self._discord_require_mention()
             is_free_channel = (
                 "*" in free_channels
@@ -7772,7 +7846,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             # An enforce-approved ambient message was already admitted by the gate in
             # _dispatch_discord_message; this is the same decision, not a new exemption.
             gate_admitted = self._response_gate_admitted(message)
-            if require_mention and not is_free_channel and not in_bot_thread and not gate_admitted:
+            if require_mention and not is_free_channel and not in_bot_thread and not gate_admitted and not edit_id:
                 if (
                     not self._self_is_explicitly_mentioned(message)
                     and not mention_prefix
@@ -7785,29 +7859,21 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                     return False
         # Auto-thread: isolate each @mention in a text channel into its own thread (Slack-style).
         auto_threaded_channel = None
-        if not is_thread and not isinstance(message.channel, discord.DMChannel):
-            no_thread_channels = self._get_no_thread_channels()
-            # thread_free_response_channels: free-response channels that still auto-thread
-            # (dedicated relay channels where every message is a mention-free task ping that
-            # must land in its own thread). Subtract them from the free-response set HERE only —
-            # the require_mention bypass above keeps the full free_channels set, so ingest
-            # stays mention-free.
-            thread_free = self._discord_thread_free_response_channels()
-            effective_free = free_channels - thread_free
-            auto_thread = self._discord_auto_thread_enabled()
-            # Reply exclusions live in the auto-thread gate below, not in skip_thread.
-            skip_thread = bool(channel_keys & no_thread_channels) or (
-                (
-                    "*" in effective_free
-                    or bool(channel_keys & effective_free)
-                )
-                and not self._discord_free_response_auto_thread()
-            )
+        if edit_id:
+            if not is_thread and str(message.id) in self._threads:
+                # Its first delivery opened a thread, which has the message's own id.
+                auto_threaded_channel = await self._resolve_channel(str(message.id))
+                if auto_threaded_channel is None:
+                    return False
+                parent_channel_id, is_thread, thread_id = str(message.channel.id), True, str(message.id)
+        elif not is_thread and not isinstance(message.channel, discord.DMChannel):
+            auto_thread = self._discord_channel_auto_threads(
+                channel_keys, free_channels, self._discord_thread_free_response_channels(message))
             is_reply_message = getattr(message, "type", None) == discord.MessageType.reply
             # Quote-replies auto-thread by default; discord.auto_thread_replies: false
             # restores the historical inline reply.
             reply_skips_thread = is_reply_message and not self._discord_auto_thread_replies()
-            if auto_thread and not skip_thread and not reply_skips_thread:
+            if auto_thread and not reply_skips_thread:
                 thread = await self._auto_create_thread(message, mention_source=raw_content)
                 if thread:
                     parent_channel_id = str(message.channel.id)
@@ -7826,7 +7892,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                         # channel. Surface a short visible error so the user can retry once Discord
                         # recovers, and skip agent invocation for this message. See #20243.
                         await message.channel.send(
-                            "⚠️ Hermes could not create a Discord thread for "
+                            "⚠️ Mesmer could not create a Discord thread for "
                             "this message, so the request was not processed. Please retry."
                         )
                     except Exception as notify_error:
@@ -7863,7 +7929,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         chat_topic = self._get_effective_topic(message.channel, is_thread=is_thread)
         guild = getattr(message, "guild", None)
         auto_thread_initial_name = None
-        if auto_threaded_channel is not None:
+        if auto_threaded_channel is not None and not edit_id:
             auto_thread_initial_name = (
                 # Adopted threads were named by the client that created them; a
                 # falsy initial name keeps this bot's semantic auto-title rename
@@ -7888,7 +7954,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             parent_chat_id=parent_channel_id,
             message_id=str(message.id),
             role_authorized=role_authorized,
-            auto_thread_created=auto_threaded_channel is not None,
+            auto_thread_created=auto_threaded_channel is not None and not edit_id,
             auto_thread_initial_name=auto_thread_initial_name,
         )
         media_urls, media_types, media_text_inlined, pending_text_injection = await self._collect_attachment_media(
@@ -7939,7 +8005,7 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
                 )
                 # A bare @mention means "are you there?" — no turn, but the ping gets a visible ack
                 # instead of vanishing.
-                if self._reactions_enabled():
+                if self._reactions_enabled() and not edit_id:
                     await self._add_reaction(message, "👀")
                 return False
             event_text = "(The user sent a message with no text content)"
@@ -7986,7 +8052,8 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             media_text_inlined=media_text_inlined,
             reply_to_message_id=reply_to_id, reply_to_text=reply_to_text,
             timestamp=message.created_at, auto_skill=_skills, channel_prompt=_channel_prompt,
-            channel_context=_channel_context,
+            channel_context=_channel_context, edit_id=edit_id or None, edit_recovered=bool(edit_id) and recovered,
+            message_parts=[[str(message.id), message_digest, ""]],
         )
         if _incognito:
             # Bounded-proof flags the gateway's incognito inbound gate consults: True only for
@@ -8001,6 +8068,9 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
         ):
             event._bot_tag_debounce = True  # type: ignore[attr-defined]
 
+        if edit_id:
+            await self._dispatch_edit(event)
+            return True
         # Track participation so follow-ups in this thread don't need @mention.
         if thread_id:
             self._threads.mark(thread_id)
@@ -8164,17 +8234,23 @@ def _define_discord_view_classes() -> None:
             await self._expire_embed("⏱ Prompt expired — no action taken")
 
     class SlashConfirmView(_HermesView):
-        """Slash-command confirmation; clicks call ``tools.slash_confirm.resolve``."""
+        """Slash-command confirmation; clicks call ``tools.slash_confirm.resolve_click`` unless the
+        prompt belongs to another process, whose ``resolver`` is called with the same arguments."""
 
         def __init__(self, session_key: str, confirm_id: str, allowed_user_ids: set,
-                     allowed_role_ids: Optional[set] = None, include_always: bool = True):
+                     allowed_role_ids: Optional[set] = None, include_always: bool = True, resolver=None,
+                     user_id: Optional[str] = None):
             super().__init__(allowed_user_ids, allowed_role_ids, timeout=_DISCORD_PROMPT_TIMEOUT_DEFAULT)
             self.session_key = session_key
             self.confirm_id = confirm_id
+            self._resolver, self._user_id = resolver, user_id
             if not include_always:
                 for item in list(self.children):
                     if getattr(getattr(item, "callback", None), "__name__", "") == "approve_always":
                         self.remove_item(item)
+
+        def _check_auth(self, interaction: discord.Interaction) -> bool:
+            return self._user_id in (None, str(interaction.user.id)) and super()._check_auth(interaction)
 
         async def _resolve(self, interaction: discord.Interaction, choice: str, color: discord.Color, label: str):
             if not await self._gate(
@@ -8185,8 +8261,8 @@ def _define_discord_view_classes() -> None:
             await self._finalize_embed(interaction, color, f"{label} by {interaction.user.display_name}")
             # A returned follow-up message is posted in the same channel.
             try:
-                from tools import slash_confirm as _slash_confirm_mod
-                result_text = await _slash_confirm_mod.resolve(self.session_key, self.confirm_id, choice)
+                from tools.slash_confirm import resolve_click
+                result_text = await (self._resolver or resolve_click)(self.session_key, self.confirm_id, choice)
                 if result_text:
                     await interaction.followup.send(result_text)
                 logger.info(

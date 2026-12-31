@@ -744,7 +744,7 @@ _new_session_lock = threading.Lock()
 USER_LABEL = "You"
 
 # Identity for the main "default" profile (the main state.db).
-DEFAULT_PROFILE_LABEL = "Hermes"
+DEFAULT_PROFILE_LABEL = "Mesmer"
 
 
 def _avatar_file(home, filename):
@@ -812,7 +812,7 @@ def profile_identity(profile):
     avatar}.
 
     The label is a safe humanization of the profile name ("my_bot" ->
-    "My Bot"); the main "default" profile renders as "Hermes". The
+    "My Bot"); the main "default" profile renders as "Mesmer". The
     letter is the badge initial taken from that label. avatar is the
     served URL of the profile's optional local image, "" when it has
     none — the letter badge renders either way.
@@ -3177,7 +3177,7 @@ def render_sidebar(now, rows, notes, selected=None, active_profile="",
         ' aria-label="Profile filter">%s</div>\n'
         '    <div class="sb-meta">'
         '<a class="new-chat" href="/new"'
-        ' title="Start a new Hermes session">+ New chat</a>'
+        ' title="Start a new Mesmer session">+ New chat</a>'
         '<span class="shown" id="shown">%d shown</span>%s</div>\n'
         '  </div>\n'
         '  <div class="sb-scroll">\n'
@@ -3859,7 +3859,7 @@ def render_new(inbox_rows=None, inbox_notes=None):
                                active_profile="default",
                                user_status="New chat"),
         title="New chat",
-        full_title="Start a new Hermes session",
+        full_title="Start a new Mesmer session",
         profile=esc(new_ident["label"]),
         profile_attr="default",
         session_attr="",
@@ -3876,7 +3876,7 @@ def render_new(inbox_rows=None, inbox_notes=None):
         empty_state=('<div class="state" id="empty-state">\n'
                      '    <h2 class="empty-title">New chat</h2>\n'
                      '    <p style="margin:0">This is the beginning of a '
-                     'new Hermes session — send a message below to start '
+                     'new Mesmer session — send a message below to start '
                      'it.</p>\n  </div>\n'),
         rows="",
         poll_ms=FEED_POLL_MS,
@@ -4666,7 +4666,7 @@ class Handler(BaseHTTPRequestHandler):
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="hermes mission_control serve",
-        description="Mission Control: web view of Hermes sessions active "
+        description="Mission Control: web view of Mesmer sessions active "
                     "in the last 24 hours, reading "
                     "%s." % display_hermes_home())
     ap.add_argument("--host", default="127.0.0.1",

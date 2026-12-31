@@ -559,7 +559,7 @@ def _notify_origin_session(mission: Dict[str, Any]) -> bool:
             # (the background-mission registration, or an abandoned foreground
             # wait that was flipped back to event mode) — an externally-driven
             # record has no worker to finalize it, and a phantom "running"
-            # unit would pin capacity accounting and scale-to-zero forever.
+            # unit would pin the live count and scale-to-zero forever.
             # When the event went to a live inline waiter instead, the WAITER
             # retires the record as it claims the result.
             finalize_external_delegation(delegation_id, status)
@@ -2139,7 +2139,7 @@ def _register_background_mission(mission_id: str, goal: str) -> str:
     """Register the just-created mission as a background delegation.
 
     The mission record is registered live in the shared async-delegation
-    registry (capacity accounting, typing supervisor, scale-to-zero) with a
+    registry (live count, typing supervisor, scale-to-zero) with a
     durable row, then the shared acceptance envelope is returned. A refusal
     rolls the mission back — see ``_rollback_mission``.
     """

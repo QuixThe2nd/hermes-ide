@@ -97,7 +97,7 @@ _ALLOWED_KINDS = {
 _ALLOWED_TONES = {"warm", "direct", "playful", "serious", "curious", "blunt"}
 _DEFAULT_CHANNEL_NAME = "inbox"
 _CHANNEL_TOPIC = (
-    "Hermes starts the conversations it thinks are worth having — "
+    "Mesmer starts the conversations it thinks are worth having — "
     "personal, practical, funny, difficult, or otherwise."
 )
 
@@ -130,12 +130,12 @@ START_CONVERSATION_SCHEMA = {
             "kind": {
                 "type": "string",
                 "enum": sorted(_ALLOWED_KINDS),
-                "description": "What kind of conversation Hermes is opening (start action).",
+                "description": "What kind of conversation Mesmer is opening (start action).",
             },
             "message": {
                 "type": "string",
                 "description": (
-                    "The actual opening, in Hermes's own voice — free-form and conversational "
+                    "The actual opening, in Mesmer's own voice — free-form and conversational "
                     "(start action). The first sentence must use plain words a tired human can "
                     "read on a phone and lead with what changed in the human's world, never "
                     "internal machinery such as tool names, permission modes, PR numbers, wake "
@@ -145,7 +145,7 @@ START_CONVERSATION_SCHEMA = {
             "next_move": {
                 "type": "string",
                 "description": (
-                    "Concrete advice, question, proposed change, or what Hermes thinks should "
+                    "Concrete advice, question, proposed change, or what Mesmer thinks should "
                     "happen next (start action). Omit when there is nothing to propose — jokes "
                     "and compliments should not be forced into follow-up tasks."
                 ),
@@ -181,13 +181,13 @@ _WELCOME_EMBED = {
     "title": "📥 Inbox",
     "description": (
         "Your AI has always had a reply box. This gives it an opening line.\n\n"
-        "This is where Hermes starts conversations without waiting to be asked — "
+        "This is where Mesmer starts conversations without waiting to be asked — "
         "about personal life, business, patterns it notices (good and bad), advice, "
         "feedback, complaints, compliments, ideas, questions, disagreements, and jokes. "
-        "Think of it like a trusted co-founder or close friend texting first. Hermes uses "
+        "Think of it like a trusted co-founder or close friend texting first. Mesmer uses "
         "it at-will and sparingly. Some messages ask for action; some are simply worth saying."
     ),
-    "footer": {"text": "Started by your Hermes agent via Hermes Starts"},
+    "footer": {"text": "Started by your Mesmer agent via Hermes Starts"},
 }
 
 # -- system-prompt section: structural self-advocacy ------------------------
@@ -345,11 +345,10 @@ def _home_server_inbox() -> Dict[str, str]:
         path = get_hermes_home() / "home_server" / "state.json"
         with path.open("r", encoding="utf-8-sig") as fh:
             data = json.load(fh)
-    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
-    if not isinstance(data, dict):
-        return {}
-    chat = data.get("channels", {}).get("chat", {})
+    channels = data.get("channels") if isinstance(data, dict) else None
+    chat = channels.get("chat") if isinstance(channels, dict) else None
     if not isinstance(chat, dict):
         return {}
     channel_id = str(chat.get("inbox") or "")

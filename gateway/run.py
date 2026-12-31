@@ -3963,6 +3963,7 @@ from gateway.run_watchers import GatewaySessionWatchersMixin
 from gateway.run_notifications import GatewayNotificationsMixin
 from gateway.run_inbound import GatewayInboundMixin
 from gateway.run_goals import GatewayGoalsMixin
+from gateway.run_message_edit import GatewayMessageEditMixin
 from gateway.run_goal_intent import GatewayGoalIntentMixin
 from gateway.run_goal_auto import GatewayGoalAutoMixin
 from gateway.run_goal_retrospective import GatewayGoalRetrospectiveMixin
@@ -5125,6 +5126,7 @@ def _parse_session_key(session_key: str) -> "dict | None":
     For group/channel sessions the suffix may be a user_id, not a thread_id, so ``thread_id``
     is omitted. Named profiles are reported as ``profile``; ``main`` keys keep their historical
     shape exactly (no ``profile`` key) so equality assertions on parsed dicts stay stable.
+    Webhook chat ids contain ``:`` themselves, so their whole tail is read (``split_session_key_tail``).
     """
     parts = session_key.split(":")
     if (
@@ -5137,6 +5139,11 @@ def _parse_session_key(session_key: str) -> "dict | None":
             result["profile"] = profile_from_session_key_namespace(parts[1])
         if len(parts) > 5 and parts[3] in {"dm", "thread"}:
             result["thread_id"] = parts[5]
+        if parts[2] == parts[3] == parts[4] == "webhook":
+            from gateway.platforms.webhook import split_session_key_tail
+            result["chat_id"], user_id = split_session_key_tail(":".join(parts[4:]))
+            if user_id:
+                result["user_id"] = user_id
         return result
     return None
 
@@ -5480,13 +5487,14 @@ def _exempt_from_empty_response_normalization(agent_result: Any) -> bool:
 
     The empty-response normalizer exists to keep silent failures from being
     indistinguishable from crashes. Typed control outcomes (forced-recovery
-    victims, a committed gateway restart) are deliberately silent —
-    normalizing them would fabricate exactly the prose their contract
-    forbids.
+    victims, a committed gateway restart, a turn withdrawn at its launch) are
+    deliberately silent — normalizing them would fabricate exactly the prose
+    their contract forbids.
     """
     return (
         _is_forced_recovery_control_outcome(agent_result)
         or _is_gateway_restart_control_outcome(agent_result)
+        or (isinstance(agent_result, dict) and agent_result.get("turn_withdrawn") is True)
     )
 
 
@@ -5927,7 +5935,7 @@ class GatewayRunner(
     GatewaySessionWatchersMixin, GatewayNotificationsMixin, GatewayInboundMixin, GatewayGoalsMixin,
     GatewayGoalIntentMixin, GatewayGoalAutoMixin, GatewayGoalRetrospectiveMixin, GatewayAgentCacheMixin, GatewayProfileReconcileMixin,
     GatewayHygieneCompressionMixin, GatewayIncognitoMixin, GatewayFrictionRetrospectiveMixin,
-    GatewaySessionRouteMixin):
+    GatewayMessageEditMixin, GatewaySessionRouteMixin):
     """Main gateway controller: manages adapter lifecycles, routes messages to/from the agent."""
 
     # Class-level defaults so partial construction in tests doesn't
@@ -7632,7 +7640,7 @@ class GatewayRunner(
         # _finish_startup_restore awaits it (bounded) before opening the gate.
         self._start_startup_warmup()
 
-        # Opt-in hub bounce (restart_hub / /restart --hub): consume the marker
+        # Replace a hub on old code, or on request (restart_hub / /restart --hub): consume the marker
         # and bounce hermes-discord-hub.service BEFORE any adapter attaches.
         # Overlap successors defer attach until they are authoritative; bouncing
         # here would consume the marker while the predecessor is still attached.
@@ -10593,6 +10601,7 @@ def _start_gateway_housekeeping(
     """Background thread for gateway-only periodic chores (NOT cron). Separate from the cron trigger
     so chores run under any ``CronScheduler`` provider (external scale-to-zero has no 60s loop).
     Cadences are ticks of ``interval``; inner gates own the real cadence."""
+    from gateway.rename_memory import memory_update_chore
     from gateway.run_profile_reconcile import _mcp_config_reconciler
     chores: list[tuple[int, str, Any]] = [
         # First every tick: re-stamp ``updated_at`` in gateway_state.json so it is a real heartbeat.
@@ -10624,6 +10633,7 @@ def _start_gateway_housekeeping(
         (1, "Deferred FTS retry tick", _housekeeping_deferred_fts_retry),
         (1, "gateway housekeeping memory trim", _housekeeping_memory_trim),
         (1, "MCP config reconcile", _mcp_config_reconciler(runner)),
+        (1, "Mesmer rename memory update", memory_update_chore(runner)),
         # Last: a real prune can hold this thread for a while; every other chore of the tick runs first.
         (1, "Checkpoint prune tick", _housekeeping_checkpoint_prune)]
 
@@ -11608,7 +11618,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
             _control_server = await _start_gateway_start_control_socket(runner)
             runner._control_server = _control_server
             _best_effort(_lifecycle_record_startup, "Lifecycle ledger startup record failed: %s")
-            # Opt-in hub bounce (restart_hub): consume the marker and bounce
+            # Replace a hub on old code, or on request (restart_hub): consume the marker and bounce
             # hermes-discord-hub.service BEFORE adapters attach. Off-loop —
             # systemctl can block for seconds. Never raises, never fails boot.
             try:
@@ -11727,7 +11737,7 @@ def main():
         logger.debug("boot bootstrap failed", exc_info=True)
 
     import argparse
-    parser = argparse.ArgumentParser(description="Hermes Gateway - Multi-platform messaging")
+    parser = argparse.ArgumentParser(description="Mesmer Gateway - Multi-platform messaging")
     parser.add_argument("--config", "-c", help="Path to gateway config file")
     parser.add_argument("--verbose", "-v", action="store_true", help="Verbose output")
     args = parser.parse_args()

@@ -7,6 +7,7 @@ field, never an opt-in switch.
 
 from __future__ import annotations
 import copy
+import errno
 import shutil
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional
@@ -204,7 +205,7 @@ def resolve_lane_path(value: str) -> Path:
 
 
 def _looks_like_path(value: str) -> bool:
-    return "\n" not in value and (
+    return (
         value.startswith((".", "~", "/", "\\"))
         or "/" in value
         or "\\" in value
@@ -213,12 +214,22 @@ def _looks_like_path(value: str) -> bool:
 
 
 def soul_path(soul: str) -> Optional[Path]:
-    """Return a soul's fragment file, or None when ``soul`` is literal text."""
-    if not soul:
+    """Return a soul's fragment file, or None when ``soul`` is literal text.
+
+    Text that cannot name a file (several lines, or a component over the
+    255-byte filename limit) is literal: stat() raises ENAMETOOLONG on it
+    rather than reporting it missing.
+    """
+    if not soul or "\n" in soul or any(len(part) > 255 for part in soul.split("/")):
         return None
-    path = resolve_lane_path(soul)
-    if path.is_file():
-        return path
+    try:
+        path = resolve_lane_path(soul)
+        if path.is_file():
+            return path
+    except OSError as exc:
+        if exc.errno != errno.ENAMETOOLONG:
+            raise
+        return None
     if _looks_like_path(soul):
         raise FileNotFoundError(f"lane soul file does not exist: {path}")
     return None

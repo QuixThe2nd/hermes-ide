@@ -2,8 +2,11 @@ package servingidentity
 
 import (
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/QuixThe2nd/hermes-ide/internal/servingidentity/servingtest"
 )
 
 // mapStore is the injected persistence for StageServedBy/ConfirmServedNote
@@ -367,6 +370,125 @@ func TestStageServedByDegradesGracefully(t *testing.T) {
 	StageServedBy("   ", current, blank.get, blank.set, nil)
 	if blank.setCalls != 0 {
 		t.Errorf("invalid session id: %d writes attempted", blank.setCalls)
+	}
+}
+
+// TestStageForProfileFollowsEachTurnsProfile: one gateway serves main turns
+// with named turns in between. A named turn stages nothing AND claims nothing
+// (no read, no git render, no write), whatever the profile is called and even
+// when its directory is a symlink. The main turns around it get the full
+// handoff notes.
+func TestStageForProfileFollowsEachTurnsProfile(t *testing.T) {
+	root := t.TempDir()
+	main := filepath.Join(root, "hermes")
+	profiles := filepath.Join(main, "profiles")
+	servingtest.Link(t, filepath.Join(profiles, "linked"), filepath.Join(root, "data"))
+	stored := EncodeRecord(Snapshot{PID: 709505, StartTime: 3001234}, "",
+		"a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4")
+	current := Snapshot{PID: 1531038, StartTime: 3005678,
+		BuildSHA: "e5f60718e5f60718e5f60718e5f60718e5f60718"}
+	store := newMapStore(map[string]string{
+		MetaKey("before"): stored, MetaKey("named"): stored, MetaKey("named custom"): stored,
+		MetaKey("linked"): stored, MetaKey("after"): stored,
+	})
+	reads, renders := 0, 0
+	get := func(key string) string { reads++; return store.get(key) }
+	render := func(string, string) (string, string, bool) {
+		renders++
+		return "abc123 fix gateway", " 1 file changed", true
+	}
+	for _, turn := range []struct {
+		home, sessionID string
+		staged          bool
+	}{
+		{main, "before", true},
+		{filepath.Join(profiles, "coder"), "named", false},
+		{filepath.Join(profiles, "custom"), "named custom", false},
+		{filepath.Join(profiles, "linked"), "linked", false},
+		{main, "after", true},
+	} {
+		reads, renders, store.setCalls = 0, 0, 0
+		notes, delta, pending := StageForProfile(
+			TurnHome{turn.home, profiles}, turn.sessionID, current, get, store.set, render)
+		if !turn.staged {
+			if len(notes) != 0 || delta != "" || pending != "" {
+				t.Errorf("%s: got notes %q, delta %q, pending %q; want nothing",
+					turn.sessionID, notes, delta, pending)
+			}
+			if reads != 0 || renders != 0 || store.setCalls != 0 ||
+				store.records[MetaKey(turn.sessionID)] != stored {
+				t.Errorf("%s: record touched: %d reads, %d renders, %d writes, record %q",
+					turn.sessionID, reads, renders, store.setCalls,
+					store.records[MetaKey(turn.sessionID)])
+			}
+			continue
+		}
+		if len(notes) != 2 || !strings.Contains(notes[1], "replaced pid 709505, start 3001234") {
+			t.Errorf("%s: want the identity and transition notes, got %q", turn.sessionID, notes)
+		}
+		if !strings.Contains(delta, "abc123 fix gateway") {
+			t.Errorf("%s: want the build change, got %q", turn.sessionID, delta)
+		}
+		if pending != RuntimeNote(current) {
+			t.Errorf("%s: pending must be the emitted runtime note, got %q", turn.sessionID, pending)
+		}
+		if record, ok := ParseRecord(store.records[MetaKey(turn.sessionID)]); !ok ||
+			record.PID != current.PID {
+			t.Errorf("%s: the record must name the serving process, got %v", turn.sessionID, record)
+		}
+	}
+}
+
+// TestProfileGateBeforeTheDirectoriesExist: a home that has not been created
+// yet is judged by where it will be, also when Hermes is reached through a
+// symlink and the two paths are spelled differently.
+func TestProfileGateBeforeTheDirectoriesExist(t *testing.T) {
+	root := t.TempDir()
+	alias, real := filepath.Join(root, "alias"), filepath.Join(root, "hermes")
+	servingtest.Link(t, alias, real)
+	profiles := filepath.Join(real, "profiles")
+	for home, want := range map[string]bool{
+		filepath.Join(alias, "profiles", "custom"):  false,
+		filepath.Join(alias, "profiles", "default"): true,
+		filepath.Join(alias, "elsewhere"):           true,
+		alias:                                       true,
+	} {
+		if got := ProfileGetsServingNotes(TurnHome{home, profiles}); got != want {
+			t.Errorf("%s: got %v want %v", home, got, want)
+		}
+	}
+}
+
+// TestStageForProfileAddsNothingOnTheMainInstall: for every home that means
+// the main install, a failed lookup included, the gated decision returns the
+// same notes, delta, pending note and stored record as the ungated one.
+func TestStageForProfileAddsNothingOnTheMainInstall(t *testing.T) {
+	root := t.TempDir()
+	main, linked := filepath.Join(root, "hermes"), filepath.Join(root, "linked")
+	servingtest.Link(t, linked, main)
+	current := Snapshot{PID: 1531038, StartTime: 3005678}
+	key := MetaKey("s")
+	for name, stored := range map[string]string{
+		"first turn": "",
+		"handoff":    EncodeRecord(Snapshot{PID: 709505, StartTime: 3001234}, "", ""),
+		"settled":    EncodeRecord(current, RuntimeNote(current), ""),
+	} {
+		plain := newMapStore(map[string]string{key: stored})
+		wantNotes, wantDelta, wantPending := StageServedBy("s", current, plain.get, plain.set, nil)
+		for _, home := range []string{main, linked, filepath.Join(root, "elsewhere"), ""} {
+			gated := newMapStore(map[string]string{key: stored})
+			notes, delta, pending := StageForProfile(TurnHome{home, filepath.Join(main, "profiles")},
+				"s", current, gated.get, gated.set, nil)
+			if strings.Join(notes, "|") != strings.Join(wantNotes, "|") ||
+				delta != wantDelta || pending != wantPending {
+				t.Errorf("%s %q: got (%q, %q, %q) want (%q, %q, %q)", name, home,
+					notes, delta, pending, wantNotes, wantDelta, wantPending)
+			}
+			if gated.records[key] != plain.records[key] || gated.setCalls != plain.setCalls {
+				t.Errorf("%s %q: record %q after %d writes, want %q after %d", name, home,
+					gated.records[key], gated.setCalls, plain.records[key], plain.setCalls)
+			}
+		}
 	}
 }
 

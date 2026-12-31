@@ -33,7 +33,7 @@ STEWARD_NIX = "nix"
 # code).
 STEWARD_UPDATE_MESSAGES = {
     STEWARD_NIX: (
-        "✗ This Hermes runs from the Nix store.\n"
+        "✗ This Mesmer runs from the Nix store.\n"
         "\n"
         "The store path is immutable. Update through your flake:\n"
         "  nix flake update && rebuild your profile or system"
@@ -41,7 +41,7 @@ STEWARD_UPDATE_MESSAGES = {
 }
 
 _STEWARD_UPDATE_FALLBACK = (
-    "✗ This Hermes install is managed by {steward}.\n"
+    "✗ This Mesmer install is managed by {steward}.\n"
     "\n"
     "The tree has no git checkout, so `hermes update` cannot update it.\n"
     "Update it with the tool that installed it."
@@ -49,12 +49,12 @@ _STEWARD_UPDATE_FALLBACK = (
 
 # What the uninstaller says when it refuses to remove code from a sealed
 # tree. The steward put the code there; the steward removes it.
-_STEWARD_DELETE_DATA_PREAMBLE = "To delete your Hermes data (chats, configuration, etc),\n"
+_STEWARD_DELETE_DATA_PREAMBLE = "To delete your Mesmer data (chats, configuration, etc),\n"
 _STEWARD_DELETE_DATA_CLI = "run:\n$ hermes uninstall --data\n"
 
 _STEWARD_UNINSTALL_MESSAGES = {
     STEWARD_DOCKER: (
-        "✗ This Hermes runs from a Docker image.\n"
+        "✗ This Mesmer runs from a Docker image.\n"
         "\n"
         "There is no code to uninstall — remove the container and image:\n"
         "  docker rm <container> && docker rmi nousresearch/hermes-agent\n"
@@ -63,7 +63,7 @@ _STEWARD_UNINSTALL_MESSAGES = {
         _STEWARD_DELETE_DATA_CLI
     ),
     STEWARD_NIX: (
-        "✗ This Hermes was installed by Nix.\n"
+        "✗ This Mesmer was installed by Nix.\n"
         "\n"
         "The store path is immutable — uninstall it the same way you\n"
         "installed it: remove hermes-agent from your flake / profile\n"
@@ -75,7 +75,7 @@ _STEWARD_UNINSTALL_MESSAGES = {
 }
 
 _STEWARD_UNINSTALL_FALLBACK = (
-    "✗ Hermes is managed by {steward}.\n"
+    "✗ Mesmer is managed by {steward}.\n"
     "\n"
     "The tree has no git checkout, so the uninstaller will not remove it.\n"
     "Remove it with the tool that installed it.\n"
