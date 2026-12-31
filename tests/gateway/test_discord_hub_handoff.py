@@ -1921,20 +1921,26 @@ def test_picker_callbacks_round_trip_to_the_attached_gateway(short_af_unix_path)
     run(scenario())
 
 
-def test_send_multiple_images_forwards_reply_to():
-    client = DiscordHubClientAdapter(PlatformConfig(token="fake-token"))
-    client._rpc = AsyncMock(return_value={"success": True, "message_id": "image-message"})
+def test_send_multiple_images_reaches_the_discord_thread(tmp_path):
+    pytest.importorskip("discord")
+    from plugins.platforms.discord.adapter import DiscordAdapter
 
-    result = run(client.send_multiple_images(
-        "42", ["/tmp/image.png"], metadata={"thread_id": "43"},
-        reply_to="root-message",
-    ))
+    image = tmp_path / "image.png"
+    image.write_bytes(b"\x89PNG")
+    config = PlatformConfig(enabled=True, token="fake-token")
+    thread = SimpleNamespace(send=AsyncMock())
+    adapter = DiscordAdapter(config)
+    adapter._client = SimpleNamespace(get_channel={43: thread}.get, fetch_channel=AsyncMock(return_value=None))
+    client = DiscordHubClientAdapter(config)
+    server = DiscordHubServer(tmp_path / "unused.sock")
+    server._adapters[client._token_key] = adapter
+    client._call = lambda _method, params: server._adapter_rpc(None, params)
+
+    result = run(client.send_multiple_images("42", [(image.as_uri(), "")], metadata={"thread_id": "43"}))
 
     assert result.success
-    client._rpc.assert_awaited_once_with(
-        "send_multiple_images", "42", ["/tmp/image.png"],
-        metadata={"thread_id": "43"}, reply_to="root-message",
-    )
+    thread.send.assert_awaited_once()
+    assert [file.filename for file in thread.send.await_args.kwargs["files"]] == ["image.png"]
 
 
 @pytest.mark.platforms("posix")
