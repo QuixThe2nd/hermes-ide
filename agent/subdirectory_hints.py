@@ -96,26 +96,33 @@ def _without_heredoc_bodies(cmd: str) -> str:
     return "\n".join(kept)
 
 
+def _bare_word(word: str) -> str:
+    """*word* without quotes and backslashes, up to a redirect glued to it (`cd repo>/dev/null`)."""
+    lexer = shlex.shlex(word, posix=True, punctuation_chars="<>")
+    lexer.whitespace_split, lexer.commenters = True, ""
+    try:
+        return lexer.get_token() or ""
+    except ValueError:
+        return ""  # its quote never closes
+
+
 def _nav_targets(cmd: str) -> List[str]:
     """Operands of `cd` / `pushd` that begin a shell segment. `cd -` and bare `cd` yield nothing."""
     cmd = _without_heredoc_bodies(cmd).replace("\\\n", " ")
     if not any(command in cmd for command in _NAV_COMMANDS):
         return []
-    targets, operand_next = [], False
+    targets, operand_next, after_paren = [], False, False
     for kind, start, end, begins_command in _scan_shell(cmd):
         word = cmd[start:end]
         if kind == "op" or word == "\n":
-            operand_next = False
-        elif kind == "word":
-            if operand_next and not word.startswith("-"):
-                lexer = shlex.shlex(word, posix=True, punctuation_chars="<>")  # `cd repo>/dev/null` is one word here
-                lexer.whitespace_split, lexer.commenters = True, ""
-                try:
-                    targets.extend(filter(None, [lexer.get_token()]))
-                except ValueError:
-                    pass  # its quote never closes
+            operand_next, after_paren = False, word == ")"
+        elif kind == "word" and (operand_next or begins_command or after_paren):  # `x) cd repo;;` in a `case`
+            word, after_paren = _bare_word(word), False
+            if not operand_next:
+                operand_next = word in _NAV_COMMANDS
+            elif not word.startswith("-"):
+                targets.extend(filter(None, [word]))
                 operand_next = False
-            operand_next = operand_next or begins_command and word in _NAV_COMMANDS
     return targets
 
 

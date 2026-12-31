@@ -189,6 +189,8 @@ def test_paths_around_a_huge_heredoc_still_count_and_its_body_does_not_stall_the
     "ls repo/web; git commit -m \"$(cat <<'E'\nit's \"done\nE\n)\" && cd other",
     "ls repo/web # don't stop here\ncd other",
     "cd repo>/dev/null && ls; cd \"../other\"</dev/null; ls",
+    "case $x in a) cd repo && ls;; b) cd other && ls;; esac",
+    "\\cd repo && ls; \"cd\" ../other",
 ])
 def test_every_directory_a_command_changes_to_counts(workspace, command):
     make_checkout(workspace / "other", "# Other\n\nOTHER-RULE\n")
