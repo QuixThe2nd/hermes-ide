@@ -18,6 +18,7 @@ from agent.message_content import flatten_message_text
 from agent.prompt_builder import _read_text_with_timeout, _scan_context_content
 from agent.search_policy import SEARCH_PRUNE_DIR_NAMES
 from agent.tool_dispatch_helpers import _extract_file_mutation_targets
+from tools.terminal_tool_sudo import _scan_shell
 from utils import file_signature
 
 logger = logging.getLogger(__name__)
@@ -76,15 +77,11 @@ def _guide_text(content: str, tool_name: Optional[str]) -> str:
 
 _NAV_COMMANDS = ("cd", "pushd")
 _HEREDOC = re.compile(r"""(?<!<)<<(?!<)-?[ \t]*\\?(['"]?)([^\s'"<>;&|()\\]+)\1""")
-_SHELL_TOKEN = re.compile(r"""
-    (?<![^\s;&|()<>])\#[^\n]*                                                  # a comment
-  | (?P<word>(?:[^\s;&|()<>'"\\]++|\\.|'[^']*+'|"(?:[^"\\]++|\\.)*+")++)
-  | (?P<operator>[\n;&|()])
-""", re.S | re.X)
 
 
 def _without_heredoc_bodies(cmd: str) -> str:
-    """Their text is data, and a stray quote in it would swallow the commands behind it."""
+    """Their text is data, and a stray quote in it would swallow the commands behind it. Drops every body, where
+    the guards' ``strip_inert_heredoc_bodies`` keeps any that might run (``ssh``, ``$(cat <<E``)."""
     lines = cmd.split("\n")
     last = {line.strip("\t\r"): index for index, line in enumerate(lines)}
     kept, end = [], -1
@@ -104,17 +101,19 @@ def _nav_targets(cmd: str) -> List[str]:
     cmd = _without_heredoc_bodies(cmd).replace("\\\n", " ")
     if not any(command in cmd for command in _NAV_COMMANDS):
         return []
-    targets, segment_start, operand_next = [], True, False
-    # A quote that never closes matches no token and is passed over: it does not undo the `cd` around it.
-    for token in _SHELL_TOKEN.finditer(cmd):
-        if token["operator"]:
-            segment_start, operand_next = True, False
-        elif word := token["word"]:
+    targets, operand_next = [], False
+    for kind, start, end, begins_command in _scan_shell(cmd):
+        word = cmd[start:end]
+        if kind == "op" or word == "\n":
+            operand_next = False
+        elif kind == "word":
             if operand_next and not word.startswith("-"):
-                targets.extend(filter(None, shlex.split(word)))
+                try:
+                    targets.extend(filter(None, shlex.split(word)))
+                except ValueError:
+                    pass  # its quote never closes
                 operand_next = False
-            operand_next = operand_next or segment_start and word in _NAV_COMMANDS
-            segment_start = False
+            operand_next = operand_next or begins_command and word in _NAV_COMMANDS
     return targets
 
 
