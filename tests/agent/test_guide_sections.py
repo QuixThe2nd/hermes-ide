@@ -232,6 +232,26 @@ def test_every_path_of_a_long_command_counts(workspace):
     assert time.monotonic() - started < 10
 
 
+@pytest.mark.parametrize("folder", ["sub/x{}", "sub"], ids=["many-folders", "one-folder"])
+def test_many_cds_with_many_files_reach_every_directory_without_a_costly_step_per_pair(workspace, monkeypatch, folder):
+    for i in range(20):
+        (workspace / f"area{i}/sub").mkdir(parents=True)
+        (workspace / f"area{i}/AGENTS.md").write_text(f"# Area\n\nAREA-{i}-RULE\n", encoding="utf-8")
+    (workspace / "area7/sub/deep").mkdir()
+    (workspace / "area7/sub/deep/AGENTS.md").write_text("# Deep\n\nDEEP-RULE\n", encoding="utf-8")
+    slow_calls = []
+    for name in ("resolve", "relative_to"):
+        real = getattr(Path, name)
+        monkeypatch.setattr(Path, name, lambda self, *a, _real=real, **k: slow_calls.append(self) or _real(self, *a, **k))
+    cds = "; ".join(f"cd {'../' if i else ''}area{i}" for i in range(20))
+    files = " ".join(f"{folder.format(n)}/f{n}.py" for n in range(1_000))
+    text = SubdirectoryHintTracker(working_dir=str(workspace)).check_tool_call(
+        "terminal", {"command": f"{cds}; cat sub/deep/a.py {files}"})
+    assert [rule for rule in (*(f"AREA-{i}-RULE" for i in range(20)), "DEEP-RULE") if rule not in text] == []
+    count = len(slow_calls)
+    assert count < 3 * 1_000
+
+
 def test_patch_headers_count_as_touched_files(workspace):
     patch = f"*** Begin Patch\n*** Update File: {workspace}/repo/web/app.tsx\n@@\n-a\n+b\n*** End Patch"
     text = SubdirectoryHintTracker(working_dir=str(workspace)).check_tool_call("patch", {"mode": "patch", "patch": patch})

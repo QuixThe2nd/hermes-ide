@@ -170,9 +170,10 @@ class SubdirectoryHintTracker:
         if not directories:
             return None
         visible, words, hints = self._visible_guide_text(), self._task_words(tool_args), []
+        names = [f"{path.as_posix()}/" for path in touched]
         # Outermost first: a repository's general rules read before an area's.
         for directory in sorted(directories, key=lambda d: (len(d.parts), d)):
-            if text := self._load_hints_for_directory(directory, touched, words, visible):
+            if text := self._load_hints_for_directory(directory, names, words, visible):
                 hints.append(text)
                 visible.append(f"\n{text}\n")
         if self.transcript is None:
@@ -254,8 +255,9 @@ class SubdirectoryHintTracker:
                 folder, name = token, ""
             for start in [base] if token.startswith(("/", "~")) else starts:
                 if (start, folder) not in folders:
-                    found = self._resolve(folder, start)
-                    folders[start, folder] = found if found and (start == base or os.path.isdir(found)) else None
+                    # Few of the directories hold the folder, and resolving is far slower than asking the disk.
+                    exists = start == base or os.path.isdir(os.path.join(start, folder))
+                    folders[start, folder] = self._resolve(folder, start) if exists else None
                 if (found := folders[start, folder]) is None:
                     continue
                 path = found / name
@@ -308,14 +310,16 @@ class SubdirectoryHintTracker:
         return any(part in _EXCLUDED_DIR_NAMES for part in rel_parts)
 
     def _load_hints_for_directory(
-        self, directory: Path, touched: Sequence[Path] = (), words: FrozenSet[str] = frozenset(),
+        self, directory: Path, touched: Sequence[str] = (), words: FrozenSet[str] = frozenset(),
         visible: Sequence[str] = (),
     ) -> Optional[str]:
-        """What the guide in *directory* adds to the *visible* text for a call that touched *touched*, or None."""
+        """What the guide in *directory* adds to the *visible* text for a call that touched *touched* (POSIX paths
+        ending in ``/``), or None."""
         guide = self._guide(directory)
         if guide is None:
             return None
-        below = [path.relative_to(directory).as_posix() for path in touched if path.is_relative_to(directory)]
+        prefix = f"{directory.as_posix()}/"
+        below = [name[len(prefix):-1] or "." for name in touched if name.startswith(prefix)]
         text = guide.render(below, words, visible)
         if text:
             self.last_loaded_paths.append(guide.path)
