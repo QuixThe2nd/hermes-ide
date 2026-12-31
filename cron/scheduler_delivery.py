@@ -142,7 +142,7 @@ def _inchannel_seed_allowed(*, is_dm: bool, user_id: Optional[str]) -> bool:
     return bool(is_dm or user_id)
 
 
-def _redact_cron_payload(text: str, what: str) -> str:
+def _redact_cron_payload(text: str, what: str, *, redact_url_credentials: bool = False) -> str:
     """Fail-closed secret redaction for anything a cron job emits outward.
 
     Every outward lane — chat message, session mirror, bot-chat turn — must apply the same policy,
@@ -151,12 +151,15 @@ def _redact_cron_payload(text: str, what: str) -> str:
     user's own logs and must not be able to turn scrubbing off on the way out to a chat (same
     reasoning as ``tools/delegation_live_log.py``). Empty input is returned as-is; any failure
     inside the redactor replaces the payload entirely rather than letting an unscanned value out.
+    Error text, unlike a job's own message, has no links the reader needs intact, so its callers
+    also set ``redact_url_credentials``.
     """
     if not text:
         return text
     try:
         from agent.redact import redact_sensitive_text
-        return redact_sensitive_text(text, force=True)
+        return redact_sensitive_text(
+            text, force=True, redact_url_credentials=redact_url_credentials)
     except Exception as e:
         logger.warning("Failed to redact secrets from cron %s: %s", what, e)
         return "[REDACTED - redaction failed]"

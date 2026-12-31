@@ -162,6 +162,67 @@ class TestAdapterSessionCancellation:
         )
         assert sk not in adapter._pending_messages
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["waits", "arrives", "waits_and_the_command_fails", "waits_for_two_commands"])
+    async def test_message_is_answered_once_when_the_turn_ends_before_the_command(self, case):
+        """The turn a command interrupts can be over while the command still sends its reply."""
+        adapter, sk, answered = _make_adapter(), _session_key(), []
+        interrupted, command_over = asyncio.Event(), asyncio.Event()
+
+        async def _handler(event):
+            if event.text == "/stop":
+                turn = adapter._session_tasks[sk]
+                interrupted.set()
+                await asyncio.wait([turn], timeout=5)
+                if case == "arrives":
+                    await adapter.handle_message(_make_event("next"))
+                elif case == "waits_and_the_command_fails":
+                    raise RuntimeError("no reply")
+                elif case == "waits_for_two_commands":
+                    await adapter.handle_message(_make_event("/new"))
+            elif event.text == "first":
+                await interrupted.wait()
+            elif event.text == "next":
+                await command_over.wait()
+                answered.append(event.text)
+
+        adapter._message_handler = _handler
+        await adapter.handle_message(_make_event("first"))
+        if case != "arrives":
+            await adapter.handle_message(_make_event("next"))
+        await adapter.handle_message(_make_event("/stop"))
+        command_over.set()
+        while adapter._background_tasks:
+            await asyncio.wait(list(adapter._background_tasks), timeout=5)
+
+        assert answered == ["next"]
+        assert (adapter._active_sessions, adapter._session_tasks, adapter._pending_messages) == ({}, {}, {})
+
+    @pytest.mark.asyncio
+    async def test_command_between_two_turns_keeps_the_waiting_message(self):
+        adapter, answered, between = _make_adapter(), [], asyncio.Event()
+        stop_typing = adapter._stop_typing_refresh
+
+        async def _slow_stop_typing(*args, **kwargs):
+            if not between.is_set():
+                between.set()
+                await asyncio.sleep(3600)
+            await stop_typing(*args, **kwargs)
+
+        async def _handler(event):
+            answered.append(event.text)
+            if event.text == "first":
+                await adapter.handle_message(_make_event("next"))
+
+        adapter._stop_typing_refresh, adapter._message_handler = _slow_stop_typing, _handler
+        await adapter.handle_message(_make_event("first"))
+        await asyncio.wait_for(between.wait(), timeout=5)
+        await adapter.handle_message(_make_event("/stop"))
+        while adapter._background_tasks:
+            await asyncio.wait(list(adapter._background_tasks), timeout=5)
+
+        assert answered == ["first", "/stop", "next"]
+
 
 # ===========================================================================
 # Layer 2: Adapter-side on-entry self-heal for stale session locks

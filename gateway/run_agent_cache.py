@@ -19,6 +19,7 @@ from agent.interrupt_compat import _accepts_keyword, request_hard_interrupt
 from gateway.config import Platform
 from gateway.platforms.event import ProcessingOutcome, settle_replay_completion
 from gateway.session import SessionSource, build_session_context_prompt
+from gateway.session_route import routed_from, runs_elsewhere
 from gateway.run_shutdown import _log_suppressed
 from hermes_cli.config import cfg_get
 from hermes_cli.local_runtime.endpoint import LLAMACPP_ALIASES
@@ -546,12 +547,13 @@ class GatewayAgentCacheMixin:
             return False
 
     def _drop_queued_events(self, session_key: str, *, keep_messages: bool = False) -> None:
-        """Empty the queue behind the adapter's slot, but for what people wrote if ``keep_messages``."""
+        """Empty the queue behind the adapter's slot, but for messages from another chat, which outlive
+        the conversation, and for what people wrote if ``keep_messages``."""
         if (state := self._peek_session_state(session_key)) is None:
             return
         queued, state.conversation.queued_events = state.conversation.queued_events, []
         for event in queued:
-            if keep_messages and not event.internal:
+            if runs_elsewhere(event.source) or keep_messages and not event.internal:
                 state.conversation.queued_events.append(event)
             else:  # a background result goes back to its ledger row
                 settle_replay_completion(event, ProcessingOutcome.DEFERRED)
@@ -857,18 +859,17 @@ class GatewayAgentCacheMixin:
             # session — the same invariant run_busy.py's overflow rule encodes — so it
             # survives: restage it for the command drain to restart, or, when the
             # discarded head was human, pull the oldest internal wake out of the
-            # overflow ahead of the humans queued before it.
-            if parked is not None and getattr(parked, "internal", False) \
-                    and not self._is_goal_continuation_event(parked):
+            # overflow ahead of the humans queued before it. So does a message from
+            # another chat than the one that canceled.
+            def _survives(queued) -> bool:
+                return (getattr(queued, "internal", False) and not self._is_goal_continuation_event(queued)) \
+                    or routed_from(getattr(queued, "source", None)) != routed_from(source)
+
+            if parked is not None and _survives(parked):
                 adapter._pending_messages[session_key] = parked
             elif parked is not None or self._overflow_queue(session_key):
                 overflow = self._overflow_queue(session_key) or ()
-                wake_idx = next(
-                    (i for i, queued in enumerate(overflow)
-                     if getattr(queued, "internal", False)
-                     and not self._is_goal_continuation_event(queued)),
-                    None,
-                )
+                wake_idx = next((i for i, queued in enumerate(overflow) if _survives(queued)), None)
                 if wake_idx is not None:
                     adapter._pending_messages[session_key] = overflow.pop(wake_idx)
         if _iac_state is not None:

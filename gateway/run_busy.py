@@ -23,6 +23,7 @@ from gateway.platforms.base import EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, settle_replay_completion
 from gateway.run_message_edit import message_digests
 from gateway.session import SessionSource
+from gateway.session_route import is_routed, own_session_source
 from gateway.whatsapp_identity import canonical_whatsapp_identifier
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -278,6 +279,11 @@ class GatewayBusySessionMixin:
                 from gateway.platforms.event import transfer_replay_completion
 
                 return transfer_replay_completion(queued_copy, queued_event)
+        # A wake lets a message of the user go first. What a plugin injected is a message like the user's.
+        if session_key not in pending_slot and any(
+                not getattr(queued, "internal", False) or not getattr(queued, "allow_gateway_control", True)
+                for queued in self._overflow_queue(session_key) or ()):
+            self._fill_queue_slot(session_key, adapter)  # the slot drains first, so the new event would overtake them
         if session_key in pending_slot or (
             getattr(queued_event, "internal", False)
             and not self._is_goal_continuation_event(queued_event)
@@ -316,16 +322,23 @@ class GatewayBusySessionMixin:
             overflow.insert(0, next_queued)
         return pending_event
 
-    def _next_queued_event(self, session_key: str, adapter: Any, result: dict) -> Optional["MessageEvent"]:
-        """Take the next turn's event off the queue. None while a user's interrupt text, which is
-        not queued, waits behind internal events only: it runs first and its turn drains them."""
-        from gateway.run import _dequeue_pending_event, _is_control_interrupt_message
+    def _interrupt_runs_first(self, session_key: str, adapter: Any, result: dict) -> bool:
+        """Whether a user's interrupt text, which no queue holds, waits behind internal events and
+        routed messages only. It then runs before them, and the end of its turn drains them."""
+        from gateway.run import _is_control_interrupt_message
         text = result.get("interrupted") and result.get("interrupt_message")
-        if text and not _is_control_interrupt_message(text):
-            slot = getattr(adapter, "_pending_messages", None) or {}
-            queued = [e for e in (slot.get(session_key), *(self._overflow_queue(session_key) or ())) if e]
-            if queued and all(e.internal is True and e.text != text for e in queued):
-                return None
+        if not text or _is_control_interrupt_message(text):
+            return False
+        slot = getattr(adapter, "_pending_messages", None) or {}
+        queued = [e for e in (slot.get(session_key), *(self._overflow_queue(session_key) or ())) if e]
+        return bool(queued) and all(
+            (e.internal is True or is_routed(e.source)) and e.text != text for e in queued)
+
+    def _next_queued_event(self, session_key: str, adapter: Any, result: dict) -> Optional["MessageEvent"]:
+        """Take the next turn's event off the queue; None while an interrupt text runs first."""
+        from gateway.run import _dequeue_pending_event
+        if self._interrupt_runs_first(session_key, adapter, result):
+            return None
         # Promotion refills the consumed slot, so a mid-chain /queue cannot jump the queue.
         return self._promote_queued_event(session_key, adapter, _dequeue_pending_event(adapter, session_key))
 
@@ -647,7 +660,10 @@ class GatewayBusySessionMixin:
             "gateway_session_strict",
         )
         same_security_context = existing is not None and (
-            getattr(existing, "internal", False) == getattr(event, "internal", False)
+            # Each routed message is answered in its own chat.
+            not is_routed(existing.source)
+            and not is_routed(event.source)
+            and getattr(existing, "internal", False) == getattr(event, "internal", False)
             and getattr(existing, "allow_gateway_control", True)
             == getattr(event, "allow_gateway_control", True)
             and all(
@@ -672,7 +688,10 @@ class GatewayBusySessionMixin:
             and MessageType.PHOTO in merge_types
             and merge_types <= {MessageType.TEXT, MessageType.PHOTO}
         ):
-            # Preserve photo-burst / media-merge semantics for the head slot.
+            # Preserve photo-burst / media-merge semantics for the head slot. The event it joins
+            # is answered later, exactly like one the FIFO holds.
+            event._gateway_processing_deferred = True
+            event._gateway_accepted = True
             return merge_pending_message_event(
                 adapter._pending_messages,
                 session_key,
@@ -696,12 +715,13 @@ class GatewayBusySessionMixin:
             settle_replay_completion(event, ProcessingOutcome.DEFERRED)
 
     def _merge_accepted_event(self, session_key: str, event: MessageEvent, *, merge_text: bool = False) -> None:
-        """Merge a user's follow-up into the next turn. An internal event keeps a turn of its own,
-        so neither side of such a pair is merged into or replaced by the other."""
+        """Merge a user's follow-up into the next turn. An internal event keeps a turn of its own, and
+        a routed one is answered in its own chat, so neither is merged with or replaced by another."""
         from gateway.platforms.base import merge_pending_message_event
         adapter = self._adapter_for_source(event.source)
-        slot = getattr(adapter, "_pending_messages", None) or {}
-        if event.internal or getattr(slot.get(session_key), "internal", None) is True:
+        waiting = (getattr(adapter, "_pending_messages", None) or {}).get(session_key)
+        if (event.internal or getattr(waiting, "internal", None) is True
+                or is_routed(event.source) or is_routed(getattr(waiting, "source", None))):
             self._queue_accepted_event(session_key, event)
         elif adapter:
             merge_pending_message_event(adapter._pending_messages, session_key, event, merge_text=merge_text)
@@ -1175,6 +1195,15 @@ class GatewayBusySessionMixin:
         if getattr(event, "internal", False):
             return False
 
+        if self._is_turn_of_its_own(session_key, event.source):
+            # The other chat's turn is neither interrupted nor steered, and the message is not lost in it.
+            self._queue_or_replace_pending_event(session_key, event)
+            _busy_state = self._peek_session_state(session_key)
+            await self._send_busy_ack(
+                event, adapter, session_key, _busy_state.turn.agent if _busy_state else None,
+                self._BusySteerOutcome("queue", False, False, False))
+            return True
+
         _busy_state = self._peek_session_state(session_key)
         running_agent = _busy_state.turn.agent if _busy_state else None
 
@@ -1553,7 +1582,7 @@ class GatewayBusySessionMixin:
         only that person can answer."""
         from tools import slash_confirm as _slash_confirm_mod
         source = event.source
-        session_key = self._session_key_for_source(source)
+        session_key = self._session_key_for_source(own_session_source(source))
         # object.__new__ test runners lack the counter; fall back to a local one.
         counter = getattr(self, "_slash_confirm_counter", None)
         if counter is None:

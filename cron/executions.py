@@ -135,11 +135,22 @@ def _owner_is_live(pid: int, started_at: Optional[int]) -> bool:
 
 
 def _prune_unlocked(conn: sqlite3.Connection) -> None:
+    # A job's last delivery stays as long as newer attempts of that job do: they may all have been
+    # quiet, and then only this row tells that the job can deliver. Checking the row's own outcome
+    # first keeps NULL out for a job that never delivered, and spares quiet rows the job scan.
     conn.execute(
-        """DELETE FROM executions WHERE id IN (
+        """WITH old AS (
              SELECT id FROM executions
              WHERE status IN ('completed','failed','unknown')
              ORDER BY finished_at DESC, claimed_at DESC, id DESC LIMIT -1 OFFSET ?
+           )
+           DELETE FROM executions WHERE id IN old AND NOT (
+             delivery_outcome IS 'delivered' AND
+             id=(SELECT id FROM executions sent
+                 WHERE sent.job_id=executions.job_id AND sent.delivery_outcome='delivered'
+                 ORDER BY claimed_at DESC, id DESC LIMIT 1)
+             AND EXISTS (SELECT 1 FROM executions kept
+                         WHERE kept.job_id=executions.job_id AND kept.id NOT IN old)
            )""",
         (max(0, int(MAX_TERMINAL_EXECUTIONS)),),
     )
@@ -269,6 +280,18 @@ def finish_execution(
     return record
 
 
+def _abandoned(row: sqlite3.Row) -> bool:
+    """Whether an open attempt's owner is gone and no worker may still be adopting it."""
+    if row["process_id"] == _PROCESS_ID or _owner_is_live(int(row["pid"]), row["process_started_at"]):
+        return False
+    handed_off = row["handoff_started_at"]
+    return not (
+        row["handoff_pending"]
+        and handed_off is not None
+        and time.time() - float(handed_off) < HANDOFF_ADOPTION_GRACE_SECONDS
+    )
+
+
 def recover_interrupted_executions() -> int:
     """Mark provably abandoned attempts unknown without scheduling retries."""
     now = _hermes_now().isoformat()
@@ -282,17 +305,7 @@ def recover_interrupted_executions() -> int:
                WHERE status IN ('claimed','running')"""
         ).fetchall()
         for row in rows:
-            if row["process_id"] == _PROCESS_ID:
-                continue
-            if _owner_is_live(int(row["pid"]), row["process_started_at"]):
-                continue
-            handoff_started_at = row["handoff_started_at"]
-            if (
-                row["handoff_pending"]
-                and handoff_started_at is not None
-                and time.time() - float(handoff_started_at)
-                < HANDOFF_ADOPTION_GRACE_SECONDS
-            ):
+            if not _abandoned(row):
                 continue
             cur = conn.execute(
                 """UPDATE executions
@@ -321,8 +334,15 @@ def recover_interrupted_executions() -> int:
 
 def list_executions(
     *, job_id: Optional[str] = None, limit: int = 50, before_claimed_at: Optional[str] = None,
+    include_unstarted: bool = True, delivery_outcome: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Return indexed, newest-first execution history with cursor pagination."""
+    """Return indexed, newest-first execution history with cursor pagination.
+
+    ``include_unstarted=False`` leaves out attempts that ended before they began, such as a fire
+    claim lost to a run in another process, or an owner that died on the way. ``started_at`` is
+    written by the one ``claimed`` → ``running`` step that every run must win first, so an attempt
+    without it had no run.
+    """
     clauses: List[str] = []
     params: List[Any] = []
     if job_id is not None:
@@ -331,6 +351,11 @@ def list_executions(
     if before_claimed_at is not None:
         clauses.append("claimed_at < ?")
         params.append(str(before_claimed_at))
+    if not include_unstarted:
+        clauses.append("NOT (status IN ('failed','unknown') AND started_at IS NULL)")
+    if delivery_outcome is not None:
+        clauses.append("delivery_outcome=?")
+        params.append(delivery_outcome)
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
     params.append(max(1, min(int(limit), 500)))
     with _transaction() as conn:
@@ -339,7 +364,10 @@ def list_executions(
             + " ORDER BY claimed_at DESC, id DESC LIMIT ?",
             params,
         ).fetchall()
-    return [dict(row) for row in rows]
+    return [
+        dict(row) for row in rows
+        if include_unstarted or row["status"] != "claimed" or not _abandoned(row)
+    ]
 
 
 def get_execution(execution_id: str) -> Optional[Dict[str, Any]]:

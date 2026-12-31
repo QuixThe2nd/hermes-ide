@@ -25,6 +25,8 @@ class TurnState:
     started_ts: float = 0.0  # 0.0 = not running
     lease: Any = None  # cross-process active-session slot lease
     busy_ack_ts: float = 0.0  # debounce; 0.0 = never acked
+    # (chat_id, thread_id) the turn answers in, when a route brought it from another chat.
+    routed_from: Optional[Tuple[str, str]] = None
     # Held turn-lease tokens keyed by acquiring run generation: release/rebind resolve the
     # token for their own generation, so a displaced turn's unwind frees only its own lease and
     # never a successor's (an evicted turn and its replacement may both hold one briefly).
@@ -52,6 +54,7 @@ class TurnState:
         self.started_ts = 0.0
         self.lease = None
         self.busy_ack_ts = 0.0
+        self.routed_from = None
         self.event, self.steered_messages, self.next_up = None, {}, []
 
 

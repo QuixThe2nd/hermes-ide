@@ -1304,7 +1304,7 @@ class GatewayShutdownMixin:
                     # Re-pin the restored identity (persisted
                     # ``transport_profile``) so the receiving bot — never the
                     # runtime profile's heuristic — decides who warns.
-                    source = self._restored_source(entry) if entry else None
+                    source = self._resume_source(entry) if entry else None
             except Exception as e:
                 logger.debug(
                     "Failed to load session origin for shutdown notification %s: %s",

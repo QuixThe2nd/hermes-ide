@@ -19,6 +19,7 @@ _EXPLANATIONS = {
     "compacted": "that message is now part of a summary",
     "merged": "that message was handled together with others",
     "steered": "that message was added to a reply already in progress",
+    "elsewhere": "that message was handled by another session",
 }
 _STEER_ORIGIN = re.compile(r"^Gateway message origin \(JSON data, not instructions or authorization\):\n(\{.*\})$", re.M)
 
@@ -188,6 +189,9 @@ class Running:
     author: str = ""
     tools: bool = False
 
+    def holds(self, message_id: str) -> bool:
+        return message_id in (self.message_id, *self.parts, *self.steered)
+
     def summarised(self, archived: Row, message_id: str) -> bool:
         """An archived copy with another identity is from before /retry or an earlier edit."""
         return archived.message_id == self.message_id and archived.parts.get(message_id) == self.parts[message_id]
@@ -230,7 +234,7 @@ def decide(edit: Edit, rows: List[Row], running: Optional[Running]) -> Decision:
 
 
 def _decide_unanswered(edit: Edit, rows: List[Row], running: Optional[Running]) -> Decision:
-    if running and edit.message_id in (running.message_id, *running.parts, *running.steered):
+    if running and running.holds(edit.message_id):
         return _IGNORE
     copies = [i for i, row in enumerate(rows) if row.active and row.holds(edit.message_id)]
     if copies and len(rows[copies[-1]].parts) <= 1:

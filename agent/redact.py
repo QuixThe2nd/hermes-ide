@@ -548,6 +548,10 @@ _STRICT_URL_PARAM_RE = re.compile(r"([?#&;])([A-Za-z0-9_.~+%\-]+)=([^#&;\s\"'<>]
 # (~55s per sub() on a 320KB compaction payload).
 _STRICT_URL_USERINFO_RE = re.compile(r"(//)([^/\s?#@]+)@")
 
+# Services whose credential is a path segment: ``/bot<id>:TOKEN/`` (Telegram),
+# ``/webhooks/<id>/TOKEN`` (Discord), ``/services/T…/B…/TOKEN`` (Slack).
+_STRICT_URL_PATH_RE = re.compile(r"(/(?:bot\d+:|webhooks/\d+/|services/T\w+/B\w+/))[\w-]{16,}")
+
 # Form-urlencoded body: only when the ENTIRE text is a k=v&k=v string.
 _FORM_BODY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*=[^&\s]*(?:&[A-Za-z_][A-Za-z0-9_.-]*=[^&\s]*)+$")
 
@@ -732,7 +736,8 @@ def _canonical_url_param_name(name: str) -> str:
 
 def _redact_strict_url_credentials(text: str) -> str:
     """Strict egress-boundary redaction of URL credentials (absolute, relative and
-    network references); preserves keys, separators, public params, hosts, paths."""
+    network references); preserves keys, separators, public params, hosts, other paths."""
+    text = _STRICT_URL_PATH_RE.sub(r"\1***", text)
     text = _STRICT_URL_PARAM_RE.sub(
         lambda m: f"{m.group(1)}{m.group(2)}=***"
         if _canonical_url_param_name(m.group(2)) in _SENSITIVE_QUERY_PARAMS else m.group(0), text)

@@ -19,7 +19,8 @@ from agent.turn_context import extract_api_content_sidecar
 from gateway.config import Platform
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType
-from gateway.session import SessionSource, build_session_key, is_shared_multi_user_session
+from gateway.session import (
+    SessionSource, build_session_key, has_participant_session, is_shared_multi_user_session, recorded_origin)
 from gateway.session_transcript import TranscriptReadError
 from gateway.slash_commands_status import HISTORY_UNREADABLE
 from hermes_state_errors import TrimOriginalUnavailableError
@@ -195,6 +196,7 @@ class GatewaySessionCommandsMixin:
         else:  # no existing session: create one
             new_entry = await self.async_session_store.get_or_create_session(source, force_new=True)
             default_header = t("gateway.reset.header_new")
+        await self._detach_route(source, session_key)
         header = default_header
         _title_arg = event.get_command_args().strip()
         if _title_arg and self._session_db and new_entry:
@@ -269,6 +271,9 @@ class GatewaySessionCommandsMixin:
         # thread_id is part of every session key: threads of one chat are DIFFERENT sessions.
         if _sattr(current, "thread_id") != _sattr(origin, "thread_id"):
             return False
+        # A participant's own session in a thread is not the thread's shared one.
+        if has_participant_session(current) != has_participant_session(origin):
+            return False
         if _sattr(current, "chat_type").lower() in _DM_CHAT_TYPES:
             # An equal non-empty chat_id IS the DM key. build_session_key falls back to the
             # participant (``user_id_alt or user_id`` — Signal/Feishu key on alt) only without a
@@ -330,6 +335,8 @@ class GatewaySessionCommandsMixin:
             return bool(row_uid) and row_uid == caller_uid and row_chat == caller_chat
         # Non-DM: both sides must carry chat_id and match (legacy NULL-chat rows fail closed).
         if not (row_chat and caller_chat and row_chat == caller_chat):
+            return False
+        if has_participant_session(source) != bool(recorded_origin(row).get("participant_session")):
             return False
         # A SHARED group/thread is one session for everyone: same-chat proof suffices (a user-id
         # check would block co-members). A per-user key still requires the same owner.
@@ -834,6 +841,7 @@ class GatewaySessionCommandsMixin:
         # Evict so the next turn rebuilds with the right session_id — the cached AIAgent's memory
         # provider cached _session_id at initialize() and would keep writing to the wrong session.
         self._evict_cached_agent(session_key)
+        await self._detach_route(source, session_key)
         title = await self._session_db.get_session_title(target_id) or name
         try:
             history = await self.async_session_store.load_transcript(target_id)
@@ -983,6 +991,7 @@ class GatewaySessionCommandsMixin:
             return t("gateway.branch.switch_failed")
         self._clear_session_boundary_security_state(session_key)
         self._evict_cached_agent(session_key)
+        await self._detach_route(source, session_key)
         msg_count = len([m for m in history if m.get("role") == "user"])
         key = "gateway.branch.branched_one" if msg_count == 1 else "gateway.branch.branched_many"
         return t(key, title=branch_title, count=msg_count, parent=parent_session_id, new=new_session_id)

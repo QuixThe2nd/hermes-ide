@@ -93,6 +93,20 @@ class TestDiscordTextBatching:
         assert "Part one" in text
         assert "split" in text
 
+    @pytest.mark.asyncio
+    async def test_two_people_in_a_thread_stay_two_messages(self):
+        """Each keeps their own author: what a sender may do is decided per message."""
+        adapter = _make_discord_adapter()
+        for user, text in (("1", "one"), ("2", "other"), ("1", "more")):
+            event = _make_event(text, Platform.DISCORD, chat_id="9")
+            event.source = SessionSource(
+                platform=Platform.DISCORD, chat_id="9", chat_type="thread", thread_id="9", user_id=user)
+            adapter._enqueue_text_event(event)
+        await asyncio.gather(*adapter._pending_text_batch_tasks.values())
+
+        said = {call.args[0].source.user_id: call.args[0].text for call in adapter.handle_message.call_args_list}
+        assert said == {"1": "one\nmore", "2": "other"}
+
 
 # =====================================================================
 # Matrix text batching

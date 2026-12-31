@@ -872,7 +872,7 @@ class GatewayStartupMixin:
             if self._is_session_running(entry.session_key):
                 continue
 
-            source = self._restored_source(entry)
+            source = self._resume_source(entry)
             adapter = self._adapter_for_source(source)
             if adapter is None:
                 logger.debug(

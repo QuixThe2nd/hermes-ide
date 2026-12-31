@@ -28,6 +28,7 @@ from gateway.run_inbound_unauthorized import (
 from gateway.session import (
     SessionSource, is_shared_multi_user_session, neutralize_untrusted_inline_text
 )
+from gateway.session_route import routed_from, runs_elsewhere
 from gateway.turn_lease import TurnLeaseTimeoutError
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -488,23 +489,23 @@ class GatewayInboundMixin:
         "cancel": "cancel", "nevermind": "cancel", "no": "cancel",
     }
 
+    def _slash_confirm_choice(self, event: "MessageEvent") -> Optional[str]:
+        # Accept bang-prefixed replies (`!always`, `!cancel`) verbatim: Slack/Matrix show the `!`
+        # prefix (typed `/` is blocked in Slack threads) and adapters only rewrite
+        # `!<known-command>` — confirm keywords aren't commands, so the `!` survives to here.
+        _norm_reply = (event.text or "").strip().lstrip("!/").lower()
+        return (self._SLASH_CONFIRM_CMD_CHOICES.get(event.get_command())
+                or self._SLASH_CONFIRM_TEXT_CHOICES.get(_norm_reply))
+
     async def _hm_slash_confirm_reply(self, event: "MessageEvent", _quick_key: str) -> Optional[str]:
         """Resolve a reply (/approve, /always, /cancel + aliases) to a pending slash-confirm prompt;
         None when it falls through — a stale pending confirm does NOT block other commands."""
         from tools import slash_confirm as _slash_confirm_mod
         _pending_confirm = _slash_confirm_mod.get_pending(_quick_key)
-        if not _pending_confirm:
+        if (not _pending_confirm or _pending_confirm["user_id"] not in (None, event.source.user_id)
+                or runs_elsewhere(event.source)):  # it was asked in the session's own chat, not in this one
             return None
-        if _pending_confirm["user_id"] not in (None, event.source.user_id):
-            return None
-        # Accept bang-prefixed replies (`!always`, `!cancel`) verbatim: Slack/Matrix show the `!`
-        # prefix (typed `/` is blocked in Slack threads) and adapters only rewrite
-        # `!<known-command>` — confirm keywords aren't commands, so the `!` survives to here.
-        _norm_reply = (event.text or "").strip().lstrip("!/").lower()
-        _confirm_choice = (
-            self._SLASH_CONFIRM_CMD_CHOICES.get(event.get_command())
-            or self._SLASH_CONFIRM_TEXT_CHOICES.get(_norm_reply)
-        )
+        _confirm_choice = self._slash_confirm_choice(event)
         if _confirm_choice is not None:
             _resolved = await _slash_confirm_mod.resolve(
                 _quick_key, _pending_confirm.get("confirm_id"), _confirm_choice,
@@ -601,15 +602,6 @@ class GatewayInboundMixin:
             tool_reason=_INTERRUPT_TOOL_REASON_EVICTED)
         self._drop_turn_slot(_quick_key, run_generation=_generation_at_interrupt)
 
-    def _hm_merge_pending_for_source(
-        self, source: SessionSource, _quick_key: str, event: "MessageEvent", *, merge_text: bool = False
-    ) -> None:
-        """Merge *event* into the source adapter's pending slot (no-op without an adapter)."""
-        from gateway.platforms.base import merge_pending_message_event
-        adapter = self._delivery_adapter_for(source)
-        if adapter:
-            merge_pending_message_event(adapter._pending_messages, _quick_key, event, merge_text=merge_text)
-
     async def _hm_busy_slash_or_photo(
         self, event: "MessageEvent", source: SessionSource, _quick_key: str
     ) -> Tuple[bool, Optional[str]]:
@@ -640,7 +632,7 @@ class GatewayInboundMixin:
         # photo-only follow-up; adapter-level batching absorbs them.
         if event.message_type == MessageType.PHOTO:
             logger.debug("PRIORITY photo follow-up for session %s — queueing without interrupt", _quick_key)
-            self._hm_merge_pending_for_source(source, _quick_key, event)
+            self._merge_accepted_event(_quick_key, event)
             return True, None
         return False, None
 
@@ -729,12 +721,7 @@ class GatewayInboundMixin:
                 self._release_running_agent_state(_quick_key)
                 logger.info("HARD STOP (pending) for session %s — sentinel cleared", _quick_key)
                 return EphemeralReply("⚡ Force-stopped. The agent was still starting — session unlocked.")
-            if getattr(event, "internal", False):
-                # Internal wakes ride the FIFO as their own turn — never merged
-                # into the human head slot (a wake is not user text).
-                self._queue_or_replace_pending_event(_quick_key, event)
-            else:
-                self._hm_merge_pending_for_source(source, _quick_key, event, merge_text=True)  # picked up after start
+            self._merge_accepted_event(_quick_key, event, merge_text=True)  # picked up after start
             return None
         from gateway.overlap_restart import (
             admits_local_drain_turn, admits_owned_work, handoff_overlap_event,
@@ -1438,6 +1425,7 @@ class GatewayInboundMixin:
         _up_state = self._peek_session_state(_quick_key)
         if (
             allow_gateway_control
+            and not runs_elsewhere(source)
             and _up_state is not None
             and _up_state.persistent.update_prompt_pending
         ):
@@ -1521,6 +1509,7 @@ class GatewayInboundMixin:
             _pending_clarify = None
         if (
             allow_gateway_control
+            and self._answers_prompt(_quick_key, source)
             and _pending_clarify is not None
             and _clarify_mod is not None
         ):
@@ -1821,6 +1810,11 @@ class GatewayInboundMixin:
             if _drain_refuses and await handoff_overlap_event(
                 self, event, _quick_key, require_successor_ready=True,
             ):
+                return None
+            if self._is_turn_of_its_own(_quick_key, source):
+                if _drain_refuses:
+                    return None if awaits_turn(event) else self._busy_drain_admission(event, _quick_key)
+                self._queue_accepted_event(_quick_key, event)
                 return None
             if event.message_type == MessageType.PHOTO:
                 logger.debug("PRIORITY photo follow-up for session %s — queueing without interrupt", _quick_key)
@@ -2498,8 +2492,7 @@ class GatewayInboundMixin:
                 _orphan_adapter is not None
                 and not bool(getattr(event, "internal", False))
                 and not event.get_command()
-                and (not getattr(event, "_gateway_queue_head", False)
-                     or self._internal_event_is_next(_quick_key))
+                and not self._starts_ahead_of_queue(_quick_key, event, _orphan_adapter)
             ):
                 _rescued = self._rescue_orphaned_overflow(
                     _quick_key, _orphan_adapter
@@ -2535,6 +2528,7 @@ class GatewayInboundMixin:
             _claim_state.turn.lease = _active_session_lease
         _claim_state.turn.agent = _AGENT_PENDING_SENTINEL
         _claim_state.turn.started_ts = time.time()
+        _claim_state.turn.routed_from = routed_from(source)
         self._persist_active_agents()
         _run_generation = self._begin_session_run_generation(_quick_key)
 

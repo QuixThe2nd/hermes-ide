@@ -135,6 +135,14 @@ VALID_HOOKS: Set[str] = {
     # auth/pairing and dispatch. Kwargs: event, gateway, session_store. Return {"action": "skip",
     # "reason"} -> drop; {"action": "rewrite", "text"} -> replace event.text; "allow"/None -> normal.
     "pre_gateway_dispatch",
+    # resolve_session_route: once per non-internal message in a thread, before a session is chosen for
+    # it and before auth, on a worker thread in the receiving profile's scope. Kwargs: platform,
+    # chat_id, thread_id, parent_chat_id, user_id (strings, "" = unknown). First dict wins; None = the
+    # thread's own session. Keys, all optional: "note" is told to the model with this message only.
+    # "session_key" + "session_id" name the session the message belongs to and "user_id" the only
+    # sender who may use it. If that session is closed or not theirs, the sender gets a session of
+    # their own in the thread. The answer goes to the thread either way (gateway/session_route.py).
+    "resolve_session_route",
     # agent_loop_stopped: an agent turn was interrupted mid-run (/stop, or the running-agent
     # fast-path of /new; see gateway/run.py::_interrupt_and_clear_session). Kwargs: session_key,
     # platform, reason, invalidation_reason. Return values are ignored.
@@ -1028,7 +1036,8 @@ class PluginContext:
         position: str = "after_memory", max_chars: int = DEFAULT_SYSTEM_PROMPT_SECTION_MAX_CHARS,
     ) -> PluginRegistration:
         """Register bounded context frozen into each new session prompt. Callables receive a
-        read-only session-info mapping; the rendered prompt is persisted by core verbatim."""
+        read-only session-info mapping (including ``tool_names``, the tools this session offers);
+        the rendered prompt is persisted by core verbatim."""
         if not is_valid_system_prompt_section_id(id):
             raise ValueError("system prompt section id must be 1-128 lowercase characters "
                              "using letters, numbers, '.', '_', or '-'")
