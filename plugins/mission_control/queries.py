@@ -48,8 +48,9 @@ SELECT session_id, role, timestamp, id, preview FROM (
 # Last tool per session: the newest messages row with role 'tool' and
 # a non-empty tool_name, same ROW_NUMBER ordering as last message.
 # Only session_id/tool_name/timestamp/id/role are ever selected — the
-# tool JSON in content/tool_calls never leaves the DB.
-LAST_TOOL_SQL = """
+# tool JSON in content/tool_calls never leaves the DB. The full text a
+# trim keeps is a copy with a late id, so it would win a timestamp tie.
+LAST_TOOL_SQL = f"""
 SELECT session_id, tool_name FROM (
   SELECT session_id, tool_name, timestamp, id, role,
          ROW_NUMBER() OVER (
@@ -58,7 +59,8 @@ SELECT session_id, tool_name FROM (
   FROM messages
   WHERE role = 'tool'
     AND IFNULL(tool_name, '') != ''
-    AND session_id IN ({placeholders})
+    AND {SessionDB.NOT_AN_ORIGINAL_SQL}
+    AND session_id IN ({{placeholders}})
 ) WHERE rn = 1
 """
 
@@ -145,8 +147,10 @@ WHERE id = ?
 # characters happen to parse as valid JSON followed by padding. Every
 # other row — user, tool, or an assistant row with content — selects ''
 # there, so content stays the sole authority and is never duplicated.
-CHAT_PAGE_SQL = """
-SELECT role, tool_name, timestamp, id, substr(content, 1, 4000),
+# A tool result the cold-cache trim shortened shows its original text at
+# its own row; the extra row that keeps that original is not listed.
+CHAT_PAGE_SQL = f"""
+SELECT role, tool_name, timestamp, id, substr({SessionDB.SHOWN_CONTENT_SQL}, 1, 4000),
        substr(IFNULL(tool_calls, ''), 1, 2000), tool_call_id,
        finish_reason,
        CASE WHEN role = 'assistant' AND IFNULL(content, '') = ''
@@ -156,7 +160,7 @@ SELECT role, tool_name, timestamp, id, substr(content, 1, 4000),
 FROM messages
 WHERE session_id = ?
   AND role != 'session_meta'
-  AND IFNULL(display_kind, '') != 'hidden'
+  AND {SessionDB.SHOWN_ROW_SQL}
 ORDER BY id DESC
 """
 
@@ -174,8 +178,8 @@ SELECT MAX(id) FROM messages WHERE session_id = ?
 # in a delta poll). LIMIT keeps one pathological catch-up bounded;
 # when the limit bites, the cursor stops at the newest row actually
 # returned so nothing is silently skipped.
-FEED_AFTER_SQL = """
-SELECT role, tool_name, timestamp, id, substr(content, 1, 4000),
+FEED_AFTER_SQL = f"""
+SELECT role, tool_name, timestamp, id, substr({SessionDB.SHOWN_CONTENT_SQL}, 1, 4000),
        substr(IFNULL(tool_calls, ''), 1, 2000), tool_call_id,
        finish_reason,
        CASE WHEN role = 'assistant' AND IFNULL(content, '') = ''
@@ -186,7 +190,7 @@ FROM messages
 WHERE session_id = ?
   AND id > ?
   AND role != 'session_meta'
-  AND IFNULL(display_kind, '') != 'hidden'
+  AND {SessionDB.SHOWN_ROW_SQL}
 ORDER BY id ASC
 LIMIT ?
 """
@@ -197,8 +201,8 @@ LIMIT ?
 # projection and filters, newest-first — so load_feed can rebuild the
 # COMPLETE maximal tool group (see FEED_BACKFILL_MAX) instead of
 # letting one run render as two adjacent groups across polls.
-FEED_BACKFILL_SQL = """
-SELECT role, tool_name, timestamp, id, substr(content, 1, 4000),
+FEED_BACKFILL_SQL = f"""
+SELECT role, tool_name, timestamp, id, substr({SessionDB.SHOWN_CONTENT_SQL}, 1, 4000),
        substr(IFNULL(tool_calls, ''), 1, 2000), tool_call_id,
        finish_reason,
        CASE WHEN role = 'assistant' AND IFNULL(content, '') = ''
@@ -209,7 +213,7 @@ FROM messages
 WHERE session_id = ?
   AND id < ?
   AND role != 'session_meta'
-  AND IFNULL(display_kind, '') != 'hidden'
+  AND {SessionDB.SHOWN_ROW_SQL}
 ORDER BY id DESC
 LIMIT ?
 """
@@ -233,7 +237,7 @@ FEED_CATCHUP_MAX = 300
 # recomputed from this bounded tail on its own, independent of the feed
 # cursor, so a pending call stays pending on every poll until its
 # result row lands (a delta poll alone would forget the carrier).
-ACTIVITY_SQL = """
+ACTIVITY_SQL = f"""
 SELECT role, tool_name, tool_call_id, finish_reason,
        substr(IFNULL(content, ''), 1, 200),
        substr(IFNULL(tool_calls, ''), 1, 2000), id, timestamp
@@ -241,7 +245,7 @@ FROM messages
 WHERE session_id = ?
   AND IFNULL(active, 1) = 1
   AND role != 'session_meta'
-  AND IFNULL(display_kind, '') != 'hidden'
+  AND {SessionDB.SHOWN_ROW_SQL}
 ORDER BY timestamp DESC, id DESC
 LIMIT ?
 """

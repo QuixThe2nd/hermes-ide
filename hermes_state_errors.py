@@ -150,6 +150,16 @@ class SessionTurnLeaseLostError(RuntimeError):
     be persisting a newer turn, and landing this one would interleave a stale reply."""
 
 
+class TrimOriginalUnavailableError(ValueError):
+    """A stored tool result was shortened and its original row is gone, so an exact copy of the session is
+    impossible. Copying the note instead would pass it off as the result."""
+
+    def __init__(self, session_id: str):
+        super().__init__(f"Session '{session_id}' cannot be copied: the original text of a shortened "
+                         "tool result is unavailable")
+        self.session_id = session_id
+
+
 class StateDbReplacedError(RuntimeError):
     """The state.db path no longer names the file this SessionDB opened
     (out-of-band cp/mv/restore). In-place FTS repair and fail-open trigger

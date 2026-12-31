@@ -64,14 +64,22 @@ def _sql_literal(text: str) -> str:
     return "'" + text.replace("'", "''") + "'"
 
 
-def _sql_json_extract(expression: str, path: str) -> str:
-    """Build a non-throwing JSON marker lookup for a JSON TEXT column."""
-
+def _sql_json_lookup(function: str, expression: str, path: str) -> str:
     safe_json = (
         f"(CASE WHEN json_valid({expression}) "
         f"THEN {expression} ELSE json_object() END)"
     )
-    return f"json_extract({safe_json}, {_sql_literal(path)})"
+    return f"{function}({safe_json}, {_sql_literal(path)})"
+
+
+def _sql_json_extract(expression: str, path: str) -> str:
+    """Build a non-throwing JSON marker lookup for a JSON TEXT column."""
+    return _sql_json_lookup("json_extract", expression, path)
+
+
+def _sql_json_type(expression: str, path: str) -> str:
+    """The JSON type at *path* of a JSON TEXT column; SQL NULL where the key or valid JSON is missing."""
+    return _sql_json_lookup("json_type", expression, path)
 
 
 def _sql_ltrim_whitespace(expression: str) -> str:
@@ -216,10 +224,43 @@ def _ephemeral_child_sql(alias: str = "s") -> str:
         f" AND NOT ({_COMPRESSION_CHILD_SQL.format(a=alias)}) AND NOT ({_RESET_CHILD_SQL.format(a=alias)}))")
 
 
+# ``messages.compacted`` values of a kept original, always with ``active = 0``. They differ from the 1
+# of a compaction archive, because every display query, count and index reads ``compacted = 1`` as
+# "shows at its own place in the chat". Search and recovery accept KEPT_ORIGINAL; UNDONE_ORIGINAL
+# belongs to a note the user took back and stays hidden until that note is restored.
+KEPT_ORIGINAL = 2
+UNDONE_ORIGINAL = -1
+# Kept originals are found through their note, never as somebody's neighbour, newest row or message count.
+NOT_AN_ORIGINAL_SQL = f"compacted NOT IN ({KEPT_ORIGINAL}, {UNDONE_ORIGINAL})"
+
+# Originals are inactive, so the index on (session_id, active) finds them without reading the text of every
+# other message.
+_MESSAGE_COUNT_SQL = (
+    "SELECT (SELECT COUNT(*) FROM messages) - (SELECT COUNT(*) FROM sessions AS s CROSS JOIN messages "
+    f"ON session_id = s.id AND active = 0 WHERE NOT ({NOT_AN_ORIGINAL_SQL}))")
+
+
+def count_messages(conn) -> int:
+    """Number of messages in a store of any version, without the originals that a trim keeps. A store that
+    lacks one of the columns cannot hold an original."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+    sql = _MESSAGE_COUNT_SQL if {"active", "compacted"} <= columns else "SELECT COUNT(*) FROM messages"
+    return int(conn.execute(sql).fetchone()[0])
+
+
+def raise_message_sequence(conn, floor: int) -> None:
+    """Give no message an id up to *floor* any more. The ids of deleted messages count as used too: a new
+    original must never get the id that an old note or an old call names."""
+    conn.execute("INSERT INTO sqlite_sequence(name, seq) SELECT 'messages', ? WHERE NOT EXISTS "
+                 "(SELECT 1 FROM sqlite_sequence WHERE name = 'messages')", (floor,))
+    conn.execute("UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = 'messages'", (floor,))
+
+
 def _sql_freshest_of(activity: str, session_id_expr: str, started: str) -> str:
     """Freshest of *activity* and the latest message timestamp for *session_id_expr*, else *started*.
     Heartbeats are rate-limited (~60s) so ``last_activity_at`` can lag a newer message; never use it alone."""
-    msg_max = f"(SELECT MAX(_act_m.timestamp) FROM messages _act_m WHERE _act_m.session_id = {session_id_expr})"
+    msg_max = (f"(SELECT MAX(_act_m.timestamp) FROM messages _act_m WHERE _act_m.session_id = {session_id_expr} "
+               f"AND _act_m.{NOT_AN_ORIGINAL_SQL})")
     return (f"COALESCE((SELECT MAX(_act_v.v) FROM (SELECT {activity} AS v UNION ALL SELECT {msg_max}) _act_v), "
         f"{started})")
 
@@ -352,6 +393,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     system_prompt_hash TEXT,
     parent_session_id TEXT,
     started_at REAL NOT NULL,
+    last_model_send_at REAL,
     ended_at REAL,
     end_reason TEXT,
     message_count INTEGER DEFAULT 0,

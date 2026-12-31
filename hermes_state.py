@@ -80,6 +80,9 @@ import hermes_state_holders as _state_holders
 import hermes_state_lockguard as _lockguard
 from hermes_state_guard import _running_under_pytest
 from hermes_state_common import (  # noqa: F401  (re-exported for back-compat)
+    NOT_AN_ORIGINAL_SQL,
+    UNDONE_ORIGINAL,
+    count_messages,
     _BRANCH_CHILD_SQL,
     _COMPRESSION_CHILD_SQL,
     _FTS_CJK_TRIGGERS,
@@ -160,7 +163,10 @@ from hermes_state_messages import (
     _SET_DISPLAY_META_SQL,
     _coerce_timestamp,
 )
-from hermes_state_sessions import SessionSessionsMixin, _cwd_prefix_clause, _workspace_key_clause, classify_session_status, workspace_key
+from hermes_state_sessions import (
+    SessionSessionsMixin, _collect_delegate_child_ids, _cwd_prefix_clause, _delete_delegate_children,
+    _workspace_key_clause, classify_session_status, workspace_key,
+)
 from hermes_state_fts import SessionFtsSetupMixin, fts5_cjk_so_path
 from hermes_state_profile_repair import SessionProfileRepairMixin
 from hermes_state_compression import SessionCompressionMixin
@@ -168,6 +174,7 @@ from hermes_state_gateway import SessionGatewayMixin, _COMPRESSION_LINEAGE_CTE
 from hermes_state_maintenance import SessionMaintenanceMixin
 from hermes_state_usage import SessionUsageMixin
 from hermes_state_titles import SessionTitlesMixin
+from hermes_state_trim import IS_NOTE_SQL, SessionTrimMixin, newest_message_ids_sql, trimmed_original_time
 
 try:  # Hard dependency, but tolerate scaffold-phase imports before pip install.
     import psutil
@@ -461,62 +468,6 @@ SQL_VARIABLE_CHUNK = 900
 def _chunked(seq: List[str], size: int = SQL_VARIABLE_CHUNK) -> Iterator[List[str]]:
     for i in range(0, len(seq), size):
         yield seq[i:i + size]
-
-
-def _collect_delegate_child_ids(conn, parent_ids: List[str]) -> List[str]:
-    """Delegate-subagent ids to cascade-delete with *parent_ids*.
-
-    Only rows carrying the ``_delegate_from`` marker (set at creation, and
-    backfilled by the v16 migration) — generic untagged children keep the
-    orphan-don't-delete contract. Walks marker chains recursively so an
-    orchestrator subagent's own delegate children go too (FK safety).
-    """
-    df = _delegate_from_json()
-    seeds = {sid for sid in parent_ids if sid}
-    # Seed the visited set with the parents themselves. A delegation marker
-    # chain can loop back onto a parent — a cycle, or a parent that is also
-    # another parent's delegate child when several ids are deleted at once —
-    # and without this guard that parent would be collected as one of its own
-    # descendants and cascade-deleted along with all of its messages. Callers
-    # delete the parents separately, so parents must never appear in the
-    # returned child set. (#49148)
-    found: set[str] = set(seeds)
-    frontier = list(seeds)
-    while frontier:
-        # The frontier can grow past the variable limit when one delete
-        # sweep collects thousands of delegate descendants at once.
-        next_frontier: list[str] = []
-        # Each statement binds the chunk twice (marker IN + parent IN), so
-        # halve the chunk to stay under the limit.
-        for chunk in _chunked(frontier, SQL_VARIABLE_CHUNK // 2):
-            ph = ",".join("?" * len(chunk))
-            cursor = conn.execute(
-                f"SELECT id FROM sessions WHERE {df} IN ({ph}) "
-                f"OR (parent_session_id IN ({ph}) AND {df} IS NOT NULL)",
-                chunk + chunk,
-            )
-            next_frontier.extend(
-                row["id"] for row in cursor.fetchall() if row["id"] not in found
-            )
-        frontier = next_frontier
-        found.update(frontier)
-    # Return only the discovered children — never the parents themselves.
-    return [sid for sid in found if sid not in seeds]
-
-
-def _delete_delegate_children(conn, parent_ids: List[str]) -> List[str]:
-    ids = _collect_delegate_child_ids(conn, parent_ids)
-    for chunk in _chunked(ids):
-        ph = ",".join("?" * len(chunk))
-        conn.execute(f"DELETE FROM messages WHERE session_id IN ({ph})", chunk)
-        # FK safety: orphan any untagged stragglers pointing at a doomed row.
-        conn.execute(
-            f"UPDATE sessions SET parent_session_id = NULL "
-            f"WHERE parent_session_id IN ({ph})",
-            chunk,
-        )
-        conn.execute(f"DELETE FROM sessions WHERE id IN ({ph})", chunk)
-    return ids
 
 
 _SESSION_DB_CONSEQUENCE = "Sessions will not be saved until this is fixed."
@@ -3656,6 +3607,7 @@ class SessionDB(
     SessionUsageMixin,
     SessionTitlesMixin,
     SessionMessagesMixin,
+    SessionTrimMixin,
     SessionRewindMixin,
     SessionProfileRepairMixin,
     SessionPortabilityMixin,
@@ -5981,7 +5933,12 @@ class SessionDB(
                            profile_name = COALESCE(sessions.profile_name,
                                           (SELECT p.profile_name FROM sessions p
                                             WHERE p.id = sessions.parent_session_id
-                                              AND ({_SAME_KEY_NAMESPACE_SQL})))
+                                              AND ({_SAME_KEY_NAMESPACE_SQL}))),
+                           -- A branch starts with its parent's prompt, which may still be cached.
+                           last_model_send_at = COALESCE(sessions.last_model_send_at,
+                                                (SELECT p.last_model_send_at FROM sessions p
+                                                  WHERE p.id = sessions.parent_session_id
+                                                    AND p.id = {_sql_json_extract('sessions.model_config', '$._branched_from')}))
                      WHERE id = ? AND parent_session_id IS NOT NULL""",
                     (session_id,),
                 )
@@ -6661,7 +6618,7 @@ class SessionDB(
                        o.parent_session_id,
                        {orphan_active} AS last_active,
                        (SELECT COUNT(*) FROM messages m
-                         WHERE m.session_id = o.id) AS message_count
+                         WHERE m.session_id = o.id AND {NOT_AN_ORIGINAL_SQL}) AS message_count
                 FROM sessions o
                 WHERE o.session_key IS NULL
                   AND EXISTS (SELECT 1 FROM messages m
@@ -7111,40 +7068,19 @@ class SessionDB(
                 # watermark, at or below the ceiling — see docstring) into the
                 # child, after the handoff. Column-exact except id/session_id;
                 # originals stay in the (closed) parent for lineage recovery.
-                _ceiling_clause = ""
-                _params: list = [parent_session_id, int(watermark)]
-                if watermark_ceiling is not None:
-                    _ceiling_clause = " AND id <= ?"
-                    _params.append(int(watermark_ceiling))
-                tail_rows = conn.execute(
+                ceiling = "" if watermark_ceiling is None else " AND id <= ?"
+                tail_ids, tail_tool_calls = self._tail_rows_after_watermark(
+                    conn,
                     "SELECT id, tool_calls FROM messages "
-                    "WHERE session_id = ? AND active = 1 AND id > ?"
-                    f"{_ceiling_clause} ORDER BY id",
-                    _params,
-                ).fetchall()
-                if tail_rows:
-                    tail_ids = [int(r["id"]) for r in tail_rows]
-                    placeholders = ",".join("?" for _ in tail_ids)
-                    clone_cols = [
-                        c for c in self._message_column_names(conn)
-                        if c not in ("id", "session_id", "active", "compacted")
-                    ]
-                    col_list = ", ".join(clone_cols)
-                    conn.execute(
-                        f"INSERT INTO messages ({col_list}, session_id, active, compacted) "
-                        f"SELECT {col_list}, ?, 1, 0 FROM messages "
-                        f"WHERE id IN ({placeholders}) ORDER BY id",
-                        [child_session_id, *tail_ids],
-                    )
+                    f"WHERE session_id = ? AND active = 1 AND id > ?{ceiling} ORDER BY id",
+                    (parent_session_id, int(watermark),
+                     *(() if watermark_ceiling is None else (int(watermark_ceiling),))),
+                )
+                if tail_ids:
+                    self._clone_message_rows(conn, tail_ids, session_id=child_session_id)
                     total_messages += len(tail_ids)
-                    for r in tail_rows:
-                        raw = r["tool_calls"]
-                        if raw:
-                            try:
-                                parsed = json.loads(raw) if isinstance(raw, str) else raw
-                                total_tool_calls += len(parsed) if isinstance(parsed, list) else 0
-                            except (TypeError, ValueError):
-                                pass
+                    total_tool_calls += tail_tool_calls
+            rewritten_notes = self._localize_trim_notes(conn, child_session_id, parent_session_id)
             conn.execute(
                 "UPDATE sessions SET message_count = ?, tool_call_count = ? WHERE id = ?",
                 (total_messages, total_tool_calls, child_session_id),
@@ -7158,8 +7094,12 @@ class SessionDB(
                 raise RuntimeError(
                     f"Compression parent changed during publication: {parent_session_id}"
                 )
+            return rewritten_notes
 
-        self._execute_write(_do)
+        rewritten_notes = self._execute_write(_do)
+        # The live messages must stay byte-identical to their stored rows. Only now, because the write may retry.
+        for message in messages:
+            message.update(rewritten_notes.get(message.get("_row_id"), {}))
 
     def _bump_conversation_generation(self, conn, session_id: str, end_reason: str) -> None:
         """Advance this peer's conversation generation past a boundary.
@@ -11093,7 +11033,8 @@ class SessionDB(
                         ''
                     ) AS _preview_raw,
                     COALESCE(
-                        (SELECT MAX(m2.timestamp) FROM messages m2 WHERE m2.session_id = s.id),
+                        (SELECT MAX(m2.timestamp) FROM messages m2
+                         WHERE m2.session_id = s.id AND {NOT_AN_ORIGINAL_SQL}),
                         s.started_at
                     ) AS last_active
                 FROM sessions s
@@ -11202,28 +11143,22 @@ class SessionDB(
         - ``'error'``       — last message carries an error finish_reason
         - ``'empty'``       — session has no messages
 
-        Cost-bounded by design: one query that resolves each listed session's
-        newest message id via ``MAX(id)`` (an index seek on
-        ``idx_messages_session_id``) and joins back for that single row's
-        role/tool_calls/finish_reason. Never scans transcripts, so it stays
-        cheap on large databases regardless of total message volume.
+        Cost-bounded by design: one query that seeks each listed session's
+        newest row on ``idx_messages_session_id`` (``newest_message_ids_sql``)
+        and joins back for that single row's role/tool_calls/finish_reason.
+        Never scans transcripts, so it stays cheap on large databases
+        regardless of total message volume.
         """
         ids = [sid for sid in (session_ids or []) if sid]
         if not ids:
             return {}
         statuses: Dict[str, str] = {sid: "empty" for sid in ids}
-        placeholders = ",".join("?" for _ in ids)
         query = f"""
             SELECT m.session_id, m.role,
                    m.tool_calls IS NOT NULL AS has_tool_calls,
                    m.finish_reason
             FROM messages m
-            JOIN (
-                SELECT session_id, MAX(id) AS max_id
-                FROM messages
-                WHERE session_id IN ({placeholders})
-                GROUP BY session_id
-            ) latest ON m.id = latest.max_id
+            WHERE m.id IN ({newest_message_ids_sql(len(ids))})
         """
         with self._read_ctx() as conn:
             rows = conn.execute(query, ids).fetchall()
@@ -11990,10 +11925,14 @@ class SessionDB(
             role = msg.get("role", "unknown")
             tool_calls = msg.get("tool_calls")
             message_timestamp = now_ts
-            if msg.get("timestamp") is not None:
+            stored_at = msg.get("timestamp")
+            if stored_at is None:
+                # With its old time a trim note stays the same message as its archived copy, so it shows once.
+                stored_at = trimmed_original_time(msg)
+            if stored_at is not None:
                 # Same write-side window guard as append_message: a corrupt
                 # explicit timestamp degrades to now, never persists.
-                message_timestamp = _coerce_timestamp(msg.get("timestamp"), now_ts)
+                message_timestamp = _coerce_timestamp(stored_at, now_ts)
             reasoning_details = msg.get("reasoning_details") if role == "assistant" else None
             codex_reasoning_items = (
                 msg.get("codex_reasoning_items") if role == "assistant" else None
@@ -12084,8 +12023,6 @@ class SessionDB(
         process cannot archive or replace a turn that is still being produced.
         """
 
-        active_clause = " AND active = 1" if active_only else ""
-
         def _do(conn):
             if reject_active_turn_lease:
                 self._check_transcript_write_guards(
@@ -12106,6 +12043,7 @@ class SessionDB(
                     and session["end_reason"] == "compression"
                 ):
                     raise CompressionSessionClosedError(session_id)
+            originals = self._live_originals(conn, session_id) if active_only or archive_dropped else set()
             if archive_dropped:
                 # Content-preserving UPDATE: the rows keep their FTS entries
                 # (the messages_fts triggers fire on INSERT / DELETE / UPDATE
@@ -12117,11 +12055,14 @@ class SessionDB(
                     "WHERE session_id = ? AND active = 1",
                     (session_id,),
                 )
-            else:
+            elif active_only:
                 conn.execute(
-                    f"DELETE FROM messages WHERE session_id = ?{active_clause}",
+                    "DELETE FROM messages WHERE session_id = ? AND active = 1",
                     (session_id,),
                 )
+            else:
+                # The new messages may still hold notes whose originals only this session has.
+                self._delete_rows_except_originals(conn, session_id)
             conn.execute(
                 "UPDATE sessions SET message_count = 0, tool_call_count = 0 WHERE id = ?",
                 (session_id,),
@@ -12133,6 +12074,10 @@ class SessionDB(
                 "UPDATE sessions SET message_count = ?, tool_call_count = ? WHERE id = ?",
                 (total_messages, total_tool_calls, session_id),
             )
+            if active_only or archive_dropped:
+                self._hide_undone_originals(conn, session_id, originals)
+            else:
+                self._delete_unnamed_originals(conn, session_id)
 
         self._execute_write(_do)
 
@@ -12474,10 +12419,11 @@ class SessionDB(
 
     def get_messages(self, session_id: str, include_inactive: bool = False, include_compacted: bool = False,
                      limit: Optional[int] = None, offset: int = 0, latest: bool = False,
-                     after_id: Optional[int] = None) -> List[Dict[str, Any]]:
+                     after_id: Optional[int] = None, *, show_trimmed_originals: bool = False) -> List[Dict[str, Any]]:
         """Load messages in insertion order (id, never timestamp: clocks regress). ``include_inactive``:
         rewind rows too; ``include_compacted``: compaction-archived display history (not rewind rows).
         ``latest`` pages back from the newest but returns chronological order; ``after_id``: keyset paging."""
+        # show_trimmed_originals expands the selected page without changing which rows are selected.
         if after_id is not None and (latest or offset):
             raise ValueError("after_id is incompatible with latest/offset paging")
         if after_id is not None and include_compacted:
@@ -12517,6 +12463,9 @@ class SessionDB(
             rows = self._read_all(sql, params)
             if latest:
                 rows.reverse()
+        if (include_compacted and not include_inactive) or show_trimmed_originals:
+            rows = self._with_originals_shown(rows, collapses_copies=False,
+                                              show_archived_copies=not include_compacted)
         return [self._row_to_message_dict(row, warn_context="get_messages", summary_flag=True) for row in rows]
 
     def find_pr_url_messages(self, session_ids: List[str]) -> List[Dict[str, Any]]:
@@ -12533,15 +12482,11 @@ class SessionDB(
         for start in range(0, len(ids), 900):  # SQLite's bound-variable ceiling.
             chunk = ids[start : start + 900]
             placeholders = ",".join("?" * len(chunk))
-            with self._read_ctx() as conn:
-                rows = conn.execute(
-                    f"""SELECT session_id, content FROM messages
-                        WHERE session_id IN ({placeholders})
-                          AND role = 'tool' AND content LIKE '%/pull/%'
-                        ORDER BY id ASC""",
-                    chunk,
-                ).fetchall()
-            found.extend({"session_id": row[0], "content": row[1]} for row in rows)
+            rows = self._read_all(
+                f"SELECT * FROM messages WHERE session_id IN ({placeholders}) AND role = 'tool' "
+                f"AND {NOT_AN_ORIGINAL_SQL} AND (content LIKE '%/pull/%' OR {IS_NOTE_SQL}) ORDER BY id ASC", chunk)
+            found.extend({"session_id": row["session_id"], "content": row["content"]}
+                         for row in self._each_result_once(rows) if "/pull/" in row["content"].lower())
         return found
 
     def get_messages_around(
@@ -12572,31 +12517,31 @@ class SessionDB(
         if window < 0:
             window = 0
         with self._read_ctx() as conn:
+            if around_message_id < 0:
+                around_message_id = self._resolve_trim_anchor(conn, session_id, around_message_id)
             # Confirm the anchor exists in this session.
-            anchor_exists = conn.execute(
-                "SELECT 1 FROM messages WHERE id = ? AND session_id = ? LIMIT 1",
+            anchor = conn.execute(
+                "SELECT * FROM messages WHERE id = ? AND session_id = ?",
                 (around_message_id, session_id),
             ).fetchone()
-            if not anchor_exists:
+            if anchor is None or anchor["compacted"] == UNDONE_ORIGINAL:
                 return {"window": [], "messages_before": 0, "messages_after": 0}
 
-            # Two queries: anchor + before (DESC, take window+1), and after
-            # (ASC, take window). Final order is id ASC.
+            position = self._display_position(conn, anchor)
             before_rows = conn.execute(
                 "SELECT * FROM messages "
-                "WHERE session_id = ? AND id <= ? "
+                f"WHERE session_id = ? AND id < ? AND {NOT_AN_ORIGINAL_SQL} "
                 "ORDER BY id DESC LIMIT ?",
-                (session_id, around_message_id, window + 1),
+                (session_id, position, window),
             ).fetchall()
             after_rows = conn.execute(
                 "SELECT * FROM messages "
-                "WHERE session_id = ? AND id > ? "
+                f"WHERE session_id = ? AND id > ? AND {NOT_AN_ORIGINAL_SQL} "
                 "ORDER BY id ASC LIMIT ?",
-                (session_id, around_message_id, window),
+                (session_id, position, window),
             ).fetchall()
 
-        # before_rows is DESC; reverse so it's ASC, then concatenate after_rows.
-        rows = list(reversed(before_rows)) + list(after_rows)
+        rows = self._with_originals_shown([*reversed(before_rows), anchor, *after_rows], collapses_copies=False)
         result = []
         for row in rows:
             msg = dict(row)
@@ -12614,14 +12559,10 @@ class SessionDB(
                 msg["display_metadata"] = self._decode_display_metadata(msg["display_metadata"])
             result.append(msg)
 
-        # before_rows includes the anchor itself; subtract 1 for the count of
-        # messages strictly before the anchor in the returned slice.
-        messages_before = max(0, len(before_rows) - 1)
-        messages_after = len(after_rows)
         return {
             "window": result,
-            "messages_before": messages_before,
-            "messages_after": messages_after,
+            "messages_before": len(before_rows),
+            "messages_after": len(after_rows),
         }
 
     def resolve_resume_session_id(self, session_id: str) -> str:
@@ -12726,6 +12667,7 @@ class SessionDB(
         repair_alternation: bool = False,
         include_row_ids: bool = False,
         include_compacted: bool = False,
+        *, show_trimmed_originals: bool = False,
     ) -> List[Dict[str, Any]]:
         """
         Load messages in the OpenAI conversation format (role + content dicts).
@@ -12764,7 +12706,7 @@ class SessionDB(
         with self._read_ctx() as conn:
             placeholders = ",".join("?" for _ in session_ids)
             rows = conn.execute(
-                f"SELECT {self._CONVERSATION_ROW_COLUMNS} "
+                f"SELECT session_id, {self._CONVERSATION_ROW_COLUMNS} "
                 f"FROM messages WHERE session_id IN ({placeholders})"
                 # Order by AUTOINCREMENT id (true insertion order), NOT timestamp:
                 # append_message stamps rows with time.time(), which is not
@@ -12779,7 +12721,10 @@ class SessionDB(
             ).fetchall()
 
         if include_compacted:
-            rows = self._dedupe_display_generations(rows)
+            rows = self._dedupe_display_generations(self._with_originals_shown(rows, collapses_copies=True))
+        elif show_trimmed_originals:
+            rows = self._with_originals_shown(rows, collapses_copies=False, show_archived_copies=True)
+            self._require_resolved_trim_notes(rows)
 
         return self._rows_to_conversation(
             rows,
@@ -13059,7 +13004,7 @@ class SessionDB(
             include_summary_markers=True,
         )
         display_history = self._rows_to_conversation(
-            self._dedupe_display_generations(rows),
+            self._dedupe_display_generations(self._with_originals_shown(rows, collapses_copies=True)),
             session_id=session_id,
             include_ancestors=True,
             repair_alternation=False,
@@ -13238,7 +13183,7 @@ class SessionDB(
                 "ORDER BY id",
                 tuple(session_ids),
             ).fetchall()
-        rows = self._dedupe_display_generations(rows)
+        rows = self._dedupe_display_generations(self._with_originals_shown(rows, collapses_copies=True))
         ancestor_ids = {
             int(row["id"])
             for row in rows
@@ -13577,6 +13522,7 @@ class SessionDB(
                     f"UPDATE messages SET active = 0 WHERE id IN ({placeholders})",
                     ids,
                 )
+                self._hide_undone_originals(conn, session_id, self._originals_of_rows(conn, ids))
             if replacement is not None:
                 self._insert_message_rows(conn, session_id, [replacement])
                 inserted = conn.execute("SELECT last_insert_rowid()").fetchone()
@@ -13630,7 +13576,7 @@ class SessionDB(
         def _do(conn):
             cursor = conn.execute(
                 "SELECT id FROM messages "
-                "WHERE session_id = ? AND id >= ? AND active = 0",
+                f"WHERE session_id = ? AND id >= ? AND active = 0 AND {NOT_AN_ORIGINAL_SQL}",
                 (session_id, since_message_id),
             )
             ids = [r[0] for r in cursor.fetchall()]
@@ -13640,6 +13586,7 @@ class SessionDB(
                     f"UPDATE messages SET active = 1 WHERE id IN ({placeholders})",
                     ids,
                 )
+                self._restore_undone_originals(conn, session_id, ids)
             return len(ids)
 
         return self._execute_write(_do)
@@ -13830,15 +13777,13 @@ class SessionDB(
         return {str(row["source"]): int(row["count"] or 0) for row in rows}
 
     def message_count(self, session_id: str = None) -> int:
-        """Count messages, optionally for a specific session."""
+        """Count messages, optionally for a specific session. The full text a trim keeps is not a message."""
         with self._read_ctx() as conn:
             if session_id:
-                cursor = conn.execute(
-                    "SELECT COUNT(*) FROM messages WHERE session_id = ?", (session_id,)
-                )
-            else:
-                cursor = conn.execute("SELECT COUNT(*) FROM messages")
-            return cursor.fetchone()[0]
+                return conn.execute(
+                    f"SELECT COUNT(*) FROM messages WHERE session_id = ? AND {NOT_AN_ORIGINAL_SQL}", (session_id,)
+                ).fetchone()[0]
+            return count_messages(conn)
 
     def has_platform_message_id(
         self, session_id: str, platform_message_id: str
@@ -14909,13 +14854,14 @@ class SessionDB(
             ):
                 raise CompressionSessionClosedError(session_id)
             if ids:
-                placeholders = ",".join("?" for _ in ids)
-                conn.execute(
-                    "UPDATE messages SET active = 0 "
-                    f"WHERE session_id = ? AND active = 1 AND role = 'tool' "
-                    f"AND tool_call_id IN ({placeholders})",
+                superseded = [row[0] for row in conn.execute(
+                    "SELECT id FROM messages WHERE session_id = ? AND active = 1 AND role = 'tool' "
+                    f"AND tool_call_id IN ({_placeholders(ids)})",
                     (session_id, *ids),
-                )
+                )]
+                conn.execute(
+                    f"UPDATE messages SET active = 0 WHERE id IN ({_placeholders(superseded)})", superseded)
+                self._hide_undone_originals(conn, session_id, self._originals_of_rows(conn, superseded))
             if rows:
                 self._insert_message_rows(conn, session_id, rows)
             conn.execute(

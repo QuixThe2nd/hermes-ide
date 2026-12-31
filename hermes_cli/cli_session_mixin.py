@@ -611,8 +611,12 @@ class CLISessionMixin:
         _db = getattr(self, "_session_db", None)
         _sid = getattr(self, "session_id", None)
         if _db and _sid:
+            from hermes_state_errors import TrimOriginalUnavailableError
             try:
                 session_data = _db.export_session(_sid)
+            except TrimOriginalUnavailableError as exc:  # the in-memory history holds the same shortened text
+                print(f"(x_x) {exc}.")
+                return
             except Exception:
                 session_data = None
         if not session_data:

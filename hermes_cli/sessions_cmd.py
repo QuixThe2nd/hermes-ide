@@ -9,6 +9,7 @@ import — must run without opening ``SessionDB()``, which a malformed schema pr
 import json
 import os
 import shutil
+import sqlite3
 import sys
 from functools import partial
 from pathlib import Path
@@ -142,7 +143,6 @@ def _cmd_repair(args):
 
 def _cmd_recover(args):
     """Offline recovery: works on a disposable copy of the source; never touches the active database."""
-    import sqlite3
     from hermes_cli.session_recovery import (
         SessionRecoveryError, inspect_session_database, recover_session_database, write_recovery_report,
     )
@@ -222,7 +222,7 @@ def _print_recovery_verdict(report, output, allow_partial) -> int:
         )
         return 0
     if allow_partial and report.get("verified"):
-        counts = report.get("verification", {}).get("table_counts", {})
+        verification = report.get("verification", {})
         if report.get("best_effort"):
             print(
                 f"✓ BEST-EFFORT page-level salvage verified at: {output}\n"
@@ -231,7 +231,8 @@ def _print_recovery_verdict(report, output, allow_partial) -> int:
             )
         else:
             print(f"✓ Partial recovery output verified at: {output}")
-        sessions_n, messages_n = int(counts.get("sessions") or 0), int(counts.get("messages") or 0)
+        sessions_n = int(verification.get("table_counts", {}).get("sessions") or 0)
+        messages_n = int(verification.get("message_count") or 0)
         print(
             f"  Recovered {sessions_n:,} sessions and {messages_n:,} messages.\n"
             "  The active session database was not changed.\n"
@@ -313,8 +314,16 @@ def _cmd_list(db, args):
 
 # -- export -----------------------------------------------------------------
 
+def _report_left_out(session_ids) -> None:
+    """On stderr, because the export itself may go to stdout."""
+    from hermes_state_errors import TrimOriginalUnavailableError
+    for session_id in session_ids:
+        print(f"Left out of the export: {TrimOriginalUnavailableError(session_id)}.", file=sys.stderr)
+
+
 def _cmd_export(db, args):
     from hermes_cli.session_filters import build_prune_filters
+    from hermes_state_errors import TrimOriginalUnavailableError
     filters = None
     if _any_filter_args(args):
         try:
@@ -335,7 +344,10 @@ def _cmd_export(db, args):
         """--session-id / filters / bare export -> redacted session dicts, or None after printing an error."""
         if args.session_id:
             resolved = db.resolve_session_id(args.session_id)
-            data = _redact(db.export_session(resolved)) if resolved else None
+            try:
+                data = _redact(db.export_session(resolved)) if resolved else None
+            except TrimOriginalUnavailableError as exc:
+                return print(f"{exc}.", file=sys.stderr)
             if not data:
                 _not_found(args.session_id)
                 return None
@@ -344,10 +356,22 @@ def _cmd_export(db, args):
             candidates = db.list_prune_candidates(**filters)
             if args.dry_run:
                 return _print_dry_run_preview(candidates, filters)
-            return [s for s in (_redact(db.export_session(row["id"])) for row in candidates) if s]
+            sessions = []
+            for row in candidates:
+                try:
+                    data = _redact(db.export_session(row["id"]))
+                except TrimOriginalUnavailableError as exc:
+                    _report_left_out([exc.session_id])
+                    continue
+                if data:
+                    sessions.append(data)
+            return sessions
         if args.dry_run:
             return print("--dry-run requires at least one filter.")
-        return [_redact(s) for s in db.export_all(source=None)]
+        left_out = []
+        sessions = db.export_all(source=None, unavailable=left_out)
+        _report_left_out(left_out)
+        return [_redact(s) for s in sessions]
     if getattr(args, "only", None):
         return _export_flat("only", args, _collect_sessions)
     if args.format == "trace":
@@ -433,10 +457,11 @@ def _export_trace(db, args, filters):
         if args.dry_run:
             return _print_dry_run_preview(candidates, filters)
         ids = [row["id"] for row in candidates]
+    from hermes_state_errors import TrimOriginalUnavailableError
 
     def _render_trace(sid):
         meta = db.get_session(sid) or {}
-        messages = db.get_messages_as_conversation(sid)
+        messages = db.get_messages_as_conversation(sid, show_trimmed_originals=True)
         if not messages:
             return None
         return build_trace_jsonl(messages, session_id=sid, model=meta.get("model") or "", cwd="", redact=redact_trace)
@@ -453,11 +478,17 @@ def _export_trace(db, args, filters):
             out_dir.mkdir(parents=True, exist_ok=True)
             exported = 0
             for sid in ids:
-                jsonl = _render_trace(sid)
+                try:
+                    jsonl = _render_trace(sid)
+                except TrimOriginalUnavailableError:
+                    _report_left_out([sid])
+                    continue
                 if jsonl:
                     (out_dir / f"{sid}.trace.jsonl").write_text(jsonl, encoding="utf-8")
                     exported += 1
             print(f"Exported {exported} session trace(s) to {out_dir}")
+    except TrimOriginalUnavailableError as exc:
+        print(f"{exc}.", file=sys.stderr)
     except TraceRedactionError:
         print("Redaction failed; refusing to export unredacted trace content.")
 
@@ -491,6 +522,7 @@ def _export_markdown(db, args, filters, redact):
         print("Refusing bulk export without a filter. Pass --session-id or "
               "at least one filter (e.g. --older-than 90, --source discord).")
         return
+    from hermes_state_errors import TrimOriginalUnavailableError
     candidates = db.list_prune_candidates(**filters)
     if args.dry_run:
         return _print_dry_run_preview(candidates, filters)
@@ -498,6 +530,9 @@ def _export_markdown(db, args, filters, redact):
     for row in candidates:
         try:
             data, exported_path = _export_one(row["id"], include_lineage=lineage_is_logical)
+        except TrimOriginalUnavailableError as exc:
+            _report_left_out([exc.session_id])
+            continue
         except FileExistsError as e:
             print(f"Skipping existing export: {e}. Pass --force to overwrite.")
             continue
@@ -509,6 +544,7 @@ def _export_markdown(db, args, filters, redact):
 def _export_markdown_single(db, args, export_one, output_dir, lineage_is_logical):
     """--session-id markdown export, optionally + verified delete of it and its delegates."""
     from hermes_cli.session_export_md import verify_export_file
+    from hermes_state_errors import TrimOriginalUnavailableError
     resolved_session_id = db.resolve_session_id(args.session_id)
     if not resolved_session_id:
         _not_found(args.session_id)
@@ -522,6 +558,9 @@ def _export_markdown_single(db, args, export_one, output_dir, lineage_is_logical
             data, exported_path = export_one(
                 target_id, include_lineage=(target_id == resolved_session_id and lineage_is_logical),
             )
+        except TrimOriginalUnavailableError as exc:
+            print(f"{exc}." + (" Nothing was deleted." if args.delete_after_verified else ""), file=sys.stderr)
+            return
         except FileExistsError as e:
             print(f"Export already exists: {e}. Pass --force to overwrite.")
             return

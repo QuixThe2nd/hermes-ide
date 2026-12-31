@@ -40,7 +40,8 @@ Two invariants shape almost every design decision and are the lens for reviewing
 - **Per-conversation prompt caching is sacred.** A long-lived conversation
   reuses a cached prefix every turn. Anything that mutates past context,
   swaps toolsets, or rebuilds the system prompt mid-conversation invalidates
-  that cache and multiplies the user's cost. We do not do it; the ONE exception is context compression. Slash commands that
+  that cache and multiplies the user's cost. We do not do it; the ONE exception is context compression
+  (the cold-cache trim, `agent/AGENTS.md`, runs only once that cache has expired). Slash commands that
   mutate system-prompt state (skills, tools, memory) must be **cache-aware**: default
   to deferred invalidation (takes effect next session) with an opt-in `--now` flag
   (`/skills install --now` is the canonical pattern).
@@ -1240,7 +1241,8 @@ Hermes-Agent ensures caching remains valid throughout a conversation. **Do NOT i
 - Change toolsets mid-conversation
 - Reload memories or rebuild system prompts mid-conversation
 
-Cache-breaking forces dramatically higher costs. The ONLY time we alter context is during context compression.
+Cache-breaking forces dramatically higher costs. The ONLY times we alter context are context compression and the
+trim of old tool results after the provider cache has already expired (`compression.trim_after_cache_expiry`).
 
 Slash commands that mutate system-prompt state (skills, tools, memory, etc.)
 must be **cache-aware**: default to deferred invalidation (change takes

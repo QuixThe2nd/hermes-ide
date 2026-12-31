@@ -18,6 +18,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from agent.prompt_cache_scope import resolve_prompt_cache_scope_safe
 from agent.thread_scoped_output import thread_scoped_silence
+from agent.turn_usage_metrics import lend_prompt_prefix
 
 logger = logging.getLogger(__name__)
 
@@ -947,7 +948,8 @@ def build_cache_parity_fork(
     """Construct a detached AIAgent fork with warm prompt-cache parity (shared with ``/btw``): same
     runtime/credentials as the parent, byte-identical system prompt / tools[] / reasoning config on
     the same-model path, shared session_id for prefix warmth, full persistence detachment (no
-    state.db writes, rotation, or external memory providers; in-place-only compaction). Returns
+    state.db writes, rotation, or external memory providers; in-place-only compaction). One exception:
+    a same-model fork's sends keep the parent's cache warm, so their time is recorded for its session. Returns
     ``(fork_agent, runtime_dict, routed)``; ``routed`` means a different model (cache cold —
     replay a digest). The caller owns registration, whitelisting, running, usage attribution and
     teardown."""
@@ -1007,6 +1009,7 @@ def build_cache_parity_fork(
         # rotation the review's usage was attributed to a different conversation than its parent.
         review_agent._cached_conversation_root = agent._conversation_root_id()
         _inherit_parent_tool_surface(review_agent, agent)
+        lend_prompt_prefix(agent, review_agent)
     _detach_fork_compression(review_agent)
     # Compaction bounds a single request; this bounds the WHOLE review (checked in
     # conversation_loop via _review_input_budget_exhausted).

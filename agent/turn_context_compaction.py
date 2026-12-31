@@ -1,8 +1,9 @@
 """Turn-start compaction for ``build_turn_context`` plus the small compression-attempt
 helpers shared with the pre-API / post-tool sites in ``turn_preflight``.
 
-Three passes, in order: idle-triggered compaction (opt-in, wall-clock gap), preflight
-context compression (token threshold), and the uncompressed-session overflow-warning
+Four passes, in order: idle-triggered compaction (opt-in, wall-clock gap), the cold-cache
+trim (old tool results become notes once the prompt cache has expired), preflight context
+compression (token threshold), and the uncompressed-session overflow-warning
 re-arm. ``run_turn_start_compaction`` mutates ``agent`` exactly as the inline prologue
 did and returns a ``CompactionOutcome``. Predicates/estimators that tests patch on
 ``agent.turn_context`` are imported lazily through that module so patches intercept."""
@@ -12,13 +13,18 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
+from agent.cold_cache_trim import cache_expired, cache_lifetime, trim_old_results, trimming_enabled
 from agent.context_engine import automatic_compaction_status_message
 from agent.conversation_compression import (
-    IDLE_COMPACTION_STATUS_TEMPLATE, PREFLIGHT_COMPRESSION_STATUS_TEMPLATE,
+    IDLE_COMPACTION_STATUS_TEMPLATE, PREFLIGHT_COMPRESSION_STATUS_TEMPLATE, _reset_read_dedup_caches,
     compression_skipped_due_to_lock, conversation_history_after_compression,
 )
+from agent.message_metadata import text_digest
+from agent.prompt_caching import effective_cache_ttl
+from agent.turn_usage_metrics import last_model_send_at
+from agent.usage_anchor import set_usage_anchor
 
 logger = logging.getLogger("agent.turn_context")
 
@@ -122,6 +128,23 @@ def _reanchor(agent: Any, messages: List[Any], user_message: Any) -> int:
     return idx
 
 
+def _seconds_since_last_reply(agent: Any) -> Optional[float]:
+    """Age of the session's newest stored model reply, ``None`` when unknown. ``_last_activity_ts``
+    cannot tell: the turn entry points restamp it before these passes run, and a restart resets it."""
+    return _seconds_since(lambda: agent._session_db.last_reply_at(agent.session_id))
+
+
+def _seconds_since(read_stored_time: Callable[[], Any]) -> Optional[float]:
+    try:
+        stored_at = read_stored_time()
+    except Exception:  # no store, or an agent double without one
+        return None
+    if isinstance(stored_at, bool) or not isinstance(stored_at, (int, float)) or stored_at <= 0:
+        return None
+    age = time.time() - stored_at
+    return age if age >= 0 else None
+
+
 # ── Turn-start passes ──
 
 
@@ -129,13 +152,18 @@ def run_turn_start_compaction(
     agent: Any, *, messages: List[Dict[str, Any]], system_message: Optional[str],
     active_system_prompt: Optional[str], conversation_history: Optional[List[Dict[str, Any]]],
     current_turn_user_idx: int, user_message: Any, effective_task_id: str,
+    continue_interrupted_turn: bool = False,
 ) -> CompactionOutcome:
-    """Idle compaction, then preflight compression (or the uncompressed guard)."""
+    """Idle compaction, else the cold-cache trim, then preflight compression (or the uncompressed guard)."""
     out = CompactionOutcome(
         messages=messages, active_system_prompt=active_system_prompt,
         conversation_history=conversation_history, current_turn_user_idx=current_turn_user_idx,
     )
+    agent._trimmed_results = {}
     _idle_compaction(agent, out, system_message, user_message, effective_task_id)
+    # A continued turn already sent these messages, and idle compaction just rewrote them.
+    if out.messages is messages and not continue_interrupted_turn:
+        _cold_cache_trim(agent, out, user_message, effective_task_id)
     _preflight_compression(agent, out, system_message, user_message, effective_task_id)
     return out
 
@@ -145,14 +173,16 @@ def _idle_compaction(
     effective_task_id: str,
 ) -> None:
     """Idle-triggered compaction (opt-in; ``idle_compact_after_seconds``): fires on the
-    wall-clock gap since ``_last_activity_ts``; a cheap gap check gates the estimate."""
+    wall-clock gap since the last stored reply; a cheap gap check gates the estimate."""
     from agent import turn_context as _tc
 
     messages = out.messages
     _idle_after = getattr(agent, "compression_idle_compact_after_seconds", 0)
     if not (agent.compression_enabled and _idle_after > 0 and messages):
         return
-    _idle_gap = time.time() - getattr(agent, "_last_activity_ts", time.time())
+    _idle_gap = _seconds_since_last_reply(agent)
+    if _idle_gap is None:  # nothing stored yet
+        _idle_gap = time.time() - getattr(agent, "_last_activity_ts", time.time())
     if _idle_gap < _idle_after:
         return
     _compressor = agent.context_compressor
@@ -211,6 +241,41 @@ def _idle_compaction(
             agent, out.messages, out.conversation_history
         )
         out.current_turn_user_idx = _reanchor(agent, out.messages, user_message)
+
+
+def _cold_cache_trim(agent: Any, out: CompactionOutcome, user_message: Any, effective_task_id: str) -> None:
+    """Shorten old tool results at the one moment that costs no extra cache write: when the provider
+    has already dropped the prompt cache."""
+    if not trimming_enabled(agent):
+        return
+    marker_ttl = None
+    if agent._use_prompt_caching:
+        marker_ttl = effective_cache_ttl(agent._cache_ttl, provider=agent.provider, model=agent.model)
+    lifetime = cache_lifetime(marker_ttl, agent._automatic_cache_lifetime)
+    if not cache_expired(lifetime, _seconds_since_last_reply(agent)):
+        return
+    try:
+        sent_at = last_model_send_at(agent)
+    except Exception:
+        return  # A failed read does not prove the cache expired.
+    if sent_at is not None and not cache_expired(lifetime, _seconds_since(lambda: sent_at)):
+        return
+    # A request that died before its reply may have cached the prompt again, so every stored message
+    # counts, except the one this turn is about to send.
+    current = out.messages[out.current_turn_user_idx]
+    if not cache_expired(lifetime, _seconds_since(
+        lambda: agent._session_db.newest_message_at(agent.session_id, except_message=current))):
+        return
+    trimmed = trim_old_results(agent, out.messages)
+    if trimmed is None:
+        return
+    agent._trimmed_results = {
+        note["content"]: text_digest(result["content"])
+        for result, note in zip(out.messages, trimmed) if note is not result}
+    out.messages = trimmed
+    out.current_turn_user_idx = _reanchor(agent, trimmed, user_message)
+    set_usage_anchor(agent, None)
+    _reset_read_dedup_caches(effective_task_id, session_id=agent.session_id or "")
 
 
 def _codex_native_auto_compaction(agent: Any) -> bool:

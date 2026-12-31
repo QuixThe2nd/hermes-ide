@@ -651,20 +651,25 @@ def _guard_exports(db, session_ids: list[str]) -> None:
 
 @_captured
 def _sessions_export(_engine: HermesConsoleEngine, args: list[str]) -> None:
+    from hermes_state_errors import TrimOriginalUnavailableError
     ns = _parse("sessions export", args, "output", "--source", "--session-id")
+    left_out: list[str] = []
     with _session_db() as db:
         if ns.session_id:
             resolved_session_id = db.resolve_session_id(ns.session_id)
             if not resolved_session_id:
                 raise ConsoleCommandError(f"Session '{ns.session_id}' not found.")
             _guard_exports(db, [resolved_session_id])
-            rows = [db.export_session(resolved_session_id)]
+            try:
+                rows = [db.export_session(resolved_session_id)]
+            except TrimOriginalUnavailableError as exc:
+                raise ConsoleCommandError(f"{exc}.") from exc
             if not rows[0]:
                 raise ConsoleCommandError(f"Session '{ns.session_id}' not found.")
         else:
             found = db.search_sessions(source=ns.source, limit=100000)
             _guard_exports(db, [session["id"] for session in found])
-            rows = db.export_all(source=ns.source)
+            rows = db.export_all(source=ns.source, unavailable=left_out)
         text = "\n".join(json.dumps(row, ensure_ascii=False) for row in rows)
         if text:
             text += "\n"
@@ -673,6 +678,8 @@ def _sessions_export(_engine: HermesConsoleEngine, args: list[str]) -> None:
         else:
             Path(ns.output).expanduser().write_text(text, encoding="utf-8")
             print(f"Exported {len(rows)} session(s) to {ns.output}")
+        for session_id in left_out:
+            print(f"Left out of the export: {TrimOriginalUnavailableError(session_id)}.", file=sys.stderr)
 
 
 @_captured

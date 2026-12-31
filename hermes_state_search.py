@@ -15,9 +15,10 @@ from agent.skill_commands import describe_skill_invocation
 from hermes_state_common import (
     FTS_CJK_STALE_KEY, FTS_SQL, FTS_STALE_KEY, FTS_STORAGE_VERSION, FTS_TOOL_CONTENT_PREFIX_CHARS,
     FTS_TRIGRAM_EXCLUDED_SOURCES, FTS_TRIGRAM_SQL,
-    MAX_FTS5_QUERY_CHARS, SCHEMA_VERSION, _FTS_CJK_TRIGGERS,
+    KEPT_ORIGINAL, MAX_FTS5_QUERY_CHARS, NOT_AN_ORIGINAL_SQL, SCHEMA_VERSION, _FTS_CJK_TRIGGERS,
     escape_like as _escape_like, fts_rebuild_admission, fts_trigram_session_sql, routed_sessions_setting,
 )
+from hermes_state_trim import IS_NOTE_SQL
 
 # Pre-split logger identity so log filtering/capture is unchanged.
 logger = logging.getLogger("hermes_state")
@@ -55,18 +56,21 @@ _LIKE_COALESCED_COLUMN_SQL = (
 )
 # ``sort`` -> ORDER BY for the FTS routes; unknown values are rank-only (user input passes through).
 _FTS_ORDER_BY = {"newest": "ORDER BY m.timestamp DESC, rank", "oldest": "ORDER BY m.timestamp ASC, rank"}
-# Indexed neighbor seeks avoid scanning whole sessions for a sparse set of hits.
-_CONTEXT_WINDOW_SQL = """WITH target AS (
-    SELECT session_id, timestamp, id FROM messages WHERE id IN ({ids})
+# Indexed neighbor seeks avoid scanning whole sessions for a sparse set of hits. A trimmed result's
+# original shares its note's timestamp, so it already stands in the right place; the note is skipped.
+_CONTEXT_WINDOW_SQL = f"""WITH target AS (
+    SELECT session_id, timestamp, id FROM messages WHERE id IN ({{ids}})
 )
 SELECT t.id AS match_id, m.role, m.content
 FROM target t JOIN messages m ON m.id IN (
     t.id,
     (SELECT p.id FROM messages p
      WHERE p.session_id = t.session_id AND (p.timestamp, p.id) < (t.timestamp, t.id)
+       AND NOT {IS_NOTE_SQL}
      ORDER BY p.timestamp DESC, p.id DESC LIMIT 1),
     (SELECT n.id FROM messages n
      WHERE n.session_id = t.session_id AND (n.timestamp, n.id) > (t.timestamp, t.id)
+       AND NOT {IS_NOTE_SQL}
      ORDER BY n.timestamp, n.id LIMIT 1)
 )
 ORDER BY t.id, m.timestamp, m.id"""
@@ -140,12 +144,12 @@ def _search_filter_clauses(
     exclude_sources: Optional[List[str]], role_filter: Optional[List[str]],
     after_ts: Optional[int] = None, before_ts: Optional[int] = None) -> None:
     """Append the visibility/source/role/session-start predicates every search route shares. Live
-    rows (active=1) AND compaction-archived rows (compacted=1) are discoverable; only
-    rewind/undo rows (active=0, compacted=0) are hidden. ``after_ts``/``before_ts`` bound
-    ``sessions.started_at`` (inclusive / exclusive) inside the query so LIMIT cannot be
-    filled by out-of-window hits."""
+    rows (active=1), compaction-archived rows (compacted=1) and the kept originals of trimmed tool
+    results are discoverable; rewind/undo rows (active=0, compacted=0 or an undone original) are
+    hidden. ``after_ts``/``before_ts`` bound ``sessions.started_at`` (inclusive / exclusive) inside
+    the query so LIMIT cannot be filled by out-of-window hits."""
     if not include_inactive:
-        where.append("(m.active = 1 OR m.compacted = 1)")
+        where.append(f"(m.active = 1 OR m.compacted IN (1, {KEPT_ORIGINAL}))")
     # display_kind="hidden" rows are model-facing scaffolding the person never saw; a hit would confuse.
     where.append("COALESCE(m.display_kind, '') <> 'hidden'")
     if source_filter is not None:
@@ -733,13 +737,14 @@ class SessionSearchMixin:
                     return conn.execute(
                         f"SELECT * FROM messages "
                         f"WHERE session_id = ? AND id {op} ?{role_clause} "
-                        f"AND length(content) > 0 "
+                        f"AND length(content) > 0 AND {NOT_AN_ORIGINAL_SQL} "
                         f"ORDER BY id {order} LIMIT ?",
                         (session_id, boundary_id, *role_params, bookend),
                     ).fetchall()
-                bookend_start_rows = _bookend("<", window_rows[0]["id"], "ASC")
+                bookend_start_rows = _bookend("<", self._display_position(conn, window_rows[0]), "ASC")
                 # End rows come back DESC for the LIMIT cap; flip to ASC.
-                bookend_end_rows = list(reversed(_bookend(">", window_rows[-1]["id"], "DESC")))
+                bookend_end_rows = list(reversed(
+                    _bookend(">", self._display_position(conn, window_rows[-1]), "DESC")))
 
         def _hydrate(row) -> Dict[str, Any]:
             return self._row_to_message_dict(row, warn_context="get_anchored_view", summary_flag=False)

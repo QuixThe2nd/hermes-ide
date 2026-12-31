@@ -21,6 +21,7 @@ from hermes_cli.session_recovery import (
     _AUXILIARY_TABLE_SCHEMAS, _AUXILIARY_TABLES, _CANONICAL_TABLES, _count_rows, _immediate_transaction,
     _placeholder_titles, _quoted_columns, _table_columns,
 )
+from hermes_state_common import KEPT_ORIGINAL, NOT_AN_ORIGINAL_SQL, UNDONE_ORIGINAL
 
 logger = logging.getLogger(__name__)
 
@@ -451,13 +452,21 @@ _TEXT_SHAPE_RULES: dict[str, dict[str, Callable[[str], bool]]] = {
     },
     "messages": {
         **dict.fromkeys(("effect_disposition", "finish_reason", "display_kind"), _is_token),
+        # Not api_content: it holds the text a provider was sent, in any shape.
         **dict.fromkeys(("tool_calls", "reasoning_details", "codex_reasoning_items", "codex_message_items",
-                         "api_content", "display_metadata"), _blank_or(_is_json_start)),
+                         "display_metadata"), _blank_or(_is_json_start)),
     },
     "session_model_usage": {
         "billing_base_url": _blank_or(_is_url),
         **dict.fromkeys(("billing_mode", "cost_status", "cost_source"), _blank_or(_is_token)),
     },
+}
+
+# Every value the neighbouring flag columns of messages can hold. Without them a kept original fits several
+# layouts, its flags are left out as ambiguous, and it comes back as a live message.
+_MESSAGE_FLAGS: dict[str, tuple[int, ...]] = {
+    **dict.fromkeys(("observed", "_compressed_summary", "active"), (0, 1)),
+    "compacted": (0, 1, KEPT_ORIGINAL, UNDONE_ORIGINAL),
 }
 
 
@@ -478,6 +487,8 @@ def _cell_fits(kind: str, name: str, value: Any, dest_types: dict[str, str]) -> 
         return True
     if _type_conflicts(value, declared):
         return False
+    if kind == "messages" and name in _MESSAGE_FLAGS:
+        return value in _MESSAGE_FLAGS[name]
     return not isinstance(value, str) or _text_shape_holds(kind, name, value)
 
 
@@ -793,22 +804,25 @@ def map_lost_and_found_rows(lf_conn: sqlite3.Connection, dest: sqlite3.Connectio
 def stub_missing_parent_sessions(dest: sqlite3.Connection) -> dict[str, Any]:
     """Fabricate clearly-marked placeholder parents for salvaged child rows: children (messages,
     model-usage rows) are NEVER deleted for FK cleanup — a stub parent beats losing the only copy."""
-    result: dict[str, Any] = {"sessions_stubbed": 0, "messages_retained": 0, "usage_rows_retained": 0}
+    # ``messages_retained`` counts rows, ``message_count`` leaves out the originals that a trim keeps.
+    result: dict[str, Any] = {
+        "sessions_stubbed": 0, "messages_retained": 0, "message_count": 0, "usage_rows_retained": 0}
     with _immediate_transaction(dest):
         orphan_ids: dict[str, dict[str, Any]] = {}
-        for session_id, first_ts, count in dest.execute(
-            "SELECT m.session_id, MIN(m.timestamp), COUNT(*) FROM messages AS m WHERE m.session_id IS NOT NULL AND "
-            "NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.id = m.session_id) GROUP BY m.session_id"
+        for session_id, first_ts, count, shown in dest.execute(
+            f"SELECT m.session_id, MIN(m.timestamp), COUNT(*), SUM({NOT_AN_ORIGINAL_SQL}) FROM messages AS m "
+            "WHERE m.session_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.id = m.session_id) "
+            "GROUP BY m.session_id"
         ):
             orphan_ids[str(session_id)] = {
                 "started_at": float(first_ts) if first_ts is not None else 0.0,
-                "message_count": int(count),
+                "message_count": int(shown), "rows": int(count),
             }
         for (session_id,) in dest.execute(
             "SELECT DISTINCT u.session_id FROM session_model_usage AS u WHERE u.session_id IS NOT NULL AND NOT "
             "EXISTS (SELECT 1 FROM sessions WHERE sessions.id = u.session_id)"
         ):
-            orphan_ids.setdefault(str(session_id), {"started_at": 0.0, "message_count": 0})
+            orphan_ids.setdefault(str(session_id), {"started_at": 0.0, "message_count": 0, "rows": 0})
         titles = _placeholder_titles(dest, _STUB_TITLE_LABEL)
         for session_id, info in sorted(orphan_ids.items()):
             title = next(titles)
@@ -818,7 +832,8 @@ def stub_missing_parent_sessions(dest: sqlite3.Connection) -> dict[str, Any]:
                 (session_id, info["started_at"], title, info["message_count"]),
             )
             result["sessions_stubbed"] += 1
-            result["messages_retained"] += info["message_count"]
+            result["messages_retained"] += info["rows"]
+            result["message_count"] += info["message_count"]
         result["usage_rows_retained"] = int(dest.execute("SELECT COUNT(*) FROM session_model_usage").fetchone()[0])
 
         # Repair dangling intra-sessions references without deleting rows.

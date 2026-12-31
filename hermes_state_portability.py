@@ -7,13 +7,16 @@ Must never import hermes_state (cycle); shared constants live in hermes_state_co
 import logging
 import json
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from agent.skill_commands import SKILL_SCAFFOLD_SQL_LIKE
 from utils import safe_json_loads
 from hermes_cli.timefmt import coerce_epoch
 from hermes_state_ids import new_session_id
-from hermes_state_common import SCHEMA_SQL, _PREVIEW_RAW_SUBQUERY_SQL, _shape_preview, _sql_session_last_active
+from hermes_state_common import (KEPT_ORIGINAL, SCHEMA_SQL, _PREVIEW_RAW_SUBQUERY_SQL, _id_chunks,
+                                 _placeholders, _shape_preview, _sql_json_extract, _sql_session_last_active)
+from hermes_state_errors import TrimOriginalUnavailableError
+from hermes_state_trim import IS_NOTE_SQL, without_trim_link
 
 # Pre-split logger identity so log filtering/capture is unchanged.
 logger = logging.getLogger("hermes_state")
@@ -27,6 +30,9 @@ _IMPORT_MESSAGE_TEXT_FIELDS = (
     "tool_call_id", "tool_name", "effect_disposition", "finish_reason",
     "reasoning", "reasoning_content", "platform_message_id", "message_id",
 )
+_PORTABLE_TRIM_ARCHIVE = "portable_trim_archive"
+_PORTABLE_MESSAGE_SQL = (f"(active = 1 OR compacted = {KEPT_ORIGINAL} OR (compacted = 1 AND "
+                         f"({IS_NOTE_SQL} OR {_sql_json_extract('display_metadata', '$.' + _PORTABLE_TRIM_ARCHIVE)} = 1)))")
 _IMPORT_MESSAGE_JSON_FIELDS = ("reasoning_details", "codex_reasoning_items", "codex_message_items")
 _IMPORT_SESSION_INSERT_SQL = """INSERT INTO sessions (
                            id, source, user_id, model, model_config, system_prompt,
@@ -234,8 +240,46 @@ class SessionPortabilityMixin:
 
     # ── Export ─────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _portable_result_key(row):
+        return tuple(row[field] for field in ("session_id", "tool_call_id", "tool_name", "timestamp", "content", "api_content"))
+
+    def _portable_messages(self, rows, unavailable: Optional[List[str]] = None):
+        """Raises for a session with a missing trim original, or skips it and adds it to *unavailable*."""
+        # Materialize live notes in place, and keep otherwise-lost originals as display-only
+        # archive rows. An isolated old tool result must never become a replay message on import.
+        visible = [row for row in rows if row["compacted"] != KEPT_ORIGINAL]
+        undone: Set[int] = set()
+        shown = self._with_originals_shown(
+            visible, collapses_copies=False, show_archived_copies=True, undone_notes=undone)
+        missing = self._sessions_missing_originals(shown)
+        if unavailable is None:
+            self._require_resolved_trim_notes(shown)
+        else:
+            unavailable.extend(sorted(missing))
+        # Compaction archived a copy of these results before the user took their turn back. An export holds
+        # no archived rows of a chat that was never trimmed, and no undone ones, so these stay out as well.
+        rows, shown = ([row for row in some if row["id"] not in undone] for some in (rows, shown))
+        positioned = {self._portable_result_key(row) for row in shown if row["role"] == "tool"}
+        exported = {self._portable_result_key(row) for row in shown if row["role"] == "tool" and row["active"]}
+        shown_by_id = {row["id"]: row for row in shown}
+        for row in rows:
+            if row["session_id"] in missing:
+                continue
+            message = shown_by_id.get(row["id"], row)
+            if not row["active"]:
+                key = self._portable_result_key(message)
+                if key in exported or (row["compacted"] == KEPT_ORIGINAL and key in positioned):
+                    continue
+                exported.add(key)
+                message = {**dict(message), "compacted": 1}
+            yield self._row_to_message_dict(message, warn_context="export", summary_flag=True)
+
     def _with_messages(self, session: Dict[str, Any]) -> Dict[str, Any]:
-        return {**session, "messages": self.get_messages(session["id"])}
+        rows = self._read_all(
+            f"SELECT * FROM messages WHERE session_id = ? AND {_PORTABLE_MESSAGE_SQL} "
+            "ORDER BY id", (session["id"],))
+        return {**session, "messages": list(self._portable_messages(rows))}
 
     def export_session(self, session_id: str) -> Optional[Dict[str, Any]]:
         """Export a single session with all its messages as a dict."""
@@ -257,24 +301,29 @@ class SessionPortabilityMixin:
             "messages": messages,
         }
 
-    def export_all(self, source: str = None) -> List[Dict[str, Any]]:
-        """Export all sessions (with messages) as dicts, e.g. for JSONL backup."""
+    def export_all(self, source: str = None, *, unavailable: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        """Export all sessions (with messages) as dicts, e.g. for JSONL backup. A session with an unavailable
+        trim original is left out, logged, and added to *unavailable*; the others are still exported."""
         sessions = self.search_sessions(source=source, limit=100000)
         messages_by_session = {session["id"]: [] for session in sessions}
         session_ids = list(messages_by_session)
+        missing: List[str] = []
         # Stay below SQLite's legacy 999-variable limit while replacing the per-session N+1 reads.
         for start in range(0, len(session_ids), 900):
             chunk = session_ids[start:start + 900]
             rows = self._read_all(
                 f"SELECT * FROM messages WHERE session_id IN ({','.join('?' for _ in chunk)}) "
-                "AND active = 1 ORDER BY session_id, id",
+                f"AND {_PORTABLE_MESSAGE_SQL} ORDER BY session_id, id",
                 chunk,
             )
-            for row in rows:
-                messages_by_session[row["session_id"]].append(
-                    self._row_to_message_dict(row, warn_context="get_messages", summary_flag=True)
-                )
-        return [{**session, "messages": messages_by_session[session["id"]]} for session in sessions]
+            for message in self._portable_messages(rows, missing):
+                messages_by_session[message["session_id"]].append(message)
+        for session_id in missing:
+            logger.warning("Session export: %s", TrimOriginalUnavailableError(session_id))
+        if unavailable is not None:
+            unavailable.extend(missing)
+        return [{**session, "messages": messages_by_session[session["id"]]} for session in sessions
+                if session["id"] not in missing]
 
     def adopt_session_lineage_from(self, donor_db: Any, session_id: str, *, retire_donor: bool = True) -> Dict[str, Any]:
         """Adopt *session_id*'s full compression lineage from *donor_db* (stranded-bot-session
@@ -297,6 +346,11 @@ class SessionPortabilityMixin:
                     "error": f"session {session_id!r} not found in donor store"}
         segments = payload.get("segments") or [payload]
 
+        def tool_payloads(messages):
+            return {json.dumps([row.get(field) for field in
+                               ("tool_call_id", "tool_name", "timestamp", "content", "api_content")],
+                               sort_keys=True) for row in messages if row["role"] == "tool"}
+
         # Divergence guard: a segment we will SKIP (already here) may have kept growing in
         # the donor after a partial adoption; retiring it would strand those messages
         # behind a non-recoverable archive. Still import, but refuse to retire.
@@ -305,12 +359,17 @@ class SessionPortabilityMixin:
             seg_id = seg.get("id")
             if not seg_id or self.get_session(seg_id) is None:
                 continue
-            donor_count = len(seg.get("messages") or [])
+            donor_count = sum(bool(row.get("active", True)) for row in seg.get("messages") or [])
             local_count = len(self.get_messages(seg_id))
-            if donor_count > local_count:
+            # Counts alone cannot detect an older import that replaced exact results with notes. Compare the
+            # stored rows, not an export: a note such an import left without its original cannot be exported.
+            stored = [self._row_to_message_dict(row, warn_context="adoption", summary_flag=True)
+                      for row in self._read_all("SELECT * FROM messages WHERE session_id = ? AND role = 'tool'", (seg_id,))]
+            missing_results = tool_payloads(seg.get("messages") or []) - tool_payloads(stored)
+            if donor_count > local_count or missing_results:
                 donor_ahead = True
-                logger.warning("adoption divergence: donor segment %s has %d messages, "
-                               "local copy has %d — donor will NOT be retired", seg_id, donor_count, local_count)
+                logger.warning("adoption divergence: donor segment %s has history missing from the "
+                               "local copy — donor will NOT be retired", seg_id)
 
         result = self.import_sessions([dict(seg) for seg in segments])
         imported = int(result.get("imported") or 0)
@@ -482,7 +541,19 @@ class SessionPortabilityMixin:
         sanitized_messages = [
             {**msg, **{key: _json_value(msg.get(key)) for key in _IMPORT_MESSAGE_JSON_FIELDS}} for msg in messages
         ]
+        archived = []
+        for msg in sanitized_messages:
+            # Never import another database's row pointer.
+            msg["display_metadata"] = meta = without_trim_link(
+                self._decode_display_metadata(msg.get("display_metadata")) or {})
+            if msg.get("role") == "tool" and msg.get("active") == 0 and msg.get("compacted") == 1:
+                meta[_PORTABLE_TRIM_ARCHIVE] = True
+                archived.append(msg)
         total_messages, total_tool_calls = self._insert_message_rows(conn, session_id, sanitized_messages)
+        for chunk in _id_chunks([msg["_row_id"] for msg in archived]):
+            conn.execute(f"UPDATE messages SET active = 0, compacted = 1 WHERE id IN ({_placeholders(chunk)})", chunk)
+        total_messages -= len(archived)
+        total_tool_calls -= sum(len(msg.get("tool_calls") or ()) for msg in archived)
         conn.execute("UPDATE sessions SET message_count = ?, tool_call_count = ? WHERE id = ?",
                      (total_messages, total_tool_calls, session_id))
 

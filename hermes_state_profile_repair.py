@@ -24,7 +24,9 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
-from hermes_state_common import _id_chunks, _placeholders as _session_ids_placeholders
+from hermes_state_common import (
+    KEPT_ORIGINAL, UNDONE_ORIGINAL, _id_chunks, _placeholders as _session_ids_placeholders, raise_message_sequence)
+from hermes_state_trim import is_live_trim_note
 
 logger = logging.getLogger(__name__)
 
@@ -176,7 +178,9 @@ class SessionProfileRepairMixin:
                 "SELECT * FROM messages WHERE session_id = ? ORDER BY id", (session_id,))]
             usage = [dict(r) for r in conn.execute(
                 "SELECT * FROM session_model_usage WHERE session_id = ?", (session_id,))]
-            return {"session": dict(session), "system_prompt": prompt, "messages": messages, "usage": usage}
+            seq = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'messages'").fetchone()
+            return {"session": dict(session), "system_prompt": prompt, "messages": messages,
+                    "usage": usage, "message_sequence": seq[0] if seq else 0}
         return self._read_retrying_ioerr(_read)
 
     def import_moved_session(self, payload: Dict[str, Any], *, profile_name: str) -> str:
@@ -186,9 +190,15 @@ class SessionProfileRepairMixin:
         row of another profile. Columns the target schema lacks are dropped, never invented."""
         session = dict(payload["session"])
         session_id = session["id"]
+        messages = payload.get("messages") or []
+        has_trim = any(m.get("compacted") in (KEPT_ORIGINAL, UNDONE_ORIGINAL)
+                       or is_live_trim_note({**m, "display_metadata": self._decode_display_metadata(
+                           m.get("display_metadata"))}) for m in messages)
 
         def _do(conn) -> str:
             if conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone():
+                if has_trim and not self._moved_trim_matches(conn, session_id, messages):
+                    return "copied_incomplete"
                 return "present"
             session["profile_name"] = profile_name
             parent_id = session.get("parent_session_id")
@@ -196,27 +206,43 @@ class SessionProfileRepairMixin:
                 session["parent_session_id"] = None
             session["system_prompt_hash"] = self._store_system_prompt(conn, payload.get("system_prompt"))
             self._insert_row(conn, "sessions", session, skip=frozenset())
-            for message in payload.get("messages") or []:
-                self._insert_row(conn, "messages", {**message, "session_id": session_id}, skip=_MESSAGE_MOVE_SKIP)
+            raise_message_sequence(
+                conn, max([payload.get("message_sequence", 0), *(message["id"] for message in messages)]))
+            ids = {}
+            for message in messages:
+                ids[message["id"]] = self._insert_row(
+                    conn, "messages", {**message, "session_id": session_id}, skip=_MESSAGE_MOVE_SKIP)
+            self._remap_trim_move(conn, session_id, messages, ids)
             for usage in payload.get("usage") or []:
                 self._insert_row(conn, "session_model_usage", {**usage, "session_id": session_id}, skip=frozenset())
             return "imported"
         return self._execute_write(_do)
 
     @staticmethod
-    def _insert_row(conn, table: str, values: Dict[str, Any], *, skip: frozenset) -> None:
+    def _insert_row(conn, table: str, values: Dict[str, Any], *, skip: frozenset) -> int:
         columns = [c for c in _table_columns(conn, table) if c in values and c not in skip]
-        conn.execute(
+        return conn.execute(
             f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})",
-            [values[c] for c in columns])
+            [values[c] for c in columns]).lastrowid
 
-    def delete_moved_session(self, session_id: str) -> bool:
+    def delete_moved_session(self, session_id: str, *, expected: Optional[Dict[str, Any]] = None) -> bool:
         """Remove a session this store no longer owns after the target confirmed it. Children left
         behind are detached (same FK rule as :meth:`delete_session`); topic bindings on the row
         cascade with it."""
         def _do(conn) -> bool:
             if conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone() is None:
                 return False
+            if expected is not None:
+                if dict(conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()) != expected["session"]:
+                    return False
+                for table, key in (("messages", "messages"), ("session_model_usage", "usage")):
+                    order = " ORDER BY id" if table == "messages" else ""
+                    rows = conn.execute(f"SELECT * FROM {table} WHERE session_id = ?{order}", (session_id,))
+                    if [dict(row) for row in rows] != expected[key]:
+                        return False
+                # A child left in this store can still carry a live note into this parent's archive.
+                if self._has_external_trim_notes(conn, session_id):
+                    return False
             conn.execute("UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?", (session_id,))
             conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
             conn.execute("DELETE FROM session_model_usage WHERE session_id = ?", (session_id,))
