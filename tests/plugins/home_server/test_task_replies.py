@@ -562,6 +562,24 @@ async def test_reply_falls_back_to_its_own_session(gateway, bot, ending, check, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("taken_back", ["edit", "/undo", "/retry"])
+async def test_a_first_reply_taken_back_leaves_its_own_session_the_history(gateway, taken_back):
+    task, _ = await gateway.task()
+    await gateway.say("/new")
+    thread = task["thread_id"]
+    await gateway.ask("msg-reply", chat=thread)
+    if taken_back == "edit":
+        await gateway.say("msg-again", chat=thread, edits=gateway.last_id)
+    else:
+        await gateway.say(taken_back, chat=thread)
+        await gateway.say("msg-again", chat=thread)
+
+    call = gateway.model.about("msg-again")[-1]
+    assert _text(call).count(SECRET) == 1 and ("msg-reply" in _text(call)) == (taken_back == "/retry")
+    assert _text(await gateway.ask("msg-more", chat=thread)).count(SECRET) == 1
+
+
+@pytest.mark.asyncio
 async def test_a_reply_that_falls_back_sets_its_goal_on_its_own_session(gateway, monkeypatch):
     """Goal Intent is classified for the creating session first; that one ends before the turn starts."""
     task, _ = await gateway.task()

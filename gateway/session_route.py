@@ -302,13 +302,20 @@ class GatewaySessionRouteMixin:
         if route is None:
             return []
         notes = [route.note]
-        if route.history_id and not self.session_store.get_session_metadata(session_key, _SEEDED, False):
+        if route.history_id and not await asyncio.to_thread(self._has_route_history, session_key):
             history = await asyncio.to_thread(self._route_history, source, session_key, route.history_id)
             await self.async_session_store.set_session_metadata(session_key, _SEEDED, True)
             if history:
                 notes.insert(0, "[This message belongs to another conversation, which you do not continue here. "
                                 f"Its last messages:\n{history}]")
         return [note for note in notes if note]
+
+    def _has_route_history(self, session_key: str) -> bool:
+        """Whether the session was given the history and still holds it: taking back its first message
+        cuts the history too."""
+        store = self.session_store
+        return bool(store.get_session_metadata(session_key, _SEEDED, False)
+                    and store._db_for_key(session_key).get_active_message_ids(store.peek_session_id(session_key)))
 
     def _route_history(self, source: Any, session_key: str, session_id: str) -> str:
         from agent.message_content import flatten_message_text
