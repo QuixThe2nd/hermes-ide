@@ -374,6 +374,34 @@ def test_opening_the_guide_itself_repeats_none_of_it(workspace, monkeypatch, too
     assert chat.read(area / "web/app.tsx") == ""
 
 
+@pytest.mark.parametrize("guide", [
+    "# Rules\n\nIntro.\n\n## Style\n\nUse tabs.  \n\n## Tests\n\nRun make test.\n",
+    "# Rules\n\nIntro.\n\n## Style\n\nUse tabs.\t\n  \n## Tests\n\nRun make test.\n",
+    "# Rules\n\nIntro.\n\n  ## Style\n\nUse tabs.\n\n## Tests  \n\n## Release\n\nRun make.\n",
+    "  Indented intro.\n\n## Style\n\nUse tabs.\n",
+    MARKED.replace("Intro line.", "Intro line. ").replace("OWNERSHIP-RULE", "OWNERSHIP-RULE  "),
+], ids=["spaces", "tab", "headings", "intro", "marked"])
+@pytest.mark.parametrize("shown_by", ["hint", "read_file", "terminal", "startup"])
+def test_whitespace_around_a_section_does_not_make_it_new(workspace, monkeypatch, guide, shown_by):
+    """Markdown breaks a line with two trailing spaces, and startup and the terminal strip the text they show."""
+    from agent.prompt_builder import build_context_files_prompt
+    from tools.file_tools import read_file_tool
+    from tools.terminal_tool import terminal_tool
+
+    path = workspace / "repo/AGENTS.md"
+    path.write_text(guide, encoding="utf-8")
+    prompt = build_context_files_prompt(cwd=str(path.parent), skip_soul=True) if shown_by == "startup" else "You are an agent."
+    chat = Chat(workspace, monkeypatch, system_prompt=prompt)
+    if shown_by == "hint":
+        assert "ntro" in chat.read(workspace / "repo/gateway/a.py")
+    elif shown_by != "startup":
+        run, args = {
+            "read_file": (read_file_tool, {"path": str(path)}), "terminal": (terminal_tool, {"command": f"cat {path}"}),
+        }[shown_by]
+        assert chat.call(shown_by, args, run(**args)) == ""
+    assert [chat.read(workspace / f"repo/gateway/{name}.py") for name in "bcd"] == ["", "", ""]
+
+
 def test_guide_edited_during_the_chat_serves_its_current_text(workspace):
     tracker, guide = SubdirectoryHintTracker(working_dir=str(workspace)), workspace / "repo/AGENTS.md"
     touch(tracker, workspace / "repo/gateway/run.py")

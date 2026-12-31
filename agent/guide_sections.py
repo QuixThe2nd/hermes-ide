@@ -51,6 +51,19 @@ def strip_markers(text: str) -> str:
     return _MARKER.sub("", text)
 
 
+def shown_lines(text: str) -> str:
+    """*text* as ``Guide.render`` compares it: whole lines, without markers or whitespace at their ends."""
+    return "\n" + strip_markers("\n".join(map(str.rstrip, text.split("\n")))) + "\n"
+
+
+def _shows(seen: str, text: str) -> bool:
+    """Whether *seen* holds *text* as whole lines. Tools strip what they show, so the first may have lost its indent."""
+    at = seen.find(f"{text}\n")
+    while at >= 0 and seen[seen.rfind("\n", 0, at) + 1:at].strip():
+        at = seen.find(f"{text}\n", at + 1)
+    return at >= 0
+
+
 def task_words(text: str) -> FrozenSet[str]:
     """Lower-case words without filler or inflection: ``testing`` = ``tests``, ``caching`` = ``cache``."""
     return frozenset(
@@ -64,7 +77,7 @@ class Section:
     heading: str          # the heading line as written, or "first … last" when merged
     first: int            # 1-based line range in the file
     last: int
-    text: str             # verbatim, without marker lines
+    text: str             # verbatim, without marker lines and trailing whitespace
     core: bool = False
     paths: Tuple[str, ...] = ()
     parents: Tuple[int, ...] = ()  # first lines of the enclosing sections
@@ -104,7 +117,7 @@ def _merge(pair: Sequence[Section]) -> Section:
 
 
 def _split(text: str) -> List[Section]:
-    lines = text.rstrip().split("\n")
+    lines = [line.rstrip() for line in text.rstrip().split("\n")]
     starts = _heading_lines(lines)
     if not starts or any(line.strip() for line in lines[:starts[0][0]]):
         starts.insert(0, (next((i for i, line in enumerate(lines) if line.strip()), 0), 0))
@@ -219,12 +232,12 @@ class Guide:
         """Whether the chat shows this section: all of it, or the two ends ``render`` cuts one over the ceiling to."""
         text = section.text.strip()
         ends = (text[:_PROBE_CHARS], f"[{section.digest}]]", text[-_PROBE_CHARS:]) if len(text) > self._room else ()
-        return any(f"\n{text}\n" in seen or ends and all(part in seen for part in ends) for seen in visible)
+        return any(_shows(seen, text) or ends and all(part in seen for part in ends) for seen in visible)
 
     def render(self, touched: Sequence[str], words: FrozenSet[str], visible: Sequence[str]) -> Optional[str]:
         """Text to add for a call that touched *touched* (paths relative to the guide), or None.
 
-        *visible* is the guide text the model can already see, each entry without markers and wrapped in newlines.
+        *visible* is the guide text the model can already see, each entry as ``shown_lines`` gives it.
         """
         room, chosen, repeated = self._room, {}, 0
         for index in self._wanted(touched, words):

@@ -13,7 +13,7 @@ import shlex
 from pathlib import Path
 from typing import Dict, Any, FrozenSet, List, Optional, Sequence, Tuple
 
-from agent.guide_sections import Guide, strip_markers, task_words
+from agent.guide_sections import Guide, shown_lines, task_words
 from agent.message_content import flatten_message_text
 from agent.prompt_builder import _read_text_with_timeout, _scan_context_content
 from agent.search_policy import SEARCH_PRUNE_DIR_NAMES
@@ -71,7 +71,7 @@ def _guide_text(content: str, tool_name: Optional[str]) -> str:
         shown = _LINE_NUMBER.sub("", shown)
     if _HINT_HEADER in content:
         shown += f"\n{content}"
-    return f"\n{strip_markers(shown)}\n" if shown else ""
+    return shown_lines(shown) if shown else ""
 
 
 _NAV_COMMANDS = ("cd", "pushd")
@@ -131,7 +131,7 @@ class SubdirectoryHintTracker:
     def _read_startup_guide(self) -> str:
         for filename in _HINT_FILENAMES:
             try:
-                return f"\n{strip_markers((self.working_dir / filename).read_text(encoding='utf-8-sig'))}\n"
+                return shown_lines((self.working_dir / filename).read_text(encoding="utf-8-sig"))
             except (OSError, UnicodeDecodeError):
                 continue
         return ""
@@ -174,7 +174,7 @@ class SubdirectoryHintTracker:
         self._shown = {
             text: self._shown[text] if text in self._shown else _guide_text(text, name) for text, name in rows
         }
-        startup = f"\n{strip_markers(system_prompt)}\n" if isinstance(system_prompt, str) else self._startup
+        startup = shown_lines(system_prompt) if isinstance(system_prompt, str) else self._startup
         return [startup, *filter(None, self._shown.values())]
 
     def _task_words(self, tool_args: Dict[str, Any]) -> FrozenSet[str]:
