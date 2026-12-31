@@ -188,7 +188,9 @@ class TestAgentLoopTools:
         assert "todo_list" in _AGENT_LOOP_TOOLS
         assert "memory" in _AGENT_LOOP_TOOLS
         assert "session_search" in _AGENT_LOOP_TOOLS
-        assert "delegate_agent" in _AGENT_LOOP_TOOLS
+        # delegate_agent is deliberately NOT loop-intercepted: the registry must
+        # dispatch its real handler (backend-routed fall-through, child/cron
+        # sessions) - see the comment above _AGENT_LOOP_TOOLS in model_tools.py.
 
     def test_no_regular_tools_in_set(self):
         assert "web_search" not in _AGENT_LOOP_TOOLS

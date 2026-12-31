@@ -4,15 +4,23 @@ appended to final gateway replies."""
 from __future__ import annotations
 
 import os
+from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+import gateway.run as gateway_run
+from gateway.config import GatewayConfig, Platform
+from gateway.platforms.event import MessageEvent
+from gateway.run_turn import GatewayTurnMixin
 from gateway.runtime_footer import (
     _home_relative_cwd,
     _model_short,
     build_footer_line,
     format_runtime_footer,
 )
+from gateway.session import SessionEntry, SessionSource
 
 
 # ---------------------------------------------------------------------------
@@ -63,7 +71,7 @@ def test_format_footer_all_fields(monkeypatch, tmp_path):
         cwd=None,  # falls back to TERMINAL_CWD env var
         fields=("model", "context_pct", "cwd"),
     )
-    assert out == "gpt-5.4 · 68% · " + os.path.join("~", "projects", "hermes")
+    assert out == "gpt-5.4 · 68.0k ctx (68%) · " + os.path.join("~", "projects", "hermes")
 
 
 def test_format_footer_skips_missing_context_length():
@@ -74,10 +82,8 @@ def test_format_footer_skips_missing_context_length():
         cwd="/tmp/wd",
         fields=("model", "context_pct", "cwd"),
     )
-    # context_pct dropped silently; no "?%" artifact
-    assert "%" not in out
-    assert "gpt-5.4" in out
-    assert os.path.abspath("/tmp/wd") in out
+    # An unknown window drops the share, not the measured count; no "?%" artifact
+    assert out == "gpt-5.4 · 500 ctx · " + os.path.abspath("/tmp/wd")
 
 
 # ---------------------------------------------------------------------------
@@ -175,7 +181,7 @@ def test_format_footer_latency_in_field_order(monkeypatch, tmp_path):
         turn_seconds=65.0,
         fields=("model", "context_pct", "latency", "cwd"),
     )
-    assert out == "gpt-5.4 · 68% · 1m05s · ~"
+    assert out == "gpt-5.4 · 68.0k ctx (68%) · 1m05s · ~"
 
 
 # ---------------------------------------------------------------------------
@@ -184,7 +190,7 @@ def test_format_footer_latency_in_field_order(monkeypatch, tmp_path):
 # ---------------------------------------------------------------------------
 
 _DEFAULT_FOOTER_FIELDS = [
-    "model", "context_pct", "turn_time", "api_time", "tool_time", "overhead_time",
+    "model", "speed", "context_pct", "cache", "turn_time", "api_time", "tool_time", "overhead_time",
     "api_calls", "tool_calls",
 ]
 # An absolute path that survives _home_relative_cwd unchanged on every host
@@ -201,8 +207,7 @@ def test_default_fields_include_timing_and_exclude_optins():
 
 
 def test_default_fields_have_no_standalone_reasoning_segment():
-    """Order contract: the effort shorthand rides the model field, so there is
-    no trailing reasoning segment; tool_calls stays last."""
+    """Order contract: there is no standalone reasoning segment; tool_calls stays last."""
     from gateway.runtime_footer import _DEFAULT_FIELDS
 
     assert "reasoning" not in _DEFAULT_FIELDS
@@ -210,47 +215,241 @@ def test_default_fields_have_no_standalone_reasoning_segment():
 
 
 # ---------------------------------------------------------------------------
-# reasoning effort — parenthesized shorthand riding the model field
+# reasoning effort tag — the footer shows the effort the agent resolved for
+# the turn; the proxy does not report the served effort back on the response
 # ---------------------------------------------------------------------------
 
 
-def test_effort_renders_as_shorthand_after_model():
-    out = format_runtime_footer(
-        model="opus-5-5", context_tokens=0, context_length=None, cwd="",
-        reasoning_effort="medium", fields=("model",),
+class _FooterEffortHost(GatewayTurnMixin):
+    """Bare mixin host whose resident agent carries a configurable
+    ``reasoning_config``, so the real footer build can be driven with each
+    effort level the live call site might resolve."""
+
+    def __init__(self, reasoning_config=None):
+        self._reasoning_config = reasoning_config
+
+    def _resident_agent_for(self, session_key):
+        return SimpleNamespace(reasoning_config=self._reasoning_config)
+
+
+@pytest.mark.parametrize("reasoning_config,expected", [
+    ({"enabled": True, "effort": "medium"}, "opus-5-5 (med.)"),
+    ({"enabled": True, "effort": "minimal"}, "opus-5-5 (min.)"),
+    ({"enabled": True, "effort": "low"}, "opus-5-5 (low)"),
+    ({"enabled": True, "effort": "high"}, "opus-5-5 (high)"),
+    ({"enabled": True, "effort": "xhigh"}, "opus-5-5 (xhigh)"),
+    ({"enabled": True, "effort": "max"}, "opus-5-5 (max)"),
+    ({"enabled": False, "effort": "high"}, "opus-5-5 (off)"),
+    (None, "opus-5-5"),
+    ({"enabled": True, "effort": None}, "opus-5-5"),
+    ({"enabled": True, "effort": ""}, "opus-5-5"),
+])
+def test_footer_renders_agent_resolved_effort_tag(monkeypatch, reasoning_config, expected):
+    """The model field carries the effort the agent resolved for the turn:
+    medium/minimal shorten to med./min., off and any other level render
+    verbatim, and a missing/empty effort leaves the bare model name.
+
+    Drives the real ``_build_turn_footer_line`` (extracted from the live call
+    site in ``_handle_message_with_agent``) with the effort derived from the
+    host's resident agent exactly the way the call site derives it."""
+    monkeypatch.setattr("gateway.run._terminal_scope_cwd", lambda default="": "")
+    host = _FooterEffortHost(reasoning_config)
+    cfg = getattr(host._resident_agent_for("k"), "reasoning_config", None) or {}
+    effort = "off" if cfg.get("enabled") is False else cfg.get("effort")
+    line = host._build_turn_footer_line(
+        {"model": "claude-opus-5-5"},
+        turn_seconds=2.0, response_time=None, api_calls=0,
+        reasoning_effort=effort if isinstance(effort, str) and effort else None,
     )
-    assert out == "opus-5-5 (med.)"
+    assert line == expected
 
 
-@pytest.mark.parametrize(
-    "effort,tag",
-    [("minimal", "min."), ("low", "low"), ("xhigh", "xhigh"), ("off", "off")],
-)
-def test_effort_levels_other_than_medium_render_verbatim(effort, tag):
-    out = format_runtime_footer(
-        model="opus-5-5", context_tokens=0, context_length=None, cwd="",
-        reasoning_effort=effort, fields=("model",),
+# ---------------------------------------------------------------------------
+# live call site — the footer built inside _handle_message_with_agent carries
+# the resident agent's resolved effort (guards against an unbound name there)
+# ---------------------------------------------------------------------------
+
+
+def _effort_source():
+    return SessionSource(
+        platform=Platform.DISCORD,
+        chat_id="-1001",
+        chat_type="group",
+        user_id="12345",
     )
-    assert out == f"opus-5-5 ({tag})"
 
 
-def test_effort_skipped_when_unset():
-    """None (no reachable agent / no effort) leaves the model alone."""
-    out = format_runtime_footer(
-        model="m", context_tokens=0, context_length=None, cwd="",
-        reasoning_effort=None, fields=("model",),
+def _effort_runner(monkeypatch, tmp_path):
+    """Real GatewayRunner wired the way tests/gateway/test_gateway_silence_tokens.py
+    wires it: only the agent run and the resident-agent lookup are stubbed."""
+    runner = gateway_run.GatewayRunner(GatewayConfig())
+    runner.adapters = {}
+    runner._running_agents = {}
+    runner._running_agents_ts = {}
+    runner._pending_messages = {}
+    runner._is_user_authorized = lambda _source: True
+    runner._set_session_env = lambda _context: None
+    runner._handle_active_session_busy_message = AsyncMock(return_value=False)
+    runner._session_db = MagicMock()
+    runner._cache_session_source = lambda _key, _source: None
+    runner._is_session_run_current = lambda _key, _gen: True
+    runner._reply_anchor_for_event = lambda _event: None
+    runner._get_guild_id = lambda _event: None
+    runner._should_send_voice_reply = lambda *_a, **_kw: False
+    runner.hooks = MagicMock()
+    runner.hooks.emit = AsyncMock()
+
+    runner.session_store = MagicMock()
+    runner.session_store.get_or_create_session.return_value = SessionEntry(
+        session_key="agent:main:discord:group:-1001:12345",
+        session_id="sess-effort",
+        created_at=datetime.now(),
+        updated_at=datetime.now(),
+        platform=Platform.DISCORD,
+        chat_type="group",
     )
-    assert out == "m"
+    runner.session_store.load_transcript.return_value = []
+    runner.session_store.append_to_transcript = MagicMock()
+    runner.session_store.update_session = MagicMock()
 
-
-def test_effort_dropped_when_no_model():
-    """With no model to carry it, the effort is not rendered at all."""
-    out = format_runtime_footer(
-        model=None, context_tokens=0, context_length=None, cwd="",
-        reasoning_effort="medium", fields=("model",),
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(
+        gateway_run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "fake"}
     )
-    assert out == ""
+    monkeypatch.setattr(
+        "agent.model_metadata.get_model_context_length",
+        lambda *_args, **_kwargs: 100_000,
+    )
+    return runner
 
+
+@pytest.mark.asyncio
+async def test_live_call_site_footer_carries_resolved_effort(monkeypatch, tmp_path):
+    """The real ``_handle_message_with_agent`` resolves the resident agent's
+    reasoning effort and the footer it appends renders ``model (effort)``."""
+    runner = _effort_runner(monkeypatch, tmp_path)
+    runner._resident_agent_for = lambda _key: SimpleNamespace(
+        reasoning_config={"enabled": True, "effort": "max"}
+    )
+    runner._run_agent = AsyncMock(return_value={
+        "final_response": "done",
+        "messages": [
+            {"role": "user", "content": "question"},
+            {"role": "assistant", "content": "done"},
+        ],
+        "tools": [],
+        "history_offset": 0,
+        "last_prompt_tokens": 0,
+        "api_calls": 1,
+        "failed": False,
+        "model": "opus-5-5",
+    })
+
+    response = await runner._handle_message_with_agent(
+        MessageEvent(text="question", source=_effort_source(), message_id="msg-7"),
+        _effort_source(), "agent:main:discord:group:-1001:12345", 1,
+    )
+
+    assert "opus-5-5 (max)" in response
+
+
+
+@pytest.mark.asyncio
+async def test_live_call_site_router_owned_footer_shows_served_effort(monkeypatch, tmp_path):
+    """Router-owned route: the configured effort (``max``) never reaches the wire,
+    so the footer shows only the effort the router returned on the response. The
+    route flag rides the turn result — the resident agent's configured effort
+    must never leak through."""
+    runner = _effort_runner(monkeypatch, tmp_path)
+    runner._resident_agent_for = lambda _key: SimpleNamespace(
+        reasoning_config={"enabled": True, "effort": "max"}
+    )
+    runner._run_agent = AsyncMock(return_value={
+        "final_response": "done",
+        "messages": [
+            {"role": "user", "content": "question"},
+            {"role": "assistant", "content": "done"},
+        ],
+        "tools": [],
+        "history_offset": 0,
+        "last_prompt_tokens": 0,
+        "api_calls": 1,
+        "failed": False,
+        "model": "opus-5-5",
+        "router_reasoning": True,
+        "served_reasoning_effort": "high",
+    })
+
+    response = await runner._handle_message_with_agent(
+        MessageEvent(text="question", source=_effort_source(), message_id="msg-8"),
+        _effort_source(), "agent:main:discord:group:-1001:12345", 1,
+    )
+
+    assert "opus-5-5 (high)" in response
+    assert "max" not in response
+
+
+@pytest.mark.asyncio
+async def test_live_call_site_router_owned_footer_omits_effort_when_unknown(monkeypatch, tmp_path):
+    """Router-owned route whose response carried no reasoning.effort: bare model,
+    never the configured client effort the router ignored."""
+    runner = _effort_runner(monkeypatch, tmp_path)
+    runner._resident_agent_for = lambda _key: SimpleNamespace(
+        reasoning_config={"enabled": True, "effort": "max"}
+    )
+    runner._run_agent = AsyncMock(return_value={
+        "final_response": "done",
+        "messages": [
+            {"role": "user", "content": "question"},
+            {"role": "assistant", "content": "done"},
+        ],
+        "tools": [],
+        "history_offset": 0,
+        "last_prompt_tokens": 0,
+        "api_calls": 1,
+        "failed": False,
+        "model": "opus-5-5",
+        "router_reasoning": True,
+    })
+
+    response = await runner._handle_message_with_agent(
+        MessageEvent(text="question", source=_effort_source(), message_id="msg-9"),
+        _effort_source(), "agent:main:discord:group:-1001:12345", 1,
+    )
+
+    assert "opus-5-5" in response
+    assert "(max)" not in response
+
+
+@pytest.mark.asyncio
+async def test_live_call_site_router_owned_footer_without_resident_agent(monkeypatch, tmp_path):
+    """Missing resident agent (cache eviction): the route flag rides the turn
+    result, so the footer still shows the served effort instead of demoting to
+    the configured fallback config that never existed."""
+    runner = _effort_runner(monkeypatch, tmp_path)
+    runner._resident_agent_for = lambda _key: None
+    runner._run_agent = AsyncMock(return_value={
+        "final_response": "done",
+        "messages": [
+            {"role": "user", "content": "question"},
+            {"role": "assistant", "content": "done"},
+        ],
+        "tools": [],
+        "history_offset": 0,
+        "last_prompt_tokens": 0,
+        "api_calls": 1,
+        "failed": False,
+        "model": "opus-5-5",
+        "router_reasoning": True,
+        "served_reasoning_effort": "high",
+    })
+
+    response = await runner._handle_message_with_agent(
+        MessageEvent(text="question", source=_effort_source(), message_id="msg-10"),
+        _effort_source(), "agent:main:discord:group:-1001:12345", 1,
+    )
+
+    assert "opus-5-5 (high)" in response
 
 def test_enabled_without_fields_gives_timing():
     out = build_footer_line(
@@ -258,20 +457,18 @@ def test_enabled_without_fields_gives_timing():
         context_tokens=50_000, context_length=1_000_000,
         turn_time=20.0, api_time=12.0, tool_time=5.0, api_calls=3, tool_calls=9,
     )
-    assert out == "gpt-5.4 · 5% · 20s · api 12s · tools 5.0s · other 3.0s · 3 calls · 9 tools"
+    assert out == "gpt-5.4 · 50.0k ctx (5%) · 20s · api 12s · tools 5.0s · other 3.0s · 3 calls · 9 tools"
 
 
 def test_footer_compact_reference_case():
-    """Contract case from the compact-format change: a claude model with
-    medium effort and no tool activity drops the maker prefix, rides the
-    effort as a parenthetical, renders `tools 0`, and has no trailing
-    reasoning segment. Vendor-prefixed input gives the same line."""
+    """Compact-format contract case: a claude model with no tool activity drops
+    the maker prefix, renders `tools 0`, and has no reasoning segment or effort
+    parenthetical. Vendor-prefixed input gives the same line."""
     common = dict(
         context_tokens=23_000, context_length=100_000,
-        turn_time=14.9, api_time=11.0, tool_time=0.0,
-        api_calls=1, tool_calls=0, reasoning_effort="medium",
+        turn_time=14.9, api_time=11.0, tool_time=0.0, api_calls=1, tool_calls=0,
     )
-    expected = "opus-5-5 (med.) · 23% · 15s · api 11s · tools 0 · other 3.9s · 1 call"
+    expected = "opus-5-5 · 23.0k ctx (23%) · 15s · api 11s · tools 0 · other 3.9s · 1 call"
     assert build_footer_line(model="claude-opus-5-5", **common) == expected
     assert build_footer_line(model="anthropic/claude-opus-5-5", **common) == expected
 
@@ -302,22 +499,24 @@ def test_turn_metrics_keeps_timing_tool_calls_and_phase_times():
     result = {"api_time": 1.5, "tool_time": 2.5, "tool_calls": 4, "final_response": "x"}
     assert turn_metrics(result) == {
         "api_time": 1.5, "tool_time": 2.5, "tool_calls": 4,
-        "mem_time": None, "setup_time": None, "compress_time": None, "save_time": None,
+        "mem_time": None, "setup_time": None, "compress_time": None, "save_time": None, "turn_usage": None,
     }
     result["mem_time"] = 3.2
     assert turn_metrics(result)["mem_time"] == 3.2
     assert turn_metrics(None) == {
         "api_time": None, "tool_time": None, "tool_calls": None,
-        "mem_time": None, "setup_time": None, "compress_time": None, "save_time": None,
+        "mem_time": None, "setup_time": None, "compress_time": None, "save_time": None, "turn_usage": None,
     }
 
 
 @pytest.mark.parametrize(
     "model,tokens,window,cwd,expected",
     [
-        ("openai/gpt-5.4", 50_247, 1_000_000, _VAR_DATA, "gpt-5.4 · 5%"),
+        ("openai/gpt-5.4", 50_247, 1_000_000, _VAR_DATA, "gpt-5.4 · 50.2k ctx (5%)"),
         ("m", 0, None, _VAR_DATA, "m"),
-        ("", 10, 100, "", "10%"),
+        ("", 10, 100, "", "10 ctx (10%)"),
+        ("", 999_950, None, "", "1.0M ctx"),
+        ("", 120_000, 100_000, "", "120.0k ctx (100%)"),
     ],
 )
 def test_default_footer_omits_cwd_and_unmeasured_fields(
@@ -341,8 +540,21 @@ def test_default_build_footer_line_ignores_turn_seconds(monkeypatch):
     )
     baseline = build_footer_line(**common)
     with_timing = build_footer_line(**common, turn_seconds=125.0)
-    assert baseline == "gpt-5.4 · 5%"
+    assert baseline == "gpt-5.4 · 50.2k ctx (5%)"
     assert with_timing == baseline
+
+
+@pytest.mark.parametrize("usage,expected", [
+    ({"output_tokens": 996, "request_seconds": 100.0}, "10t/s"),  # never "10.0t/s"
+    ({"output_tokens": 1, "request_seconds": 1_000.0}, ""),
+    ({"output_tokens": 50, "request_seconds": 5e-324}, ""),
+    ({"output_tokens": 50, "request_seconds": float("nan")}, ""),
+    ({"prompt_tokens": 100, "cache_read_tokens": 120}, "100% cache"),
+    ({"prompt_tokens": 0, "cache_read_tokens": 5}, ""),
+])
+def test_usage_fields_edges(usage, expected):
+    """Edges shared with the Go twin; footerfmt_test.go holds the full tables."""
+    assert build_footer_line(model=None, context_tokens=0, context_length=None, usage=usage) == expected
 
 
 # ---------------------------------------------------------------------------

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hermes Agent Release Script
+"""Mesmer Release Script
 
 Generates changelogs and creates GitHub releases with SemVer tags.
 
@@ -2480,13 +2480,13 @@ def generate_changelog(commits, tag_name, semver, repo_url="https://github.com/N
     # Header
     now = datetime.now()
     date_str = now.strftime("%B %d, %Y")
-    lines.append(f"# Hermes Agent v{semver} ({tag_name})")
+    lines.append(f"# Mesmer v{semver} ({tag_name})")
     lines.append("")
     lines.append(f"**Release Date:** {date_str}")
     lines.append("")
     if first_release:
         lines.append("> 🎉 **First official release!** This marks the beginning of regular weekly releases")
-        lines.append("> for Hermes Agent. See below for everything included in this initial release.")
+        lines.append("> for Mesmer. See below for everything included in this initial release.")
         lines.append("")
 
     # Group commits by category
@@ -2631,7 +2631,7 @@ def cmd_canary(args) -> None:
     gh_repo = remote_github_repo(push_remote)
 
     tag_result = git_result(
-        "tag", "-a", tag_name, "-m", f"Hermes Agent canary {date_utc}"
+        "tag", "-a", tag_name, "-m", f"Mesmer canary {date_utc}"
     )
     if tag_result.returncode != 0:
         print(f"✗ Failed to create tag {tag_name}: {tag_result.stderr.strip()}")
@@ -2651,7 +2651,7 @@ def cmd_canary(args) -> None:
         # missing tag from the default branch's tip, which would silently
         # release a different commit than the one we tagged.
         "--verify-tag",
-        "--title", f"Hermes Agent canary {date_utc} ({tag_name})",
+        "--title", f"Mesmer canary {date_utc} ({tag_name})",
         "--notes-file", str(changelog_file),
     ]
     if gh_repo:
@@ -2721,7 +2721,7 @@ def prune_old_canaries(args) -> None:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Hermes Agent Release Tool")
+    parser = argparse.ArgumentParser(description="Mesmer Release Tool")
     parser.add_argument("--bump", choices=["major", "minor", "patch"],
                         help="Which semver component to bump")
     parser.add_argument("--canary", action="store_true",
@@ -2786,7 +2786,7 @@ def main():
             return
 
     print(f"{'='*60}")
-    print("  Hermes Agent Release Preview")
+    print("  Mesmer Release Preview")
     print(f"{'='*60}")
     print(f"  Release tag:     {tag_name}")
     print(f"  SemVer:          v{current_version} → v{new_version}")
@@ -2844,7 +2844,7 @@ def main():
         # Create annotated tag
         tag_result = git_result(
             "tag", "-a", tag_name, "-m",
-            f"Hermes Agent v{new_version} ({calver_date})\n\nWeekly release"
+            f"Mesmer v{new_version} ({calver_date})\n\nWeekly release"
         )
         if tag_result.returncode != 0:
             print(f"  ✗ Failed to create tag {tag_name}: {tag_result.stderr.strip()}")
@@ -2875,7 +2875,7 @@ def main():
             # a missing tag from the default branch's tip, so a failed tag
             # push above would silently release a different commit.
             "--verify-tag",
-            "--title", f"Hermes Agent v{new_version} ({calver_date})",
+            "--title", f"Mesmer v{new_version} ({calver_date})",
             "--notes-file", str(changelog_file),
         ]
         # Pin gh to the pushed remote's repo: gh's own default resolution
@@ -2909,7 +2909,7 @@ def main():
             print("    Tag was created locally. Create the draft release manually:")
             repo_flag = f" --repo {gh_repo}" if gh_repo else ""
             print(
-                f"    gh release create {tag_name}{repo_flag} --draft --title 'Hermes Agent v{new_version} ({calver_date})' "
+                f"    gh release create {tag_name}{repo_flag} --draft --title 'Mesmer v{new_version} ({calver_date})' "
                 f"--notes-file .release_notes.md"
             )
             print(f"\n  ✓ Release v{new_version} ({tag_name}) prepared for manual publish.")

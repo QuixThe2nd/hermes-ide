@@ -515,6 +515,8 @@ class ClientLifecycleMixin:
         if stale is not None:
             self._close_request_anthropic_client(stale, reason=f"reuse_evict:{reason}")
         client = self._build_anthropic_client_for_key(key)
+        from agent.served_model import install_served_model_capture
+        install_served_model_capture(self, client)
         logger.debug("Anthropic request client created (%s, shared=False) %s", reason, self._anthropic_log_context())
         self._store_request_slot(_ANTHROPIC_SLOT, client, key)
         return client
@@ -915,11 +917,12 @@ class ClientLifecycleMixin:
             self._try_refresh_anthropic_client_credentials()
         # Strips Responses-only kwargs that leak in under an api_mode-flip race.
         from agent.anthropic_adapter import create_anthropic_message
+        from agent.turn_usage_metrics import request_stamper
         # on_response: rate-limit + credits state live in response headers, which the parsed Message drops.
         return create_anthropic_message(
             client or self._anthropic_client, api_kwargs, log_prefix=getattr(self, "log_prefix", ""),
             prefer_stream=not bool(getattr(self, "_disable_streaming", False)),
-            on_response=self._capture_anthropic_response_headers,
+            on_response=self._capture_anthropic_response_headers, on_request=request_stamper(self),
         )
 
     def _rebuild_anthropic_client(self) -> None:

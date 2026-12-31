@@ -190,19 +190,24 @@ model:
         )
 
     def test_vision_capable_main_used(self, isolated_home, monkeypatch):
-        """Vision-capable main provider should be returned by auto chain."""
+        """Vision-capable main provider should be returned by auto chain.
+
+        Uses ``custom`` — the only bundled model provider since #719
+        stripped the rest — pointed at an OpenAI-shaped endpoint.
+        """
         _write_config(isolated_home, """
 model:
-  provider: anthropic
-  default: claude-sonnet-4-6
+  provider: custom
+  default: gpt-4o-mini
+  base_url: https://api.openai.com/v1
 """)
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
         _fresh_modules()
 
         from agent.auxiliary_client import resolve_vision_provider_client
         provider, client, _model = resolve_vision_provider_client(provider="auto")
         assert client is not None
-        assert provider == "anthropic"
+        assert provider == "custom"
 
     def test_unknown_capability_does_not_block(self, isolated_home, monkeypatch):
         """When models.dev has no entry, fall back to permissive (attempt the call).
@@ -248,10 +253,11 @@ auxiliary:
 
         _write_config(isolated_home, """
 model:
-  provider: openrouter
-  default: anthropic/claude-sonnet-4
+  provider: custom
+  default: gpt-4o-mini
+  base_url: https://api.openai.com/v1
 """)
-        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
         _fresh_modules()
 
         import tools.browser_tool
@@ -259,24 +265,28 @@ model:
             assert browser_tool.check_browser_vision_requirements() is True
 
     def test_native_vision_main_advertises_image_tools_but_not_video(self, isolated_home, monkeypatch):
-        """A vision-capable main model on a provider the aux resolver cannot serve (OAuth, local vLLM)
-        still gets vision_analyze and browser_vision — both handlers attach pixels natively — while
-        video_analyze, whose handler has no native path, stays hidden (#47149)."""
+        """A vision-capable main model on a provider the aux resolver cannot serve (OAuth, local
+        vLLM, an unconfigured custom endpoint) still gets vision_analyze and browser_vision —
+        both handlers attach pixels natively — while video_analyze, whose handler has no native
+        path, stays hidden (#47149)."""
         from unittest.mock import patch
 
         _write_config(isolated_home, """
 model:
-  provider: minimax-oauth
+  provider: custom
   default: MiniMax-M3
   supports_vision: true
 """)
+        # No base_url and no endpoint env: the aux resolver cannot build a client for
+        # this main provider, which is exactly the scenario the native path covers.
+        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
         _fresh_modules()
 
         from tools import browser_tool
         from tools import vision_tools
 
         with patch.object(vision_tools, "_should_use_native_vision_fast_path", return_value=True), \
-             patch.object(bt_install, "check_browser_requirements", return_value=True):
+             patch.object(browser_tool, "check_browser_requirements", return_value=True):
             assert vision_tools.check_video_requirements() is False  # no aux client resolves
             assert vision_tools.check_vision_requirements() is True
             assert browser_tool.check_browser_vision_requirements() is True

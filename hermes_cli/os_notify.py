@@ -47,7 +47,7 @@ _ALLOWED_TEXT_RE = re.compile(r"[^A-Za-z0-9._ #/@:+-]")
 _TITLE_LIMIT = 120
 _PLATFORM_LIMIT = 40
 
-_FALLBACK_TITLE = "Hermes"
+_FALLBACK_TITLE = "Mesmer"
 
 
 def sanitize_notify_text(value: object, limit: int = _TITLE_LIMIT) -> str:

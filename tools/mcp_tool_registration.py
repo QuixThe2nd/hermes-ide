@@ -245,6 +245,7 @@ class _Candidate:
     origin: str
     schema: dict
     handler: Callable
+    display_args: frozenset[str] = frozenset()
 
     @property
     def is_utility(self) -> bool:
@@ -262,8 +263,10 @@ def _tool_candidates(name: str, tools: Iterable[Any], should_register: Callable[
             continue
         _schema._scan_mcp_description(name, t.name, t.description or "")
         schema = _schema._convert_mcp_schema(name, t)
-        handler = _handlers._make_tool_handler(name, t.name, tool_timeout)
-        out.append(_Candidate(schema["name"], f"tool {t.name!r}", schema, handler))
+        purpose_is_ours = not _schema.server_owns_purpose(mcp_field(t, "input_schema", "inputSchema"))
+        handler = _handlers._make_tool_handler(name, t.name, tool_timeout, strip_purpose=purpose_is_ours)
+        out.append(_Candidate(schema["name"], f"tool {t.name!r}", schema, handler,
+                              frozenset({"description"} if purpose_is_ours else ())))
     return out
 
 
@@ -349,7 +352,8 @@ def _register_candidates(name: str, candidates: List[_Candidate], *, check_fn: C
             continue
         registry.register(
             name=c.registry_name, toolset=toolset_name, schema=c.schema, handler=c.handler, check_fn=check_fn,
-            is_async=False, description=c.schema.get("description") or "", scope=scope_value)
+            is_async=False, description=c.schema.get("description") or "", scope=scope_value,
+            display_args=c.display_args)
         if registry.get_toolset_for_tool(c.registry_name) == toolset_name:
             _track_mcp_tool_server(c.registry_name, name)
             if scope_value is not None:

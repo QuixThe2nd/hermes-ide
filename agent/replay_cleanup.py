@@ -26,7 +26,7 @@ _INTERRUPTED_NOTICES = (
     "[Orphan recovery: interrupted read-only tool did not complete.]",
 )
 _DANGLING_NOTICES = (
-    "[Orphan recovery: this tool may have executed before Hermes stopped; its effect is UNKNOWN. Inspect current state before retrying.]",
+    "[Orphan recovery: this tool may have executed before Mesmer stopped; its effect is UNKNOWN. Inspect current state before retrying.]",
     "[Orphan recovery: this read-only tool did not complete and had no effect.]",
 )
 
@@ -153,6 +153,7 @@ def strip_interrupted_tool_tails(agent_history: List[Dict[str, Any]]) -> List[Di
                             name = call_names.get(str(tool_result.get("tool_call_id") or ""), "")
                             disposition, content = _orphan_recovery(name, _INTERRUPTED_NOTICES)
                             tool_result = {**tool_result, "effect_disposition": disposition, "content": content}
+                            drop_stale_api_content(tool_result)
                         cleaned.append(tool_result)
                 else:
                     logger.debug("Stripping interrupted read-only assistant→tool replay block (indices %d–%d, tool_results=%d)",

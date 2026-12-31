@@ -230,3 +230,24 @@ def test_restart_requester_restore_note_carries_serving_identity():
     assert run_message.startswith("[System note: The previous turn")
     assert f"pid {os.getpid()}" in run_message
     assert "served by gateway pid" in run_message
+
+
+@pytest.mark.parametrize("message", ["", "what is left to do?"])
+@pytest.mark.parametrize("profile", ["default", "coder", "custom", "linked"])
+def test_resume_message_names_the_serving_process_only_in_the_main_profile(
+        tmp_path, profile, message):
+    from gateway.run import _profile_runtime_scope, build_resume_recovery_note
+    from gateway.serving_identity import serving_identity_clause
+    from tests.gateway.test_serving_transition import _profile_home
+
+    history = [{"role": "user", "content": "deploy the service", "timestamp": time.time()}]
+    with _profile_runtime_scope(_profile_home(tmp_path, profile)):
+        agent, _store = _run_and_capture_agent(history, message, "restart_requester", {})
+    run_message, _kwargs = agent.run_calls[0]
+    is_main = profile == "default"
+    assert run_message == build_resume_recovery_note(
+        "restart_requester", message,
+        serving_identity=serving_identity_clause(None) if is_main else "")
+    assert "The previous turn was interrupted by a gateway restart" in run_message
+    assert ("served by gateway pid" in run_message) is is_main
+    assert bool(agent._gateway_continuation_note) is is_main

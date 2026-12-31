@@ -5,11 +5,10 @@ review does not wait for the slowest sibling."""
 
 from __future__ import annotations
 
-import contextvars
 import json
 import logging
 import time
-from concurrent.futures import FIRST_COMPLETED, wait as _cf_wait
+from concurrent.futures import FIRST_COMPLETED, Future, wait as _cf_wait
 from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional
 
@@ -35,7 +34,6 @@ class _Batch:
     creds: Dict[str, Any]
     context: Optional[str]
     top_role: str
-    max_children: int
     live_deleg_id: Optional[str]
     live_writers: list
     live_paths: list
@@ -107,13 +105,12 @@ def _report_child_done(parent_agent, spinner_ref, entry, tag, task_labels, n_tas
             spinner_ref.update_text(f"🔀 {'[' + tag + '] ' if tag else ''}{remaining} task{'s' if remaining != 1 else ''} remaining")
 
 def _run_children_parallel(batch: _Batch, results: list, *, honor_parent_interrupt: bool) -> None:
-    """Run the batch's children in parallel, appending entries to ``results`` (sorted by task_index on return, one
-    completion line printed per child). Polls futures with a short ``wait()`` timeout instead of ``as_completed()``
-    so a wedged child cannot block the parent forever after an interrupt; on parent interrupt the still-pending
-    children are reported ``interrupted`` and abandoned (they already got the interrupt signal)."""
-    # Daemon workers (tools.daemon_pool): the `with` block still joins normally, but if the parent is interrupted
-    # while a child is wedged, the abandoned worker must not block interpreter exit.
-    from tools.daemon_pool import DaemonThreadPoolExecutor
+    """Run every child of the batch at once, each on its own daemon thread, appending entries to ``results`` (sorted
+    by task_index on return, one completion line printed per child). Polls futures with a short ``wait()`` timeout
+    instead of ``as_completed()`` so a parent interrupt is noticed while children run; the still-pending children are
+    then reported ``interrupted`` (they already got the interrupt signal). Returns only once every child has unwound."""
+    # Daemon threads: a child wedged past an interrupt must not block interpreter exit.
+    from tools.daemon_pool import spawn_daemon
     parent_agent, n_tasks = batch.parent_agent, len(batch.task_list)
     task_labels = [t["goal"][:40] for t in batch.task_list]
     spinner_ref = getattr(parent_agent, "_delegate_spinner", None)
@@ -132,8 +129,22 @@ def _run_children_parallel(batch: _Batch, results: list, *, honor_parent_interru
         except Exception as exc:
             return _fabricated_entry(idx, "error", str(exc), _child_by_index.get(idx))
 
-    with DaemonThreadPoolExecutor(max_workers=batch.max_children) as executor:
-        futures = {executor.submit(contextvars.copy_context().run, batch.run_child, i, t, child): i for i, t, child in batch.children}
+    futures: Dict[Future, int] = {}
+    refused = []
+    try:
+        for i, task, child in batch.children:
+            try:
+                futures[spawn_daemon(batch.run_child, i, task, child)] = i
+            except Exception as exc:
+                logger.warning("delegate_task: no thread for task %d (%s); running it on the supervising thread.", i, exc)
+                refused.append((i, task, child))
+        for i, task, child in refused:
+            future = Future()
+            try:
+                future.set_result(batch.run_child(i, task, child))
+            except Exception as exc:
+                future.set_exception(exc)
+            futures[future] = i
         pending = set(futures)
         while pending:
             if honor_parent_interrupt and getattr(parent_agent, "_interrupt_requested", False) is True:
@@ -157,6 +168,8 @@ def _run_children_parallel(batch: _Batch, results: list, *, honor_parent_interru
                         _live = batch.live_paths[_i] if isinstance(_i, int) and 0 <= _i < len(batch.live_paths) else None
                         push_task_failure_notice(
                             batch.unit_id, {**entry, **({"live_transcript": _live} if _live else {})}, n_tasks=n_tasks)
+    finally:
+        _cf_wait(futures)
     results.sort(key=lambda r: r["task_index"])  # match input order
 
 def _execute_and_aggregate(batch: _Batch, *, honor_parent_interrupt: bool = True) -> dict:
@@ -202,10 +215,9 @@ _SYNC_FALLBACK_NOTES = {
         "finite chat using -Q, --oneshot, or non-TTY stdio, `hermes -z`, a cron job, "
         "or a stateless HTTP endpoint). The subagent(s) ran SYNCHRONOUSLY and the result is included above."
     ),
-    "at_capacity": (
-        "The background delegation pool was at capacity (delegation.max_concurrent_children), so the subagent(s) ran "
-        "SYNCHRONOUSLY and the result is included above. Raise "
-        "delegation.max_concurrent_children in config.yaml to allow more concurrent background delegations."
+    "not_scheduled": (
+        "The background dispatch could not be started, so the subagent(s) ran SYNCHRONOUSLY and the result is "
+        "included above."
     ),
 }
 
@@ -233,7 +245,7 @@ def _resolve_async_wake_sid(origin_wake_sid: str, origin_session_history_deliver
         # Finite sessions cannot route a detached subagent result back to the agent after their turn/process
         # ends. This includes stateless HTTP requests and other one-shot runners. Fall
         # back to SYNCHRONOUS execution so the result returns in this same turn instead of handing out a
-        # handle with no durable consumer. Mirrors the pool-at-capacity inline fallback below.
+        # handle with no durable consumer. Mirrors the inline fallback for a failed dispatch below.
         from gateway.session_context import async_delivery_supported
         if async_delivery_supported():
             return ""
@@ -360,7 +372,7 @@ def _units_of(batch: _Batch) -> List[_Batch]:
         members.setdefault(key, []).append((i, t, c))
     return [replace(batch, children=ch, group=(key[1] if key[0] == "g" else None)) for key, ch in members.items()]
 
-def _dispatch_unit(unit: _Batch, unit_id: Optional[str], slot_key: Optional[str], routing: dict) -> dict:
+def _dispatch_unit(unit: _Batch, unit_id: Optional[str], routing: dict) -> dict:
     """Hand ONE unit to the async registry; the runner joins on that unit's children only."""
     from tools.async_delegation import dispatch_async_delegation_batch
     child_agents = [c for (_, _, c) in unit.children]
@@ -375,7 +387,7 @@ def _dispatch_unit(unit: _Batch, unit_id: Optional[str], slot_key: Optional[str]
         toolsets=None,  # metadata for the completion block only; subagents inherit the parent's toolsets
         role=unit.top_role, model=unit.creds["model"],
         runner=lambda: _execute_and_aggregate(unit, honor_parent_interrupt=False),
-        interrupt_fn=_interrupt, delegation_id=unit_id, slot_key=slot_key,
+        interrupt_fn=_interrupt, delegation_id=unit_id,
         task_indexes=[i for (i, _, _) in unit.children] if len(unit.children) < len(unit.task_list) else None,
         progress_fn=lambda: _batch_progress_token(child_agents), **routing,
     )
@@ -387,11 +399,9 @@ def _restore_parent_cancellation(unit: _Batch) -> None:
         _attach_child(unit.parent_agent, child)
 
 def _dispatch_background(batch: _Batch) -> str:
-    """Dispatch the call as independent async units (see ``_units_of``) and return the tool result JSON. Every unit
-    of one call shares ONE pool slot (``slot_key``), so grouping never changes capacity accounting. Falls back to
-    running synchronously (with an explanatory ``note``) when the session cannot receive detached completions or the
-    async pool is at capacity."""
-    from tools.delegate_tool import _get_max_async_children
+    """Dispatch the call as independent async units (see ``_units_of``) and return the tool result JSON. Falls back
+    to running synchronously (with an explanatory ``note``) when the session cannot receive detached completions or
+    the unit could not be started."""
     wake_sid = _resolve_async_wake_sid(batch.origin_wake_sid, batch.origin_session_history_delivery)
     if wake_sid is None:
         logger.info("delegate_task: async delivery unsupported on this session runtime; running the batch synchronously instead.")
@@ -401,13 +411,12 @@ def _dispatch_background(batch: _Batch) -> str:
     session_key, origin_ui_session_id = _resolve_async_session_key(parent_agent, batch.origin_ui_session_id)
     routing = dict(
         session_key=session_key, origin_ui_session_id=origin_ui_session_id, origin_session_id=wake_sid,
-        parent_session_id=getattr(parent_agent, "session_id", None), max_async_children=_get_max_async_children(),
+        parent_session_id=getattr(parent_agent, "session_id", None),
     )
 
     units = _units_of(batch)
     dispatched: List[tuple[_Batch, str]] = []
     inline_results: List[dict] = []
-    slot_key: Optional[str] = None
     for k, unit in enumerate(units):
         # One unit keeps the live-transcript directory's id so the returned delegation_id matches
         # cache/delegation/live/<id>/; several units suffix it (-1, -2, ...) and the call keeps the bare id.
@@ -417,20 +426,18 @@ def _dispatch_background(batch: _Batch) -> str:
         # unsubmitted units must still receive parent stops while a fallback runs.
         for _, _, child in unit.children:
             _detach_child(parent_agent, child)
-        dispatch = _dispatch_unit(unit, unit_id, slot_key, routing)
+        dispatch = _dispatch_unit(unit, unit_id, routing)
         if dispatch.get("status") == "dispatched":
-            slot_key = slot_key or dispatch["delegation_id"]
             dispatched.append((unit, dispatch["delegation_id"]))
             continue
         _restore_parent_cancellation(unit)
         if not dispatched:
             logger.info(
-                "delegate_task: async pool at capacity (%s); running the whole batch synchronously instead.",
+                "delegate_task: background dispatch failed (%s); running the whole batch synchronously instead.",
                 dispatch.get("error", "rejected"),
             )
-            return _run_sync_with_note(batch, "at_capacity")
-        # Later units of an admitted call share its slot and cannot be capacity-rejected; a scheduler failure runs
-        # the unit inline so no task is silently dropped.
+            return _run_sync_with_note(batch, "not_scheduled")
+        # Earlier units are already running: only this one runs inline, so no task is silently dropped.
         logger.warning("delegate_task: unit %d/%d not accepted (%s); running it inline.", k + 1, len(units), dispatch.get("error"))
         inline_results.extend(_execute_and_aggregate(unit)["results"])
     payload = _dispatched_payload(batch, dispatched)

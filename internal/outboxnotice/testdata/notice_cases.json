@@ -1,0 +1,46 @@
+{
+  "channel_cases": [
+    {
+      "name": "default outbox",
+      "channel": {"require_mention": true, "newly_exempt": true, "admitted": true, "threaded": true, "gated": false},
+      "want": true
+    },
+    {
+      "name": "no channel needs a mention, so nothing changed",
+      "channel": {"require_mention": false, "newly_exempt": true, "admitted": true, "threaded": true, "gated": false},
+      "want": false
+    },
+    {
+      "name": "the owner already made it mention-free",
+      "channel": {"require_mention": true, "newly_exempt": false, "admitted": true, "threaded": true, "gated": false},
+      "want": false
+    },
+    {
+      "name": "messages there are ignored",
+      "channel": {"require_mention": true, "newly_exempt": true, "admitted": false, "threaded": true, "gated": false},
+      "want": false
+    },
+    {
+      "name": "replies are inline",
+      "channel": {"require_mention": true, "newly_exempt": true, "admitted": true, "threaded": false, "gated": false},
+      "want": false
+    },
+    {
+      "name": "a judge may drop the message",
+      "channel": {"require_mention": true, "newly_exempt": true, "admitted": true, "threaded": true, "gated": true},
+      "want": false
+    }
+  ],
+  "failure_cases": [
+    {"name": "no response", "status": 0, "refused": false},
+    {"name": "success whose body was lost", "status": 200, "refused": false},
+    {"name": "bad request", "status": 400, "refused": true},
+    {"name": "missing permission", "status": 403, "refused": true},
+    {"name": "unknown channel", "status": 404, "refused": true},
+    {"name": "request timeout", "status": 408, "refused": false},
+    {"name": "rate limited", "status": 429, "refused": true},
+    {"name": "last client error", "status": 499, "refused": true},
+    {"name": "server error", "status": 500, "refused": false},
+    {"name": "gateway timeout", "status": 504, "refused": false}
+  ]
+}

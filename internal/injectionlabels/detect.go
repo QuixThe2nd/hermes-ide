@@ -6,12 +6,6 @@ import (
 	"strings"
 )
 
-// PersistedOutputTag opens the stub an oversized tool result is replaced
-// with after its bytes spilled to disk. Mirrors
-// tools/tool_result_storage.PERSISTED_OUTPUT_TAG; the shared table pins
-// the bytes on both sides.
-const PersistedOutputTag = "<persisted-output>"
-
 // CompressedSummaryMetadataKey is the in-process flag a compression commit
 // stamps onto its summary row. The underscore prefix is load-bearing:
 // wire sanitizers strip “_“-keys, so the flag never poisons a strict
@@ -124,33 +118,6 @@ var SummaryPrefixes = []string{
 		"summary — resume exactly from there. Respond ONLY to the latest user message that appears AFTER " +
 		"this summary. The current session state (files, config, etc.) may reflect work described here — " +
 		"avoid repeating it:",
-}
-
-// TextPart is one content part of a multimodal tool result. Only the text
-// field matters to spillover detection: a replaced text part is how an
-// oversized multimodal output leaves its persisted-output stub behind.
-type TextPart struct {
-	Type string `json:"type,omitempty"`
-	Text string `json:"text"`
-}
-
-// IsSpilledStub reports whether a tool-result string IS a persisted-output
-// stub — the model-facing replacement for bytes that spilled to disk.
-func IsSpilledStub(text string) bool {
-	return strings.Contains(text, PersistedOutputTag)
-}
-
-// SpilledStubFromParts returns the first multimodal content part whose
-// text is a persisted-output stub: a replaced text part means oversized
-// output spilled to disk. Part type is deliberately not filtered — the
-// Python twin looks for any dict part carrying stub text.
-func SpilledStubFromParts(parts []TextPart) (string, bool) {
-	for _, p := range parts {
-		if p.Text != "" && IsSpilledStub(p.Text) {
-			return p.Text, true
-		}
-	}
-	return "", false
 }
 
 // Message is the minimal message shape the compaction detector needs. A

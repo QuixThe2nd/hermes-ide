@@ -52,8 +52,11 @@ class TestCronJobCleanup:
              patch.object(scheduler, "_build_job_prompt", return_value="hello"), \
              patch.object(sched_delivery, "_resolve_origin", return_value=None), \
              patch.object(scheduler, "_resolve_delivery_target", return_value=None), \
+             patch.dict("os.environ", {"HERMES_MODEL": "test/model"}), \
              patch("dotenv.load_dotenv", return_value=None), \
              patch("run_agent.AIAgent") as MockAgent:
+            # Per-job job["model"] is intentionally ignored (jobs are never
+            # model-specific) — the fleet model comes from HERMES_MODEL.
             # Make the agent raise immediately so we hit the finally block
             MockAgent.return_value.run_conversation.side_effect = RuntimeError("boom")
             scheduler.run_job(job)

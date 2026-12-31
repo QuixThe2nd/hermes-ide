@@ -292,28 +292,6 @@ class TestResolveBackgroundArg:
         _pin_capability(monkeypatch, True)
         assert ad.resolve_background_arg({"background": raw}) is False
 
-    def test_config_default_background_false_restores_blocking(self, monkeypatch):
-        _pin_capability(monkeypatch, True)
-        cfg = {"default_background": False}
-        assert ad.resolve_background_arg({}, config=cfg) is False
-        # Explicit values still win over the config default.
-        assert ad.resolve_background_arg({"background": True}, config=cfg) is True
-        assert ad.resolve_background_arg({"background": False}, config=cfg) is False
-
-    def test_config_read_goes_through_the_canonical_loader(self, monkeypatch):
-        """config=None reads delegation.* via tools.delegate_tool._load_config —
-        the same seam every other delegation knob uses (and tests patch)."""
-        _pin_capability(monkeypatch, True)
-        monkeypatch.setattr(
-            "tools.delegate_tool._load_config",
-            lambda: {"default_background": "false"},
-        )
-        assert ad.resolve_background_arg({}) is False
-
-    def test_missing_config_section_means_async_default(self, monkeypatch):
-        _pin_capability(monkeypatch, True)
-        assert ad.resolve_background_arg({}, config={}) is True
-        assert ad.resolve_background_arg({}, config=None) is True
 
 
 class TestAllFourToolsShareTheResolver:
@@ -324,11 +302,11 @@ class TestAllFourToolsShareTheResolver:
     def test_every_delegate_tool_consults_the_shared_resolver(self, monkeypatch, tool):
         calls = []
 
-        def _spy(args, *, config=None):
-            calls.append(dict(args))
+        def _spy():
+            calls.append(())
             return False  # block: every faked path then takes the cheap branch
 
-        monkeypatch.setattr(ad, "resolve_background_arg", _spy)
+        monkeypatch.setattr(ad, "resolve_work_start_background", _spy)
         _pin_capability(monkeypatch, False)
 
         if tool == "delegate_agent":
@@ -362,7 +340,7 @@ class TestAllFourToolsShareTheResolver:
             pm.handle_delegate_assistant({"chat_id": "c", "goal": "g"})
 
         assert len(calls) == 1, f"{tool} did not resolve exactly once"
-        assert "background" not in calls[0] or calls[0]["background"] is None
+        assert calls == [()]  # session-derived: no model input participates
 
 
 # ---------------------------------------------------------------------------
@@ -387,7 +365,7 @@ def test_background_delivery_unsupported_on_stateless_channel():
         set_session_vars(async_delivery=True)
     assert ok is False
     assert "NO WORK WAS STARTED" in reason
-    assert "background=false" in reason
+    assert "this turn instead" in reason
 
 
 def test_background_delivery_supported_with_bound_wake_session_id(monkeypatch):
@@ -442,7 +420,7 @@ def test_interrupt_all_sets_runner_thread_interrupt_bit():
 
     res = ad.dispatch_async_delegation(
         goal="g", context=None, toolsets=None, role="leaf", model="m",
-        session_key="", runner=runner, max_async_children=3,
+        session_key="", runner=runner,
     )
     assert res["status"] == "dispatched"
 
@@ -475,29 +453,6 @@ def test_dispatch_background_delegation_returns_envelope_or_rejection():
     assert payload["tool"] == "delegate_claude_agent"
     assert payload["result_kind"] == "cli_agent"
     assert _drain_one()["delegation_id"] == payload["delegation_id"]
-
-
-def test_dispatch_background_delegation_at_capacity_starts_nothing():
-    gate = threading.Event()
-    held = ad.dispatch_async_delegation(
-        goal="hold", context=None, toolsets=None, role="leaf", model="m",
-        session_key="", runner=lambda: gate.wait(30) or {"status": "completed"},
-        max_async_children=1,
-    )
-    assert held["status"] == "dispatched"
-
-    rejected = ad.dispatch_background_delegation(
-        tool="delegate_claude_agent",
-        result_kind=ad.RESULT_KIND_CLI_AGENT,
-        goal="second",
-        runner=lambda: {"status": "completed"},
-        max_async_children=1,
-    )
-    gate.set()
-    assert _drain_one() is not None
-    assert rejected["status"] == "rejected"
-    assert "capacity" in rejected["error"]
-    assert "delegation_id" not in rejected
 
 
 def test_register_background_delegation_makes_completion_durable(tmp_path, monkeypatch):

@@ -116,7 +116,7 @@ _KNOWN_PROVIDER_KEYS = {
     "api_mode", "transport", "model", "default_model", "models", "models_discovered",
     "context_length", "rate_limit_delay", "request_timeout_seconds", "stale_timeout_seconds",
     "discover_models", "extra_body", "extra_headers", "capabilities", "ssl_ca_cert", "ssl_verify",
-    "catalog_provider", "claude_code_plan_identity"}
+    "catalog_provider", "claude_code_plan_identity", "router_reasoning"}
 
 
 def _pick_provider_base_url(entry: Dict[str, Any], provider_key: str) -> str:
@@ -272,6 +272,12 @@ def _normalize_custom_provider_entry(
     elif isinstance(ssl_verify, str) and ssl_verify.strip():
         normalized["ssl_verify"] = ssl_verify.strip()
 
+    # Entry-level route flag (``resolve_router_reasoning`` reads it off the
+    # normalized entry): dropping it here silently disabled the "every model on
+    # the provider entry" opt-in form.
+    if isinstance(entry.get("router_reasoning"), bool):
+        normalized["router_reasoning"] = entry["router_reasoning"]
+
     return normalized
 
 
@@ -286,7 +292,7 @@ def _custom_provider_entry_to_provider_config(
     for field in (
         "name", "api_key", "key_env", "key_cmd", "models", "models_discovered", "context_length",
         "rate_limit_delay", "discover_models", "extra_body", "extra_headers",
-        "ssl_ca_cert", "ssl_verify", "catalog_provider"):
+        "ssl_ca_cert", "ssl_verify", "catalog_provider", "router_reasoning"):
         if field in normalized:
             provider_entry[field] = normalized[field]
     if "model" in normalized:

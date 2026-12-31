@@ -20,7 +20,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, NamedTuple, Optional
 
-from hermes_constants import _get_platform_default_hermes_home, get_hermes_home, get_process_hermes_home
+from hermes_constants import (
+    CLI_COMMAND_NAMES, _get_platform_default_hermes_home, get_hermes_home, get_process_hermes_home,
+)
 from utils import atomic_json_write
 
 import fcntl
@@ -331,7 +333,7 @@ def _gateway_command_subcommand(command: str | None) -> str | None:
         return "run"
     joined = " ".join(tokens)
     if "hermes_cli.main" not in joined and "hermes_cli/main.py" not in joined and not any(
-        b == "hermes" for b in basenames
+        b in CLI_COMMAND_NAMES for b in basenames
     ):
         return None
     # Drop --profile X / -p X / --profile=X / -p=X (consumes a VALUE of "gateway" too).
@@ -884,12 +886,6 @@ def mark_runtime_status_released(successor_pid: Optional[int] = None) -> None:
 
 def runtime_status_authority_released() -> bool:
     return _runtime_status_authority_released
-
-
-def clear_runtime_status_released() -> None:
-    """Re-arm status writes: called by the generation that just claimed authority."""
-    global _runtime_status_authority_released
-    _runtime_status_authority_released = False
 
 
 # Max age of a ``gateway_state.json`` snapshot before its liveness claim is suspect: an older record

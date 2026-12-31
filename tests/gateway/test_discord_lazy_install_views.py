@@ -2,29 +2,30 @@
 
 When discord.py is NOT installed at module load time, the
 ``if DISCORD_AVAILABLE:`` guard at the bottom of gateway/platforms/discord.py
-evaluates to False and is skipped — leaving ExecApprovalView and its three
+evaluates to False and is skipped — leaving SlashConfirmView and its three
 siblings undefined in the module globals.
 
 check_discord_requirements() must call _define_discord_view_classes() after
 a successful lazy install so that all view classes are available the moment
 DISCORD_AVAILABLE flips to True.  Without this, the first button interaction
-(exec approval, slash confirm, etc.) raises NameError even though
+(slash confirm, update prompt, etc.) raises NameError even though
 DISCORD_AVAILABLE=True.
 
-Fixes: lazy-install path NameError for ExecApprovalView, SlashConfirmView,
-UpdatePromptView, ModelPickerView.  (ClarifyChoiceView was removed when
-Discord clarify prompts went back to numbered plain text — component views
-expire with Discord's interaction token.)
+(The view roster evolves with the adapter: ExecApprovalView became
+ChoicePickerView when exec approvals moved to the choice-picker prompt;
+ClarifyChoiceView was removed when Discord clarify prompts went back to
+numbered plain text — component views expire with Discord's interaction
+token.)
 """
 import importlib
 from unittest.mock import patch
 
 
 _VIEW_NAMES = [
-    "ExecApprovalView",
     "SlashConfirmView",
     "UpdatePromptView",
     "ModelPickerView",
+    "ChoicePickerView",
 ]
 
 

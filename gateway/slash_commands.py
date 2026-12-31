@@ -1019,7 +1019,7 @@ class GatewaySlashCommandsMixin(
             except Exception:
                 return t("gateway.update.platform_not_messaging")
         if is_managed():
-            return f"✗ {format_managed_message('update Hermes Agent')}"
+            return f"✗ {format_managed_message('update Mesmer')}"
         project_root = Path(__file__).parent.parent.resolve()
 
         # Not a git-managed install (docker/nix/desktop-app/source): refuse

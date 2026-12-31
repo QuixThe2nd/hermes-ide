@@ -94,7 +94,6 @@ async def test_classification_does_not_delay_or_change_reply_and_writes_bounded_
             "label": "chat",
             "reason": "shadow only",
             "confidence": 0.42,
-            "contract_draft": None,
         }
 
     key = runner._session_key_for_source(_source())
@@ -119,7 +118,7 @@ async def test_classification_does_not_delay_or_change_reply_and_writes_bounded_
     row = rows[0]
     assert set(row) == {
         "ts", "session_id", "platform", "message_excerpt", "label",
-        "reason", "confidence", "contract_draft",
+        "reason", "confidence",
     }
     # The audit row (and the parked decision) key by the REAL session id —
     # the one goal state lives under — not the inbound quick key.
@@ -129,7 +128,6 @@ async def test_classification_does_not_delay_or_change_reply_and_writes_bounded_
     assert row["label"] == "chat"
     assert row["reason"] == "shadow only"
     assert row["confidence"] == 0.42
-    assert row["contract_draft"] is None
     parked = runner._auto_goal_pending.get(SESSION_KEY)
     assert parked is not None and parked.done()
     assert parked.result()["session_id"] == row["session_id"]
@@ -163,7 +161,7 @@ async def test_eligible_message_is_classified_and_parked_for_turn_end(runner):
         "hermes_cli.goal_intent.evaluate_goal_intent",
         side_effect=lambda text, sid, platform, on_attempt=None: {
             "label": "chat", "reason": "jev decision", "confidence": 0.9,
-            "contract_draft": None, "message": text, "session_id": sid,
+            "message": text, "session_id": sid,
             "last_assistant": "", "user_previous_message": "",
             "record": {"label": "chat", "confidence": 0.9},
         },
@@ -186,7 +184,6 @@ def test_chase_papercut_contains_goal_context_and_dedupes_for_thirty_minutes(her
 
     classification = {
         "label": "chase", "reason": "status ping", "confidence": 0.95,
-        "contract_draft": None,
     }
     with (
         patch("hermes_cli.goal_intent.classify", return_value=classification),
@@ -239,7 +236,6 @@ def test_chase_papercut_requires_action_confidence(hermes_home, confidence):
 
     classification = {
         "label": "chase", "reason": "status ping", "confidence": confidence,
-        "contract_draft": None,
     }
     # Unique session per confidence so the per-session dedupe window cannot
     # suppress a papercut this case expects.
@@ -267,7 +263,6 @@ def test_unavailable_papercuts_never_blocks_shadow_logging(hermes_home):
 
     classification = {
         "label": "chase", "reason": "resume nudge", "confidence": 0.9,
-        "contract_draft": None,
     }
     with (
         patch("hermes_cli.goal_intent.classify", return_value=classification),

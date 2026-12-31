@@ -1,25 +1,15 @@
 #!/usr/bin/env python3
-"""Delegate dev tasks to the Claude Code CLI as a subprocess (GLM or Kimi).
-
-The requested ``model`` picks the wrapper lane: model names containing
-"kimi" (case-insensitive) run via the ``claude-kimi`` wrapper (Kimi K3),
-used when Kimi is the target writer; everything else — including no model
-at all — runs via the ``claude-glm`` wrapper (GLM, z.ai coding plan), the
-default lane for general long-running tasks.
+"""Delegate dev tasks to the Claude Code CLI via the ``claude-glm`` wrapper.
 
 Gating
 ------
 The tool registers only when the GLM wrapper is resolvable — either via
 the ``CLAUDE_GLM_BIN`` env override, as an executable at
 ``~/.local/bin/claude-glm``, or as ``claude-glm``/``claude`` on PATH.
-Kimi runs additionally need the ``claude-kimi`` wrapper (``CLAUDE_KIMI_BIN``
-override, ``~/.local/bin/claude-kimi``, or ``claude-kimi`` on PATH); a kimi
-request never falls back to the GLM wrapper or bare ``claude``.
 
 Credentials
 -----------
-The wrappers inject their provider's coding-plan credentials at runtime
-from ``<HERMES_HOME>/.env`` themselves (they ``execve`` the real Claude
+The wrapper supplies the credentials itself (it ``execve``s the real Claude
 binary with ``ANTHROPIC_AUTH_TOKEN`` / ``ANTHROPIC_BASE_URL`` set). This tool
 therefore NEVER places credentials in argv or in env additions — it only
 guarantees ``HOME`` and a minimal ``PATH`` so the wrapper survives sparse
@@ -94,12 +84,16 @@ from tools.delegation_ownership import (
 )
 from tools.registry import registry
 from tools.tool_status import CLAUDE_AGENT_VIEWER_STATUS_PREFIX, emit_tool_status
+from utils import is_truthy_value
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT_SECONDS = 0  # 0 = no wall-clock limit
 MIN_TIMEOUT_SECONDS = 60
-MAX_TIMEOUT_SECONDS = 3600
+# 0 = no ceiling: a positive caller timeout is honored as given after the
+# minimum. Claude Code delegations are the long-running lane, so the tool
+# imposes no wall-clock cap of its own.
+MAX_TIMEOUT_SECONDS = 0
 _clamp_timeout_seconds = partial(
     _clamp_timeout_seconds_impl,
     default=DEFAULT_TIMEOUT_SECONDS,
@@ -135,34 +129,15 @@ _GOAL_REFUSAL_RE = re.compile(
 
 
 # ---------------------------------------------------------------------------
-# Model-family classification + binary resolution/gating
+# Binary resolution/gating
 # ---------------------------------------------------------------------------
-
-MODEL_FAMILY_GLM = "glm"
-MODEL_FAMILY_KIMI = "kimi"
-
-
-def classify_model_family(model: str | None) -> str:
-    """Map a requested model name to a wrapper family.
-
-    Any model string containing ``kimi`` (case-insensitive) belongs to the
-    kimi family; everything else — including empty/None — defaults to the
-    glm family.
-    """
-    if "kimi" in str(model or "").lower():
-        return MODEL_FAMILY_KIMI
-    return MODEL_FAMILY_GLM
-
 
 def _local_bin_claude_glm_path() -> Path:
     return Path.home() / ".local" / "bin" / "claude-glm"
 
 
-def _local_bin_claude_kimi_path() -> Path:
-    return Path.home() / ".local" / "bin" / "claude-kimi"
-
-
-def _resolve_glm_binary() -> Optional[str]:
+def resolve_claude_binary() -> Optional[str]:
+    """Return the wrapper path every run uses, whatever its model, or None."""
     try:
         override = os.environ.get("CLAUDE_GLM_BIN")
         if override:
@@ -184,52 +159,6 @@ def _resolve_glm_binary() -> Optional[str]:
     except Exception:
         pass
     return None
-
-
-def _resolve_kimi_binary() -> Optional[str]:
-    try:
-        override = os.environ.get("CLAUDE_KIMI_BIN")
-        if override:
-            override_path = Path(override).expanduser()
-            if override_path.is_file() and os.access(override_path, os.X_OK):
-                return str(override_path)
-
-        local = _local_bin_claude_kimi_path()
-        if local.is_file() and os.access(local, os.X_OK):
-            return str(local)
-
-        found = shutil.which("claude-kimi")
-        if found:
-            return found
-    except Exception:
-        pass
-    # Deliberately NO fallback to the GLM wrapper or bare claude: silently
-    # routing a kimi request to another provider would run the wrong model.
-    return None
-
-
-def resolve_claude_binary(model: str | None = None) -> Optional[str]:
-    """Return the Claude Code wrapper path for ``model``'s family, or None.
-
-    The ``model`` name picks the lane via ``classify_model_family``; with no
-    model (or any non-kimi model) this resolves the GLM wrapper exactly as
-    before.
-
-    GLM search order:
-    1. ``CLAUDE_GLM_BIN`` env override (must be an executable file).
-    2. ``~/.local/bin/claude-glm``.
-    3. ``claude-glm`` on PATH.
-    4. bare ``claude`` on PATH.
-
-    Kimi search order (returns None when nothing resolves — never falls
-    back to the GLM wrapper or bare ``claude``):
-    1. ``CLAUDE_KIMI_BIN`` env override (must be an executable file).
-    2. ``~/.local/bin/claude-kimi``.
-    3. ``claude-kimi`` on PATH.
-    """
-    if classify_model_family(model) == MODEL_FAMILY_KIMI:
-        return _resolve_kimi_binary()
-    return _resolve_glm_binary()
 
 
 def check_claude_agent_requirements() -> bool:
@@ -557,16 +486,17 @@ def delegate_claude_agent(
 ) -> str:
     """Delegate one dev task to the Claude Code CLI.
 
-    Uniform delegation lifecycle: an explicit ``background`` argument decides
-    the mode exactly as written — ``false`` blocks until the CLI exits and
-    returns the run's result inline; ``true`` first checks the session can
-    receive a late completion (failing clearly, starting nothing, when it
-    cannot) and otherwise returns the shared acceptance envelope, with the
-    terminal result later re-entering the conversation through the completion
-    rail. The model-facing OMITTED case resolves one level up
-    (``_handle_delegate_claude_agent`` → ``resolve_background_arg``): async
-    where the session supports late delivery, blocking otherwise. Direct
-    Python callers keep the blocking default of this signature.
+    Uniform delegation lifecycle: an explicit ``background`` argument from an
+    INTERNAL caller decides the mode exactly as written — ``false`` blocks
+    until the CLI exits and returns the run's result inline; ``true`` first
+    checks the session can receive a late completion (failing clearly,
+    starting nothing, when it cannot) and otherwise returns the shared
+    acceptance envelope, with the terminal result later re-entering the
+    conversation through the completion rail. The MODEL-facing call has no
+    ``background`` parameter: the mode is derived from the session one level
+    up (``_handle_delegate_claude_agent`` → ``resolve_work_start_background``)
+    — async where the session supports late delivery, blocking otherwise.
+    Direct Python callers keep the blocking default of this signature.
 
     The hidden ``session_id``/``tool_call_id`` pair the gateway supplies
     keys the spawn correlation receipt (see ``_spawn_on_spawn``); it is
@@ -668,23 +598,14 @@ def delegate_claude_agent(
         goal_brief_path = str(brief_path)
 
     model_name = str(model or "").strip()
-    binary = resolve_claude_binary(model_name)
+    binary = resolve_claude_binary()
     if not binary:
-        if classify_model_family(model_name) == MODEL_FAMILY_KIMI:
-            wrapper_error = (
-                "Claude Code (Kimi) wrapper binary not found. Install the "
-                "`claude-kimi` wrapper at ~/.local/bin/claude-kimi (or set "
-                "CLAUDE_KIMI_BIN), or place `claude-kimi` on PATH."
-            )
-        else:
-            wrapper_error = (
+        return _make_result(
+            success=False, error=(
                 "Claude Code (GLM) wrapper binary not found. Install the "
                 "`claude-glm` wrapper at ~/.local/bin/claude-glm (or set "
                 "CLAUDE_GLM_BIN), or place `claude-glm`/`claude` on PATH."
             )
-        return _make_result(
-            success=False,
-            error=wrapper_error,
         )
 
     clamped_timeout = _clamp_timeout_seconds(timeout_seconds)
@@ -957,6 +878,7 @@ def _dispatch_claude_background(
         dispatch_background_delegation,
         record_spawn_log_path,
     )
+    from tools import workstart_bridge
 
     # Pre-minted handle: the spawn hook below can merge the run's log path
     # into THIS delegation's durable row the moment the CLI's log file is
@@ -1040,10 +962,8 @@ def _dispatch_claude_background(
             logger.debug("claude background interrupt failed", exc_info=True)
 
     try:
-        from tools.delegate_tool import _get_max_async_children
         from tools.session_context import get_current_session_key
-    except Exception:  # pragma: no cover — both always importable in-tree
-        _get_max_async_children = None
+    except Exception:  # pragma: no cover — always importable in-tree
         get_current_session_key = None
 
     session_key = ""
@@ -1059,8 +979,6 @@ def _dispatch_claude_background(
     except Exception:
         parent_session_id = None
 
-    max_children = _get_max_async_children() if _get_max_async_children else 3
-
     dispatch = dispatch_background_delegation(
         tool="delegate_claude_agent",
         result_kind=RESULT_KIND_CLI_AGENT,
@@ -1071,24 +989,18 @@ def _dispatch_claude_background(
         interrupt_fn=_interrupt,
         session_key=session_key,
         parent_session_id=parent_session_id,
-        max_async_children=max_children,
         startup_evidence=evidence,
         model=model_name or None,
-        note=(
-            "The Claude Code run is underway in the background. You and the "
-            "user can keep working; its result re-enters the conversation as "
-            "a new message when the run finishes. Do not wait or poll — just "
-            "continue."
-        ),
+        note=workstart_bridge.claude_acceptance_note(),
         control_hint=(
-            "The run streams to a JSONL log under the Hermes home directory; "
+            "The run streams to a JSONL log under the Mesmer home directory; "
             "its path is delivered with the result."
         ),
     )
 
     if dispatch.get("status") != "dispatched":
-        # Capacity unavailable — the runner never started, so the subprocess
-        # was never spawned. Fail clearly rather than silently running inline.
+        # The runner never started, so the subprocess was never spawned.
+        # Fail clearly rather than silently running inline.
         logger.info(
             "delegate_claude_agent: background dispatch rejected (%s); "
             "no work started.",
@@ -1096,15 +1008,8 @@ def _dispatch_claude_background(
         )
         return _make_result(
             success=False,
-            error=(
-                "background=true was rejected and NO WORK WAS STARTED: "
-                + str(
-                    dispatch.get(
-                        "error", "the background delegation pool is at capacity"
-                    )
-                )
-                + " Omit `background` (or pass background=false) to run the "
-                "task in the foreground this turn instead."
+            error=workstart_bridge.claude_rejection_error(
+                str(dispatch.get("error") or "")
             ),
         )
 
@@ -1131,11 +1036,9 @@ DELEGATE_CLAUDE_AGENT_SCHEMA = {
         "is the exception. "
         "Delegate a software development task to the Claude Code CLI running "
         "against a coding-model wrapper: GLM (z.ai coding plan) via the local "
-        "claude-glm wrapper for general long-running tasks, or Kimi K3 via "
-        "the claude-kimi wrapper when Kimi is the target writer (request a "
-        "model containing 'kimi'). The CLI performs code edits, terminal "
+        "claude-glm wrapper. The CLI performs code edits, terminal "
         "commands, and multi-step dev work inside the specified repository "
-        "directory. Stdout is captured as JSON in a log under the Hermes "
+        "directory. Stdout is captured as JSON in a log under the Mesmer "
         "home directory. Available only when the relevant wrapper binary is "
         "installed."
     ),
@@ -1164,9 +1067,7 @@ DELEGATE_CLAUDE_AGENT_SCHEMA = {
             "model": {
                 "type": "string",
                 "description": (
-                    "Model to use for the run. Models containing 'kimi' "
-                    "route to the claude-kimi wrapper; otherwise the run "
-                    "goes via the claude-glm wrapper. Omit to use the "
+                    "Model to use for the run. Omit to use the "
                     "claude-glm wrapper's pinned model."
                 ),
             },
@@ -1175,8 +1076,8 @@ DELEGATE_CLAUDE_AGENT_SCHEMA = {
                 "description": (
                     f"Maximum wall-clock seconds before the run is terminated. "
                     f"0 (default) means no limit at all — a quiet run is never "
-                    f"killed for silence. Positive values clamp to "
-                    f"{MIN_TIMEOUT_SECONDS}–{MAX_TIMEOUT_SECONDS}."
+                    f"killed for silence. A positive value is honored as given "
+                    f"(minimum {MIN_TIMEOUT_SECONDS}); there is no upper cap."
                 ),
                 "default": DEFAULT_TIMEOUT_SECONDS,
             },
@@ -1196,29 +1097,6 @@ DELEGATE_CLAUDE_AGENT_SCHEMA = {
                 "default": DEFAULT_PERMISSION_MODE,
                 "enum": list(_ALLOWED_PERMISSION_MODES),
             },
-            "background": {
-                "type": "boolean",
-                # No static "default": the omitted-arg behavior is
-                # capability-conditional (see resolve_background_arg), so a
-                # plain schema default would lie on half the sessions.
-                "description": (
-                    "Delivery mode for this run. Omitted: runs in the "
-                    "background and the result is delivered later — the call "
-                    "returns a handle immediately and the terminal result "
-                    "re-enters the conversation as a new message when the "
-                    "run finishes; on sessions that cannot receive a late "
-                    "completion (one-shot runs, cron jobs, workers, "
-                    "stateless HTTP endpoints) an omitted argument instead "
-                    "blocks to completion and returns the final report "
-                    "inline this turn. Configuring "
-                    "delegation.default_background=false restores blocking "
-                    "for omitted arguments on every session. false: always "
-                    "block inline this "
-                    "turn. true: detach; rejected up front — with no work "
-                    "started — on sessions that cannot receive a late "
-                    "completion."
-                ),
-            },
         },
         "required": ["task", "workdir"],
     },
@@ -1226,8 +1104,18 @@ DELEGATE_CLAUDE_AGENT_SCHEMA = {
 
 
 def _handle_delegate_claude_agent(args, **kw):
-    from tools.async_delegation import resolve_background_arg
+    from tools.async_delegation import resolve_work_start_background
 
+    # No public ``background`` parameter: a value in MODEL args (replayed
+    # transcript, stale cached schema) is NOT honored. An internal caller may
+    # pin the mode through the trusted kwarg channel (registry dispatch never
+    # populates it from model input); anything else derives from the session.
+    raw_background = kw.get("background")
+    background = (
+        resolve_work_start_background()
+        if raw_background is None
+        else is_truthy_value(raw_background)
+    )
     return delegate_claude_agent(
         task=args.get("task", ""),
         workdir=args.get("workdir", ""),
@@ -1236,7 +1124,7 @@ def _handle_delegate_claude_agent(args, **kw):
         allowed_tools=args.get("allowed_tools", DEFAULT_ALLOWED_TOOLS),
         permission_mode=args.get("permission_mode", DEFAULT_PERMISSION_MODE),
         task_id=kw.get("task_id"),
-        background=resolve_background_arg(args),
+        background=background,
         session_id=kw.get("session_id"),
         tool_call_id=kw.get("tool_call_id"),
         system_prompt_file=args.get("system_prompt_file"),

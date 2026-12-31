@@ -16,10 +16,13 @@ from typing import Any, Dict, Optional
 from gateway.config import Platform, PlatformConfig
 from gateway.overlap_restart import overlap_attachment
 from gateway.platforms.base import SendResult
-from gateway.platforms.event import MessageEvent
+from gateway.platforms.event import (
+    MessageEvent, ProcessingOutcome, awaits_turn, settle_replay_completion, turn_constraint)
 from hermes_constants import get_hermes_home
 from plugins.platforms.discord.hub import default_socket_path
-from plugins.platforms.discord.hub_client import DiscordHubClientAdapter
+from plugins.platforms.discord.hub_client import (
+    DiscordHubClientAdapter, HubControlClientMixin, ack_hub_delivery,
+)
 from plugins.platforms.matrix.adapter import MatrixAdapter
 
 logger = logging.getLogger(__name__)
@@ -41,9 +44,10 @@ _MATRIX_SCOPE_KEYS = (
 )
 
 
-class MatrixHubClientAdapter(MatrixAdapter):
+class MatrixHubClientAdapter(HubControlClientMixin, MatrixAdapter):
     """Keep prompt/session state locally; never open Matrix sync or crypto locally."""
 
+    _hub_label = "Matrix hub"
     supports_overlap_restart = True
     # Read by gateway.overlap_restart.handoff_overlap_event: how long a
     # draining predecessor keeps retrying a hub-parked handoff before the
@@ -247,7 +251,7 @@ class MatrixHubClientAdapter(MatrixAdapter):
                     logger.exception("[%s] Could not report Matrix hub disconnect", self.name)
 
     async def handle_message(self, event: MessageEvent) -> None:
-        """Claim locally-started turns without losing process-local replay callbacks."""
+        """Claim locally-started turns; the hub's receipt settles a result it routes elsewhere."""
         if getattr(event, "_hub_delivered", False) is True:
             await super().handle_message(event)
             return
@@ -261,13 +265,17 @@ class MatrixHubClientAdapter(MatrixAdapter):
                 return
             owner = registration.get("owner")
             if owner != self._generation_id:
-                if owner and not callable(getattr(event, "_gateway_replay_completion", None)):
+                # A background result goes only from a stopping gateway to its successor, never back.
+                if owner and not turn_constraint(event, "local_only") and (
+                        not awaits_turn(event) or getattr(self.gateway_runner, "_draining", False)):
                     record = serialize_drain_event(session_key, event)
                     generation = await self._call("route", {
                         "session_key": session_key,
                         "record": record,
                     })
                     event._gateway_accepted = generation is not None
+                    if event._gateway_accepted:
+                        settle_replay_completion(event, ProcessingOutcome.SUCCESS)
                 return
             version = registration.get("version")
             if version is None:
@@ -290,6 +298,9 @@ class MatrixHubClientAdapter(MatrixAdapter):
     async def _receive_event(self, message: Dict[str, Any]) -> None:
         from gateway.run_drain_queue import deserialize_drain_event
 
+        accepted = False
+        session_key = ""
+        version = None
         try:
             record = message["record"]
             session_key = str(message.get("session_key") or record.get("session_key") or "")
@@ -297,6 +308,9 @@ class MatrixHubClientAdapter(MatrixAdapter):
             if session_key and version is not None:
                 self._session_versions[session_key] = int(version)
             _session_key, event = deserialize_drain_event(record)
+            # The version stamped on THIS event's delivery: the handoff fence
+            # keys on it so a stale session-version cache cannot wedge routing.
+            event._hub_version = int(version) if version is not None else None
             event._hub_delivered = True
             event._hub_handoffs = list(record.get("_matrix_hub_version_handoffs") or [])
             # Restart-resume (router-set, owner-change turn only): the gateway
@@ -309,47 +323,27 @@ class MatrixHubClientAdapter(MatrixAdapter):
                     "pid": os.getpid(),
                 }
             await self.handle_message(event)
+            accepted = bool(getattr(event, "_gateway_accepted", False))
         except Exception:
             logger.exception("[%s] Could not admit Matrix hub event", self.name)
+        # Same admission receipt as the Discord hub client: the hub's own
+        # write result is ambiguous on a failed write/drain, so a retained
+        # copy must be dropped once this generation took the event.
+        if accepted and version is not None:
+            await ack_hub_delivery(self, "Matrix hub", session_key, version)
 
-    async def _receive_control(self, message: Dict[str, Any]) -> None:
-        try:
-            method = message.get("method")
-            params = message.get("params") or {}
-            if method == "restart_request":
-                response = {
-                    "type": "control_result", "id": message.get("id"),
-                    "result": await self._restart_request_control(params),
-                }
-                if self._writer is not None:
-                    async with self._write_lock:
-                        self._writer.write((json.dumps(response, separators=(",", ":")) + "\n").encode())
-                        await self._writer.drain()
-                return
-            if method != "matrix_reaction":
-                raise ValueError("unknown Matrix hub control method")
-            event = SimpleNamespace(**(params.get("event") or {}))
-            await MatrixAdapter._on_reaction(self, event)
-            content = getattr(event, "content", {})
-            relates_to = (content.get("m.relates_to", {}) if isinstance(content, dict)
-                          else getattr(content, "relates_to", {}))
-            prompt_event_id = (relates_to.get("event_id", "") if isinstance(relates_to, dict)
-                               else str(getattr(relates_to, "event_id", "") or ""))
-            registries = (
-                self._model_picker_prompts_by_event,
-                self._choice_picker_prompts_by_event,
-            )
-            response = {
-                "type": "control_result", "id": message.get("id"),
-                "result": {"prompt_pending": any(
-                    prompt_event_id in registry for registry in registries)},
-            }
-        except Exception as exc:
-            response = {"type": "control_result", "id": message.get("id"), "error": str(exc)}
-        if self._writer is not None:
-            async with self._write_lock:
-                self._writer.write((json.dumps(response, separators=(",", ":")) + "\n").encode())
-                await self._writer.drain()
+    async def _platform_control(self, method: Any, params: Dict[str, Any]) -> Any:
+        if method != "matrix_reaction":
+            return await super()._platform_control(method, params)
+        event = SimpleNamespace(**(params.get("event") or {}))
+        await MatrixAdapter._on_reaction(self, event)
+        content = getattr(event, "content", {})
+        relates_to = (content.get("m.relates_to", {}) if isinstance(content, dict)
+                      else getattr(content, "relates_to", {}))
+        prompt_event_id = (relates_to.get("event_id", "") if isinstance(relates_to, dict)
+                           else str(getattr(relates_to, "event_id", "") or ""))
+        registries = (self._model_picker_prompts_by_event, self._choice_picker_prompts_by_event)
+        return {"prompt_pending": any(prompt_event_id in registry for registry in registries)}
 
     def _schedule_ownership_release(self, session_key: str) -> None:
         version = self._session_versions.get(session_key, 0)
@@ -409,6 +403,9 @@ class MatrixHubClientAdapter(MatrixAdapter):
         """Return an event to the hub; only an accepted RPC transfers its outcome."""
         from gateway.run_drain_queue import serialize_drain_event
 
+        if turn_constraint(event, "local_only"):
+            return False
+
         try:
             record = serialize_drain_event(session_key, event)
             handoffs = list(getattr(event, "_hub_handoffs", None) or [])
@@ -417,6 +414,7 @@ class MatrixHubClientAdapter(MatrixAdapter):
             accepted = await self._call("handoff", {
                 "session_key": session_key,
                 "version": self._session_versions.get(session_key, 0),
+                "event_version": getattr(event, "_hub_version", None),
                 "record": record,
                 "target_pid": target_pid,
             })

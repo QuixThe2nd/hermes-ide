@@ -90,22 +90,34 @@ def _set_cron_session_title(session_db, session_id, base_title):
         return deduped
 
 
-def _fallback_chain_phrase() -> str:
+def _fallback_chain_phrase(error_text: str = "") -> str:
     """Backup-provider clause for a provider-failure notice: "the backups failed too" vs "none
     configured" (most installs). Fails open to the former if config can't be read — never crash
-    delivery.
+    delivery. When the error body itself reports a proxy-side fallback chain that also failed,
+    "none configured" is a lie: the route AND its fallbacks were all unavailable
+    (the 2026-12-19 'belt reminder' incident). The 3-way decision lives in
+    ``scheduler_failure_copy.backup_phrase`` (Go-twin contract); this is the IO wrapper.
     """
+    from cron.scheduler_failure_copy import backup_phrase, proxy_fallback_chain_exhausted
+
+    if error_text and proxy_fallback_chain_exhausted(error_text):
+        return backup_phrase(True, True)
     try:
         cfg = load_config() or {}
-        chain = get_fallback_chain(cfg)
+        chain_configured = bool(get_fallback_chain(cfg))
     except Exception:
-        return "No backup provider succeeded either."
-    if chain:
-        return "No backup provider succeeded either."
-    return (
-        "No backup provider is configured — add one with `hermes fallback add`, "
-        "or set a cron-wide default via `cron.model` + `cron.model_provider` in config.yaml."
-    )
+        chain_configured = True
+    return backup_phrase(False, chain_configured)
+
+
+def _job_will_run_again(job: dict) -> bool:
+    """Whether another scheduled firing follows THIS run — the rerun promise in the failure
+    notice must not lie to one-shots whose schedule is finished (#5439eadb5ef9 incident)."""
+    from cron.scheduler_failure_copy import will_run_again
+
+    schedule = job.get("schedule") if isinstance(job.get("schedule"), dict) else {}
+    repeat = job.get("repeat") if isinstance(job.get("repeat"), dict) else {}
+    return will_run_again(schedule.get("kind"), repeat.get("times"), repeat.get("completed"))
 
 
 def _failure_streak_nudge(job: dict) -> str:
@@ -249,7 +261,7 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
     ``classify_api_error`` verdict and the copy table in ``scheduler_failure_copy``."""
     from cron.scheduler_failure_copy import (
         classify_cron_failure_reason, generic_failure_notice, inactivity_notice,
-        provider_failure_notice, script_timeout_notice)
+        provider_failure_notice, proxy_fallback_chain_exhausted, script_timeout_notice)
 
     job_name = job.get("name") or job.get("id") or "cron job"
     job_id = job.get("id") or job_name
@@ -275,7 +287,9 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
     if not job.get("no_agent"):
         notice = provider_failure_notice(
             job_name, job_id, classify_cron_failure_reason(text),
-            backup_provider_phrase=_fallback_chain_phrase())
+            backup_provider_phrase=_fallback_chain_phrase(text),
+            will_run_again=_job_will_run_again(job),
+            chain_exhausted=proxy_fallback_chain_exhausted(text))
         if notice is not None:
             return notice
 
@@ -1522,7 +1536,7 @@ def _blocked_config_result(job_id: str, job_name: str, _pf_reason: str) -> tuple
         "The pre-run configuration check found a problem, so the agent did not run "
         "(nothing was charged).\n\n"
         f"**Reason:** {_pf_reason}\n\n"
-        "Hermes tries again at the next scheduled time and clears this state on the first healthy "
+        "Mesmer tries again at the next scheduled time and clears this state on the first healthy "
         "run; this alert is not repeated. Check with `hermes cron doctor`. Set `cron.preflight: "
         "false` in config.yaml to disable this check."
     )
@@ -3932,7 +3946,7 @@ from cron.scheduler_tick import tick  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
-# Fork-only ``thread:`` deliver-token helpers (hermes-ide). Upstream's Sep 2026
+# Fork-only ``thread:`` deliver-token helpers (Mesmer). Upstream's Sep 2026
 # decomposition of this module did not carry them; restored here so
 # ``from cron.scheduler import _parse_thread_deliver_token`` (and friends, see
 # tests/cron/test_cron_deliver_thread_autocreate.py) keeps resolving. The

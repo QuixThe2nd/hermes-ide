@@ -69,7 +69,7 @@ CONFIGURABLE_TOOLSETS = [
     ("connections",     "🔌 Connections",               "remote connector tools and account authorization"),
     ("clarify",         "❓ Clarifying Questions",      "clarify"),
     ("delegation",      "👥 Task Delegation",           "delegate_agent"),
-    ("moa",             "🧠 Mixture of Agents",        "moa_ask, moa_debate"),
+    ("moa",             "🧠 Mixture of Experts (MoE)", "delegate_moe_answerers, delegate_moe_debaters"),
     ("cronjob",         "⏰ Cron Jobs",                 "create/list/update/pause/resume/run, with optional attached skills"),
     ("discord",         "💬 Discord (read/participate)", "fetch messages, search members, create thread"),
     ("discord_admin",   "🛡️  Discord Server Admin",    "list channels/roles, pin, assign roles"),
@@ -265,7 +265,7 @@ TOOL_CATEGORIES = {
     "x_search": {
         "name": "X (Twitter) Search", "setup_title": "Select xAI Credential Source",
         "setup_note": (
-            "Hermes routes X searches through xAI's built-in x_search Responses tool for read-only public X "
+            "Mesmer routes X searches through xAI's built-in x_search Responses tool for read-only public X "
             "discovery. Use the xurl skill for authenticated X API reads and account actions. Both credential "
             "sources hit the same https://api.x.ai/v1/responses endpoint — pick whichever you already have. "
             "SuperGrok OAuth is preferred when both are set (uses your subscription quota instead of API spend)."
@@ -631,6 +631,14 @@ def _recover_platform_native_toolsets(enabled_toolsets: Set[str], platform: str,
         # of a non-configurable toolset whose authored tools the composite lists.
         ts_tools = set(resolve_toolset(ts_key, include_registry=False))
         if not ts_tools or not ts_tools <= platform_tool_universe or ts_tools <= configurable_tool_universe:
+            continue
+        # A rider (browser_vault → browser) reaches a session only through its parent's
+        # presence, so it may be recovered only when the parent's tools are already
+        # claimed. On the fail-closed branch (an explicit list of only unknown names)
+        # nothing is claimed, and recovering the rider as a standalone platform-native
+        # toolset would grant its tools from a list that granted nothing.
+        rides_with = ts_def.get("rides_with") or ()
+        if rides_with and not any(set(resolve_toolset(parent)) <= claimed for parent in rides_with):
             continue
         if not ts_tools <= claimed:
             enabled_toolsets.add(ts_key)
@@ -1054,7 +1062,7 @@ def tools_command(args=None, first_install: bool = False, config: dict = None):
     if getattr(args, "summary", False):
         _print_tools_summary(config, enabled_platforms)
         return
-    print(color("☤ Hermes Tool Configuration", Colors.CYAN, Colors.BOLD))
+    print(color("☤ Mesmer Tool Configuration", Colors.CYAN, Colors.BOLD))
     print(color("  Enable or disable tools per platform.", Colors.DIM))
     print(color("  Tools that need API keys will be configured when enabled.", Colors.DIM))
     print(color("  Guide: https://hermes-agent.nousresearch.com/docs/user-guide/features/tools", Colors.DIM))

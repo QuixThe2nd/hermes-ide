@@ -27,7 +27,7 @@ gateway:
     set_global_save_failed:    "🧠 ✓ Akıl yürütme gücü `{effort}` olarak ayarlandı (yalnızca bu oturum — yapılandırma kaydedilemedi)\n_(sonraki mesajda etkili)_"
     set_session:               "🧠 ✓ Akıl yürütme gücü `{effort}` olarak ayarlandı (yalnızca bu oturum — kalıcı yapmak için `--global` ekleyin)\n_(sonraki mesajda etkili)_"
 
-  draining:         "⏳ {count} aktif ajanın duraklaması isteniyor, ardından yeniden başlatılıyor..."
+  draining:         "♻ Gateway yeniden başlatılıyor..."
   goal_cleared:     "✓ Hedef temizlendi."
   no_active_goal:   "Aktif hedef yok."
   config_read_failed: "⚠️ config.yaml okunamadı: {error}"
@@ -92,7 +92,7 @@ gateway:
     header:                "**Hata ayıklama raporu yüklendi:**"
     auto_delete:           "⏱ Paste'ler 6 saat içinde otomatik olarak silinecek."
     full_logs_hint:        "Tam günlük yüklemeleri için CLI'dan `hermes debug share` kullanın."
-    share_hint:            "Destek için bu bağlantıları Hermes ekibiyle paylaşın."
+    share_hint:            "Destek için bu bağlantıları Mesmer ekibiyle paylaşın."
 
   goal:
     unavailable:           "Bu oturumda hedefler kullanılamıyor."
@@ -104,7 +104,7 @@ gateway:
     set:                   "⊙ Hedef ayarlandı ({budget} turluk bütçe): {goal}\nHedef tamamlanana, siz duraklatana/temizleyene veya bütçe tükenene kadar çalışmaya devam edeceğim.\nKontroller: /goal status · /goal pause · /goal resume · /goal clear"
 
   help:
-    header:                "📖 **Hermes Komutları**\n"
+    header:                "📖 **Mesmer Komutları**\n"
     skill_header:          "\n⚡ **Skill Komutları** ({count} aktif):"
     more_use_commands:     "\n... ve {count} tane daha. Tam sayfalı liste için `/commands` kullanın."
 
@@ -146,9 +146,16 @@ gateway:
     title_empty_untitled:  "\n⚠️ Temizlik sonrası başlık boş — oturum başlıksız başlatıldı."
     tip:                   "\n✦ İpucu: {tip}"
 
+  incognito:
+    status_on:             "🕵️ Bu oturum gizli (incognito): harici bellek çağrısı, kuyruktaki ön getirme, tamamlanan turların saklanması ve sınırsız geçmiş geri doldurma devre dışı bırakıldı."
+    status_off:            "Bu oturum gizli değil. Yeni bir gizli oturum başlatmak için /incognito kullan."
+    note:                  "🕵️ Gizli oturum: harici bellek yok, önceki geçmiş yok. /new normal bir oturum başlatır."
+    write_failed:          "⚠️ Yeni oturum başlatıldı ancak gizlilik bayrağı kalıcı olarak kaydedilemedi — bu oturum gizli DEĞİL. Lütfen tekrar dene."
+
   restart:
     in_progress:           "⏳ Gateway yeniden başlatma zaten sürüyor..."
     restarting:            "♻ Gateway yeniden başlatılıyor. 60 saniye içinde bildirim almazsanız konsoldan `hermes gateway restart` ile yeniden başlatın."
+    forwarded:            "♻ Gateway yeniden başlatması en yeni nesle iletildi (PID {pid})..."
 
   resume:
     db_unavailable:        "Oturum veritabanı kullanılamıyor."
@@ -156,7 +163,7 @@ gateway:
 Use quotes around titles with spaces, for example: `/resume \"Project A Plan\"`."
     matrix_no_named_sessions: "No named sessions found for this Matrix room.
 Use `/title My Session` to name the current room session, `/resume --all` to list all Matrix sessions, or `/resume --cross-room <session name>` to explicitly cross room boundaries."
-    matrix_blocked_no_origin: "⚠️ Matrix /resume blocked: this named session has no recorded room origin, so Hermes will not resume it inside the current room by default. Use `/resume --cross-room {name}` if you intentionally want to cross room boundaries."
+    matrix_blocked_no_origin: "⚠️ Matrix /resume blocked: this named session has no recorded room origin, so Mesmer will not resume it inside the current room by default. Use `/resume --cross-room {name}` if you intentionally want to cross room boundaries."
     matrix_blocked_other_room: "⚠️ Matrix /resume blocked: that session belongs to a different Matrix room ({room}). Use `/resume --cross-room {name}` if you intentionally want to resume it here."
     matrix_cross_room_success: "⚠️ Cross-room resume: resumed **{title}** inside Matrix room **{room}**.
 Future messages in this room will use that transcript until `/reset` or another `/resume`.{msg_part}"
@@ -212,6 +219,15 @@ Future messages in this room will use that transcript until `/reset` or another 
 **Etkin modüller:** {modules_count}/5
 Mevcut bildirim kanalları asla üzerine yazılmaz.
 Yeniden eşitleme en fazla saatte bir otomatik çalışır."
+
+  set_notify:
+    save_failed:           "Bildirim kanalı kaydedilemedi: {error}"
+    success:               "✅ Gateway yaşam döngüsü bildirimleri **{name}** olarak ayarlandı (ID: {chat_id}).\nGateway kapanma/başlatma duyuruları buraya gönderilecek."
+
+  clear_notify:
+    failed:                "Bildirim kanalı temizlenemedi: {error}"
+    success:               "✅ Bildirim kanalı temizlendi.\nBir bildirim kanalı ayarlanana kadar gateway yaşam döngüsü duyuruları atlanır."
+
   context:
     header:                "🧠 **Context Window**"
     model:                 "Model: `{model}`"
@@ -232,7 +248,7 @@ Yeniden eşitleme en fazla saatte bir otomatik çalışır."
     no_data:               "No context data available yet. Send a message to start a session."
 
   status:
-    header:                "📊 **Hermes Gateway Durumu**"
+    header:                "📊 **Mesmer Gateway Durumu**"
     matrix_scope_header:   "**Matrix scope:**"
     matrix_scope_room:     "  room: {room}"
     matrix_scope_room_id:  "  room_id: {room_id}"
@@ -278,9 +294,9 @@ Yeniden eşitleme en fazla saatte bir otomatik çalışır."
   update:
     platform_not_messaging:  "✗ /update yalnızca mesajlaşma platformlarında kullanılabilir. Terminalden `hermes update` komutunu çalıştırın."
     not_git_repo:            "✗ Git deposu değil — güncellenemiyor."
-    hermes_cmd_not_found:    "✗ `hermes` komutu bulunamadı. Hermes çalışıyor, ancak güncelleme komutu yürütülebilir dosyayı PATH'te veya mevcut Python yorumlayıcısı aracılığıyla bulamadı. Terminalde `hermes update` komutunu manuel olarak çalıştırmayı deneyin."
+    hermes_cmd_not_found:    "✗ `hermes` komutu bulunamadı. Mesmer çalışıyor, ancak güncelleme komutu yürütülebilir dosyayı PATH'te veya mevcut Python yorumlayıcısı aracılığıyla bulamadı. Terminalde `hermes update` komutunu manuel olarak çalıştırmayı deneyin."
     start_failed:            "✗ Güncelleme başlatılamadı: {error}"
-    starting:                "☤ Hermes güncellemesi başlatılıyor… İlerlemeyi buraya akıtacağım."
+    starting:                "☤ Mesmer güncellemesi başlatılıyor… İlerlemeyi buraya akıtacağım."
 
   verbose:
     not_enabled:           "`/verbose` komutu mesajlaşma platformlarında etkin değil.\n\n`config.yaml` içinde etkinleştirin:\n```yaml\ndisplay:\n  tool_progress_command: true\n```"
@@ -289,6 +305,8 @@ Yeniden eşitleme en fazla saatte bir otomatik çalışır."
     mode_all:              "⚙️ Araç ilerlemesi: **ALL** — her araç çağrısı gösterilir (önizleme uzunluğu: `display.tool_preview_length`, varsayılan 40)."
     mode_verbose:          "⚙️ Araç ilerlemesi: **VERBOSE** — her araç çağrısı tüm argümanlarıyla gösterilir."
     mode_log:              "⚙️ Araç ilerlemesi: **LOG** — sohbette sessiz; araç çağrıları ~/.hermes/logs/tool_calls.log dosyasına yazılır."
+    mode_compact:          "⚙️ Araç ilerlemesi: **COMPACT** — araç başına tek satır: `name({full JSON args})`."
+    mode_describe:         "⚙️ Araç ilerlemesi: **DESCRIBE** — ham komut/kod yerine her araç çağrısının ne için olduğunu söyleyen tek kısa satır."
     saved_suffix:          "_(**{platform}** için kaydedildi — sonraki mesajda geçerli olur)_"
     save_failed:           "_(yapılandırmaya kaydedilemedi: {error})_"
 

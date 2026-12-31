@@ -165,8 +165,8 @@ def _read_background_work_count() -> int:
 
 
 def _read_background_delegations_count() -> int:
-    """Live async delegation UNITS (pool slots): a batch counts ONE regardless of fan-out width, so
-    operators see slot pressure (vs ``max_concurrent_children``) alongside ``background_work``."""
+    """Live async delegation UNITS: a batch counts ONE regardless of fan-out width, alongside
+    ``background_work``."""
     return _count("background-delegations count failed", "tools.async_delegation", lambda m: m.active_count())
 
 

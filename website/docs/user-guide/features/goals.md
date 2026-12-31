@@ -1,33 +1,37 @@
 ---
 sidebar_position: 16
 title: "Persistent Goals"
-description: "Automatic standing goals: task-like messages start the loop, and Hermes keeps working across turns until it's done. Our take on the Ralph loop."
+description: "Automatic standing goals: task-like messages set a goal, and Mesmer checks after each turn whether what you asked for was delivered. Our take on the Ralph loop."
 ---
 
 # Persistent Goals (auto-goal)
 
-A standing goal gives Hermes an objective that survives across turns. Every
+A standing goal gives Mesmer an objective that survives across turns. Every
 eligible message is classified by a Jev Decisions model
-(`jev-1.14.0` via the litellm proxy): task-like messages **start a goal
+(`jev-preview` via the litellm proxy): task-like messages **start a goal
 automatically**, follow-up task messages extend it, approvals resume a paused
 loop, and chases reopen work that finished or stalled. A retrospective pass
-reclassifies the completed exchange and can recover a task missed at arrival.
-After every turn a lightweight judge model checks whether the goal is
-satisfied by the assistant's last response; if not, Hermes feeds a
-continuation prompt back into the same session and keeps working — until the
-goal is achieved, you say "stop", or the turn budget runs out.
+reclassifies the completed exchange for comparison only; it never starts a goal.
+After every turn a [delivery check](#the-delivery-check-automatic-goals) asks
+whether your request was finished, whether Mesmer is waiting for you, and
+whether the rest is already running in the background. Only when all three
+answers are no does Mesmer continue by itself, once per message from you.
+
+The interactive CLI also has an explicit `/goal <text>` command. It keeps
+working across turns under an LLM judge until the goal is achieved or the turn
+budget runs out. Sections below say when they apply only to `/goal`.
 
 It's our take on the **Ralph loop**, directly inspired by
 [Codex CLI 0.128.0's `/goal`](https://github.com/openai/codex) by Eric Traut
 (OpenAI). The core idea — keep a goal alive across turns and don't stop until
 it's achieved — is theirs. The implementation here is independent and adapted
-to Hermes' architecture: goals start from what you already typed, not from a
+to Mesmer's architecture: goals start from what you already typed, not from a
 command.
 
 ## When it kicks in
 
-Auto-goal is for tasks where you want Hermes to iterate on its own without you
-re-prompting every turn:
+Auto-goal is for tasks where Mesmer should finish what you asked without you
+having to say "keep going":
 
 - "Fix every lint error in `src/` and verify `ruff check` passes"
 - "Port feature X from repo Y, including tests, and get CI green"
@@ -37,11 +41,9 @@ re-prompting every turn:
 The classifier labels messages that want a thing changed, produced, diagnosed,
 or found as **task** — including complaints ("why is tdarr down", "the error
 handling is spamming") — and messages that only want words ("what is X",
-"list the commands") as **chat**. Chat does not start a goal at arrival; a
-high-confidence retrospective `task` can recover a misclassification when no
-goal already exists. Tasks where the agent does one turn and stops simply
-finish; tasks where *you'd otherwise have to say "keep going" three times*
-are where the loop shines.
+"list the commands") as **chat**. Chat does not start a goal. Tasks the agent
+finishes in one turn simply finish; the goal matters when a reply stops short
+of what you asked for.
 
 ## Quick start
 
@@ -50,28 +52,28 @@ Nothing to enable — just send the task:
 ```
 You: why is tdarr down and can you get it back up
 
-Hermes: <starts diagnosing>
+Mesmer: <starts diagnosing>
 
-  🎯 Done when: tdarr is back up and verified serving
+  ↻ Continuing toward goal
 
-  ↻ Continuing toward goal (1/20): the cause is found but the fix is unverified.
+Mesmer: <applies the fix and checks that tdarr is serving>
+
+  ✓ Goal achieved
 ```
 
 What happened:
 
 1. **Your message was classified** (`task`, confidence ≥ 0.6) off-path, at
    message arrival — it never delays the reply.
-2. **At the end of the turn**, the goal is created with a drafted completion
-   contract and you get exactly one `🎯 Done when: …` line carrying the
-   contract's outcome — from an explicit `done when:` line in your message if
-   you wrote one, otherwise the drafted outcome (no line is posted when no
-   outcome could be drafted; the raw message is never echoed back as a
-   done-condition). A `stop_when` in the contract rides the same line as a
-   "stop and ask when" clause.
-3. **The judge runs** against the turn that just finished; if the goal isn't
-   met, a continuation prompt re-enters the session automatically.
-4. **The loop terminates** with `✓ Goal achieved`, `⏸ Goal paused — N/20
-   turns used`, or your own "stop".
+2. **At the end of the turn**, the goal is created from your own words. If you
+   typed a `done when:` line you also get one `🎯 Done when: …` line repeating
+   it; a typed `stop when:` rides the same line as a "stop and ask when"
+   clause. No model adds conditions you did not write.
+3. **The delivery check runs** against the turn that just finished. If nothing
+   is finished, waiting for you, or running in the background, a continuation
+   prompt re-enters the session automatically.
+4. **It ends** with `✓ Goal achieved`, your own "stop", or a silent pause when
+   Mesmer needs your answer or has already used its one follow-up turn.
 
 
 Low-confidence decisions and `chat` never start a goal in that classification
@@ -83,34 +85,33 @@ intent report below).
 
 | You say / do | What happens |
 |---|---|
-| a task-like message (no active goal) | Starts a goal + one `🎯 Done when:` line. |
-| a task-like message (goal active) | Appended to the active goal as an extra criterion. No second goal. |
-| "yeah", "merge", "go ahead" (goal paused) | Resumes the paused goal (budget reset). No papercut. With nothing paused, it starts a goal from the approval — contract drafted like any other start. |
+| a task-like message (no active goal) | Starts a goal in your own words, plus a `🎯 Done when:` line if you typed a completion condition. |
+| a task-like message (goal active) | Appended to the active goal as an extra criterion. No second goal. Allows one more follow-up turn. |
+| "yeah", "merge", "go ahead" (goal paused) | Resumes the paused goal and allows one more follow-up turn. No papercut. With nothing paused, it starts a goal from the approval. |
 | "status?", "so u done?", "it didnt work" | **Chase.** Reopens a goal that finished or paused within the last 30 minutes and appends `user says not done: <message>`; with no recent or active goal, the chase starts nothing — the normal reply answers it. |
 | "stop" | Pauses the active goal immediately and keeps the turn goal-free. |
 | "just answer" (anywhere in the message) | Skips goal machinery for that turn entirely. |
-| `done when: <condition>` (a line in your message) | Overrides the completion condition verbatim. |
-| `/subgoal <text>` | Append an extra criterion to the active goal. |
+| `done when: <condition>` (a line in your message) | Becomes the goal's completion condition verbatim. |
+| `/subgoal <text>` | Append an extra criterion to the active goal. Does not allow another follow-up turn. |
 
 Two safety rails:
 
 - **Group threads.** Only the session owner (the first human who started the
   conversation) or an explicitly configured gateway operator may start or
   reopen a goal. Anyone can talk; DMs are unaffected.
-- **Judge errors pause.** Two consecutive judge failures (malformed verdicts
-  or transport errors) pause the goal with a message pointing at the
-  `auxiliary.goal_judge` config instead of burning the budget on a broken judge.
+- **A failed check never continues.** If the delivery check is unavailable,
+  times out or answers in an unexpected shape, the goal pauses without a
+  message and no other model is asked. Your next approval or chase reopens it.
 
-The manual `/goal` slash command was removed when automatic creation landed;
-the goal machinery itself (judge, contracts, gates, wait barriers) is unchanged
-and still drives every loop. `/subgoal` remains a registered command.
+`/goal` works only in the interactive CLI and is not listed in `/help`; its
+judge, budget and wait barriers are unchanged. `/subgoal` is a registered
+command everywhere.
 
 ## Completion contracts
 
-A *vague* goal makes for vague judging — the judge can only check what you
-told it to want. A durable objective names **what done means, how to prove it,
-what not to break, what's in scope, and when to stop**. Hermes captures this
-as an optional **completion contract** attached to the goal:
+A durable objective names **what done means, how to prove it, what not to
+break, what's in scope, and when to stop**. Mesmer captures this as an optional
+**completion contract** attached to the goal:
 
 | Field | Meaning |
 |---|---|
@@ -118,25 +119,17 @@ as an optional **completion contract** attached to the goal:
 | `verification` | The specific test / command / artifact that *proves* the outcome. |
 | `constraints` | What must not change or regress. |
 | `boundaries` | Which files, dirs, tools, or systems are in scope. |
-| `stop_when` | The condition under which Hermes should stop and ask for input. |
+| `stop_when` | The condition under which Mesmer should stop and ask for input. |
 
-When a contract is set, both prompts change: the **continuation prompt** tells
-the agent to target the verification surface and respect the constraints, and
-the **judge prompt** decides `done` *only when the verification criterion is
-met with concrete evidence* (a command result, file excerpt, test output) —
-not a loose "looks done" claim.
+When a contract is set, the **continuation prompt** tells the agent to target
+the verification surface and respect the constraints. For `/goal`, the **judge
+prompt** also decides `done` *only when the verification criterion is met with
+concrete evidence* (a command result, file excerpt, test output) — not a loose
+"looks done" claim.
 
-### Two ways a contract gets set
-
-**1. Automatically.** Whenever a message starts a goal — from any label
-(task, an approval with nothing paused) — the
-`goal_judge` auxiliary model drafts a contract from the message (plus the
-assistant's last reply as context when there is one). If drafting is
-unavailable, the goal is set free-form and no `🎯` line is posted — drafting
-never blocks goal creation.
-
-**2. Inline, in your message.** Write `field: value` lines directly in the
-task message:
+An automatic goal's contract holds only what you typed. `/goal draft
+<objective>` asks the `goal_judge` auxiliary model to write one for you. To set
+one yourself, write `field: value` lines directly in the message:
 
 ```
 Migrate auth to JWT
@@ -148,25 +141,25 @@ stop when: a DB schema migration is required
 
 Recognized field prefixes (`verify:`, `verified by:`, `constraints:`,
 `preserve:`, `boundaries:`, `scope:`, `stop when:`, `blocked:`, …) populate the
-contract; inline fields always win over the drafted ones. A plain message with
-an incidental colon (`Fix bug: the parser drops commas`) is **not** mangled —
-only known field prefixes are pulled out. An explicit `done when:` line
-overrides the outcome verbatim and is what the 🎯 line announces.
+contract. A plain message with an incidental colon (`Fix bug: the parser drops
+commas`) is **not** mangled — only known field prefixes are pulled out.
+`outcome:` and `done when:` both fill the outcome; if you type both, both are
+kept.
 
 Contracts persist in `SessionDB.state_meta` alongside the goal, so they
 survive `/resume`. Contracts and `/subgoal` criteria compose: subgoals fold
-into the contract as extra criteria the judge must also satisfy.
+into the contract as extra criteria.
 
 ## Adding criteria mid-goal: `/subgoal`
 
 While a goal is active you can append extra acceptance criteria with
 `/subgoal <text>` without resetting the loop. Each call adds one numbered item
-to the goal's subgoal list; the **continuation prompt** the agent sees on the
-next turn includes the original goal plus an "Additional criteria the user
-added mid-loop" block, and the **judge prompt** is rewritten so the verdict
-must consider every subgoal — the goal isn't marked done until the original
-objective **and** every subgoal are met. Auto-goal appends task messages the
-same way.
+to the goal's subgoal list; the **continuation prompt** includes the original
+goal plus an "Additional criteria the user added mid-loop" block. For `/goal`,
+the **judge prompt** is rewritten too, so the goal isn't marked done until the
+original objective **and** every subgoal are met. The delivery check reads your
+messages rather than this list, so for an automatic goal prefer simply asking
+for the extra work; auto-goal appends task messages the same way.
 
 | Command | What it does |
 |---|---|
@@ -175,14 +168,31 @@ same way.
 | `/subgoal remove <N>` | Remove the Nth subgoal (1-based). |
 | `/subgoal clear` | Drop every subgoal but keep the original goal intact. |
 
-## Parking on a background process
+## Waiting for delegated work
+
+`/goal` waits only for asynchronous workers started for the current goal.
+Workers from an earlier goal in the same session don't count. While waiting,
+Mesmer skips quality gates and the check, spends no goal turns, and queues no
+continuation. It evaluates once on the turn that handles the last result,
+even if a worker failed or was cancelled.
+
+Each worker has its own 30-minute inactivity limit. New output or other
+signs of progress extend that worker's deadline; polling alone doesn't.
+`/goal unwait` releases the current hold without cancelling the workers.
+New delegations can still hold the goal.
+
+## Parking on a background process (`/goal`)
+
+An automatic goal needs no parking: while a job runs, the delivery check leaves
+the goal active without continuing or polling, and the turn that handles the
+job's result is checked normally. The rest of this section is about `/goal`.
 
 Some goals are gated on something that takes minutes and runs on its own — CI
 on a pushed PR, a long build, a test matrix, a deploy, a rate-limit cooldown.
 Without help, the goal loop would re-poke the agent every turn into "is it
 done yet?" busy-work while it waits.
 
-**This is handled automatically.** Every turn, the judge is shown the agent's
+**This is handled automatically.** When the judge runs, it sees the agent's
 own live background processes (the `terminal(background=true)` registry
 entries this session spawned — pid, session id, command, uptime, recent
 output, and any `watch_patterns` / `notify_on_complete` trigger; processes
@@ -208,14 +218,58 @@ You don't type anything for this — it's the judge's decision, made from the
 process context the loop hands it. The barrier (pid- or time-based) is
 persisted with the goal in `SessionDB.state_meta`, so it survives `/resume`.
 If the PID is already dead when the barrier is set (or dies while parked), or
-the time deadline passes, the barrier clears on the next check — a stale
-barrier can never wedge the loop. Saying "stop" also drops it.
+the time deadline passes, the wait is over — a stale barrier can never wedge
+the loop. Saying "stop" also drops it.
+
+**The goal then resumes by itself.** The terminal app checks while it is idle.
+In a messaging chat the gateway checks about every 15 seconds and starts one
+continuation turn in the goal's own chat or thread, under its own profile:
+
+- If the finished process reports its result to the chat, that report is the
+  turn that resumes the goal; no second one is started.
+- If a turn is already running in the chat, the goal resumes after it.
+- If delegated workers are still running, the goal waits for them instead.
+- A wait that ends while the gateway is down is picked up once it is back.
+- A goal you cleared, paused or replaced in the meantime is not resumed.
+
+The gateway needs a Go toolchain once, to build the small helper that makes
+this decision. Without one, a parked goal continues with your next message.
 
 ## Behavior details
 
-### The judge
+### The delivery check (automatic goals)
 
-After every turn, Hermes calls an auxiliary model with:
+After each turn, Mesmer sends one Jev Decisions request with your last three
+messages and the assistant's final reply, and asks three questions. Each answer
+is a probability; 0.5 or more counts as yes.
+
+| Question | If yes |
+|---|---|
+| Was what the user requested finished? | The goal is done: `✓ Goal achieved`. |
+| Is the assistant waiting for the user to answer, decide, approve or do something? | The goal pauses; an approval resumes it. |
+| Is the remaining work already running in the background, such as a build, download, test run or another agent? | The goal stays active and Mesmer waits for the job's own result. |
+
+The first yes in that order decides. If all three are no, Mesmer continues
+**once**. That allowance belongs to your message: a new task, approval or chase
+renews it, while job results, restarts and compaction do not. Once it is used,
+the goal pauses without a message until you ask for more.
+
+Only text you typed is sent as your messages. Job and delegation notices,
+continuation prompts, restart notes, compaction summaries and other bots'
+messages are left out. Messages are capped at 1,500 characters and the reply at
+4,000, keeping the start and the end. If the check fails, Mesmer does not
+continue and logs only the kind of error.
+
+A failing quality gate proves the goal unfinished, so the questions are skipped;
+the turn it forces comes out of the same allowance.
+
+Automatic goals stored by an older version are recognised by the session they
+belong to: goals in messaging sessions use the delivery check, goals in
+interactive CLI sessions keep the judge.
+
+### The judge (`/goal`)
+
+After each eligible turn that passes the quality gates, Mesmer calls an auxiliary model with:
 
 - The standing goal text
 - The agent's most recent final response (last ~4 KB of text)
@@ -236,18 +290,18 @@ user input) gets a `blocked` verdict instead — never `done`: the goal
 so you can re-state the goal or say "go ahead" to override rather than burning
 budget or having an impossible task waved through as complete.
 
-### Fail-open semantics, bounded
+### Fail-open semantics, bounded (`/goal`)
 
 If the judge errors once (network blip, malformed response, unavailable aux
-client), Hermes treats the verdict as `continue` — a broken judge never wedges
+client), Mesmer treats the verdict as `continue` — a broken judge never wedges
 progress. Two failures **in a row** (parse or transport) auto-pause the goal
 with a message pointing at the `auxiliary.goal_judge` config, and the turn
 budget remains the real backstop.
 
-### Turn budget
+### Turn budget (`/goal`)
 
 Default is 20 continuation turns (`goals.max_turns` in `config.yaml`). When
-the budget is hit, Hermes auto-pauses:
+the budget is hit, Mesmer auto-pauses:
 
 ```
 ⏸ Goal paused — 20/20 turns used. Send "go ahead" to keep going, or "stop" to end the goal.
@@ -264,8 +318,8 @@ the final allowed turn pauses instead of reporting the goal achieved.
 Any real message you send while a goal is active takes priority over the
 continuation loop. On the CLI your message lands in `_pending_input` ahead of
 the queued continuation; on the gateway it goes through the adapter FIFO the
-same way. The judge runs again after your turn — so if your message happens
-to complete the goal, the judge will catch it and stop.
+same way. The check runs again after your turn — so if your message happens
+to complete the goal, Mesmer notices and stops.
 
 ### Continuation replies do not quote the goal message (gateway)
 
@@ -286,7 +340,7 @@ left it (active, paused, or done).
 
 The continuation prompt is a plain user-role message appended to history. It
 does **not** mutate the system prompt, swap toolsets, or touch the
-conversation in any way that invalidates Hermes' prompt cache. Running a
+conversation in any way that invalidates Mesmer's prompt cache. Running a
 20-turn goal costs the same cache-wise as 20 turns of normal conversation.
 Arrival classification happens off-path. Retrospective classification runs at
 the post-turn boundary; neither pass adds anything to model context, and their
@@ -296,11 +350,11 @@ status lines are sent as non-conversational interim messages.
 
 ```yaml
 goals:
-  # Max continuation turns before Hermes auto-pauses. Default 20.
+  # Max continuation turns before a /goal auto-pauses. Default 20.
   max_turns: 20
   auto:
     enabled: true
-    # Reclassify completed exchanges and recover missed tasks. Default true.
+    # Reclassify completed exchanges for the log and status line. Default true.
     retrospective:
       enabled: true
 ```
@@ -316,16 +370,18 @@ classification while disabling only the retrospective pass. Likewise
 `display.jev_notices: false` stops that profile posting the `🔎 jev ...`
 arrival-classification lines; retrospective `🔍 Retrospective Intent` statuses
 remain visible while that pass is enabled. Each classification pass uses one
-Jev Decisions POST to the litellm Jev endpoint (`jev-1.14.0`, 8s timeout, one
+Jev Decisions POST to the litellm Jev endpoint (`jev-preview`, 8s timeout, one
 retry, then fails closed as `unknown`). The classifier needs `LITELLM_API_KEY`
 (a litellm virtual key) in `.env` or the platform's secret scope; without a
 key, goals simply never start automatically, while the retrospective failure
 status remains visible and auditable.
-Internal/system events, bot-authored messages, blank
-messages, and slash commands are skipped. Recovery requires a retrospective
-`task` at confidence ≥ 0.6 after an initial `chat`/`unknown`, and no existing
-goal. It never replaces a handled `task`/`approval`/`chase` decision or
-modifies an existing active, paused, or completed goal.
+`jev-preview` is a moving alias: the latest preview when one exists, otherwise
+the same model as `jev-latest`, so verdicts can shift without a Mesmer update.
+Goal classification has no model setting; the Discord gates can be pinned to a
+versioned ID with [`model`](/user-guide/messaging/discord#discordresponse_gate).
+Internal/system events, bot-authored messages, blank messages, and slash
+commands are skipped. The retrospective verdict is recorded and shown but never
+applied: it does not start, change or reopen a goal.
 
 Records are appended to `<HERMES_HOME>/goals/intent_shadow.jsonl`
 (profile-aware) — the audit trail of what the loop acted on. The directory
@@ -353,10 +409,12 @@ remain in the JSONL audit log only. Duplicate chase papercuts are suppressed per
 If papercuts is unavailable, logging continues without any user-visible
 effect.
 
-### Choosing the judge model
+### Choosing the judge model (`/goal`)
 
 The judge uses the `goal_judge` auxiliary task. By default it resolves to
 your main model (see [Auxiliary Models](../configuration.md#auxiliary-models)).
+The delivery check has no model setting; it uses the same Jev endpoint and key
+as classification.
 If you want to route the judge to a cheap fast model to keep costs down, add
 an override:
 
@@ -373,61 +431,38 @@ cheap fast model is usually the right call.
 ## Example walkthrough
 
 ```
-You: create four files ~/.hermes/cache/scratch/note_{1..4}.txt, one per turn, each containing its number
+You: rename the photos in ./trip by their EXIF date and tell me if any have none
 
-Hermes: Creating ~/.hermes/cache/scratch/note_1.txt now.
-  💻 echo "1" > ~/.hermes/cache/scratch/note_1.txt   (0.1s)
-  I've created ~/.hermes/cache/scratch/note_1.txt with the content "1". I'll continue with the remaining files on the next turn as you specified.
+Mesmer: I've written a script that reads the EXIF dates. Next I'll run it on the folder.
 
-  🎯 Done when: create four files ~/.hermes/cache/scratch/note_{1..4}.txt, one per turn, each containing its number
-  ↻ Continuing toward goal (1/20): Only 1 of 4 files has been created; 3 files remain.
+  ↻ Continuing toward goal
 
-Hermes: [Continuing toward your standing goal]
-  💻 echo "2" > ~/.hermes/cache/scratch/note_2.txt   (0.1s)
-  Created ~/.hermes/cache/scratch/note_2.txt. Two more to go.
+Mesmer: [Continuing toward your standing goal]
+  💻 python rename.py ./trip   (2.1s)
+  Renamed 212 photos. Three have no EXIF date and kept their names: …
 
-  ↻ Continuing toward goal (2/20): 2 of 4 files created; 2 remain.
-
-Hermes: [Continuing toward your standing goal]
-  💻 echo "3" > ~/.hermes/cache/scratch/note_3.txt   (0.1s)
-  Created ~/.hermes/cache/scratch/note_3.txt.
-
-  ↻ Continuing toward goal (3/20): 3 of 4 files created; 1 remains.
-
-Hermes: [Continuing toward your standing goal]
-  💻 echo "4" > ~/.hermes/cache/scratch/note_4.txt   (0.1s)
-  All four files have been created: ~/.hermes/cache/scratch/note_1.txt through ~/.hermes/cache/scratch/note_4.txt, each containing its number.
-
-  ✓ Goal achieved: All four files were created with the specified content, completing the goal.
+  ✓ Goal achieved
 
 You: _
 ```
 
-Four turns, zero "keep going" prompts from you, no command to remember.
+The first reply stopped before the work was done, wasn't waiting for you, and
+had nothing running, so Mesmer continued once. Had it asked "overwrite the
+originals?" instead, the goal would have paused until you answered.
 
-## When the judge gets it wrong
+## When the check gets it wrong
 
-No judge is perfect. Two failure modes to watch for:
+**It stopped but work remains.** Say so — "again, it didnt work" is a chase:
+within 30 minutes it reopens the goal, appends `user says not done: …` and
+allows one more follow-up turn, so the work is picked back up instead of
+starting over.
 
-**False negative — judge says continue when the goal is actually done.** The
-turn budget catches this. You'll see `⏸ Goal paused` and can say "stop", or
-just send a new message.
-
-**False positive — judge says done when work remains.** You'll see `✓ Goal
-achieved` but you know better. Say so — "again, it didnt work" is a chase:
-within 30 minutes it reopens the goal and appends `user says not done: …`, so
-the loop picks the work back up instead of starting over. The judge's system
-prompt is deliberately conservative to make false positives rarer than false
-negatives.
-
-If you find a judge verdict unconvincing, the reason text in the `↻
-Continuing toward goal` or `✓ Goal achieved` line tells you exactly what the
-judge saw. That's usually enough to diagnose whether the goal text was
-ambiguous or the model's response was.
+**It continued although the work was done.** That costs at most one extra turn
+per message. Say "stop" to end it sooner.
 
 ## Attribution
 
-The standing-goal loop is Hermes' take on the **Ralph loop** pattern. The
+The standing-goal loop is Mesmer's take on the **Ralph loop** pattern. The
 user-facing design — keep a goal alive across turns, don't stop until it's
 achieved — was popularised and shipped in
 [Codex CLI 0.128.0](https://github.com/openai/codex) by Eric Traut on OpenAI's

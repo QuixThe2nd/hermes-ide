@@ -132,7 +132,7 @@ func shortSHA(sha string) string {
 // the commits, the diff stat, and the one-line terminal pointer carrying
 // the FULL shas. Parity twin of render_code_delta_note (byte-identical).
 func RenderCodeDeltaNote(oldSHA, newSHA, commits, stat string) string {
-	return "[System note: The Hermes gateway build changed since the previous turns of " +
+	return "[System note: The Mesmer gateway build changed since the previous turns of " +
 		"this conversation: they ran build " + shortSHA(oldSHA) + ", this process runs build " +
 		shortSHA(newSHA) + ". Commits between the two builds:\n" + commits + "\n" +
 		"Changed files:\n" + stat + "\n" +
@@ -146,7 +146,7 @@ func RenderCodeDeltaNote(oldSHA, newSHA, commits, stat string) string {
 // (byte-identical).
 func UnavailableNote(oldSHA, newSHA, reason string) string {
 	if reason == ReasonGitFailed {
-		return "[System note: The Hermes gateway build changed since the previous turns of " +
+		return "[System note: The Mesmer gateway build changed since the previous turns of " +
 			"this conversation: they ran build " + shortSHA(oldSHA) + ", this process runs build " +
 			shortSHA(newSHA) + ". The code delta between the two builds could not be " +
 			"computed: " + reason + ". The full diff is available via terminal " +

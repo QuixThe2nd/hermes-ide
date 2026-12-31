@@ -94,7 +94,6 @@ def _seed_cli_record(
         "interrupt_fn": None,
         "progress_fn": None,
         "startup_evidence": {},
-        "slot_key": delegation_id,
         "delivery_mode": ad.DELIVERY_MODE_EVENT,
     }
     with ad._records_lock:

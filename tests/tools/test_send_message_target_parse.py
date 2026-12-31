@@ -53,7 +53,7 @@ def test_live_adapter_inherited_media_fallback_is_not_claimed_as_delivery(tmp_pa
                     SimpleNamespace(enabled=True, token=None, extra={}),
                     "000000000000000001",
                     "attached",
-                    media_files=[(str(document), False)],
+                    media_files=[str(document)],
                 )
             )
 

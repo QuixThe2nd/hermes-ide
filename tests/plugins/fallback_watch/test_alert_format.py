@@ -21,7 +21,7 @@ def _event_without_session():
 class TestFormatAlert:
     def test_first_line_is_the_warning_header(self):
         assert format_alert(_event()).splitlines()[0] == (
-            "⚠️ Hermes primary model fallback activated"
+            "⚠️ Mesmer primary model fallback activated"
         )
 
     def test_fields_are_present_and_backticked(self):

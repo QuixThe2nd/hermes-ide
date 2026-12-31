@@ -253,7 +253,9 @@ class TestFailoverRestartsPreflight:
                     "loop and skip the preflight (#84733)"
                 )
             seen += len(fallback_ifs)
-        assert seen >= 5, "expected the retry-loop _try_activate_fallback sites"
+        # bdb18bf6c0 (#763) removed the Nous rate-limit site in turn_api_call; the four
+        # surviving sites (2x turn_api_error, 2x turn_response_check) are the floor.
+        assert seen >= 4, "expected the retry-loop _try_activate_fallback sites"
 
         # The restart consumer must re-issue the OUTER iteration (`continue` verdict).
         from agent import turn_iteration_prep

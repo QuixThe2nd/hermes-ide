@@ -265,7 +265,7 @@ def test_empty_tree_is_inert_not_broken(user_scope, monkeypatch, tmp_path):
     assert result.inert is True
     assert "tree" in " ".join(result.warnings)
     assert list(user_scope.unit_dir.iterdir()) == []
-    assert format_status(result).startswith("Hermes drift-watch is inert")
+    assert format_status(result).startswith("Mesmer drift-watch is inert")
 
 
 def test_unsupported_platform_reports_unsupported(user_scope, cfg, monkeypatch):

@@ -68,6 +68,35 @@ from plugins.platforms.matrix.adapter_inbox import MatrixInboxRouter, parse_inbo
 
 logger = logging.getLogger(__name__)
 
+_MATRIX_BANG_COMMAND_RE = re.compile(r"^!([A-Za-z][A-Za-z0-9_-]*)(?=$|\s)(.*)$", re.DOTALL)
+
+
+def _resolve_matrix_bang_command(name: str) -> str | None:
+    """Resolve a ``!command`` token (Matrix clients reserve ``/``) to a dispatchable token.
+    Only known gateway/skill commands resolve, so ordinary exclamations stay chat text. Returns
+    whichever candidate resolved — raw lowercased first, then ``_``→``-`` — never a forced
+    canonical form: aliases pass through for the dispatcher."""
+    if not name:
+        return None
+    candidates = list(dict.fromkeys((name.lower(), name.lower().replace("_", "-"))))
+    try:
+        from hermes_cli.commands import is_gateway_known_command
+        for candidate in candidates:
+            if is_gateway_known_command(candidate):
+                return candidate
+    except Exception:
+        logger.debug("Matrix: is_gateway_known_command failed for %r", name, exc_info=True)
+    try:
+        from agent.skill_commands import get_skill_commands
+        skill_commands = get_skill_commands() or {}  # keys are slash-prefixed ("/arxiv")
+        for candidate in candidates:
+            if f"/{candidate}" in skill_commands:
+                return candidate
+    except Exception:
+        logger.debug("Matrix: get_skill_commands failed for %r", name, exc_info=True)
+    return None
+
+
 def _normalize_matrix_bang_command(text: str) -> str:
     """Convert Matrix ``!command`` aliases to normal Hermes ``/command`` text."""
     if not text or not text.startswith("!"):
@@ -1070,7 +1099,7 @@ class MatrixAdapter(BasePlatformAdapter):
         elif self._password and self._user_id:
             try:
                 resp = await client.login(
-                    identifier=self._user_id, password=self._password, device_name="Hermes Agent",
+                    identifier=self._user_id, password=self._password, device_name="Mesmer",
                     device_id=self._device_id or None)
                 if resp and hasattr(resp, "device_id"):
                     client.device_id = resp.device_id
@@ -1354,7 +1383,7 @@ class MatrixAdapter(BasePlatformAdapter):
         handoff watcher and the cron seeder mirror that shape rather than the shared ``thread`` slot."""
         if self._client is None:
             return None
-        result = await self.send(parent_chat_id, (name or "").strip() or "Hermes session")
+        result = await self.send(parent_chat_id, (name or "").strip() or "Mesmer session")
         root = result.message_id if result.success else None
         if not root:
             return None
@@ -2222,7 +2251,8 @@ class MatrixAdapter(BasePlatformAdapter):
         eyes_event_id = self._pending_reactions.pop((room_id, msg_id), None)
         if eyes_event_id:
             self._schedule_reaction_redaction(room_id, eyes_event_id, "processing complete")
-        await self._send_reaction(room_id, msg_id, "\u2705" if outcome == ProcessingOutcome.SUCCESS else "\u274c")
+        if outcome != ProcessingOutcome.DEFERRED:  # answered later, possibly by another process
+            await self._send_reaction(room_id, msg_id, "\u2705" if outcome == ProcessingOutcome.SUCCESS else "\u274c")
 
     async def _on_reaction(self, event: Any) -> None:
         sender = str(getattr(event, "sender", ""))

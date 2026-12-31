@@ -2,6 +2,7 @@
 
 import json
 import pytest
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import agent.display as display_module
@@ -731,6 +732,12 @@ class TestBuildStatusPhrase:
         assert phrase.endswith("…")
 
 
+    def test_mcp_tools_read_as_server_and_tool(self):
+        from agent.display import build_status_phrase
+        for args in (None, {"code": "secret()"}):
+            assert build_status_phrase("mcp__browse__execute", args) == "is using browse: execute…"
+        assert build_status_phrase("my_plugin_tool", None) == "is using my_plugin_tool…"
+
     def test_respects_friendly_labels_toggle(self):
         from agent.display import build_status_phrase, set_friendly_tool_labels
         set_friendly_tool_labels(False)
@@ -957,3 +964,29 @@ class TestDescribeToolCallGerundPurposes:
         assert describe_tool_call(
             "skill_view", {"name": "x", "description": "to Checking fork ship rules"}
         ) == "Reading skill to check fork ship rules"
+
+
+class TestDescribeMcpToolCall:
+    CODE = "const rows = await gmail.search('from:bank')"
+    LABELS = json.loads((Path(__file__).resolve().parents[2] / "internal/mcppurpose/testdata/cases.json")
+                        .read_text(encoding="utf-8"))["labels"]
+
+    def test_purpose_phrase_is_the_label(self):
+        args = {"code": self.CODE, "description": "counting Gmail messages by sender"}
+        assert describe_tool_call("mcp__browse__execute", args) == "Counting Gmail messages by sender"
+
+    @pytest.mark.parametrize("extra", [{}, {"description": ""}, {"description": " \n"}, {"description": 7},
+                                       {"description": {"text": "counting"}}, {"description": None}])
+    def test_without_a_usable_purpose_names_server_and_tool_only(self, extra):
+        assert describe_tool_call("mcp__browse__execute", {"code": self.CODE, **extra}) == "Using browse: execute"
+
+    @pytest.mark.parametrize("case", LABELS, ids=lambda case: case["tool"] or "empty")
+    def test_fallback_labels_match_the_go_contract(self, case):
+        expected = case["label"] or case["tool"] or "working"  # null: not an MCP tool, keeps its bare name
+        for args in (None, {}, {"code": self.CODE}, self.CODE):
+            assert describe_tool_call(case["tool"], args) == expected[0].upper() + expected[1:]
+
+    def test_curated_discord_labels_win_over_the_fallback(self):
+        assert describe_tool_call("mcp__discord__discord_login", {}) == "Signing in to Discord"
+        assert describe_tool_call("mcp__discord__discord_send", {"channelId": "42", "message": "secret"}) \
+            == "Sending a Discord message to channel 42"

@@ -18,12 +18,10 @@ from plugins.quota_channels.core import (
     fetch_zai_usage,
     format_codex_name,
     format_grok_name,
-    format_kimi_name,
     format_reset_left,
     format_zai_name,
     parse_codex_usage,
     parse_grok_usage,
-    parse_kimi_usage,
     parse_zai_usage,
     run_codex_provider,
     run_grok_provider,
@@ -257,107 +255,6 @@ class TestParseCodexUsage:
         )
         with pytest.raises(QuotaChannelsError, match="invalid primary_window"):
             parse_codex_usage(payload)
-
-
-class TestParseKimiUsage:
-    @staticmethod
-    def _payload(**usage):
-        reset = datetime(2026, 8, 25, 0, 0, 0, tzinfo=timezone.utc)
-        usage.setdefault("resetTime", reset.strftime("%Y-%m-%dT%H:%M:%SZ"))
-        return json.dumps({"usage": usage}), reset.timestamp() - 25 * 3600
-
-    def test_string_numbers_and_z_suffix(self):
-        reset = datetime(2026, 8, 25, 0, 0, 0, tzinfo=timezone.utc)
-        payload = json.dumps(
-            {
-                "usage": {
-                    "remaining": "42",
-                    "resetTime": reset.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                }
-            }
-        )
-        now = reset.timestamp() - 25 * 3600
-        remaining, reset_secs = parse_kimi_usage(payload, now_fn=lambda: now)
-        assert remaining == 42
-        assert reset_secs == 25 * 3600
-        assert format_kimi_name(remaining, reset_secs) == "Kimi: 42% \u2022 25h left"
-
-    def test_legacy_int_remaining(self):
-        payload, now = self._payload(remaining=42)
-        remaining, reset_secs = parse_kimi_usage(payload, now_fn=lambda: now)
-        assert remaining == 42
-        assert reset_secs == 25 * 3600
-
-    def test_remaining_wins_when_both_shapes_present(self):
-        payload, now = self._payload(remaining="42", limit="100", used="100")
-        remaining, _ = parse_kimi_usage(payload, now_fn=lambda: now)
-        assert remaining == 42
-
-    def test_current_shape_strings_fully_used(self):
-        payload, now = self._payload(limit="100", used="100")
-        remaining, reset_secs = parse_kimi_usage(payload, now_fn=lambda: now)
-        assert remaining == 0
-        assert reset_secs == 25 * 3600
-        assert format_kimi_name(remaining, reset_secs) == "Kimi: 0% \u2022 25h left"
-
-    def test_current_shape_strings_one_left(self):
-        payload, now = self._payload(limit="100", used="99")
-        remaining, reset_secs = parse_kimi_usage(payload, now_fn=lambda: now)
-        assert remaining == 1
-        assert reset_secs == 25 * 3600
-        assert format_kimi_name(remaining, reset_secs) == "Kimi: 1% \u2022 25h left"
-
-    def test_current_shape_numeric_and_mixed_values_round(self):
-        payload, now = self._payload(limit=200, used=50)
-        assert parse_kimi_usage(payload, now_fn=lambda: now)[0] == 75
-        payload, now = self._payload(limit="200", used=50)
-        assert parse_kimi_usage(payload, now_fn=lambda: now)[0] == 75
-        payload, now = self._payload(limit=3, used=1)
-        assert parse_kimi_usage(payload, now_fn=lambda: now)[0] == 67
-
-    def test_current_shape_clamps_over_and_under(self):
-        payload, now = self._payload(limit="100", used="150")
-        assert parse_kimi_usage(payload, now_fn=lambda: now)[0] == 0
-        payload, now = self._payload(limit=100, used=-20)
-        assert parse_kimi_usage(payload, now_fn=lambda: now)[0] == 100
-        payload, now = self._payload(limit=100, used=0)
-        assert parse_kimi_usage(payload, now_fn=lambda: now)[0] == 100
-
-    @pytest.mark.parametrize(
-        "usage",
-        [
-            {"used": "10"},
-            {"limit": "100"},
-            {"limit": "abc", "used": "1"},
-            {"limit": "100", "used": "abc"},
-            {"limit": "NaN", "used": "1"},
-            {"limit": "100", "used": "Infinity"},
-            {"limit": float("nan"), "used": 1},
-            {"limit": float("inf"), "used": 1},
-            {"limit": "0", "used": "1"},
-            {"limit": 0, "used": 1},
-            {"limit": -100, "used": 1},
-            {"limit": "-100", "used": "1"},
-        ],
-        ids=[
-            "missing_limit",
-            "missing_used",
-            "nonnumeric_limit",
-            "nonnumeric_used",
-            "nan_limit_string",
-            "infinite_used_string",
-            "nan_limit_number",
-            "infinite_limit_number",
-            "zero_limit_string",
-            "zero_limit_number",
-            "negative_limit_number",
-            "negative_limit_string",
-        ],
-    )
-    def test_current_shape_invalid_values_raise(self, usage):
-        payload, now = self._payload(**usage)
-        with pytest.raises(QuotaChannelsError, match="invalid limit/used"):
-            parse_kimi_usage(payload, now_fn=lambda: now)
 
 
 class TestParseZaiUsage:
@@ -754,29 +651,6 @@ class TestMalformedParserResponses:
     def test_codex_malformed(self, payload):
         with pytest.raises(QuotaChannelsError):
             parse_codex_usage(payload)
-
-    @pytest.mark.parametrize(
-        "payload",
-        [
-            "not-json",
-            json.dumps([]),
-            json.dumps({}),
-            json.dumps({"usage": {"remaining": "abc", "resetTime": "2026-01-01T00:00:00Z"}}),
-            json.dumps({"usage": {"remaining": 1, "resetTime": "not-a-date"}}),
-            json.dumps({"usage": {"remaining": 1, "resetTime": "2026-01-01T00:00:00"}}),
-        ],
-        ids=[
-            "invalid_json",
-            "non_dict",
-            "missing_usage",
-            "bad_remaining",
-            "bad_reset",
-            "timezone_less_reset",
-        ],
-    )
-    def test_kimi_malformed(self, payload):
-        with pytest.raises(QuotaChannelsError):
-            parse_kimi_usage(payload)
 
     @pytest.mark.parametrize(
         "payload",

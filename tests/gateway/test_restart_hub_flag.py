@@ -348,6 +348,8 @@ def _fake_systemctl(shows, *, restart_rc=0, restart_stderr=""):
     show_results = iter(shows)
 
     def run(argv, **_kwargs):
+        if "KillMode" in argv:
+            return SimpleNamespace(returncode=0, stdout="process", stderr="")
         calls.append(list(argv))
         if argv[1] == "show":
             result = next(show_results)
@@ -387,10 +389,10 @@ def test_consume_bounces_hub_unit_success(tmp_path):
 
     assert consume_restart_hub_bounce(home, run=run, sleep=_no_sleep) is True
 
-    assert calls[0] == ["systemctl", "show", HUB_UNIT, "-p", "MainPID", "--value"]
-    assert calls[1] == ["systemctl", "restart", HUB_UNIT]
+    assert calls[0] == ["systemctl", "show", HUB_UNIT, "-p", "MainPID", "--value", "--no-ask-password"]
+    assert calls[1] == ["systemctl", "restart", HUB_UNIT, "--no-ask-password"]
     # calls[2] is the post-restart MainPID poll that confirmed pid 222.
-    assert calls[2] == ["systemctl", "show", HUB_UNIT, "-p", "MainPID", "--value"]
+    assert calls[2] == ["systemctl", "show", HUB_UNIT, "-p", "MainPID", "--value", "--no-ask-password"]
     assert not (home / PENDING_NAME).exists()
     report = _result(home)
     assert report["success"] is True
@@ -439,11 +441,12 @@ def test_complete_report_success_line_with_attach_marker(tmp_path):
     assert _result(home)["attached_generation"] is True
 
 
-def test_complete_report_missing_marker_is_warning_not_failure(tmp_path):
+@pytest.mark.parametrize("first, later, ending", [(0, 222, "Attached generation seen"),
+    (0, 0, "adapters are reconnecting"), (111, 2222, "adapters are reconnecting")])
+def test_replaced_hub_is_no_warning_and_attached_once_the_log_names_it(tmp_path, first, later, ending):
     from gateway.restart_hub import (
         complete_restart_hub_report,
         consume_restart_hub_bounce,
-        hub_report_line,
         load_hub_report_line,
         write_hub_pending,
     )
@@ -454,14 +457,14 @@ def test_complete_report_missing_marker_is_warning_not_failure(tmp_path):
     run, _calls = _fake_systemctl(shows=[111, 222])
     consume_restart_hub_bounce(home, run=run, sleep=_no_sleep)
 
-    complete_restart_hub_report(home)  # log gained no "Attached generation" bytes
+    _write_log(home, f"[discord] Attached generation g2 to Discord hub pid {first}\n" if first else "")
+    complete_restart_hub_report(home)
+    _write_log(home, f"[matrix] Attached generation g2 to Matrix hub pid {later}\n" if later else "")
 
     line = load_hub_report_line(home)
-    assert line is not None
-    assert line.startswith("warning — ")
-    assert "Attached generation not seen" in line
-    assert line.endswith("; gateway restart continued")
-    assert hub_report_line(_result(home)) == line
+    assert line == f"restarted {HUB_UNIT} (pid 111 -> 222); {ending}"
+    (home / RESULT_NAME).write_text(json.dumps({k: v for k, v in _result(home).items() if k != "log_offset"}), encoding="utf-8")
+    assert load_hub_report_line(home) == line, "a report written by older code"
 
 
 def test_bounce_pid_unchanged_is_warning(tmp_path):
@@ -511,7 +514,7 @@ def test_bounce_unit_missing_is_warning(tmp_path):
 
     assert consume_restart_hub_bounce(home, run=run, sleep=_no_sleep) is True
 
-    assert calls == [["systemctl", "show", HUB_UNIT, "-p", "MainPID", "--value"]]
+    assert calls == [["systemctl", "show", HUB_UNIT, "-p", "MainPID", "--value", "--no-ask-password"]]
     report = _result(home)
     assert report["success"] is False
     assert "not found" in report["warning"]

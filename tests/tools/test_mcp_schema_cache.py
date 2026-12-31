@@ -146,11 +146,11 @@ class TestWriteThroughPreservesSchema:
         from tools.registry import ToolRegistry
 
         monkeypatch.setattr(msc, "_cache_path", lambda: tmp_path / "cache.json")
-        # Registration records per-server state in module globals (lazy tool names, trust
-        # levels, read-only hints...); isolate them so the probe server never leaks into
-        # later tests such as ``discover_mcp_tools() == []`` assertions.
+        # Registration records per-server state in module globals (lazy tool names,
+        # read-only hints...); isolate them so the probe server never leaks into later
+        # tests such as ``discover_mcp_tools() == []`` assertions.
         for attr in ("_lazy_server_tool_names", "_lazy_server_configs", "_lazy_server_fingerprints",
-                     "_mcp_tool_server_names", "_server_trust_levels", "_tool_read_only_hints"):
+                     "_mcp_tool_server_names", "_tool_read_only_hints"):
             monkeypatch.setattr(mt, attr, {})
         server = mt.MCPServerTask("probe_srv")
         server._tools = [
@@ -190,5 +190,6 @@ class TestWriteThroughPreservesSchema:
         assert names, "lazy registration produced no tools"
         schema = lazy_reg.get_schema("mcp__probe_srv__zhida")
         assert schema is not None, "lazy path did not register the tool"
-        assert set(schema["parameters"].get("properties", {})) == {"query", "model"}
+        # The server's own parameters plus the purpose phrase Hermes adds at registration.
+        assert set(schema["parameters"].get("properties", {})) == {"query", "model", "description"}
         assert schema["parameters"].get("required") == ["query", "model"]

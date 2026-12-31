@@ -128,10 +128,11 @@ def _dispatch(monkeypatch, repo, home, marker, background=False):
         _patch_delivery(monkeypatch)
     monkeypatch.setattr("tools.agent_cli_runner._MONITOR_POLL_SECONDS",
                         0.01)
+    # The mode is pinned through the trusted internal kw channel — model args
+    # no longer carry a `background` parameter.
     return tool._handle_delegate_claude_agent(
-        {"task": "finish the work", "workdir": str(repo),
-         "background": background},
-        session_id=SID, tool_call_id=CALL)
+        {"task": "finish the work", "workdir": str(repo)},
+        session_id=SID, tool_call_id=CALL, background=background)
 
 
 def _receipt(home: Path):
@@ -223,8 +224,8 @@ def test_run_without_correlation_ids_completes_and_writes_nothing(
     monkeypatch.setattr("tools.agent_cli_runner._MONITOR_POLL_SECONDS",
                         0.01)
     out = tool._handle_delegate_claude_agent(
-        {"task": "finish the work", "workdir": str(repo),
-         "background": False})
+        {"task": "finish the work", "workdir": str(repo)},
+        background=False)
     parsed = json.loads(out)
     assert parsed["success"] is True
     assert parsed["final_report"] == "claude report: done"

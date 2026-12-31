@@ -241,7 +241,7 @@ async def test_in_chat_restart_skips_home_shutdown_even_with_active_session():
     assert len(adapter.sent_calls) == 1
     chat_id, message, metadata = adapter.sent_calls[0]
     assert chat_id == source.chat_id
-    assert "Hermes is restarting" in message or "Gateway shutting down" in message
+    assert "Mesmer is restarting" in message or "Gateway shutting down" in message
     # Slack is the surviving reply-anchor path in _thread_metadata_for_target:
     # the restart command's message id rides metadata["message_id"].
     assert metadata["message_id"] == "restart-command"

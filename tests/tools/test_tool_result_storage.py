@@ -9,10 +9,7 @@ from tools.budget_config import (
     BudgetConfig,
 )
 from tools.tool_result_storage import (
-    PERSISTED_OUTPUT_TAG,
-    PERSISTED_OUTPUT_CLOSING_TAG,
     STORAGE_DIR,
-    _build_persisted_message,
     _resolve_storage_dir,
     _safe_result_filename,
     _write_to_sandbox,
@@ -22,6 +19,8 @@ from tools.tool_result_storage import (
     get_spillover_dir,
     maybe_persist_tool_result,
 )
+
+NEXT_PAGE = "Next page: read_file("
 
 
 # ── generate_preview ──────────────────────────────────────────────────
@@ -68,7 +67,7 @@ class TestWriteToSandbox:
         big = "x" * 200_000
         _write_to_sandbox(big, "/tmp/hermes-results/big.txt", env)
         cmd = env.execute.call_args_list[0][0][0]
-        assert len(cmd) < 1_000  # cmd is just `mkdir -p X && cat > Y`
+        assert len(cmd) < 1_000
         assert env.execute.call_args_list[0][1]["stdin_data"] == big
 
 
@@ -105,15 +104,15 @@ class TestWriteToSandbox:
         [
             ("pipe", 512, False),      # short write: bytes lost
             ("pipe", 171, False),      # pipe backends must be exact
-            ("heredoc", 171, True),    # heredoc appends exactly one newline
+            ("heredoc", 171, False),   # the heredoc newline would shift every page offset
             ("host", 3, False),        # host spillover: os.stat says only 3 bytes landed
             ("host", None, True),      # host spillover: real write, real stat
         ],
     )
     def test_size_probe_decides_lossless(self, stdin_mode, probed, ok):
-        """An archive that is not byte-exact (modulo the heredoc newline) is discarded — never
-        referenced to the model (port of lobehub/lobehub#18258). Multibyte content pins the
-        comparison to UTF-8 bytes (170 here, 130 chars), on both the sandbox and host paths."""
+        """An archive that is not byte-exact is discarded — never referenced to the model (port of
+        lobehub/lobehub#18258). Multibyte content pins the comparison to UTF-8 bytes (170 here,
+        130 chars), on both the sandbox and host paths."""
         import os
 
         from tools.tool_result_storage import _write_to_spillover
@@ -184,35 +183,6 @@ class TestSafeResultFilename:
         assert ";" not in filename
 
 
-# ── _build_persisted_message ──────────────────────────────────────────
-
-class TestBuildPersistedMessage:
-    def test_structure(self):
-        msg = _build_persisted_message(
-            preview="first 100 chars...",
-            has_more=True,
-            original_size=50_000,
-            file_path="/tmp/hermes-results/test123.txt",
-        )
-        assert msg.startswith(PERSISTED_OUTPUT_TAG)
-        assert msg.endswith(PERSISTED_OUTPUT_CLOSING_TAG)
-        assert "50,000 characters" in msg
-        assert "/tmp/hermes-results/test123.txt" in msg
-        assert "read_file" in msg
-        assert "first 100 chars..." in msg
-        assert "..." in msg  # has_more indicator
-
-
-    def test_large_size_shows_mb(self):
-        msg = _build_persisted_message(
-            preview="x",
-            has_more=True,
-            original_size=2_000_000,
-            file_path="/tmp/hermes-results/big.txt",
-        )
-        assert "MB" in msg
-
-
 # ── maybe_persist_tool_result ─────────────────────────────────────────
 
 class TestMaybePersistToolResult:
@@ -238,7 +208,7 @@ class TestMaybePersistToolResult:
             env=env,
             threshold=30_000,
         )
-        assert PERSISTED_OUTPUT_TAG in result
+        assert NEXT_PAGE in result
         assert "tc_456.txt" in result
         assert len(result) < len(content)
 
@@ -263,7 +233,7 @@ class TestMaybePersistToolResult:
             env=env,
             threshold=30_000,
         )
-        assert PERSISTED_OUTPUT_TAG in result
+        assert NEXT_PAGE in result
         # Content is delivered through stdin (no longer embedded in the
         # command string — see test_large_content_via_stdin for why).
         assert env.execute.call_args_list[1][1]["stdin_data"] == content
@@ -287,11 +257,11 @@ class TestMaybePersistToolResult:
             threshold=30_000,
         )
         cmd = env.execute.call_args_list[1][0][0]
-        target = cmd.split("cat > ", 1)[1].split(" <<", 1)[0]
+        target = cmd.rsplit(" > ", 1)[1]
 
         from tools.tool_result_storage import STORAGE_DIR
 
-        assert f"Full output saved to: {STORAGE_DIR}/outside_whoami_x_" in result
+        assert f'{NEXT_PAGE}path="{STORAGE_DIR}/outside_whoami_x_' in result
         assert f"{STORAGE_DIR}/../" not in result
         assert target.startswith(f"{STORAGE_DIR}/outside_whoami_x_")
         assert "/../" not in target
@@ -302,7 +272,7 @@ class TestMaybePersistToolResult:
     def test_threshold_zero_forces_persist(self):
         env = MagicMock()
         env.execute.return_value = {"output": "", "returncode": 0}
-        content = "even short content"
+        content = "longer than the page that stays inline " * 100
         result = maybe_persist_tool_result(
             content=content,
             tool_name="terminal",
@@ -310,8 +280,8 @@ class TestMaybePersistToolResult:
             env=env,
             threshold=0,
         )
-        # Any non-empty content with threshold=0 should be persisted
-        assert PERSISTED_OUTPUT_TAG in result
+        # A result that would be saved is saved whatever its size
+        assert NEXT_PAGE in result
 
 
 # ── enforce_turn_budget ───────────────────────────────────────────────
@@ -339,7 +309,7 @@ class TestEnforceTurnBudget:
         enforce_turn_budget(msgs, env=env, config=BudgetConfig(turn_budget=200_000))
         # At least some results should be persisted to get under 200K
         persisted_count = sum(
-            1 for m in msgs if PERSISTED_OUTPUT_TAG in m["content"]
+            1 for m in msgs if NEXT_PAGE in m["content"]
         )
         assert persisted_count >= 2  # Need to shed at least ~52K
 
@@ -404,7 +374,7 @@ class TestSpillover:
             env=None,
             threshold=30_000,
         )
-        assert PERSISTED_OUTPUT_TAG in result
+        assert NEXT_PAGE in result
         assert "could not be saved" not in result
         spill_file = get_spillover_dir() / "tc_mcp_1.txt"
         assert spill_file.exists()
@@ -424,7 +394,7 @@ class TestSpillover:
             env=env,
             threshold=30_000,
         )
-        assert PERSISTED_OUTPUT_TAG in result
+        assert NEXT_PAGE in result
         assert (get_spillover_dir() / "tc_local_1.txt").exists()
         env.execute.assert_not_called()
 
@@ -442,7 +412,7 @@ class TestSpillover:
             env=env,
             threshold=30_000,
         )
-        assert PERSISTED_OUTPUT_TAG in result
+        assert NEXT_PAGE in result
         # Canonical host copy always exists now.
         assert (get_spillover_dir() / "tc_remote_1.txt").exists()
         # Only the readability probe ran — no cat-into-sandbox call.
@@ -467,7 +437,7 @@ class TestSpillover:
             env=env,
             threshold=30_000,
         )
-        assert PERSISTED_OUTPUT_TAG in result
+        assert NEXT_PAGE in result
         assert "/tmp/hermes-results/tc_remote_2.txt" in result
         assert env.execute.call_count == 3
         # Host canonical copy exists regardless.
@@ -485,7 +455,7 @@ class TestSpillover:
             threshold=30_000,
         )
         assert "could not be saved" in result
-        assert PERSISTED_OUTPUT_TAG not in result
+        assert NEXT_PAGE not in result
 
     def test_cleanup_spillover_cache_removes_old_keeps_new(self):
         import os
@@ -533,20 +503,91 @@ class TestSpillover:
         assert (spill_dir / "tc_prune_1.txt").exists()
 
 
-# ── recovery hint in the persisted preview ────────────────────────────
+# ── tool_budget.result_size_chars / preview_chars through the real path ──
 
-class TestRecoveryHint:
-    def test_preview_teaches_recovery_not_refetch(self):
-        msg = _build_persisted_message(
-            preview="preview text",
-            has_more=True,
-            original_size=60_000,
-            file_path="/tmp/hermes-results/r.txt",
-        )
-        assert "Recovery:" in msg
-        assert "execute_code" in msg
-        assert "re-request" in msg
-        # Structure preserved: tag, size, path, read_file guidance all intact.
-        assert msg.startswith(PERSISTED_OUTPUT_TAG)
-        assert msg.endswith(PERSISTED_OUTPUT_CLOSING_TAG)
-        assert "read_file" in msg
+class TestConfiguredBudgetPersistence:
+    """The configured per-result threshold and preview size drive the real
+    persistence path (host-side spillover under $HERMES_HOME)."""
+
+    @pytest.fixture(autouse=True)
+    def _isolated_home(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        import tools.tool_result_storage as trs
+        monkeypatch.setattr(trs, "_spillover_pruned_homes", set())
+        self.home = tmp_path
+        yield
+
+    def _write_config(self, body):
+        (self.home / ".hermes").mkdir(exist_ok=True)
+        (self.home / ".hermes" / "config.yaml").write_text(body)
+
+    def test_configured_threshold_spills_between_old_and_new(self):
+        """A 60K result sits between the configured 30K threshold and the
+        historical 100K default: the configured budget spills it, the
+        default budget keeps it inline."""
+        self._write_config("tool_budget:\n  result_size_chars: 30000\n")
+        from tools.budget_config import budget_for_context_window
+        cfg = budget_for_context_window(None)
+        content = "x" * 60_000
+        result = maybe_persist_tool_result(
+            content=content, tool_name="terminal",
+            tool_use_id="tc_cfg_1", env=None, config=cfg)
+        assert NEXT_PAGE in result
+        spill_file = get_spillover_dir() / "tc_cfg_1.txt"
+        assert spill_file.exists()
+        assert spill_file.read_text(encoding="utf-8") == content
+        # The unconfigured default budget keeps the same result inline.
+        assert maybe_persist_tool_result(
+            content=content, tool_name="terminal",
+            tool_use_id="tc_cfg_2", env=None) == content
+
+    def test_configured_preview_size_honored(self):
+        self._write_config(
+            "tool_budget:\n  result_size_chars: 1000\n  preview_chars: 200\n")
+        from tools.budget_config import budget_for_context_window
+        cfg = budget_for_context_window(None)
+        assert cfg.preview_size == 200
+        content = ("line of output\n" * 400)  # 5_600 chars, newlines throughout
+        result = maybe_persist_tool_result(
+            content=content, tool_name="terminal",
+            tool_use_id="tc_cfg_3", env=None, config=cfg)
+        page = result.partition("\n[chars 1-")[0]
+        assert NEXT_PAGE in result and len(page) <= 200 and content.startswith(page)
+        # Full content survives on disk regardless of the tiny preview.
+        assert (get_spillover_dir() / "tc_cfg_3.txt").read_text(
+            encoding="utf-8") == content
+
+    def test_missing_config_keeps_default_threshold(self):
+        """No config.yaml: the same 60K result stays inline (byte-identical
+        behavior for configs without the new keys)."""
+        content = "x" * 60_000
+        result = maybe_persist_tool_result(
+            content=content, tool_name="terminal",
+            tool_use_id="tc_cfg_4", env=None)
+        assert result == content
+
+    def test_skill_view_never_spilled(self):
+        """Instructional content must be read in full: even an absurdly low
+        configured threshold never replaces skill_view output with a stub."""
+        self._write_config(
+            "tool_budget:\n  result_size_chars: 1000\n  preview_chars: 100\n")
+        from tools.budget_config import budget_for_context_window
+        cfg = budget_for_context_window(None)
+        content = "skill body\n" * 1_000  # 11_000 chars, far above the cap
+        result = maybe_persist_tool_result(
+            content=content, tool_name="skill_view",
+            tool_use_id="tc_cfg_5", env=None, config=cfg)
+        assert result == content
+        assert not (get_spillover_dir() / "tc_cfg_5.txt").exists()
+
+    def test_read_file_pin_unchanged(self):
+        """read_file stays pinned at infinity: a sub-threshold-config budget
+        still never spills it."""
+        self._write_config("tool_budget:\n  result_size_chars: 1000\n")
+        from tools.budget_config import budget_for_context_window
+        cfg = budget_for_context_window(None)
+        content = "x" * 5_000
+        result = maybe_persist_tool_result(
+            content=content, tool_name="read_file",
+            tool_use_id="tc_cfg_6", env=None, config=cfg)
+        assert result == content

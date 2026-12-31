@@ -49,6 +49,7 @@ from agent.turn_control import (
     arm_gateway_restart_control,
     is_gateway_restart_armed,
 )
+from tools.delegation_runtime_note import attach_delegation_note
 from tools.terminal_tool_lifecycle import get_active_env
 from tools.thread_context import propagate_context_to_thread
 from tools.tool_result_storage import (
@@ -56,7 +57,7 @@ from tools.tool_result_storage import (
     enforce_turn_budget,
     extract_persisted_path,
 )
-from agent.context_injection_cards import emit_card, event_card, spilled_stub_from_result
+from agent.context_injection_cards import emit_card, event_card
 from tools.budget_config import BudgetConfig, DEFAULT_BUDGET, budget_for_context_window
 
 logger = logging.getLogger(__name__)
@@ -719,7 +720,7 @@ def _run_agent_tool_execution_middleware(
     def _authorized_dispatch(final_args: dict[str, Any]) -> Any:
         with dispatch_lock:
             if state.dispatched:
-                raise RuntimeError("Hermes tool execution callback invoked more than once")
+                raise RuntimeError("Mesmer tool execution callback invoked more than once")
             state.dispatched = True
             state.blocked = False
             state.args = final_args
@@ -1030,9 +1031,8 @@ def _commit_tool_result(
             env=get_active_env(effective_task_id),
             config=budget,
         )
-    # An oversized result that spilled to disk left the model a stub.
-    _spilled_stub = spilled_stub_from_result(persisted_result)
-    _record_persisted_path_for_stub(agent, tool_call_id, persisted_result)
+    if persisted_result != function_result:
+        _record_persisted_path_for_stub(agent, tool_call_id, persisted_result)
 
     subdir_hints = agent._subdirectory_hints.check_tool_call(function_name, function_args)
     if subdir_hints:
@@ -1042,12 +1042,9 @@ def _commit_tool_result(
         else:
             persisted_result += subdir_hints
 
-    # Injection cards: an oversized result that spilled to disk (the model
-    # reads a stub, not the bytes) and a directory AGENTS.md hint appended on
-    # first touch are both context the model received beyond the tool's own
-    # output. Display plumbing only — never blocks the tool round.
-    if _spilled_stub:
-        emit_card(agent, event_card("spillover", _spilled_stub))
+    # Injection card: a directory AGENTS.md hint appended on first touch is context the
+    # model received beyond the tool's own output. Display plumbing only — never blocks
+    # the tool round.
     if subdir_hints:
         _hint_paths = getattr(agent._subdirectory_hints, "last_loaded_paths", None) or []
         emit_card(agent, event_card("subdirectory", subdir_hints, detail=", ".join(_hint_paths)))
@@ -1081,7 +1078,9 @@ def _persist_multimodal_text_parts(result: dict, tool_name: str, tool_call_id: s
     for part in parts:
         text = part.get("text") if isinstance(part, dict) and part.get("type") == "text" else None
         if isinstance(text, str):
-            replaced = maybe_persist_tool_result(content=text, tool_name=tool_name, tool_use_id=tool_call_id,
+            # One file per saved part: a shared id would leave the first marker on the last part's text.
+            save_id = tool_call_id if first_replacement is None else f"{tool_call_id}-{len(bounded_parts)}"
+            replaced = maybe_persist_tool_result(content=text, tool_name=tool_name, tool_use_id=save_id,
                                                  env=env, config=budget)
             if replaced != text:
                 part = {**part, "text": replaced}
@@ -1099,11 +1098,14 @@ def _persist_multimodal_text_parts(result: dict, tool_name: str, tool_call_id: s
 
 
 def _finalize_tool_batch(agent, messages: list, effective_task_id: str, num_tools: int, budget: BudgetConfig) -> None:
-    """Per-turn aggregate budget enforcement, then /steer injection — in that order, so the
-    steer marker is never truncated/discarded when enforcement replaces a result."""
+    """Per-turn aggregate budget enforcement, then the delegation note, then /steer injection — in
+    that order, so enforcement can replace neither the note nor the steer marker."""
     if num_tools <= 0:
         return
-    enforce_turn_budget(messages[-num_tools:], env=get_active_env(effective_task_id), config=budget)
+    batch = messages[-num_tools:]
+    stored = [row.get("content") for row in batch]  # already flushed: enforcement trims only the live rows
+    enforce_turn_budget(batch, env=get_active_env(effective_task_id), config=budget)
+    attach_delegation_note(agent, messages, batch, stored)
     agent._apply_pending_steer_to_tool_results(messages, num_tools)
 
 

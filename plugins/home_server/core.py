@@ -6,7 +6,7 @@ and keeps in sync the whole structure:
 * ``Notifications``   — text channels ``model-fallback``, ``gateway-restarts``,
   ``other`` (first: pinned to the top of the guild)
 * ``Lounges``         — text channels ``inbox``, ``outbox``
-* ``Models``          — voice channels ``Codex``, ``Kimi``, ``z.ai``, ``Grok``
+* ``Providers``       — voice channels ``Codex``, ``Kimi``, ``z.ai``, ``Grok``
 * ``Speeds``          — voice channels ``qBittorrent``, ``SABnzbd``, ``slskd``
 
 Creation alone is worthless, so reconcile also *wires* what it provisions:
@@ -35,6 +35,8 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from plugins.home_server import notice_record
 
 HttpFn = Callable[[urllib.request.Request, float], Tuple[int, bytes]]
 SleepFn = Callable[[float], None]
@@ -111,11 +113,12 @@ class ModuleSpec:
     # unrelated categories is not weakened.
     legacy_categories: Tuple[str, ...] = ()
     # The subset of those former names a poller relabels dynamically
-    # ("Quotas • 25/8 3:30pm"), so migration also tolerates a prefix match on
-    # them. Every other legacy name must match exactly: it never carried a
-    # suffix, so a prefix rule there would claim an unrelated user-made
-    # category ("Chat Archive") and rename it out from under the user.
+    # ("Models • 25/8 3:30pm"), so migration also accepts that label, in any
+    # letter case. The others never carried a label and must match exactly.
     legacy_dynamic_categories: Tuple[str, ...] = ()
+    # The quota tick orders these channels by score, so _apply_positions
+    # leaves them where they are.
+    score_ordered: bool = False
 
 
 TEMPLATE: Dict[str, ModuleSpec] = {
@@ -152,9 +155,9 @@ TEMPLATE: Dict[str, ModuleSpec] = {
         legacy_categories=("Chat",),
         embed_title="💬 Lounges",
         embed_description=(
-            "This inbox is where Hermes starts conversations when it has "
+            "This inbox is where Mesmer starts conversations when it has "
             "something to tell you. The outbox is for messages you hand off "
-            "to Hermes. Cron deliveries, cross-platform messages, and gateway "
+            "to Mesmer. Cron deliveries, cross-platform messages, and gateway "
             "lifecycle pings land in the Notifications category instead."
         ),
     ),
@@ -170,7 +173,7 @@ TEMPLATE: Dict[str, ModuleSpec] = {
         legacy_categories=("Honcho Memory", "Honcho Memories"),
         embed_title="🧠 Memories",
         embed_description=(
-            "What Hermes remembers about you, out in the open: facts you "
+            "What Mesmer remembers about you, out in the open: facts you "
             "stated outright, deductions it inferred, patterns it noticed "
             "across sessions, and contradictions it flagged. The memory "
             "system appends here as it learns — nothing needs a reply."
@@ -178,22 +181,23 @@ TEMPLATE: Dict[str, ModuleSpec] = {
     ),
     "quotas": ModuleSpec(
         key="quotas",
-        category="Models",
+        category="Providers",
         channels=(
             ChannelSpec("Codex", CHANNEL_TYPE_VOICE, "codex"),
             ChannelSpec("Kimi", CHANNEL_TYPE_VOICE, "kimi"),
             ChannelSpec("z.ai", CHANNEL_TYPE_VOICE, "zai"),
             ChannelSpec("Grok", CHANNEL_TYPE_VOICE, "grok"),
         ),
-        legacy_categories=("Quotas",),
-        legacy_dynamic_categories=("Quotas",),
-        embed_title="📊 Models",
+        legacy_categories=("Models", "Quotas"),
+        legacy_dynamic_categories=("Models", "Quotas"),
+        embed_title="📊 Providers",
         embed_description=(
             "Each voice channel is named after how much of that subscription's "
             "quota is left and when it resets, and the category orders them by "
-            "spendability — the same score the fallback router uses. Hermes "
+            "spendability — the same score the fallback router uses. Mesmer "
             "keeps the names up to date automatically."
         ),
+        score_ordered=True,
     ),
     "speeds": ModuleSpec(
         key="speeds",
@@ -522,7 +526,7 @@ class DiscordClient:
     ) -> str:
         """Rename only when the name actually changes (2 renames / 10 min / channel).
 
-        ``skip_on_429`` mirrors quota_channels: the Speeds/Models category label
+        ``skip_on_429`` mirrors quota_channels: the Speeds/Providers category label
         is touched every tick, so a 429 there is expected and must not raise.
         ``position`` rides the same PATCH (Discord applies both fields at once)
         so a legacy-category migration does not burn a second rate-limited call
@@ -845,10 +849,9 @@ def _find_channel(
 def _normalize_name(name: Any) -> str:
     """Lowercase and strip separators for tolerant matching.
 
-    ``Models • 25/8 3:30pm`` matches the "Models" category (and the legacy
-    ``Quotas • ...`` form during migration); ``inbox`` matches ``#inbox``.
-    Dynamic suffixes the pollers add (quota clocks, throughput) are ignored
-    for matching purposes.
+    ``codex: 98% • ...`` matches the "Codex" channel; ``inbox`` matches
+    ``#inbox``. Dynamic suffixes the pollers add (quota clocks, throughput)
+    are ignored for matching purposes.
     """
     return str(name or "").strip().lstrip("#").strip().lower()
 
@@ -863,9 +866,8 @@ def _prefix_match_channel(
     """Find a channel whose normalized name STARTS WITH the template name.
 
     Used when no exact match exists. Only claims channels of the right type
-    that are not already claimed by another template entry. The dynamic-label
-    categories ("Models • ...") match this way, as do their legacy spellings
-    during a migration.
+    that are not already claimed by another template entry. Categories are
+    matched more strictly, by ``_find_category``.
     """
     want = _normalize_name(name)
     for channel in channels:
@@ -904,12 +906,41 @@ def _alias_match_channel(
     return None
 
 
+def _find_category(
+    channels: List[Dict[str, Any]], spec: ModuleSpec, stored_id: str
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """The module's existing category, and the legacy name it still carries.
+
+    The category an earlier reconcile stored wins, whatever it or any other is
+    called now. Without one the name decides: the template name first, then
+    each legacy name. The template name and ``legacy_dynamic_categories`` count
+    in any letter case, alone or as "<name> • ..."; "Models Archive" never does.
+    """
+    categories = [c for c in channels if int(c.get("type") or 0) == CHANNEL_TYPE_CATEGORY]
+    stored = [c for c in categories if str(c["id"]) == stored_id]
+
+    def carries(category: Mapping[str, Any], base: str) -> bool:
+        labelled = base == spec.category or base in spec.legacy_dynamic_categories
+        same = _normalize_name if labelled else str
+        name, base = same(category.get("name") or ""), same(base)
+        return name == base or (labelled and name.startswith(f"{base} • "))
+
+    for base in (spec.category, *spec.legacy_categories):
+        matches = [c for c in stored or categories if carries(c, base)]
+        if matches:
+            # The exact name wins over a label.
+            category = min(matches, key=lambda c: c["name"] != base)
+            return category, None if base == spec.category else base
+    return (stored[0] if stored else None), None
+
+
 def _reconcile_module(
     client: DiscordClient,
     guild_id: str,
     spec: ModuleSpec,
     channels: List[Dict[str, Any]],
     report: Dict[str, Any],
+    prior_category: str = "",
     prior_channels: Optional[Mapping[str, Any]] = None,
     category_position: int = 0,
 ) -> Dict[str, Any]:
@@ -920,70 +951,28 @@ def _reconcile_module(
     prefix matches against dynamically-labelled channels. Channels that exist
     elsewhere in the guild under the right name/type are ADOPTED (moved under
     the module's category) instead of duplicated. The one rename reconcile
-    performs is the declared legacy-category migration (Quotas -> Models,
-    Chat -> Lounges, Honcho Memory/Memories -> Memories), which patches the
-    category name in place. Nothing is
-    ever deleted.
+    performs is the declared legacy-category migration (Models/Quotas ->
+    Providers, Chat -> Lounges, Honcho Memory/Memories -> Memories), which
+    patches the category name in place. Nothing is ever deleted.
     """
-    category_id = _find_channel(
-        channels, name=spec.category, kind=CHANNEL_TYPE_CATEGORY, parent_id=None
-    )
-    adopted_category = False
-    if category_id is None:
-        # Tolerant pass: an existing category whose name starts with the
-        # template name ("Models • 25/8 ..." vs "Models") is the same home.
-        candidate = _prefix_match_channel(
-            channels,
-            name=spec.category,
-            kind=CHANNEL_TYPE_CATEGORY,
-            exclude_ids=set(),
-        )
-        if candidate is not None:
-            category_id = candidate
-            prior_categories = (load_state().get("categories") or {})
-            if str(prior_categories.get(spec.key) or "") != str(candidate):
-                report["adopted"].append(f"category:{spec.category}")
-            adopted_category = True
-    if category_id is None:
-        # Migration: a guild provisioned before a category rename still
-        # carries the legacy name. Rename it IN PLACE so the children keep
-        # their IDs and only genuinely missing channels get created — never a
-        # second category. Checked only for modules that declared a legacy
-        # name. Only a legacy name the poller relabels dynamically is matched
-        # by prefix too; the rest must match exactly, so a category that
-        # merely shares the prefix ("Chat Archive") stays the user's.
-        for legacy in spec.legacy_categories:
-            candidate = _find_channel(
-                channels, name=legacy, kind=CHANNEL_TYPE_CATEGORY, parent_id=None
-            )
-            if candidate is None and legacy in spec.legacy_dynamic_categories:
-                candidate = _prefix_match_channel(
-                    channels,
-                    name=legacy,
-                    kind=CHANNEL_TYPE_CATEGORY,
-                    exclude_ids=set(),
-                )
-            if candidate is None:
-                continue
-            client.rename_channel(candidate, spec.category, position=category_position)
-            for channel in channels:
-                if str(channel.get("id")) == candidate:
-                    channel["name"] = spec.category
-                    channel["position"] = category_position
-                    break
-            report["renamed"].append(f"category:{legacy}->{spec.category}")
-            category_id = candidate
-            break
-    if category_id is None:
-        created = client.create_channel(
+    category, legacy = _find_category(channels, spec, prior_category)
+    if category is None:
+        category = client.create_channel(
             guild_id,
             name=spec.category,
             kind=CHANNEL_TYPE_CATEGORY,
             position=category_position,
         )
-        category_id = str(created["id"])
-        channels.append(created)
+        channels.append(category)
         report["created"].append(f"category:{spec.category}")
+    elif legacy is not None:
+        # In place: the children keep their IDs, and there is no second category.
+        client.rename_channel(str(category["id"]), spec.category, position=category_position)
+        category.update(name=spec.category, position=category_position)
+        report["renamed"].append(f"category:{legacy}->{spec.category}")
+    elif category["name"] != spec.category and str(category["id"]) != prior_category:
+        report["adopted"].append(f"category:{spec.category}")
+    category_id = str(category["id"])
 
     # Never prefix-claim a category: those belong to other modules or the user.
     claimed = {
@@ -1112,7 +1101,7 @@ def _apply_positions(
     state: Mapping[str, Any],
     report: Dict[str, Any],
 ) -> None:
-    """Seat the managed categories and their channels in template order.
+    """Seat the managed categories, and every channel no poller orders, in template order.
 
     Runs after every module is resolved, so an existing guild whose layout
     drifted (e.g. a Notifications category created at the bottom by an older
@@ -1147,6 +1136,8 @@ def _apply_positions(
             category_position,
             f"category:{spec.category}",
         )
+        if spec.score_ordered:
+            continue
         module_channels = state["channels"].get(key) or {}
         for index, channel_spec in enumerate(spec.channels):
             seat(
@@ -1213,6 +1204,7 @@ def reconcile(
             spec,
             channels,
             report,
+            prior_category=str((prior.get("categories") or {}).get(key) or ""),
             prior_channels=(prior.get("channels") or {}).get(key) or {},
             category_position=category_positions[key],
         )
@@ -1221,7 +1213,7 @@ def reconcile(
 
         if key not in state["welcome_embeds"]:
             # Voice channels are display-only (the name IS the UI). Posting
-            # a welcome embed there contradicts the Speeds/Models copy.
+            # a welcome embed there contradicts the Speeds/Providers copy.
             text_spec = next(
                 (c for c in spec.channels if c.kind == CHANNEL_TYPE_TEXT),
                 None,
@@ -1243,6 +1235,14 @@ def reconcile(
     # Every module is resolved now — seat the managed categories and channels
     # in template order (Notifications at the top of the managed block).
     _apply_positions(client, channels, modules, state, report)
+
+    # An outbox that never needed a ping has no change to announce. Recorded first: once the
+    # state is saved, a connecting bot may read the outbox and post.
+    if not ((prior.get("channels") or {}).get("chat") or {}).get("outbox"):
+        try:
+            notice_record.record(_hermes_home(), "not_needed")
+        except OSError as exc:
+            raise HomeServerError(f"cannot write {notice_record.record_path(_hermes_home())}: {exc}") from exc
 
     # Persist before wiring: the hermes_starts hook discovers the shared inbox
     # by reading this state file, so it must exist on the very first run too.

@@ -16,12 +16,14 @@ def test_group_schema_tracks_delivery_policy_without_mutating_previous_definitio
     snapshots = []
     for config in ({}, {"independent_completions": True}, {"independent_completions": False}):
         monkeypatch.setattr(delegate_tool_config, "_cfg", lambda: config)
-        definition = registry.get_definitions({"delegate_task"})[0]
+        # The advertised schema is delegate_agent; delegate_task is a hidden
+        # legacy alias (advertise=False) excluded from get_definitions.
+        definition = registry.get_definitions({"delegate_agent"})[0]
         enabled = config.get("independent_completions", False)
         task = definition["function"]["parameters"]["properties"]["tasks"]["items"]
         assert ("group" in task["properties"]) == enabled
         assert ("group" in definition["function"]["description"]) == enabled
-        assert json.dumps(registry.get_definitions({"delegate_task"})[0]) == json.dumps(definition)
+        assert json.dumps(registry.get_definitions({"delegate_agent"})[0]) == json.dumps(definition)
         for previous, serialized in snapshots:
             assert json.dumps(previous) == serialized
         snapshots.append((definition, json.dumps(definition)))
@@ -33,7 +35,7 @@ def test_legacy_group_replay_remains_accepted_and_delivery_policy_controls_units
 
     tasks = [{"goal": "Review first module", "group": "join"}, {"goal": "Review second module", "group": "join"}, {"goal": "Review third module"}]
     assert _strip_model_hidden_task_fields(tasks) is tasks
-    normalized, error = _normalize_task_list(None, None, tasks, None, "leaf", 3)
+    normalized, error = _normalize_task_list(None, None, tasks, None, "leaf")
     assert error is None and normalized == tasks
     batch = _Batch(**{field.name: None for field in fields(_Batch)})
     batch.children = [(i, task, None) for i, task in enumerate(tasks)]

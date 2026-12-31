@@ -231,7 +231,7 @@ def _open_continuable_cron_thread(
     if not callable(create_thread) or loop is None:
         return None
     if thread_name is None:
-        thread_name = f"Hermes — {_cron_display_name(job)}"
+        thread_name = f"Mesmer — {_cron_display_name(job)}"
     try:
         from agent.async_utils import safe_schedule_threadsafe
         coro = create_thread(str(chat_id), thread_name)
@@ -488,6 +488,21 @@ def _resolve_single_delivery_target(
         if resolution_error:
             logger.warning("Invalid cron delivery target '%s': %s", deliver_value, resolution_error)
             return None
+        if (
+            not thread_id
+            and platform_key == "slack"
+            and origin
+            and str(origin.get("platform", "")).lower() == platform_key
+            and str(origin.get("chat_id", "")) == str(chat_id)
+        ):
+            # Slack thread-per-message session keys: an explicit slack:<chat> target
+            # addressed back to the origin's own chat re-attaches the origin thread so the
+            # delivery lands where a reply to the creating message would — otherwise it
+            # lands top-level while the session keeps keying the thread. Explicit
+            # slack:chat:thread wins; affinity is Slack-only (a Discord/other explicit
+            # target is addressed exactly as written — Discord forum ids are addressing,
+            # not session keying) and never crosses platform or chat.
+            thread_id = origin.get("thread_id")
         return {
             "platform": platform_name,
             "chat_id": chat_id,
@@ -701,7 +716,7 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *, deferred: Opt
     else:
         hermes_bin = shutil.which("hermes")
         if not hermes_bin:
-            return ("Hermes could not deliver this result to Bot Chat: the `hermes` command was not found. "
+            return ("Mesmer could not deliver this result to Bot Chat: the `hermes` command was not found. "
                     "The result is saved; run `hermes cron runs` to see it, or `hermes doctor` if this keeps happening")
         argv = [hermes_bin]
 
@@ -742,7 +757,7 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *, deferred: Opt
                 "Job '%s': bot-chat delivery to profile '%s' failed at %s: %s",
                 job_id, profile_label, home, tail)
             return (
-                f"Hermes could not deliver this result to Bot Chat (profile '{profile_label}'). "
+                f"Mesmer could not deliver this result to Bot Chat (profile '{profile_label}'). "
                 "The result is saved; run `hermes cron runs` to see it, or `hermes doctor` if this keeps happening"
                 f". Details: {tail}")
         logger.info("Job '%s': delivered to Bot Chat of profile '%s'", job_id, profile_label)
@@ -758,7 +773,7 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *, deferred: Opt
             "Job '%s': bot-chat delivery to profile '%s' failed: %s", job_id, profile_label,
             str(e) or type(e).__name__, exc_info=True)
         return (
-            f"Hermes could not deliver this result to Bot Chat (profile '{profile_label}'). "
+            f"Mesmer could not deliver this result to Bot Chat (profile '{profile_label}'). "
             "The result is saved; run `hermes cron runs` to see it, or `hermes doctor` if this keeps happening")
     finally:
         if query_file:
@@ -1661,6 +1676,18 @@ def _unresolved_delivery_outcome(
     return msg
 
 
+def _failure_owner_mention(job: dict) -> str:
+    """``"<@user_id> "`` prefix pinging the job's owner when the ORIGIN platform supports
+    user mentions (discord/slack) and the origin carries a user_id — the same ``<@id>``
+    convention the gateway's clarify/starts paths use. Failure notices were the only cron
+    message that never pinged the owner, so a failed run sat unread in the origin thread
+    (the 2026-12-19 'belt reminder' incident, job 5439eadb5ef9)."""
+    origin = _resolve_origin(job) or {}
+    from cron.scheduler_failure_copy import owner_mention_prefix
+
+    return owner_mention_prefix(origin.get("platform"), origin.get("user_id"))
+
+
 def _deliver_result(
     job: dict, content: str, adapters=None, loop=None, *, for_failure: bool = False
 ) -> Optional[str]:
@@ -1728,6 +1755,13 @@ def _deliver_result(
         )
     else:
         delivery_content = content
+    # Failure notices ping the job's owner: the mention must be the FIRST token of the
+    # sent text (a platform ping only reliably fires at message start), so it is prepended
+    # AFTER the wrap header. The session mirror keeps the clean, unwrapped content.
+    if for_failure:
+        mention = _failure_owner_mention(job)
+        if mention and not delivery_content.lstrip().startswith(mention.strip()):
+            delivery_content = f"{mention}{delivery_content}"
 
     from gateway.platforms.base import BasePlatformAdapter
     # Bridge media-policy config into the env vars the path validator reads. The gateway does this

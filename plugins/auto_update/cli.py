@@ -109,7 +109,7 @@ def _save_enabled_flag(enabled: bool) -> None:
 def cmd_enable() -> int:
     if not platform_supported():
         print(
-            "Hermes auto-update requires Linux with systemd; nothing was installed."
+            "Mesmer auto-update requires Linux with systemd; nothing was installed."
         )
         return 1
     _save_enabled_flag(True)
@@ -131,7 +131,7 @@ def cmd_disable() -> int:
     if result is not None and _management_failed(result, want_enabled=False):
         print(format_status(result))
         return 1
-    print("Hermes auto-update disabled; timer stopped.")
+    print("Mesmer auto-update disabled; timer stopped.")
     return 0
 
 
@@ -204,7 +204,7 @@ def cmd_activate() -> int:
         if snapshot.idle:
             return 0
         blocker = snapshot.blockers[0].code if snapshot.blockers else "busy"
-        print(f"→ Hermes is busy ({blocker}) — prepared update stays pending.")
+        print(f"→ Mesmer is busy ({blocker}) — prepared update stays pending.")
         return 1
 
     # Idle FIRST, deliberately: waiting for Hermes to go quiet can take whole

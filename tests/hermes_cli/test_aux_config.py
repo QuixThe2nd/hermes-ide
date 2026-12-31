@@ -131,7 +131,7 @@ def test_save_delegation_auto_stores_empty_provider(tmp_path, monkeypatch):
 
 def test_reset_aux_clears_delegation_routing_preserves_settings(tmp_path, monkeypatch):
     """Reset-all clears delegation provider/model/base_url/api_key but leaves
-    non-routing delegation settings (max_concurrent_children, etc.) alone."""
+    non-routing delegation settings (max_iterations, etc.) alone."""
     from hermes_cli.config import load_config as _lc, save_config
 
     _isolate_home(tmp_path, monkeypatch)
@@ -139,7 +139,7 @@ def test_reset_aux_clears_delegation_routing_preserves_settings(tmp_path, monkey
     cfg = _lc()
     cfg.setdefault("delegation", {})
     cfg["delegation"].update(
-        {"provider": "openrouter", "model": "x", "max_concurrent_children": 7}
+        {"provider": "openrouter", "model": "x", "max_iterations": 7}
     )
     save_config(cfg)
 
@@ -150,7 +150,7 @@ def test_reset_aux_clears_delegation_routing_preserves_settings(tmp_path, monkey
     d = cfg["delegation"]
     assert d["provider"] == ""
     assert d["model"] == ""
-    assert d["max_concurrent_children"] == 7
+    assert d["max_iterations"] == 7
 
 
 def test_delegation_cfg_as_task_projection():

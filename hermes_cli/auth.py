@@ -1307,7 +1307,7 @@ def resolve_provider(
     # the guidance names the profile the user must sign in to.
     sel = profile_cli_selector()
     profile_name = profile_name_for_home(get_hermes_home()) if sel else None
-    where = f"Profile '{profile_name}' is" if profile_name else "Hermes is"
+    where = f"Profile '{profile_name}' is" if profile_name else "Mesmer is"
     raise AuthError(
         f"{where} not connected to any AI provider yet. Run `hermes {sel}model` to pick one "
         f"or add a key with `hermes {sel}auth add <provider>`. (Advanced: put an API key such as "
@@ -1675,7 +1675,7 @@ def _get_azure_foundry_auth_status() -> Dict[str, Any]:
                     "is skipped here. Run `hermes doctor` to verify token acquisition."
                 ) if installed else (
                     "azure-identity not installed. Install with: "
-                    "pip install azure-identity  (or rely on Hermes' "
+                    "pip install azure-identity  (or rely on Mesmer's "
                     "lazy-install at first use)."))
         except Exception as exc:
             info["logged_in"] = False
@@ -1905,9 +1905,9 @@ def logout_command(args) -> None:
     if not should_reset_config:
         print("Model provider configuration was unchanged.")
     elif os.getenv("OPENROUTER_API_KEY"):
-        print("Hermes will use OpenRouter for inference.")
+        print("Mesmer will use OpenRouter for inference.")
     else:
-        print("Run `hermes model` or configure an API key to use Hermes.")
+        print("Run `hermes model` or configure an API key to use Mesmer.")
 
 
 # ---- BEGIN PLUGIN-COMPAT (revert-scheduled; see COMPAT_MANIFEST.md) ----

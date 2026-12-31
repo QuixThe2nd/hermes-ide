@@ -43,7 +43,7 @@ def _sqlite_partial_completion_lines(sqlite_version: str) -> list[str]:
     exact fix command."""
     return [
         f"⚠ Update partially complete — your Python's SQLite ({sqlite_version}) has a known "
-        "corruption bug. Hermes works, but sessions could be damaged.",
+        "corruption bug. Mesmer works, but sessions could be damaged.",
         f"  Fix: run the installer again ({_REINSTALL_ONE_LINER}) "
         "which installs a safe Python, then run `hermes doctor` to confirm.",
     ]
@@ -420,7 +420,7 @@ def _restore_state_db_from_snapshot(state_path: Path, snap_state: Path) -> bool:
     except LiveConnectionError as exc:
         print(
             f"  ✗ Auto-restore refused: {exc} Close the in-process database "
-            "handles (or restart Hermes) and retry."
+            "handles (or restart Mesmer) and retry."
         )
         return False
     restored = verify_sqlite_integrity(state_path, check_header=True, run_pragma=True)
@@ -885,8 +885,20 @@ def _print_profiles_without_credentials_notice() -> None:
     print_profiles_without_credentials_notice()
 
 
+def _link_mesmer_command() -> None:
+    from hermes_cli.mesmer_command import ensure_mesmer_command
+    from hermes_cli.post_update import _install_root, cli_exposure_enabled
+    if not cli_exposure_enabled():
+        return
+    created, skipped = ensure_mesmer_command(_install_root())
+    for path in created:
+        print(f"  ✓ Added the mesmer command: {path} (same program as hermes)")
+    for reason in skipped:
+        print(f"  ⚠ mesmer command: {reason}")
+
+
 def _print_post_update_notices_and_self_heals() -> None:
-    """Best-effort notices (FTS optimize, curator) and self-heals (FHS PATH, ACP launcher,
+    """Best-effort notices (FTS optimize, curator) and self-heals (FHS PATH, mesmer command,
     cua-driver refresh) that run after the summary."""
     from hermes_cli.update_cmd import _print_curator_first_run_notice, _print_curator_recent_run_notice
 
@@ -897,6 +909,7 @@ def _print_post_update_notices_and_self_heals() -> None:
         ('Curator first-run notice failed: %s', _print_curator_first_run_notice),
         ('Curator recent-run notice failed: %s', _print_curator_recent_run_notice),
         ('FHS PATH guard check failed: %s', _ensure_fhs_path_guard),
+        ('mesmer command link failed: %s', _link_mesmer_command),
         ('cua-driver refresh failed: %s', _refresh_cua_driver_after_update),
         ('Checkpoint footprint notice failed: %s', _print_checkpoint_footprint_notice),
         ('Plugin compat notice failed: %s', _print_plugin_compat_notice),

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent.tool_executor import _ToolCallRef, _begin_tool_execution, _ensure_file_checkpoint
+from agent.terminal_env_provider import TerminalEnvironmentProvider
 from tools.checkpoint_manager import CheckpointManager
 from tools.terminal_tool import _active_environments, _env_lock
 
@@ -16,14 +17,54 @@ def manager(tmp_path, monkeypatch):
     return CheckpointManager(enabled=True)
 
 
+class _PlugboxEnv:
+    """Live-cached env stand-in for the plugin backend below."""
+
+
+class _PluginContainerProvider(TerminalEnvironmentProvider):
+    # Post-#708 the built-ins are local/ssh only, so a container backend is a
+    # plugin provider declaring ``is_container`` (ABC default True); the live
+    # env carries the factory's ``_hermes_backend_name`` stamp instead of a
+    # class-name hint.
+    name = "plugbox"
+    display_name = "Plugbox"
+
+    def is_available(self) -> bool:
+        return True
+
+    def create_environment(self, *, cwd, timeout, task_id="default", image=None,
+                           container_config=None, **kwargs):
+        env = _PlugboxEnv()
+        env._hermes_backend_name = self.name
+        return env
+
+
+def _register_plugin_backend(monkeypatch):
+    """Fresh-registry registration (the sanctioned container-test pattern,
+    tests/tools/test_container_cwd_sanitize.py): restore-on-teardown, no
+    cross-test provider leakage."""
+    import agent.terminal_env_registry as reg
+
+    monkeypatch.setattr(
+        reg, "_registry",
+        reg._registry.__class__(
+            label=reg._registry.label,
+            provider_cls=TerminalEnvironmentProvider,
+            logger=reg._registry.logger,
+        ),
+    )
+    reg._registry.register(_PluginContainerProvider())
+
+
 @pytest.fixture
 def container_task_id(monkeypatch):
-    class FakeDockerEnvironment:  # class-name hint is how file_tools_paths classifies live envs
-        pass
+    _register_plugin_backend(monkeypatch)
 
     task_id = "container-checkpoint-task"
+    env = _PlugboxEnv()
+    env._hermes_backend_name = _PluginContainerProvider.name
     with _env_lock:
-        monkeypatch.setitem(_active_environments, task_id, FakeDockerEnvironment())
+        monkeypatch.setitem(_active_environments, task_id, env)
     yield task_id
     with _env_lock:
         _active_environments.pop(task_id, None)

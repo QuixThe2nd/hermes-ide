@@ -156,7 +156,7 @@ func RuntimeNote(s Snapshot) string {
 	case RoleOverlapSuccessor:
 		if s.PredecessorPID > 0 {
 			p := strconv.Itoa(s.PredecessorPID)
-			return "[System note: This turn is served by Hermes gateway " + identity +
+			return "[System note: This turn is served by Mesmer gateway " + identity +
 				". It is the restart successor: predecessor pid " + p +
 				" is draining its final in-flight turns, so systemctl, the pid file and gateway_state.json may still report pid " +
 				p + " until it exits. That drain is the expected handoff — the restart already succeeded; do not wait for the predecessor or treat its drain as an incomplete restart.]"
@@ -170,11 +170,11 @@ func RuntimeNote(s Snapshot) string {
 			successor = "a successor process (pid " + strconv.Itoa(s.SuccessorPID) +
 				") is starting and will take over new turns once its hub attach is confirmed"
 		}
-		return "[System note: This turn is served by Hermes gateway " + identity +
+		return "[System note: This turn is served by Mesmer gateway " + identity +
 			". This process is draining for a queued restart; " + successor +
 			". Finish this turn's work and do not call restart again for the same restart.]"
 	}
-	return "[System note: This turn is served by Hermes gateway " + identity +
+	return "[System note: This turn is served by Mesmer gateway " + identity +
 		". That pid — not any pid reported by systemctl, the pid file, or gateway status files — is the process running this conversation.]"
 }
 
@@ -224,7 +224,7 @@ func TransitionNote(prev, cur Snapshot) string {
 	if TransitionState(prev, cur) != "changed" {
 		return ""
 	}
-	return "[System note: This conversation moved to a new Hermes gateway process: " +
+	return "[System note: This conversation moved to a new Mesmer gateway process: " +
 		buildClause(cur.PID, cur.StartTime, cur.BuildSHA) + " replaced " +
 		startClause(prev.PID, prev.StartTime) + ". That was a process transition, " +
 		"not a new task: the persisted conversation history and task context " +

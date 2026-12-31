@@ -1340,6 +1340,20 @@ def _apply_agent_section(agent, _agent_cfg):
     # Per-turn budget bookkeeping — reset by the turn prolog (conversation_loop.py).
     agent._transport_retry_deadline = None
     agent._transport_retry_attempts = 0
+    # Extended rate-limit window for 429s once the regular retries are
+    # exhausted (the retry storm fix) — seconds; 0 disables the table
+    # (legacy fast-fail).
+    from agent.transport_retry import DEFAULT_RATE_LIMIT_RETRY_WINDOW_SECONDS
+    try:
+        agent._rate_limit_retry_window_seconds = float(
+            _agent_section.get("rate_limit_retry_window_seconds", DEFAULT_RATE_LIMIT_RETRY_WINDOW_SECONDS))
+    except (TypeError, ValueError):
+        agent._rate_limit_retry_window_seconds = DEFAULT_RATE_LIMIT_RETRY_WINDOW_SECONDS
+    # Per-turn budget bookkeeping — reset by the turn prolog
+    # (conversation_loop.py); the deadline is then stamped from the FIRST
+    # rate-limit failure of the turn (agent/transport_retry.py).
+    agent._rate_limit_retry_deadline = None
+    agent._rate_limit_retry_attempts = 0
 
 
 def _positive_int(raw: Any, *, reject: tuple = ()) -> Optional[int]:
@@ -1712,8 +1726,10 @@ def _resolve_context_length(agent, _agent_cfg, base_url):
     agent._custom_providers = _custom_providers
     _merge_custom_provider_extra_body(agent, _custom_providers)
     from agent.claude_code_plan_identity import apply_claude_code_plan_identity_flag
+    from agent.router_reasoning import apply_router_reasoning_flag
 
     apply_claude_code_plan_identity_flag(agent, _custom_providers)
+    apply_router_reasoning_flag(agent, _custom_providers)
 
     if _config_context_length is None and _custom_providers:
         with suppress(Exception):
@@ -1929,7 +1945,7 @@ def _enforce_minimum_context(agent):
         raise ValueError(
             f"Model {agent.model} has a context window of {_ctx:,} tokens, "
             f"which is below the minimum {MINIMUM_CONTEXT_LENGTH:,} required "
-            f"by Hermes Agent.  {remedy}"
+            f"by Mesmer.  {remedy}"
         )
 
 

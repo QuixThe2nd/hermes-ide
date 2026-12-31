@@ -14,7 +14,7 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
-from gateway.slash_commands import _restart_notify_payload
+from gateway.restart import _restart_notify_payload
 
 
 class _Adapter:
@@ -64,7 +64,8 @@ async def test_restart_marker_from_secondary_session_notifies_via_its_own_bot(tm
     r = _runner()
     src = SessionSource(platform=Platform.DISCORD, chat_id="42", chat_type="dm", user_id="42", profile="sec")
     event = MessageEvent(text="/restart", message_type=MessageType.TEXT, source=src, message_id="7")
-    (tmp_path / ".restart_notify.json").write_text(json.dumps(_restart_notify_payload(event)))
+    (tmp_path / ".restart_notify.json").write_text(
+        json.dumps(_restart_notify_payload(event.source, event.message_id)))
 
     assert await r._send_restart_notification() == ("discord", "42", None)
     assert r._profile_adapters["sec"][Platform.DISCORD].sent == ["42"]

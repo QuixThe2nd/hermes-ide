@@ -162,7 +162,7 @@ class TestStatelessChannelRejectsBackgroundDelegation:
         # Point at the way out: run it in the foreground this turn.
         error_text = parsed["error"].lower()
         assert "no work was started" in error_text
-        assert "omit `background`" in error_text
+        assert "this turn instead" in error_text
         assert "foreground" in error_text
 
 

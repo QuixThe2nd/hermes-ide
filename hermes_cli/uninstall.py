@@ -119,16 +119,18 @@ def remove_path_from_shell_configs():
 
 
 def remove_wrapper_script():
-    """Remove the hermes wrapper script if it exists."""
+    """Remove the command launchers this program installed, if they exist."""
     def _unlink_ours(wrapper: Path) -> bool:
+        # ``mesmer`` is only ever installed as a link to the ``hermes`` beside it.
+        if wrapper.name == "mesmer" and not (wrapper.is_symlink() and os.readlink(wrapper) == "hermes"):
+            return False
         # Only our wrapper (contains a hermes_cli / hermes-agent reference).
         content = wrapper.read_text(encoding="utf-8-sig")
         return _unlink_if('hermes_cli' in content or 'hermes-agent' in content, wrapper)
 
-    candidates = (
-        bin_dir / name
-        for bin_dir in (Path.home() / ".local" / "bin", Path("/usr/local/bin"))
-        for name in ("hermes", "hermes-agent"))
+    # mesmer first: it is judged by reading the ``hermes`` it points at.
+    names = ("mesmer", "hermes", "hermes-agent")
+    candidates = (bin_dir / name for bin_dir in _node_symlink_candidate_dirs() for name in names)
     return _remove_each((w for w in candidates if w.exists()), _unlink_ours)
 
 
@@ -140,10 +142,9 @@ def _unlink_if(ours: bool, path: Path) -> bool:
 
 
 def _node_symlink_candidate_dirs() -> "list[Path]":
-    """Directories where the installer may have placed node/npm/npx symlinks."""
-    dirs: list[Path] = [Path.home() / ".local" / "bin"]
-    if sys.platform == "linux":  # root FHS installs put links in /usr/local/bin
-        dirs.append(Path("/usr/local/bin"))
+    """Directories where the installer may have placed launchers and node/npm/npx symlinks."""
+    # /usr/local/bin: root FHS installs.
+    dirs: list[Path] = [Path.home() / ".local" / "bin", Path("/usr/local/bin")]
     prefix = os.environ.get("PREFIX", "")
     if "com.termux" in prefix:  # Termux installs put links in $PREFIX/bin
         dirs.append(Path(prefix) / "bin")
@@ -170,6 +171,41 @@ def remove_node_symlinks(hermes_home: Path) -> list:
 
     candidates = (bin_dir / name for name in ("node", "npm", "npx") for bin_dir in _node_symlink_candidate_dirs())
     return _remove_each(candidates, _unlink_ours)
+
+def remove_legacy_runtime_trees(hermes_home: Path) -> list[Path]:
+    """Delete managed-runtime trees a PRE-SPLIT install left in HERMES_HOME.
+
+    Runtime artifacts are install-scoped now, so the current locations go
+    away with ``rmtree(project_root)``. But a checkout OUTSIDE the home
+    (the common case: ``~/src/hermes-agent``) used to put its node/uv
+    under ``$HERMES_HOME`` — that tree survives removing the checkout and
+    survives "keep my data" uninstalls, because it is not data.
+
+    Only the exact managed layout is removed: ``node/`` (a tree the
+    installer owned wholesale) and ``bin/uv`` (the single binary, NOT the
+    whole ``bin/`` dir — a user's own scripts can live there). Profile
+    state is never touched.
+    """
+    removed: list[Path] = []
+
+    node_tree = hermes_home / "node"
+    if node_tree.is_dir():
+        try:
+            shutil.rmtree(node_tree, ignore_errors=False)
+            removed.append(node_tree)
+        except Exception as e:
+            log_warn(f"Could not remove {node_tree}: {e}")
+
+    for uv_name in ("uv", "uv.exe"):
+        uv_binary = hermes_home / "bin" / uv_name
+        if uv_binary.is_file():
+            try:
+                uv_binary.unlink()
+                removed.append(uv_binary)
+            except Exception as e:
+                log_warn(f"Could not remove {uv_binary}: {e}")
+
+    return removed
 
 
 def uninstall_gateway_service():
@@ -303,8 +339,8 @@ def run_data_uninstall(args):
     """Remove Hermes user data while preserving both standard and running code checkouts."""
     hermes_home = get_hermes_home()
     if not bool(getattr(args, "yes", False)):
-        print(color("This permanently deletes Hermes configs, secrets, sessions, and logs.", Colors.RED))
-        if not _confirm_yes("to delete all Hermes user data"):
+        print(color("This permanently deletes Mesmer configs, secrets, sessions, and logs.", Colors.RED))
+        if not _confirm_yes("to delete all Mesmer user data"):
             return
 
     def path_key(path: Path) -> str:
@@ -321,13 +357,13 @@ def run_data_uninstall(args):
             path.unlink()
         return True
 
-    log_info("Removing Hermes user data (keeping installed code)...")
+    log_info("Removing Mesmer user data (keeping installed code)...")
     candidates = list(hermes_home.iterdir()) if hermes_home.is_dir() else ()
     removed = _remove_each(candidates, remove_data_entry)
     for path in removed:
         log_success(f"Removed {path}")
     if not removed:
-        log_info("No Hermes user data found to remove")
+        log_info("No Mesmer user data found to remove")
     log_success("Installed code was left intact")
 
 
@@ -362,7 +398,7 @@ def run_uninstall(args):
         return
 
     print()
-    _print_box("│            ☤ Hermes Agent Uninstaller                  │", Colors.MAGENTA)
+    _print_box("│               ☤ Mesmer Uninstaller                     │", Colors.MAGENTA)
     print()
 
     # Show what will be affected
@@ -419,12 +455,12 @@ def run_uninstall(args):
     # Final confirmation
     print()
     if full_uninstall:
-        print(color("⚠️  WARNING: This will permanently delete ALL Hermes data!", Colors.RED, Colors.BOLD))
+        print(color("⚠️  WARNING: This will permanently delete ALL Mesmer data!", Colors.RED, Colors.BOLD))
         print(color("   Including: configs, API keys, sessions, scheduled jobs, logs", Colors.RED))
         if remove_profiles:
             print(color(f"   Plus {n_profiles} profile(s): {profile_names}", Colors.RED))
     else:
-        print("This will remove the Hermes code but keep your configuration and data.")
+        print("This will remove the Mesmer code but keep your configuration and data.")
 
     print()
     if not _confirm_yes("to confirm"):
@@ -442,13 +478,13 @@ def _print_uninstall_dry_run(*, project_root: Path, hermes_home: Path, full_unin
     print()
     print(color("Would inspect/remove:", Colors.YELLOW, Colors.BOLD))
     print("  • Gateway services and standalone gateway processes")
-    print("  • Hermes PATH entries from shell configs")
-    print("  • Hermes wrapper scripts and Hermes-managed node/npm/npx symlinks")
+    print("  • Mesmer PATH entries from shell configs")
+    print("  • Mesmer wrapper scripts and Mesmer-managed node/npm/npx symlinks")
     print(f"  • Code checkout: {project_root}")
     if not full_uninstall:
-        print(f"  • Keep Hermes config/data: {hermes_home}")
+        print(f"  • Keep Mesmer config/data: {hermes_home}")
     else:
-        print(f"  • Hermes config/data: {hermes_home}")
+        print(f"  • Mesmer config/data: {hermes_home}")
         profiles = _discover_named_profiles() if _is_default_hermes_home(hermes_home) else []
         if profiles:
             print("  • Named profiles (interactive uninstall asks before removing):")
@@ -503,14 +539,29 @@ def _perform_uninstall(
         ("Removing PATH entries from shell configs...",
          remove_path_from_shell_configs, "Updated {}", "No PATH entries found to remove in shell rc files"),
         ("Removing hermes command...", remove_wrapper_script, "Removed {}", "No wrapper script found"),
-        ("Removing Hermes-managed node/npm/npx symlinks...",
-         lambda: remove_node_symlinks(hermes_home), "Removed {}", "No Hermes-managed node/npm/npx symlinks found"),
+        ("Removing Mesmer-managed node/npm/npx symlinks...",
+         lambda: remove_node_symlinks(hermes_home), "Removed {}", "No Mesmer-managed node/npm/npx symlinks found"),
     ):
         _remove_step(label, remove, success_fmt, none_msg)
 
     # 4. Remove installation directory (code) — we may be running from inside it.
     log_info("Removing installation directory...")
     _rmtree_step(project_root)
+
+    # 4b. Remove managed-runtime trees a PRE-SPLIT install left in
+    #     HERMES_HOME. Current installs keep these inside the checkout, so
+    #     step 4 already removed them — but a checkout outside the home
+    #     (~/src/hermes-agent) used to leave its node/uv behind, surviving
+    #     both the checkout removal and a "keep my data" uninstall. They
+    #     are install tooling, not data, so removing them is correct in
+    #     either mode.
+    log_info("Removing managed runtime trees...")
+    removed_runtimes = remove_legacy_runtime_trees(hermes_home)
+    if removed_runtimes:
+        for path in removed_runtimes:
+            log_success(f"Removed {path}")
+    else:
+        log_info("No legacy runtime trees to remove")
 
     # 5. Optionally remove ~/.hermes/ data directory (and named profiles)
     if full_uninstall:
@@ -538,7 +589,7 @@ def _perform_uninstall(
     for line, col in _RELOAD_HINT:
         print(color(line, col) if col else line)
     print()
-    print("Thank you for using Hermes Agent! ☤")
+    print("Thank you for using Mesmer! ☤")
     print()
 
 

@@ -162,14 +162,18 @@ class TestDynamicParamGating(unittest.TestCase):
         self.assertNotIn("upscale", props)
 
     def test_managed_krea_model_advertises_krea_edit_args_and_upscale(self):
-        """provider nous + a Krea model id is served by the Krea gateway, so the
-        schema must advertise what the Krea plugin declares, not the FAL catalog."""
-        from plugins.image_gen.krea import KreaImageGenProvider
+        """A Krea model id under the unset provider selection is served by the
+        Krea gateway, so the schema must advertise what the Krea plugin
+        declares, not the FAL catalog."""
+        from plugins.image_gen.krea import KREA_MODEL_IDS, KreaImageGenProvider
 
         with patch.object(ig, "_read_configured_image_provider",
-                          return_value="nous"), \
+                          return_value=None), \
              patch.object(ig, "_read_configured_image_model",
-                          return_value="krea-2-medium"):
+                          return_value=sorted(KREA_MODEL_IDS)[0]), \
+             patch("agent.image_gen_registry.get_provider",
+                   return_value=KreaImageGenProvider()), \
+             patch("hermes_cli.plugins._ensure_plugins_discovered"):
             schema = _build_dynamic_image_schema()
         props = schema["parameters"]["properties"]
         self.assertIn("image_url", props)

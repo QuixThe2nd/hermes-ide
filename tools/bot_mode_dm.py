@@ -414,6 +414,15 @@ def _write_dm_file(content: str) -> str:
     return path
 
 
+def _is_local_cli(executable: str) -> bool:
+    """Whether *executable* is this program's CLI, matched by basename: it may be an absolute venv
+    path (service contexts lack PATH) and carries .exe on Windows. Split on both separators so the
+    shape matches regardless of which platform built the argv. See #93590."""
+    from hermes_constants import CLI_COMMAND_NAMES
+
+    return executable.rsplit("\\", 1)[-1].rsplit("/", 1)[-1].removesuffix(".exe") in CLI_COMMAND_NAMES
+
+
 def _delivery_lock(argv: list[str], *, stdin_file: bool):
     """Per-profile turn lock for a LOCAL teammate delivery: local and relay deliveries
     into one profile both run a Bot Chat turn here, so the turn window is serialized on
@@ -422,11 +431,7 @@ def _delivery_lock(argv: list[str], *, stdin_file: bool):
 
     See #93091.
     """
-    # Match the CLI element by basename: argv[0] may be an absolute venv path
-    # (service contexts lack PATH) and carries .exe on Windows; split on both separators.
-    # Split on both separators so the shape matches regardless of which platform built the argv. See #93590.
-    cli = (argv[0] if argv else "").rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
-    if stdin_file or len(argv) < 3 or cli not in ("hermes", "hermes.exe") or argv[1] != "-p":
+    if stdin_file or len(argv) < 3 or not _is_local_cli(argv[0]) or argv[1] != "-p":
         return contextlib.nullcontext()
     from tools.bot_mode_probe import _hermes_root
     from tools.bot_relay import acquire_turn_lock
@@ -554,8 +559,7 @@ def _wait_live_dm(home: str, delivery_id: str, *, dm_file: "str | os.PathLike | 
 
 
 def _local_delivery_home(argv: list[str]) -> Path | None:
-    cli = (argv[0] if argv else "").rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
-    if len(argv) < 3 or cli not in ("hermes", "hermes.exe") or argv[1] != "-p":
+    if len(argv) < 3 or not _is_local_cli(argv[0]) or argv[1] != "-p":
         return None
     from tools.bot_mode_probe import _hermes_root, _roster
 

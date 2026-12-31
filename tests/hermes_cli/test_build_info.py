@@ -33,3 +33,17 @@ def test_get_build_sha_respects_short_argument(tmp_path):
         assert build_info.get_build_sha(short=-1) == full_sha
 
 
+def test_head_reader_never_reports_a_ref_alias_as_a_commit(tmp_path):
+    """An aliased branch file holds a pointer to another ref, here exactly as long as a sha."""
+    from hermes_cli.build_info import _resolve_git_head_sha
+
+    refs = tmp_path / ".git" / "refs" / "heads"
+    refs.mkdir(parents=True)
+    (tmp_path / ".git" / "HEAD").write_text("ref: refs/heads/live\n")
+    alias = "ref: refs/heads/release-train-2026-12-xx"
+    assert len(alias) == 40
+    (refs / "live").write_text(alias + "\n")
+    assert _resolve_git_head_sha(tmp_path) is None
+
+    (refs / "live").write_text("a" * 40 + "\n")
+    assert _resolve_git_head_sha(tmp_path) == "a" * 40

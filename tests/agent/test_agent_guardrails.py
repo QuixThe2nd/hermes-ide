@@ -2,33 +2,13 @@
 
 Covers three static methods on AIAgent (inspired by PR #1321 — @alireza78a):
   - _sanitize_api_messages()    — Phase 1: orphaned tool pair repair
-  - _cap_delegate_agent_calls()  — Phase 2a: subagent concurrency limit
-  - _deduplicate_tool_calls()   — Phase 2b: identical call deduplication
-  - _uniquify_tool_call_ids()   — Phase 2c: duplicate-id repair (lossless pairing)
+  - _deduplicate_tool_calls()   — Phase 2a: identical call deduplication
+  - _uniquify_tool_call_ids()   — Phase 2b: duplicate-id repair (lossless pairing)
 """
 
 import types
 
-import pytest
-
 from run_agent import AIAgent
-
-# Pin the concurrency limit instead of reading the runtime config.
-# _cap_delegate_agent_calls() resolves _get_max_concurrent_children() at CALL
-# time (inside a per-test hermetic HERMES_HOME), but this module previously
-# froze the value at IMPORT time — before the hermetic fixture ran — so a
-# developer machine with delegation.max_concurrent_children in the real
-# ~/.hermes/config.yaml saw a different limit at import vs call and the
-# truncation tests failed locally while passing on CI.
-MAX_CONCURRENT_CHILDREN = 3
-
-
-@pytest.fixture(autouse=True)
-def _pin_max_concurrent_children(monkeypatch):
-    monkeypatch.setattr(
-        "tools.delegate_tool._get_max_concurrent_children",
-        lambda: MAX_CONCURRENT_CHILDREN,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -151,54 +131,9 @@ class TestSanitizeApiMessages:
 
 
 
-# ---------------------------------------------------------------------------
-# Phase 2a — _cap_delegate_agent_calls
-# ---------------------------------------------------------------------------
-
-class TestCapDelegateTaskCalls:
-
-    def test_excess_delegates_truncated(self):
-        tcs = [make_tc("delegate_agent") for _ in range(MAX_CONCURRENT_CHILDREN + 2)]
-        out = AIAgent._cap_delegate_agent_calls(tcs)
-        delegate_count = sum(1 for tc in out if tc.function.name == "delegate_agent")
-        assert delegate_count == MAX_CONCURRENT_CHILDREN
-
-    def test_non_delegate_calls_preserved(self):
-        tcs = (
-            [make_tc("delegate_agent") for _ in range(MAX_CONCURRENT_CHILDREN + 1)]
-            + [make_tc("terminal"), make_tc("web_search")]
-        )
-        out = AIAgent._cap_delegate_agent_calls(tcs)
-        names = [tc.function.name for tc in out]
-        assert "terminal" in names
-        assert "web_search" in names
-
-    def test_at_limit_passes_through(self):
-        tcs = [make_tc("delegate_agent") for _ in range(MAX_CONCURRENT_CHILDREN)]
-        out = AIAgent._cap_delegate_agent_calls(tcs)
-        assert out is tcs
-
-
-
-    def test_empty_list_safe(self):
-        assert AIAgent._cap_delegate_agent_calls([]) == []
-
-
-    def test_interleaved_order_preserved(self):
-        delegates = [make_tc("delegate_agent", f'{{"task":"{i}"}}')
-                     for i in range(MAX_CONCURRENT_CHILDREN + 1)]
-        t1 = make_tc("terminal", '{"cmd":"ls"}')
-        w1 = make_tc("web_search", '{"q":"x"}')
-        tcs = [delegates[0], t1, delegates[1], w1] + delegates[2:]
-        out = AIAgent._cap_delegate_agent_calls(tcs)
-        expected = [delegates[0], t1, delegates[1], w1] + delegates[2:MAX_CONCURRENT_CHILDREN]
-        assert len(out) == len(expected)
-        for i, (actual, exp) in enumerate(zip(out, expected)):
-            assert actual is exp, f"mismatch at index {i}"
-
 
 # ---------------------------------------------------------------------------
-# Phase 2b — _deduplicate_tool_calls
+# Phase 2a — _deduplicate_tool_calls
 # ---------------------------------------------------------------------------
 
 class TestDeduplicateToolCalls:
@@ -253,7 +188,7 @@ class TestDeduplicateToolCalls:
 
 
 # ---------------------------------------------------------------------------
-# Phase 2c — _uniquify_tool_call_ids
+# Phase 2b — _uniquify_tool_call_ids
 # ---------------------------------------------------------------------------
 
 def make_tc_id(id_: str, name: str, arguments: str = "{}", call_id=None) -> types.SimpleNamespace:

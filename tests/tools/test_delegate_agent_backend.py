@@ -28,8 +28,11 @@ def test_unified_schema_exposes_backend():
     assert "backend" not in DELEGATE_TASK_SCHEMA["parameters"].get("required", [])
     # Backend-conditional parameters are on the one unified schema.
     for name in ("goal", "workdir", "model", "timeout_seconds",
-                 "allowed_tools", "permission_mode", "background"):
+                 "allowed_tools", "permission_mode"):
         assert name in props, name
+    # No public `background` parameter: the delivery mode is derived from
+    # the session, so the schema must not advertise one.
+    assert "background" not in props
     # The subagent shape is unchanged.
     assert "tasks" in props and "action" in props
 
@@ -68,6 +71,10 @@ def captured_claude(monkeypatch):
     monkeypatch.setattr(
         tools.claude_agent_tool, "check_claude_agent_requirements", lambda: True
     )
+    # The session-derived mode is deterministic in these tests.
+    monkeypatch.setattr(
+        "gateway.session_context.async_delivery_supported", lambda: True
+    )
     return calls
 
 
@@ -77,7 +84,7 @@ def test_claude_alias_forwards_verbatim(captured_claude):
         "delegate_claude_agent",
         {"task": "refactor it", "workdir": "/tmp", "model": "glm-5.2",
          "timeout_seconds": 120, "allowed_tools": "Read,Bash",
-         "permission_mode": "plan", "background": False},
+         "permission_mode": "plan"},
         session_id="sess-1", tool_call_id="call-1",
     )
     assert json.loads(out)["success"] is True
@@ -88,7 +95,7 @@ def test_claude_alias_forwards_verbatim(captured_claude):
     assert kwargs["timeout_seconds"] == 120
     assert kwargs["allowed_tools"] == "Read,Bash"
     assert kwargs["permission_mode"] == "plan"
-    assert kwargs["background"] is False  # explicit value forwarded verbatim
+    assert kwargs["background"] is True  # session-derived (test session can deliver)
     assert kwargs["session_id"] == "sess-1"
     assert kwargs["tool_call_id"] == "call-1"
 
@@ -189,13 +196,12 @@ def test_background_resolved_once_for_claude(monkeypatch, captured_claude):
 
     calls = []
 
-    def _fake_resolve(args):
-        calls.append(dict(args))
+    def _fake_resolve():
+        calls.append(())
         return False
 
-    monkeypatch.setattr(ad, "resolve_background_arg", _fake_resolve)
+    monkeypatch.setattr(ad, "resolve_work_start_background", _fake_resolve)
     _delegate_agent_handler(
-        {"backend": "claude", "goal": "g", "workdir": "/tmp", "background": False})
-    assert len(calls) == 1
-    assert calls[0].get("background") is False  # verbatim, not re-decided
+        {"backend": "claude", "goal": "g", "workdir": "/tmp", "background": True})
+    assert calls == [()]  # resolved once, from the session — model args ignored
     assert captured_claude[0]["background"] is False

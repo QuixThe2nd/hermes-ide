@@ -83,6 +83,12 @@ class TestGenerateBash:
         assert "_hermes_completion()" in out
         assert "complete -F _hermes_completion hermes" in out
 
+    def test_both_commands_are_registered(self):
+        script = generate_bash(_make_parser()) + "\ncomplete -p hermes mesmer\n"
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        assert len(result.stdout.splitlines()) == 2
+
 
     def test_valid_bash_syntax(self):
         """Script must pass `bash -n` syntax check."""

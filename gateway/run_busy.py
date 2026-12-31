@@ -20,7 +20,8 @@ from agent.i18n import t
 from agent.session_activity import format_iteration_progress
 from gateway.config import Platform
 from gateway.platforms.base import EphemeralReply
-from gateway.platforms.event import MessageEvent, MessageType
+from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, settle_replay_completion
+from gateway.run_message_edit import message_digests
 from gateway.session import SessionSource
 from gateway.whatsapp_identity import canonical_whatsapp_identifier
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -315,6 +316,32 @@ class GatewayBusySessionMixin:
             overflow.insert(0, next_queued)
         return pending_event
 
+    def _next_queued_event(self, session_key: str, adapter: Any, result: dict) -> Optional["MessageEvent"]:
+        """Take the next turn's event off the queue. None while a user's interrupt text, which is
+        not queued, waits behind internal events only: it runs first and its turn drains them."""
+        from gateway.run import _dequeue_pending_event, _is_control_interrupt_message
+        text = result.get("interrupted") and result.get("interrupt_message")
+        if text and not _is_control_interrupt_message(text):
+            slot = getattr(adapter, "_pending_messages", None) or {}
+            queued = [e for e in (slot.get(session_key), *(self._overflow_queue(session_key) or ())) if e]
+            if queued and all(e.internal is True and e.text != text for e in queued):
+                return None
+        # Promotion refills the consumed slot, so a mid-chain /queue cannot jump the queue.
+        return self._promote_queued_event(session_key, adapter, _dequeue_pending_event(adapter, session_key))
+
+    def _fill_queue_slot(self, session_key: str, adapter: Any) -> None:
+        """Stage the overflow head in an empty slot. An empty slot reads as an abandoned queue, whose
+        oldest message would run ahead of the turn that is about to start."""
+        if self._overflow_queue(session_key) and not adapter._pending_messages.get(session_key):
+            adapter._pending_messages[session_key] = self._promote_queued_event(session_key, adapter, None)
+
+    def _requeue_next(self, session_key: str, adapter: Any, event: "MessageEvent") -> None:
+        """Put a dequeued event back first in line, ahead of the one its promotion staged."""
+        staged = adapter._pending_messages.get(session_key)
+        if staged is not None:
+            self._session_state(session_key).conversation.queued_events.insert(0, staged)
+        adapter._pending_messages[session_key] = event
+
     def _queue_depth(self, session_key: str, *, adapter: Any = None) -> int:
         """Total pending /queue items for a session — slot + overflow."""
         depth = len(self._overflow_queue(session_key) or ())
@@ -363,6 +390,12 @@ class GatewayBusySessionMixin:
             logger.debug("FIFO overflow rescue failed for %s", session_key, exc_info=True)
             return None
 
+    def _internal_event_is_next(self, session_key: str) -> bool:
+        """Whether the oldest overflow event is internal. It runs before a message from the slot: internal
+        events always wait in the overflow, so one that came first, like an auto-resume, is there too."""
+        overflow = self._overflow_queue(session_key)
+        return bool(overflow) and bool(getattr(overflow[0], "internal", False))
+
     def _rescue_park_incoming_event(
         self,
         session_key: str,
@@ -388,6 +421,10 @@ class GatewayBusySessionMixin:
                 "it is already running as this turn (idle FIFO rescue)",
                 message_id, session_key,
             )
+            return
+        if getattr(incoming, "_gateway_queue_head", False):  # back to the front, where it was taken from
+            self._requeue_next(session_key, adapter, incoming)
+            incoming._gateway_processing_deferred = True
             return
         self._enqueue_fifo(session_key, incoming, adapter)
 
@@ -619,11 +656,21 @@ class GatewayBusySessionMixin:
                 for key in security_metadata_keys
             )
         )
-        if same_security_context and (
-            getattr(existing, "message_type", None) == MessageType.PHOTO
-            or event.message_type == MessageType.PHOTO
-            or bool(getattr(existing, "media_urls", None))
-            or bool(getattr(event, "media_urls", None))
+        # Only a photo burst (PHOTO on either side, the other side TEXT or PHOTO) merges into the
+        # head slot. Every other media follow-up — voice, audio, video, document — is an
+        # independent message and takes its own FIFO turn like text does; merging on *any*
+        # ``media_urls`` collapsed three voice notes into one turn (#114363). Telegram albums
+        # (``media_group_id``, photos and videos) are already coalesced by the adapter upstream.
+        # (Predicate from ed1b34128b; the wave-2 restore-shadow consolidation 2cf94b0c42
+        # resurrected the pre-fix facade copy.)
+        merge_types = {
+            getattr(existing, "message_type", None),
+            getattr(event, "message_type", None),
+        }
+        if (
+            same_security_context
+            and MessageType.PHOTO in merge_types
+            and merge_types <= {MessageType.TEXT, MessageType.PHOTO}
         ):
             # Preserve photo-burst / media-merge semantics for the head slot.
             return merge_pending_message_event(
@@ -643,6 +690,23 @@ class GatewayBusySessionMixin:
 
         return self._enqueue_fifo(session_key, event, adapter)
 
+    def _queue_accepted_event(self, session_key: str, event: MessageEvent) -> None:
+        """Queue an event its adapter already accepted; a full queue hands a background result back."""
+        if self._queue_or_replace_pending_event(session_key, event) is None:
+            settle_replay_completion(event, ProcessingOutcome.DEFERRED)
+
+    def _merge_accepted_event(self, session_key: str, event: MessageEvent, *, merge_text: bool = False) -> None:
+        """Merge a user's follow-up into the next turn. An internal event keeps a turn of its own,
+        so neither side of such a pair is merged into or replaced by the other."""
+        from gateway.platforms.base import merge_pending_message_event
+        adapter = self._adapter_for_source(event.source)
+        slot = getattr(adapter, "_pending_messages", None) or {}
+        if event.internal or getattr(slot.get(session_key), "internal", None) is True:
+            self._queue_accepted_event(session_key, event)
+        elif adapter:
+            merge_pending_message_event(adapter._pending_messages, session_key, event, merge_text=merge_text)
+            event._gateway_processing_deferred = True
+
     def _steer_text_with_origin(self, text: str, event: MessageEvent) -> str:
         """Keep event origin in this injection, never in the cached system prompt."""
         if not text.strip():
@@ -660,6 +724,8 @@ class GatewayBusySessionMixin:
             "source_message_id": source.message_id,
         }
         origin = {key: value for key, value in origin.items() if value not in (None, "")}
+        if digests := message_digests(event):
+            origin["message_digests"] = digests  # lets a later edit of the message find it here
         # JSON preserves identifiers exactly (including colons/whitespace) instead of
         # normalizing them into another destination. Escape marker delimiters too.
         encoded = json.dumps(origin, ensure_ascii=True).replace("[", "\\u005b").replace("]", "\\u005d")
@@ -842,6 +908,8 @@ class GatewayBusySessionMixin:
                     redirected = True
                     if not force_backgrounded:
                         steered = True  # rail refused: plain steer, queue receipt would lie
+        if redirected and (turn_state := self._peek_session_state(session_key)):
+            turn_state.turn.steered_messages |= message_digests(event)
         return self._BusySteerOutcome(
             effective_mode=effective_mode, demoted_for_subagents=demoted_for_subagents,
             demoted_for_compression=demoted_for_compression, redirected=redirected,
@@ -1033,6 +1101,16 @@ class GatewayBusySessionMixin:
 
     async def _handle_active_session_busy_message(self, event: MessageEvent, session_key: str) -> bool:
         from gateway.run import _AGENT_PENDING_SENTINEL, _build_media_placeholder
+
+        # Gateway wakes (delegation/background completions) have no external user
+        # identity. Admit them before the auth gate — they are not user messages
+        # and a reconstructed source without user_id must not drop them.
+        if getattr(event, "internal", False) and event.allow_gateway_control:
+            adapter = self._adapter_for_source(event.source)
+            if adapter and session_key in getattr(adapter, "_pending_messages", {}):
+                self._queue_or_replace_pending_event(session_key, event)
+                return True
+            return False  # base adapter queues silently behind the active turn
 
         # --- Authorization gate (#17775) ---
         # The cold path (_handle_message) checks _is_user_authorized before
@@ -1262,11 +1340,11 @@ class GatewayBusySessionMixin:
         if args.lower() in {"off", "resume", "stop", "disengage"}:
             if estop.disengage():
                 return "▶️ Resumed — new work is accepted again."
-            return "Hermes wasn't paused."
+            return "Mesmer wasn't paused."
         state = estop.get_state()
         if state is not None and not args:
             suffix = f" (reason: {state.get('reason')})" if state.get("reason") else ""
-            return f"⏸️ Hermes is already paused{suffix}. Use `/pause off` to resume."
+            return f"⏸️ Mesmer is already paused{suffix}. Use `/pause off` to resume."
         estop.engage(reason=args or None)
         suffix = f" (reason: {args})" if args else ""
         return (
@@ -1292,6 +1370,7 @@ class GatewayBusySessionMixin:
         await self._interrupt_and_clear_session(
             quick_key, source, interrupt_reason=_INTERRUPT_REASON_RESET, invalidation_reason="new_command",
         )
+        self._drop_queued_events(quick_key)
         return await self._handle_reset_command(event)
 
     async def _busy_incognito_command(self, event: MessageEvent, quick_key: str, source):
@@ -1301,6 +1380,7 @@ class GatewayBusySessionMixin:
         await self._interrupt_and_clear_session(
             quick_key, source, interrupt_reason=_INTERRUPT_REASON_RESET, invalidation_reason="incognito_command",
         )
+        self._drop_queued_events(quick_key)
         return await self._handle_incognito_command(event)
 
     async def _busy_queue_command(self, event: MessageEvent, quick_key: str, source):
@@ -1467,9 +1547,10 @@ class GatewayBusySessionMixin:
 
     async def _request_slash_confirm(
         self, *, event: MessageEvent, command: str, title: str, message: str, handler,
-        include_always: bool = True,
+        include_always: bool = True, user_id: Optional[str] = None,
     ) -> Optional[str]:
-        """Ask the user to confirm a slash command and invoke ``handler(choice)``."""
+        """Ask the user to confirm a slash command and invoke ``handler(choice)``; with ``user_id``,
+        only that person can answer."""
         from tools import slash_confirm as _slash_confirm_mod
         source = event.source
         session_key = self._session_key_for_source(source)
@@ -1483,7 +1564,7 @@ class GatewayBusySessionMixin:
         # Register FIRST so a fast button click cannot race the send_slash_confirm return.
         choices = ("once", "always", "cancel") if include_always else ("once", "cancel")
         _slash_confirm_mod.register(
-            session_key, confirm_id, command, handler, allowed_choices=choices)
+            session_key, confirm_id, command, handler, allowed_choices=choices, user_id=user_id)
 
         adapter = self._delivery_adapter_for(source)
         metadata = self._thread_metadata_for_source(source, self._reply_anchor_for_event(event))
@@ -1493,6 +1574,7 @@ class GatewayBusySessionMixin:
                 button_result = await adapter.send_slash_confirm(
                     chat_id=source.chat_id, title=title, message=message, session_key=session_key,
                     confirm_id=confirm_id, metadata=metadata, include_always=include_always,
+                    **({"user_id": user_id} if user_id else {}),
                 )
                 if button_result and getattr(button_result, "success", False):
                     return None  # buttons rendered — no redundant text ack

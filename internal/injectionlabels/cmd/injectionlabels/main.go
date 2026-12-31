@@ -19,15 +19,26 @@
 //	 "recalled_count": 0, "meta": {"skill": "research"}}
 //	 → prints the heading lines as a JSON array.
 //
-//	{"op": "continuation", "kinds": ["spillover"], "meta": {},
-//	 "default": "📦 Large tool result saved to disk"}
-//	 → prints the continuation heading as a JSON string.
+//	{"op": "llm_call_heading", "model": "gpt-5.2", "attempt": 2}
+//	 → prints the per-call progress line as a JSON string.
+//
+//	{"op": "llm_call_gate", "tool_progress": true, "run_current": true,
+//	 "interrupted": false}
+//	 → prints the render decision as a JSON bool.
+//	{"op": "llm_call_retry", "base_request_id": "t:api:3",
+//	 "current_request_id": "t:api:3", "base_attempt": 1, "extra": 1}
+//	 → prints {"attempt": 2, "emit": true} — the continued row number
+//	   for a transport retry inside the announced call.
+//
+//	{"op": "text_queue_gate", "tool_progress": true, "has_queue": true,
+//	 "native_cards": false, "can_edit": true}
+//	 → prints as a JSON bool whether a status line may ride the text
+//	   progress queue (false: send it directly).
 //
 //	{"op": "classify", "text": "[Continuing toward your standing goal]…"}
 //	 → prints {"kind": "goal", "detail": ""}.
 //
 //	{"op": "steer_card", "text": "…"}        → prints the Card JSON.
-//	{"op": "spillover_card", "stub": "…"}    → prints the Card JSON.
 //	{"op": "subdirectory_card", "hints": "…", "detail": "pkg/AGENTS.md"}
 //	                                         → prints the Card JSON.
 //	{"op": "compaction_card", "summary": "…"} → prints the Card JSON.
@@ -43,11 +54,6 @@
 //	 "content": "…"}], "after": […]}
 //	 → prints {"summary": "…", "changed": true} (summary "" when the
 //	   flagged row carried no content).
-//
-//	{"op": "spilled_stub", "text": "…"}      → prints {"stub": "…",
-//	 "found": true}.
-//	{"op": "spilled_stub", "parts": [{"type": "text", "text": "…"}]}
-//	 → same shape, detection over multimodal parts.
 package main
 
 import (
@@ -82,18 +88,27 @@ func run(request map[string]any, stdout io.Writer) error {
 			intValue(request["recalled_count"]),
 			stringMap(request["meta"]),
 		))
-	case "continuation":
-		return encode(injectionlabels.ContinuationHeading(
-			stringValues(request["kinds"]), stringMap(request["meta"]),
-			stringValue(request["default"]),
-		))
+	case "llm_call_heading":
+		return encode(injectionlabels.LLMCallHeading(
+			stringValue(request["model"]), intValue(request["attempt"])))
+	case "llm_call_gate":
+		return encode(injectionlabels.LLMCallGate(
+			boolValue(request["tool_progress"]), boolValue(request["run_current"]),
+			boolValue(request["interrupted"])))
+	case "llm_call_retry":
+		attempt, emit := injectionlabels.LLMCallRetryAttempt(
+			stringValue(request["base_request_id"]), stringValue(request["current_request_id"]),
+			intValue(request["base_attempt"]), intValue(request["extra"]))
+		return encode(map[string]any{"attempt": attempt, "emit": emit})
+	case "text_queue_gate":
+		return encode(injectionlabels.TextQueueGate(
+			boolValue(request["tool_progress"]), boolValue(request["has_queue"]),
+			boolValue(request["native_cards"]), boolValue(request["can_edit"])))
 	case "classify":
 		kind, detail := injectionlabels.ClassifyUserMessage(stringValue(request["text"]))
 		return encode(map[string]string{"kind": kind, "detail": detail})
 	case "steer_card":
 		return encode(injectionlabels.SteerCard(stringValue(request["text"])))
-	case "spillover_card":
-		return encode(injectionlabels.SpilloverCard(stringValue(request["stub"])))
 	case "subdirectory_card":
 		return encode(injectionlabels.SubdirectoryCard(
 			stringValue(request["hints"]), stringValue(request["detail"])))
@@ -117,16 +132,6 @@ func run(request map[string]any, stdout io.Writer) error {
 			messagesFromRequest(request["after"]),
 		)
 		return encode(map[string]any{"summary": summary, "changed": changed})
-	case "spilled_stub":
-		if parts, ok := request["parts"]; ok && parts != nil {
-			stub, found := injectionlabels.SpilledStubFromParts(partsFromRequest(parts))
-			return encode(map[string]any{"stub": stub, "found": found})
-		}
-		text := stringValue(request["text"])
-		if injectionlabels.IsSpilledStub(text) {
-			return encode(map[string]any{"stub": text, "found": true})
-		}
-		return encode(map[string]any{"stub": "", "found": false})
 	default:
 		return fmt.Errorf("unknown op %q", op)
 	}
@@ -161,19 +166,6 @@ func messagesFromRequest(v any) []injectionlabels.Message {
 		messages = append(messages, msg)
 	}
 	return messages
-}
-
-func partsFromRequest(v any) []injectionlabels.TextPart {
-	rows, _ := v.([]any)
-	parts := make([]injectionlabels.TextPart, 0, len(rows))
-	for _, row := range rows {
-		m, _ := row.(map[string]any)
-		parts = append(parts, injectionlabels.TextPart{
-			Type: stringValue(m["type"]),
-			Text: stringValue(m["text"]),
-		})
-	}
-	return parts
 }
 
 func stringValue(v any) string {

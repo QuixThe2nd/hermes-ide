@@ -297,6 +297,11 @@ _EVENT_FIELDS = (
     "internal",
     "allow_gateway_control",
     "redelivered",
+    "edit_id",
+    "edit_applied",
+    "edit_recovered",
+    "message_parts",
+    "message_author",
 )
 
 
@@ -359,7 +364,7 @@ def serialize_drain_event(
     }
     for field in _EVENT_FIELDS:
         value = getattr(event, field, None)
-        if value is not None and not (isinstance(value, (list, str)) and not value):
+        if value is not None and (value or field == "message_author" or not isinstance(value, (list, str))):
             event_data[field] = value
     metadata = getattr(event, "metadata", None) or {}
     if metadata:

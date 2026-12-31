@@ -98,7 +98,7 @@ def test_bridge_rejects_unsafe_errors_and_forbidden_recovery(
         "hermes_cli.goal_intent._litellm_credential", lambda: "scoped-key"
     )
     monkeypatch.setattr(
-        "gateway.jev_retrospective.subprocess.run",
+        "gateway.jev_friction.subprocess.run",
         lambda *args, **kwargs: SimpleNamespace(
             returncode=0, stdout=json.dumps(payload)
         ),
@@ -127,12 +127,12 @@ def test_local_bridge_failures_are_visible_and_fail_closed(monkeypatch, error):
     )
     if error == "bridge_exit":
         monkeypatch.setattr(
-            "gateway.jev_retrospective.subprocess.run",
+            "gateway.jev_friction.subprocess.run",
             lambda *args, **kwargs: SimpleNamespace(returncode=2, stdout=""),
         )
     elif error == "bridge_error":
         monkeypatch.setattr(
-            "gateway.jev_retrospective.subprocess.run",
+            "gateway.jev_friction.subprocess.run",
             Mock(side_effect=TimeoutError("timed out")),
         )
 
@@ -169,7 +169,7 @@ def test_bridge_uses_each_owning_profile_credential_across_switches(
         seen.append(json.loads(kwargs["input"])["credential"])
         return SimpleNamespace(returncode=0, stdout=json.dumps(_verdict("chat", 0.9)))
 
-    monkeypatch.setattr("gateway.jev_retrospective.subprocess.run", _run)
+    monkeypatch.setattr("gateway.jev_friction.subprocess.run", _run)
     previous = secret_scope.is_multiplex_active()
     secret_scope.set_multiplex_active(True)
     try:
@@ -236,7 +236,7 @@ async def _run_turn(
     verdict: Mock | None = None,
 ) -> dict:
     """Drive the real turn boundary; stub only the retrospective Go bridge and judge."""
-    from hermes_cli.goals import GoalContract, GoalManager
+    from hermes_cli.goals import GoalManager
 
     event = event or _event()
     source = event.source
@@ -246,7 +246,6 @@ async def _run_turn(
     initial = {
         "label": initial_label,
         "confidence": initial_confidence,
-        "contract_draft": None,
         "message": event.text,
         "session_id": entry.session_id,
         "last_assistant": "",
@@ -266,10 +265,6 @@ async def _run_turn(
 
     with (
         patch.dict(sys.modules, {"gateway.jev_retrospective": bridge}),
-        patch(
-            "hermes_cli.goals.draft_contract",
-            return_value=GoalContract(outcome="proxy fixed"),
-        ),
         patch.object(GoalManager, "evaluate_after_turn", _judge),
         patch.object(runner, "_defer_goal_status_notice_after_delivery", deferred),
         patch.object(runner, "_post_turn_loop_completion", AsyncMock()),
@@ -323,33 +318,73 @@ async def test_every_initial_label_gets_visible_retrospective_and_audit(
 
 
 @pytest.mark.asyncio
-async def test_high_confidence_task_recovers_goal_and_judges_same_response(runner):
+@pytest.mark.parametrize("initial_label", ["chat", "unknown"])
+async def test_retrospective_task_verdict_never_mints_a_goal(
+    runner, hermes_home, initial_label
+):
+    """A post-turn task verdict is a recorded judgement, never a goal start.
+
+    On real traffic the recovery arm fired 20 times and every one was chat
+    (questions, complaints, pasted text). Two of its auto-drafted contracts
+    told the agent to copy the user's login token and cookies out of the
+    browser. A message that only asked a question must stay question-shaped.
+    """
     result = await _run_turn(
         runner,
-        initial_label="chat",
-        retrospective=_verdict("task", 0.93, recover=True),
+        initial_label=initial_label,
+        initial_confidence=0.4 if initial_label == "chat" else 0.0,
+        retrospective=_verdict("task", 0.99, recover=True),
     )
 
-    state = _goal_state(result["entry"].session_id)
-    assert state is not None and state.status == "active"
-    assert state.goal == "fix the proxy"
-    assert state.subgoals == []
-    assert result["judge_calls"] == [
-        ("fix the proxy", "I only explained the likely cause.")
+    assert _goal_state(result["entry"].session_id) is None
+    assert result["judge_calls"] == []
+    assert not [
+        call for call in result["deferred"].await_args_list if "🎯" in call.args[1]
     ]
+    assert result["verdict"].call_count == 1
+    rows = _audit_rows(hermes_home)
+    assert len(rows) == 1
+    assert rows[0]["label"] == "task"
+    assert rows[0]["recovery_requested"] is True
 
 
 @pytest.mark.asyncio
-async def test_unknown_initial_decision_can_be_recovered(runner):
-    result = await _run_turn(
-        runner,
-        initial_label="unknown",
-        initial_confidence=0.0,
-        retrospective=_verdict("task", 0.9, recover=True),
-    )
+async def test_recovered_decision_is_never_applied(runner, hermes_home):
+    """The bridge verdict is audit-only: the initial decision comes back as-is."""
+    initial_decision = {
+        "label": "chat",
+        "confidence": 0.9,
+        "message": "anything i gotta do?",
+        "session_id": "session-1",
+        "last_assistant": "",
+    }
+    verdict = Mock(return_value=_verdict("task", 0.99, recover=True))
+    bridge = SimpleNamespace(classify_retrospective=verdict)
+    event = _event("anything i gotta do?")
 
-    state = _goal_state(result["entry"].session_id)
-    assert state is not None and state.goal == "fix the proxy"
+    with (
+        patch.dict(sys.modules, {"gateway.jev_retrospective": bridge}),
+        patch.object(
+            runner,
+            "_retrospective_goals_enabled",
+            lambda _source: True,
+        ),
+    ):
+        returned = await runner._retrospective_auto_goal_decision(
+            event=event,
+            source=event.source,
+            session_entry=SimpleNamespace(session_id="session-1"),
+            final_response="Nothing on your side. You're all set.",
+            initial_decision=initial_decision,
+            is_internal=False,
+        )
+
+    assert returned is initial_decision
+    assert returned["label"] == "chat"
+    rows = _audit_rows(hermes_home)
+    assert len(rows) == 1
+    assert rows[0]["recovery_requested"] is True
+    assert rows[0]["label"] == "task"
 
 
 @pytest.mark.asyncio

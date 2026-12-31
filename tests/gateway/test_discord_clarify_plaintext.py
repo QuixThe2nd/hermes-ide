@@ -146,7 +146,7 @@ class TestNumberedListRendering:
         content = channel.send.call_args.kwargs["content"]
         for expected in ("1. red", "2. green", "3. blue"):
             assert expected in content, f"{expected!r} missing from {content!r}"
-        assert "Hermes needs your input" in content
+        assert "Mesmer needs your input" in content
         assert "Pick a color" in content
         assert "Reply with the number, the option text, or your own answer." in content
 

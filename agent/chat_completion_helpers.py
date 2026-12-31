@@ -33,6 +33,7 @@ from agent.chat_completion_stream_monitor import StreamingWaitMonitor
 from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
 from agent.fast_mode import effective_request_overrides
 from agent.turn_context import substitute_api_content
+from agent.turn_usage_metrics import mark_request_start, note_request_usage, request_seconds
 from agent.gemini_native_adapter import is_native_gemini_base_url
 # Remote endpoints must never be fingerprinted: the probe waterfall is only valid for local/LM-Studio/Ollama
 # boxes. Non-Ollama remotes (sglang, vLLM, OpenAI-compat) expose Ollama-compat endpoints that can
@@ -1285,6 +1286,7 @@ def _build_codex_kwargs(agent, api_messages, tools_for_api, reasoning_config, re
         replay_encrypted_reasoning=bool(getattr(agent, "_codex_reasoning_replay_enabled", True)),
         context_management=context_management, text_verbosity=getattr(agent, "text_verbosity", None),
         claude_code_plan_identity=bool(getattr(agent, "_claude_code_plan_identity", False)),
+        router_reasoning=bool(getattr(agent, "_router_reasoning", False)),
     )
 
 
@@ -2043,6 +2045,7 @@ def _summary_text(agent, response, **normalize_kwargs) -> str:
         # Router failure in a 200 envelope (#68396): an empty summary takes the retry slot.
         logger.warning("Iteration summary returned a router timeout shim; retrying")
         return ""
+    note_request_usage(agent, response, request_seconds(agent))
     normalized = agent._get_transport().normalize_response(response, **normalize_kwargs)
     if normalized.tool_calls:
         # No summary path executes tool calls; log so a tool-only response that falls into the
@@ -2123,6 +2126,7 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
         # One retry on an empty summary; a summary empty once its <think> block is stripped is NOT retried.
         final_response = _EMPTY_SUMMARY_RESPONSE
         for retry_count in (0, 1):
+            mark_request_start(agent)
             text = attempt(retry_count)
             if not text:
                 continue
@@ -3151,6 +3155,12 @@ class _StreamingCall(StreamingWaitMonitor):
                 if self.agent._interrupt_requested:
                     self._cancel_current_stream_attempt("interrupt_before_stream_retry")
                     raise InterruptedError("Agent interrupted before stream retry")
+                if _stream_attempt >= 1:
+                    # A stream retry (transient or compat re-send) is another
+                    # real HTTP request inside the announced call: row it.
+                    from agent.context_injection_cards import emit_llm_call_retry
+                    emit_llm_call_retry(self.agent, _stream_attempt)
+                    mark_request_start(self.agent)
                 try:
                     self.result["response"] = _with_stream_emitters(
                         self.agent, lambda: self._call_wire(stream_attempt_id))

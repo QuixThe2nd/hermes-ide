@@ -189,6 +189,27 @@ def test_rollback_rejects_unsafe_tarball(backup_env, monkeypatch):
     assert "unsafe" in msg.lower() or "refus" in msg.lower() or "extract" in msg.lower()
 
 
+def test_rollback_refuses_escaping_symlink_without_tar_filters(backup_env, no_tar_filters):
+    """Python 3.11.0-3.11.3 must not unpack a snapshot unfiltered."""
+    cb, skills = backup_env["cb"], backup_env["skills"]
+    _write_skill(skills, "alpha", body="current copy")
+    snapshot = cb.snapshot_skills(reason="legit")
+    outside = backup_env["home"] / "outside"
+    outside.mkdir()
+    with tarfile.open(snapshot / "skills.tar.gz", "w:gz") as tf:
+        link = tarfile.TarInfo("evil")
+        link.type, link.linkname = tarfile.SYMTYPE, "../outside"
+        tf.addfile(link)
+        tf.addfile(tarfile.TarInfo("evil/pwned"))
+
+    ok, msg, _ = cb.rollback(snapshot.name)
+
+    assert not ok and "state restored" in msg
+    assert not list(outside.iterdir())
+    assert "current copy" in (skills / "alpha" / "SKILL.md").read_text(encoding="utf-8")
+    assert not (skills / "evil").is_symlink()
+
+
 # ---------------------------------------------------------------------------
 # Integration with run_curator_review
 # ---------------------------------------------------------------------------

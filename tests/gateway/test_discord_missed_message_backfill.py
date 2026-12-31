@@ -185,10 +185,11 @@ async def test_thread_unreferenced_bot_message_does_not_mask_request(adapter):
 
 
 @pytest.mark.asyncio
-async def test_backfills_when_only_down_notice_exists(adapter):
+@pytest.mark.parametrize("subject", ["The agent", "Mesmer"])
+async def test_backfills_when_only_down_notice_exists(adapter, subject):
     down_notice = SimpleNamespace(
         id=2,
-        content="The agent is down right now.",
+        content=f"{subject} is down right now.",
         author=SimpleNamespace(id=999, bot=True),
         reference=SimpleNamespace(message_id=1),
         created_at=datetime.now(timezone.utc),
@@ -512,6 +513,13 @@ def test_success_outcome_completes_row_without_reply_anchor(adapter):
     adapter._record_discord_processing_start(failed_event, emoji_ack=False)
     adapter._record_discord_processing_complete(failed_event, ProcessingOutcome.FAILURE)
     assert adapter._discord_message_is_persistently_complete("94") is False
+
+
+def test_success_outcome_completes_a_message_without_a_row(adapter):
+    """A message queued behind a reply is answered without ever being recorded as seen."""
+    event = MessageEvent(text="next", message_type=MessageType.TEXT, message_id="96")
+    adapter._record_discord_processing_complete(event, ProcessingOutcome.SUCCESS)
+    assert adapter._discord_message_is_persistently_complete("96") is True
 
 
 @pytest.mark.asyncio

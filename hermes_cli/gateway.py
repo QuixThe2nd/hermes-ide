@@ -20,6 +20,9 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from hermes_cli import setup_platforms
+from hermes_cli.service_checkout import (
+    automatic_refresh, foreign_checkout, refreshing_automatically, refuse_checkout_move,
+)
 
 # UV's bundled Python ships a minimal PATH; ensure launchctl/systemctl are discoverable.
 if os.name == "posix":
@@ -2014,7 +2017,7 @@ def print_legacy_unit_warning() -> None:
     legacy = _find_legacy_hermes_units()
     if not legacy:
         return
-    print_warning("Legacy Hermes gateway unit(s) detected from an older install:")
+    print_warning("Legacy Mesmer gateway unit(s) detected from an older install:")
     for name, path, is_system in legacy:
         print_info(f"    {path}  ({_service_scope_label(is_system)} scope)")
     print_info("  These run alongside the current hermes-gateway service and")
@@ -2028,11 +2031,11 @@ def remove_legacy_hermes_units(interactive: bool = True, dry_run: bool = False) 
     only lists. Returns ``(removed_count, remaining_paths)`` (remaining: e.g. system-scope when not root)."""
     legacy = _find_legacy_hermes_units()
     if not legacy:
-        print("No legacy Hermes gateway units found.")
+        print("No legacy Mesmer gateway units found.")
         return 0, []
 
     print()
-    print("Legacy Hermes gateway unit(s) found:")
+    print("Legacy Mesmer gateway unit(s) found:")
     for name, path, is_system in legacy:
         print(f"  {path}  ({_service_scope_label(is_system)} scope)")
     print()
@@ -2249,7 +2252,8 @@ def ensure_gateway_service(context: str = "setup") -> bool:
                 return False
             print_info("  Installing the gateway background service ...")
             if supports_systemd:
-                systemd_install(force=False, non_interactive=True)
+                with automatic_refresh():
+                    systemd_install(force=False, non_interactive=True)
             else:
                 launchd_install(force=False)
         if supports_systemd:
@@ -2612,12 +2616,33 @@ def _service_venv_dir() -> str:
 
 
 def generate_systemd_unit(system: bool = False, run_as_user: str | None = None) -> str:
-    python_path = get_python_path()
-    working_dir = _stable_service_working_dir()
-    project_root = PROJECT_ROOT
-    venv_dir = _service_venv_dir()
+    # System units run as the TARGET account: resolve its identity first (never guess
+    # another user), then read committed runtime facts — interpreter, venv, PATH —
+    # under that account's hermes home via the same context-local override
+    # _systemd_watchdog_seconds uses. Reading them under the sudo invoker's home
+    # bakes the invoker's environment into the unit; an unprivileged invoker dies
+    # on the invoker-owned installs root instead. User units keep the calling
+    # user's context untouched.
+    hermes_home = None
+    override_token = reset_home_override = None
+    if system:
+        username, group_name, home_dir, uid = _system_service_identity(run_as_user)
+        hermes_home = _hermes_home_for_target_user(home_dir)
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
-    path_entries = _build_service_path_dirs()
+        override_token = set_hermes_home_override(hermes_home)
+        reset_home_override = reset_hermes_home_override
+    try:
+        python_path = get_python_path()
+        working_dir = _stable_service_working_dir()
+        project_root = PROJECT_ROOT
+        venv_dir = _service_venv_dir()
+
+        path_entries = _build_service_path_dirs()
+    finally:
+        # Malformed target facts propagate (fail closed); only the scope is reset here.
+        if override_token is not None and reset_home_override is not None:
+            reset_home_override(override_token)
     if not system:
         # System units add managed Node once the TARGET user's home is known (not the sudo caller's).
         _append_node_dir_for_service(path_entries)
@@ -2626,9 +2651,8 @@ def generate_systemd_unit(system: bool = False, run_as_user: str | None = None) 
     restart_timeout = resolve_systemd_timeout_stop_sec(_get_restart_drain_timeout(), _get_cron_drain_timeout())
 
     if system:
-        username, group_name, home_dir, uid = _system_service_identity(run_as_user)
-        hermes_home = _hermes_home_for_target_user(home_dir)
-        # Profile arg relative to the TARGET user's ~/.hermes when hermes_home lives under it.
+        # Identity resolved before the scoped reads above; profile arg is relative
+        # to the TARGET user's ~/.hermes when hermes_home lives under it.
         target_root = Path(home_dir) / ".hermes"
         try:
             Path(hermes_home).resolve().relative_to(target_root.resolve())
@@ -2791,7 +2815,10 @@ def _ensure_discord_hub_systemd_unit(
     new_unit = generate_discord_hub_systemd_unit(system=system, run_as_user=run_as_user)
     if _refuse_temp_home_service_write(new_unit, "Discord hub systemd unit"):
         return
-    if not unit_path.exists() or unit_path.read_text(encoding="utf-8-sig") != new_unit:
+    installed = unit_path.read_text(encoding="utf-8-sig") if unit_path.exists() else ""
+    if refreshing_automatically.get() and refuse_checkout_move(installed, new_unit, "Discord hub systemd unit"):
+        return
+    if installed != new_unit:
         unit_path.parent.mkdir(parents=True, exist_ok=True)
         unit_path.write_text(new_unit, encoding="utf-8")
         _run_systemctl(["daemon-reload"], system=system, check=True, timeout=30)
@@ -2903,9 +2930,12 @@ def refresh_systemd_unit_if_needed(system: bool = False) -> bool:
     if _refuse_temp_home_service_write(new_unit, "systemd unit"):
         return False
 
+    if refuse_checkout_move(unit_path.read_text(encoding="utf-8-sig"), new_unit, "systemd unit"):
+        return False
+
     unit_path.write_text(new_unit, encoding="utf-8")
     _run_systemctl(["daemon-reload"], system=system, check=True, timeout=30)
-    print(f"↻ Updated gateway {_service_scope_label(system)} service definition to match the current Hermes install")
+    print(f"↻ Updated gateway {_service_scope_label(system)} service definition to match the current Mesmer install")
     return True
 
 
@@ -3125,13 +3155,23 @@ def systemd_install(
     _ensure_discord_hub_systemd_unit(
         system=system, run_as_user=run_as_user, enable_on_startup=enable_on_startup)
 
+    if unit_path.exists() and not force and not refreshing_automatically.get():
+        installed = unit_path.read_text(encoding="utf-8-sig")
+        installed_user = _read_systemd_user_from_unit(unit_path) if system else None
+        # A refresh refuses to move the unit between checkouts; an explicit install asks for the move.
+        # Generating looks up the target account, so only do it for a unit that names another checkout.
+        if foreign_checkout(installed, "") and foreign_checkout(
+                installed, generate_systemd_unit(system=system, run_as_user=installed_user)):
+            force, run_as_user = True, run_as_user or installed_user
+
     if unit_path.exists() and not force:
         if not systemd_unit_is_current(system=system):
             print(f"↻ Repairing outdated {scope_label} systemd service at: {unit_path}")
-            refresh_systemd_unit_if_needed(system=system)
+            refreshed = refresh_systemd_unit_if_needed(system=system)
             if enable_on_startup:
                 _run_systemctl(["enable", get_service_name()], system=system, check=True, timeout=30)
-            print(f"✓ {scope_label.capitalize()} service definition updated")
+            if refreshed:
+                print(f"✓ {scope_label.capitalize()} service definition updated")
         else:
             print(f"Service already installed at: {unit_path}")
             print("Use --force to reinstall")
@@ -3897,6 +3937,9 @@ def refresh_launchd_plist_if_needed() -> bool:
     if _refuse_temp_home_service_write(new_plist, "launchd plist"):
         return False
 
+    if refuse_checkout_move(plist_path.read_text(encoding="utf-8"), new_plist, "launchd plist"):
+        return False
+
     plist_path.write_text(new_plist, encoding="utf-8")
     label = get_launchd_label()
     domain = _launchd_domain()
@@ -3946,12 +3989,16 @@ def refresh_launchd_plist_if_needed() -> bool:
             target, int(_reload_budget), _launchd_reload_log_path(),
         )
         return False
-    print("↻ Updated gateway launchd service definition to match the current Hermes install")
+    print("↻ Updated gateway launchd service definition to match the current Mesmer install")
     return True
 
 
 def launchd_install(force: bool = False):
     plist_path = get_launchd_plist_path()
+
+    if plist_path.exists() and not force and not refreshing_automatically.get():
+        # A refresh refuses to move the plist between checkouts; an explicit install asks for the move.
+        force = foreign_checkout(plist_path.read_text(encoding="utf-8"), generate_launchd_plist()) is not None
 
     if plist_path.exists() and not force:
         if not launchd_plist_is_current():
@@ -4283,9 +4330,9 @@ def launchd_status(deep: bool = False):
 
     print(f"Launchd plist: {plist_path}")
     if launchd_plist_is_current():
-        print("✓ Service definition matches the current Hermes install")
+        print("✓ Service definition matches the current Mesmer install")
     else:
-        print("⚠ Service definition is stale relative to the current Hermes install")
+        print("⚠ Service definition is stale relative to the current Mesmer install")
         print("  Run: hermes gateway start")
 
     if not service_listed:
@@ -4529,11 +4576,11 @@ def _guard_official_docker_root_gateway() -> None:
     if not _is_official_docker_checkout():
         return
 
-    print_error("Refusing to run the Hermes gateway as root inside the official Docker image.")
+    print_error("Refusing to run the Mesmer gateway as root inside the official Docker image.")
     print(
         "  The image entrypoint normally drops privileges to the 'hermes' user. "
         "If you override entrypoint in Docker Compose, include "
-        "/opt/hermes/docker/entrypoint.sh before the Hermes command."
+        "/opt/hermes/docker/entrypoint.sh before the Mesmer command."
     )
     print(
         "  Running the gateway as root can leave root-owned files in "
@@ -4669,7 +4716,7 @@ def run_gateway(verbose: int = 0, quiet: bool = False, replace: bool = False, fo
 
     from gateway.run import start_gateway
     print("┌─────────────────────────────────────────────────────────┐")
-    print("│           ☤ Hermes Gateway Starting...                 │")
+    print("│           ☤ Mesmer Gateway Starting...                 │")
     print("├─────────────────────────────────────────────────────────┤")
     print("│  Messaging platforms + cron scheduler                    │")
     print("│  Press Ctrl+C to stop                                   │")
@@ -5841,12 +5888,13 @@ def _restart_via_control_socket(*, old_pid: int | None = None) -> bool:
 def _cmd_restart(args):
     """`hermes gateway restart` — the CLI door onto the ONE restart pipeline.
 
-    Transports, in order: (1) the running gateway's control socket runs the
-    same core ``queue_user_restart`` sequence /restart uses; (2) SIGUSR1, which
-    the gateway maps to the same ``request_restart`` core; (3) the service
-    manager (systemd/launchd) as a TRANSPORT of the same semantics,
-    not a second one — its graceful path SIGUSR1s first too; (4) stop + fresh
-    start when no gateway is running.
+    Transports, in order: (0) a gateway whose supervisor Hermes did not install
+    exits back to that supervisor; (1) the running gateway's control socket
+    runs the same core ``queue_user_restart`` sequence /restart uses; (2)
+    SIGUSR1, which the gateway maps to the same ``request_restart`` core; (3)
+    the service manager (systemd/launchd) as a TRANSPORT of the same
+    semantics, not a second one — its graceful path SIGUSR1s first too; (4)
+    stop + fresh start when no gateway is running.
     """
     _refuse_from_inside_gateway("restart", "restart loops")
     system = getattr(args, "system", False)
@@ -5861,14 +5909,31 @@ def _cmd_restart(args):
         _restart_all(system)
         return
 
-    # Door 1: the running process runs the ONE restart core itself. A live PID
-    # keeps the CLI attached for successor and drain progress; Ctrl-C detaches.
     from gateway.status import get_running_pid
+    from hermes_cli.gateway_supervised_restart import (
+        gateway_declares_external_supervisor, restart_externally_supervised_gateway,
+    )
+    kind = _installed_service_kind()
+    supervised_pid = get_running_pid()
 
-    if _restart_via_control_socket(old_pid=get_running_pid()):
+    # Door 0: a gateway whose supervisor Hermes did not install (custom launchd agent /
+    # unit running `gateway run --external-supervisor`) must exit back to that supervisor:
+    # the control-socket door below asks for a via_service=False self-restart and the stop
+    # + foreground run would stamp this CLI's PID as the gateway — both wedge every
+    # supervisor respawn (#110637). Gateways with a Hermes-installed unit keep the service
+    # path below.
+    if (
+        kind is None and supervised_pid
+        and gateway_declares_external_supervisor(supervised_pid)
+    ):
+        restart_externally_supervised_gateway(supervised_pid)
         return
 
-    kind = _installed_service_kind()
+    # Door 1: the running process runs the ONE restart core itself. A live PID
+    # keeps the CLI attached for successor and drain progress; Ctrl-C detaches.
+    if _restart_via_control_socket(old_pid=supervised_pid):
+        return
+
     service_configured = kind is not None
     if kind is not None:
         try:
@@ -5900,18 +5965,6 @@ def _cmd_restart(args):
             "  Fix the service, then retry: hermes gateway start",
         )
         sys.exit(1)
-
-    # A gateway that declares an external supervisor (custom launchd agent / unit running
-    # `gateway run --external-supervisor`) restarts by exiting back to it: the stop + foreground
-    # run below would stamp this CLI's PID as the gateway and wedge every respawn (#110637).
-    from gateway.status import get_running_pid
-    from hermes_cli.gateway_supervised_restart import (
-        gateway_declares_external_supervisor, restart_externally_supervised_gateway,
-    )
-    supervised_pid = get_running_pid()
-    if supervised_pid and gateway_declares_external_supervisor(supervised_pid):
-        restart_externally_supervised_gateway(supervised_pid)
-        return
 
     if supervised_pid and not force:
         from hermes_cli.gateway_restart_progress import restart_gateway_with_progress

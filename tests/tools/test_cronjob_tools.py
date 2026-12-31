@@ -749,19 +749,26 @@ class TestLocalDeliveryNotice:
         assert result["job"]["job_id"] == job_id
 
     def test_resnap_all(self, monkeypatch, tmp_path):
-        from unittest.mock import patch as _patch
+        """Per-job model pinning is removed: resnap-all clears stale
+        model/provider/snapshot fields left by older versions, and only those
+        jobs land in updated_jobs."""
         (tmp_path / "config.yaml").write_text("model:\n  default: new-model\n")
         monkeypatch.setattr("cron.jobs.get_hermes_home", lambda: tmp_path, raising=True)
-        with _patch(
-            "hermes_cli.runtime_provider.resolve_runtime_provider",
-            return_value={"provider": "openrouter"},
-        ):
-            cronjob(action="create", prompt="One", schedule="every 1h")
-            cronjob(action="create", prompt="Two", schedule="every 2h")
-            result = json.loads(cronjob(action="resnap", all=True))
+        cronjob(action="create", prompt="One", schedule="every 1h")
+        cronjob(action="create", prompt="Two", schedule="every 2h")
+
+        # Simulate a pre-removal record still carrying a per-job pin.
+        from cron.jobs import load_jobs, save_jobs
+        jobs = load_jobs()
+        jobs[0]["model"] = "stale-model"
+        jobs[0]["provider"] = "stale-provider"
+        save_jobs(jobs)
+
+        result = json.loads(cronjob(action="resnap", all=True))
         assert result["success"] is True
-        assert "Refreshed inference snapshots on" in result["message"]
-        assert len(result["updated_jobs"]) >= 1
+        assert len(result["updated_jobs"]) == 1
+        cleared = result["updated_jobs"][0]
+        assert cleared.get("model") is None and cleared.get("provider") is None
 
 
 class TestValidateCronBaseUrl:

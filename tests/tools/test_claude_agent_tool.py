@@ -19,7 +19,7 @@ _REAL_SUBPROC = pytest.mark.live_system_guard_bypass
 
 
 def _write_fake_binary(tmp_path: Path, name: str = "claude-glm") -> Path:
-    """Write a fake wrapper binary (claude-glm/claude-kimi) driven by FAKE_CLAUDE_* env vars."""
+    """Write a fake claude-glm wrapper binary driven by FAKE_CLAUDE_* env vars."""
     script = f"""#!{sys.executable}
 import json
 import os
@@ -270,59 +270,6 @@ def test_resolve_path_fallbacks(monkeypatch, tmp_path):
     assert resolve_claude_binary() is None
 
 
-def test_classify_model_family():
-    from tools.claude_agent_tool import (
-        MODEL_FAMILY_GLM,
-        MODEL_FAMILY_KIMI,
-        classify_model_family,
-    )
-
-    assert classify_model_family(None) == MODEL_FAMILY_GLM
-    assert classify_model_family("") == MODEL_FAMILY_GLM
-    assert classify_model_family("glm-5.2") == MODEL_FAMILY_GLM
-    assert classify_model_family("kimi-k3") == MODEL_FAMILY_KIMI
-    # Family detection is case-insensitive.
-    assert classify_model_family("Kimi-K3") == MODEL_FAMILY_KIMI
-    assert classify_model_family("KIMI-K3") == MODEL_FAMILY_KIMI
-
-
-def test_resolve_kimi_env_override(monkeypatch, tmp_path):
-    from tools.claude_agent_tool import resolve_claude_binary
-
-    kimi_bin = _write_fake_binary(tmp_path, name="claude-kimi")
-    monkeypatch.setenv("CLAUDE_KIMI_BIN", str(kimi_bin))
-    assert resolve_claude_binary("kimi-k3") == str(kimi_bin)
-    # Case-insensitive family detection routes "Kimi-K3" the same way.
-    assert resolve_claude_binary("Kimi-K3") == str(kimi_bin)
-
-
-def test_resolve_glm_default_ignores_kimi_env(monkeypatch, fake_binary, tmp_path):
-    from tools.claude_agent_tool import resolve_claude_binary
-
-    kimi_bin = _write_fake_binary(tmp_path, name="claude-kimi")
-    monkeypatch.setenv("CLAUDE_GLM_BIN", str(fake_binary))
-    monkeypatch.setenv("CLAUDE_KIMI_BIN", str(kimi_bin))
-    # No model / glm-family models keep using the GLM lane exactly as before,
-    # even when a kimi wrapper is configured.
-    assert resolve_claude_binary() == str(fake_binary)
-    assert resolve_claude_binary("glm-5.2") == str(fake_binary)
-
-
-def test_resolve_kimi_never_falls_back_to_glm(monkeypatch, fake_binary):
-    from tools.claude_agent_tool import resolve_claude_binary
-
-    monkeypatch.setenv("CLAUDE_GLM_BIN", str(fake_binary))
-    monkeypatch.delenv("CLAUDE_KIMI_BIN", raising=False)
-    monkeypatch.setattr(
-        "tools.claude_agent_tool._local_bin_claude_kimi_path",
-        lambda: Path("/nope/claude-kimi"),
-    )
-    monkeypatch.setattr("tools.claude_agent_tool.shutil.which", lambda name: None)
-    # Even with a perfectly good GLM wrapper available, a kimi request
-    # resolves to nothing rather than silently running the wrong provider.
-    assert resolve_claude_binary("kimi-k3") is None
-
-
 # ---------------------------------------------------------------------------
 # Timeout clamping
 # ---------------------------------------------------------------------------
@@ -336,7 +283,9 @@ def test_clamp_timeout_seconds():
     )
 
     assert _clamp_timeout_seconds(59) == MIN_TIMEOUT_SECONDS
-    assert _clamp_timeout_seconds(3601) == MAX_TIMEOUT_SECONDS
+    assert _clamp_timeout_seconds(MAX_TIMEOUT_SECONDS) == 0
+    # No ceiling: values past the removed 3600 cap are honored as given.
+    assert _clamp_timeout_seconds(3601) == 3601
     assert _clamp_timeout_seconds("garbage") == DEFAULT_TIMEOUT_SECONDS
     assert _clamp_timeout_seconds(None) == DEFAULT_TIMEOUT_SECONDS
     assert _clamp_timeout_seconds(0) == 0
@@ -495,28 +444,6 @@ def test_binary_missing_returns_error(monkeypatch, repo):
     assert "not found" in result["error"]
 
 
-def test_kimi_binary_missing_names_kimi_wrapper(monkeypatch, repo):
-    from tools import claude_agent_tool
-
-    # Seal every kimi resolution route so the real ~/.local/bin/claude-kimi
-    # on this machine cannot leak in.
-    monkeypatch.delenv("CLAUDE_KIMI_BIN", raising=False)
-    monkeypatch.setattr(
-        "tools.claude_agent_tool._local_bin_claude_kimi_path",
-        lambda: Path("/nope/claude-kimi"),
-    )
-    monkeypatch.setattr("tools.claude_agent_tool.shutil.which", lambda name: None)
-
-    result = json.loads(
-        claude_agent_tool.delegate_claude_agent(
-            task="x", workdir=str(repo), model="kimi-k3"
-        )
-    )
-    assert result["success"] is False
-    assert "not found" in result["error"]
-    assert "claude-kimi" in result["error"]
-
-
 # ---------------------------------------------------------------------------
 # Happy path + result parsing (real fake-binary subprocess)
 # ---------------------------------------------------------------------------
@@ -647,11 +574,10 @@ def test_system_prompt_file_has_single_ownership_guidance(
 
 
 @_REAL_SUBPROC
-def test_kimi_model_runs_kimi_wrapper(monkeypatch, repo, tmp_path):
+def test_kimi_model_runs_glm_wrapper(monkeypatch, repo, fake_binary, tmp_path):
     from tools import claude_agent_tool
 
-    kimi_bin = _write_fake_binary(tmp_path, name="claude-kimi")
-    monkeypatch.setenv("CLAUDE_KIMI_BIN", str(kimi_bin))
+    monkeypatch.setenv("CLAUDE_GLM_BIN", str(fake_binary))
     argv_out = tmp_path / "argv.json"
     monkeypatch.setenv("FAKE_CLAUDE_ARGV_OUT", str(argv_out))
 
@@ -665,7 +591,7 @@ def test_kimi_model_runs_kimi_wrapper(monkeypatch, repo, tmp_path):
     assert result["success"] is True
 
     argv = json.loads(argv_out.read_text(encoding="utf-8"))
-    assert argv[0] == str(kimi_bin)
+    assert argv[0] == str(fake_binary)
     assert argv[argv.index("--model") + 1] == "kimi-k3"
 
 

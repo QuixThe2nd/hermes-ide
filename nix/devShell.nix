@@ -26,6 +26,7 @@
           (pkgs.runCommand "hermes" { } ''
             mkdir -p $out/bin
             install -Dm755 ${../hermes} $out/bin/hermes
+            ln -s hermes $out/bin/mesmer
           '')
           self'.packages.sandbox
           uv

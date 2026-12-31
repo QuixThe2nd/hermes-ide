@@ -651,7 +651,7 @@ def _cell_result(kernel: SessionKernel, key: Tuple, status: str, payload: Dict[s
         result["stdout_spill_path"] = cell_spill
         result["warning"] = (
             f"Cell stdout exceeded the inline cap; head shown. FULL output saved to {cell_spill} "
-            f'— page it with read_file(path="{cell_spill}", offset=...) instead of re-running. '
+            f'— page it with read_file(path="{cell_spill}", char_offset=1) instead of re-running. '
             "(Kernel state persists: printing a narrower slice next call is often cheaper.)"
         )
     if status == "timeout":

@@ -1,42 +1,43 @@
 ---
 sidebar_position: 3
 title: "Discord"
-description: "Set up Hermes Agent as a Discord bot"
+description: "Set up Mesmer as a Discord bot"
 ---
 
 # Discord Setup
 
-Hermes Agent integrates with Discord as a bot, letting you chat with your AI assistant through direct messages or server channels. The bot receives your messages, processes them through the Hermes Agent pipeline (including tool use, memory, and reasoning), and responds in real time. It supports text, audio/voice message attachments, file attachments, and slash commands.
+Mesmer integrates with Discord as a bot, letting you chat with your AI assistant through direct messages or server channels. The bot receives your messages, processes them through the Mesmer pipeline (including tool use, memory, and reasoning), and responds in real time. It supports text, audio/voice message attachments, file attachments, and slash commands.
 
-Before setup, here's the part most people want to know: how Hermes behaves once it's in your server.
+Before setup, here's the part most people want to know: how Mesmer behaves once it's in your server.
 
-## How Hermes Behaves
+## How Mesmer Behaves
 
 | Context | Behavior |
 |---------|----------|
-| **DMs** | Hermes responds to every message. No `@mention` needed. Each DM has its own session. |
-| **Server channels** | By default, Hermes only responds when you `@mention` it. If you post in a channel without mentioning it, Hermes ignores the message. |
+| **DMs** | Mesmer responds to every message. No `@mention` needed. Each DM has its own session. |
+| **Server channels** | By default, Mesmer only responds when you `@mention` it. If you post in a channel without mentioning it, Mesmer ignores the message. |
 | **Free-response channels** | You can make specific channels mention-free with `DISCORD_FREE_RESPONSE_CHANNELS`, or disable mentions globally with `DISCORD_REQUIRE_MENTION=false`. Messages in these channels are answered inline by default — auto-threading is skipped so the channel stays a lightweight chat, unless the channel is also listed in `discord.thread_free_response_channels`. Set `discord.free_response_auto_thread: true` to get both mention-free replies and a thread per top-level message. |
-| **Threads** | Hermes replies in the same thread. Mention rules still apply unless that thread or its parent channel is configured as free-response. Threads stay isolated from the parent channel for session history. |
-| **Shared channels with multiple users** | By default, Hermes isolates session history per user inside the channel for safety and clarity. Two people talking in the same channel do not share one transcript unless you explicitly disable that. |
-| **Messages mentioning other users** | When `DISCORD_IGNORE_NO_MENTION` is `true` (the default), Hermes stays silent if a message @mentions other users but does **not** mention the bot. This prevents the bot from jumping into conversations directed at other people. Set to `false` if you want the bot to respond to all messages regardless of who is mentioned. This only applies in server channels, not DMs. |
+| **Home server outbox** | In the `outbox` channel that `/sethomeserver` creates, no `@mention` is needed and every message gets its own thread. This is on by default; see [Home server outbox](#home-server-outbox). |
+| **Threads** | Mesmer replies in the same thread. Mention rules still apply unless that thread or its parent channel is configured as free-response. Threads stay isolated from the parent channel for session history. |
+| **Shared channels with multiple users** | By default, Mesmer isolates session history per user inside the channel for safety and clarity. Two people talking in the same channel do not share one transcript unless you explicitly disable that. |
+| **Messages mentioning other users** | When `DISCORD_IGNORE_NO_MENTION` is `true` (the default), Mesmer stays silent if a message @mentions other users but does **not** mention the bot. This prevents the bot from jumping into conversations directed at other people. Set to `false` if you want the bot to respond to all messages regardless of who is mentioned. This only applies in server channels, not DMs. |
 
 :::tip
-If you want a normal bot-help channel where people can talk to Hermes without tagging it every time, add that channel to `DISCORD_FREE_RESPONSE_CHANNELS`.
+If you want a normal bot-help channel where people can talk to Mesmer without tagging it every time, add that channel to `DISCORD_FREE_RESPONSE_CHANNELS`.
 :::
 
 ### Discord Gateway Model
 
-Hermes on Discord is not a webhook that replies statelessly. It runs through the full messaging gateway, which means each incoming message goes through:
+Mesmer on Discord is not a webhook that replies statelessly. It runs through the full messaging gateway, which means each incoming message goes through:
 
 1. authorization (`DISCORD_ALLOWED_USERS`)
 2. mention / free-response checks
 3. session lookup
 4. session transcript loading
-5. normal Hermes agent execution, including tools, memory, and slash commands
+5. normal Mesmer agent execution, including tools, memory, and slash commands
 6. response delivery back to Discord
 
-That matters because behavior in a busy server depends on both Discord routing and Hermes session policy.
+That matters because behavior in a busy server depends on both Discord routing and Mesmer session policy.
 
 ### Session Model in Discord
 
@@ -46,7 +47,7 @@ By default:
 - each server thread gets its own session namespace
 - each user in a shared channel gets their own session inside that channel
 
-So if Alice and Bob both talk to Hermes in `#research`, Hermes treats those as separate conversations by default even though they are using the same visible Discord channel.
+So if Alice and Bob both talk to Mesmer in `#research`, Mesmer treats those as separate conversations by default even though they are using the same visible Discord channel.
 
 This is controlled by `config.yaml`:
 
@@ -68,7 +69,7 @@ Shared sessions can be useful for a collaborative room, but they also mean:
 
 ### Interrupts and Concurrency
 
-Hermes tracks running agents by session key.
+Mesmer tracks running agents by session key.
 
 With the default `group_sessions_per_user: true`:
 
@@ -84,7 +85,7 @@ This guide walks you through the full setup process — from creating your bot o
 
 ### Gateway WebSocket health
 
-Discord REST and the Gateway WebSocket are separate transports. A successful REST response (including `fetch_user()` returning HTTP 200) does not prove that the bot can still receive Gateway events. Hermes therefore combines the ready state, client/socket closure state, socket openness, heartbeat ACK age, finite heartbeat latency, and — since the dispatch-side dimension — how long it has been since the last parsed Gateway event.
+Discord REST and the Gateway WebSocket are separate transports. A successful REST response (including `fetch_user()` returning HTTP 200) does not prove that the bot can still receive Gateway events. Mesmer therefore combines the ready state, client/socket closure state, socket openness, heartbeat ACK age, finite heartbeat latency, and — since the dispatch-side dimension — how long it has been since the last parsed Gateway event.
 
 After the configured number of consecutive unhealthy samples, the adapter emits one retryable fatal event. The existing gateway reconnect watcher creates a fresh adapter; the Discord adapter does not start a second unbounded reconnect loop.
 
@@ -110,7 +111,7 @@ Any knob at `0` disables the whole WebSocket liveness probe. Values that fail to
 In an interactive Discord session, the browser save-login tool can post a one-time **Open unmasked modal** button in the requesting channel or thread. Only the user who requested the save can open or cancel that prompt. A submitted modal is consumed once; replays and new save requests do not reuse it.
 
 :::warning[Discord input is not a masked password prompt]
-Discord text inputs are **unmasked**, and Discord processes the submitted username and password. Hermes sends the submission directly to its existing vault-save callback, not through Discord message ingestion, the model, or session history. The values are not posted as chat messages. Use this transport only when that disclosure is acceptable for the credential.
+Discord text inputs are **unmasked**, and Discord processes the submitted username and password. Mesmer sends the submission directly to its existing vault-save callback, not through Discord message ingestion, the model, or session history. The values are not posted as chat messages. Use this transport only when that disclosure is acceptable for the credential.
 :::
 
 When Discord runs through the shared hub transport (`hermes-discord-hub.service`), the prompt works the same way: the gateway relays the request to the hub process, which hosts the button and modal on the Discord connection, and the submission returns only to the session that requested it. Everything else on this page — ownership, expiry, disclosure warning, and the locked/OTP restrictions — applies unchanged.
@@ -120,7 +121,7 @@ Prefer these local alternatives for sensitive credentials:
 - `hermes vault add`
 - **Desktop → Settings → Passwords & Logins**
 
-The prompt expires after **five minutes**. **Cancel**, timeout, Discord disconnect, or a prompt failure closes it without saving. Closing Discord's native modal with its X control does not notify Hermes and the same modal cannot be reopened; use **Cancel** on the original prompt or wait for it to expire.
+The prompt expires after **five minutes**. **Cancel**, timeout, Discord disconnect, or a prompt failure closes it without saving. Closing Discord's native modal with its X control does not notify Mesmer and the same modal cannot be reopened; use **Cancel** on the original prompt or wait for it to expire.
 
 Master-password unlock and manually entered one-time-code prompts are **not available on Discord**. If the manager is locked, use the local `hermes vault add` or Desktop save alternatives above instead. External-manager unlock tokens live in process memory per profile: unlocking a separate CLI/Desktop process does not unlock a separately running Discord gateway. Saving an authenticator key with the login still lets supported one-time codes be generated automatically. Headless, cron, single-query, and API sessions never open these Discord prompts.
 
@@ -128,7 +129,7 @@ Master-password unlock and manually entered one-time-code prompts are **not avai
 
 1. Go to the [Discord Developer Portal](https://discord.com/developers/applications) and sign in with your Discord account.
 2. Click **New Application** in the top-right corner.
-3. Enter a name for your application (e.g., "Hermes Agent") and accept the Developer Terms of Service.
+3. Enter a name for your application (e.g., "Mesmer") and accept the Developer Terms of Service.
 4. Click **Create**.
 
 You'll land on the **General Information** page. Note the **Application ID** — you'll need it later to build the invite URL.
@@ -178,7 +179,7 @@ Click **Save Changes** at the bottom of the page.
 
 ## Step 4: Get the Bot Token
 
-The bot token is the credential Hermes Agent uses to log in as your bot. Still on the **Bot** page:
+The bot token is the credential Mesmer uses to log in as your bot. Still on the **Bot** page:
 
 1. Under the **Token** section, click **Reset Token**.
 2. If you have two-factor authentication enabled on your Discord account, enter your 2FA code.
@@ -250,11 +251,11 @@ These are the minimum permissions your bot needs:
 You need the **Manage Server** permission on the Discord server to invite a bot. If you don't see your server in the dropdown, ask a server admin to use the invite link instead.
 :::
 
-After authorizing, the bot will appear in your server's member list (it will show as offline until you start the Hermes gateway).
+After authorizing, the bot will appear in your server's member list (it will show as offline until you start the Mesmer gateway).
 
 ## Step 7: Find Your Discord User ID
 
-Hermes Agent uses your Discord User ID to control who can interact with the bot. To find it:
+Mesmer uses your Discord User ID to control who can interact with the bot. To find it:
 
 1. Open Discord (desktop or web app).
 2. Go to **Settings** → **Advanced** → toggle **Developer Mode** to **ON**.
@@ -267,7 +268,7 @@ Your User ID is a long number like `284102345871466496`.
 Developer Mode also lets you copy **Channel IDs** and **Server IDs** the same way — right-click the channel or server name and select Copy ID. You'll need a Channel ID when configuring explicit delivery targets (for example a cron job's `deliver` target or a `notification_channel`).
 :::
 
-## Step 8: Configure Hermes Agent
+## Step 8: Configure Mesmer
 
 ### Option A: Interactive Setup (Recommended)
 
@@ -318,13 +319,13 @@ Discord behavior is controlled through two files: **`~/.hermes/.env`** for crede
 | `DISCORD_ALLOW_ALL_USERS` | No | `false` | Explicit opt-in to allow every Discord user who can reach the bot. This restores the pre-0.18 open behavior for Discord only; use only for trusted/private guilds or development. |
 | `GATEWAY_ALLOW_ALL_USERS` | No | `false` | Global allow-all opt-in for every gateway platform. Prefer the platform-specific `DISCORD_ALLOW_ALL_USERS` unless you intentionally want all connected platforms open. |
 | `DISCORD_COMMAND_SYNC_POLICY` | No | `"safe"` | Controls native slash-command startup sync. `"safe"` diffs existing global commands and only updates what changed, recreating commands when Discord metadata changes cannot be applied via patch. `"bulk"` preserves the old `tree.sync()` behavior. `"off"` skips startup sync entirely. |
-| `DISCORD_REQUIRE_MENTION` | No | `true` | When `true`, the bot only responds in server channels when `@mentioned`. Set to `false` to respond to all messages in every channel. |
+| `DISCORD_REQUIRE_MENTION` | No | `true` | When `true`, the bot only responds in server channels when `@mentioned`, except in free-response channels and the [home server outbox](#home-server-outbox). Set to `false` to respond to all messages in every channel. |
 | `DISCORD_THREAD_REQUIRE_MENTION` | No | `false` | When `true`, the in-thread mention shortcut is disabled — threads are gated the same as channels, requiring `@mention` even after the bot has already participated. Use this when multiple bots share a thread and you want each to fire only on explicit `@mention`. |
 | `DISCORD_FREE_RESPONSE_CHANNELS` | No | — | Comma-separated channel IDs where the bot responds without requiring an `@mention`, even when `DISCORD_REQUIRE_MENTION` is `true`. |
 | `DISCORD_IGNORE_NO_MENTION` | No | `true` | When `true`, the bot stays silent if a message `@mentions` other users but does **not** mention the bot. Prevents the bot from jumping into conversations directed at other people. Only applies in server channels, not DMs. |
 | `DISCORD_AUTO_THREAD` | No | `true` | When `true`, automatically creates a new thread for every `@mention` in a text channel, so each conversation is isolated (similar to Slack behavior). Messages already inside threads or DMs are unaffected. |
 | `DISCORD_FREE_RESPONSE_AUTO_THREAD` | No | `false` | When `true`, free-response channels (listed in `DISCORD_FREE_RESPONSE_CHANNELS`) also auto-create a thread for each top-level message, while staying mention-free. Default `false` preserves the lightweight inline-chat behavior. Requires `DISCORD_AUTO_THREAD=true`; `DISCORD_NO_THREAD_CHANNELS` still wins. |
-| `DISCORD_ALLOW_BOTS` | No | `"none"` | Controls how the bot handles messages from other Discord bots. `"none"` — ignore all other bots. `"mentions"` — only accept bot messages that `@mention` Hermes. `"all"` — accept all bot messages. By default, either enabled mode still requires a literal inline mention; see the next setting. |
+| `DISCORD_ALLOW_BOTS` | No | `"none"` | Controls how the bot handles messages from other Discord bots. `"none"` — ignore all other bots. `"mentions"` — only accept bot messages that `@mention` Mesmer. `"all"` — accept all bot messages. By default, either enabled mode still requires a literal inline mention; see the next setting. |
 | `DISCORD_BOTS_REQUIRE_INLINE_MENTION` | No | `true` | Require a literal `<@BOT_ID>` / `<@!BOT_ID>` token to start a bot handoff. Reply metadata alone does not start one. Brief same-sender/channel continuations are admitted as described below. Set to `false` only for trusted relays needing legacy admission. Human messages are unaffected. |
 | `DISCORD_ALLOWED_BOTS` | No | — | Comma-separated Discord bot user IDs, or the `discord.allowed_bots` list in `config.yaml`. When set, a bot-authored message is admitted only if its author is in this list **and** the `DISCORD_ALLOW_BOTS` mode admits it — the list narrows, it never widens. Unset or empty: no effect. A malformed value denies bot messages (humans unaffected). |
 | `DISCORD_REACTIONS` | No | `true` | When `true`, the bot adds emoji reactions to messages during processing (👀 when starting, ✅ on success, ❌ on error). Set to `false` to disable reactions entirely. |
@@ -357,9 +358,9 @@ discord:
   allowed_bots: ["123456789012345678", "234567890123456789"]
 ```
 
-With `allowed_bots` set, `mentions` admits a listed bot only when it `@mentions` Hermes as usual, `all` admits listed bots without further bot-specific checks, and `none` still admits nothing. An unlisted bot is dropped exactly as `allow_bots: none` drops it. The list never applies to human authors.
+With `allowed_bots` set, `mentions` admits a listed bot only when it `@mentions` Mesmer as usual, `all` admits listed bots without further bot-specific checks, and `none` still admits nothing. An unlisted bot is dropped exactly as `allow_bots: none` drops it. The list never applies to human authors.
 
-After an admitted bot mention, Hermes briefly accepts unmentioned follow-ups from **that same bot in that same channel or thread**. Text follow-ups enter the existing text batcher, so a rapidly split response can reach the agent together without repeating the tag on every part. No special sender protocol or part markers are required.
+After an admitted bot mention, Mesmer briefly accepts unmentioned follow-ups from **that same bot in that same channel or thread**. Text follow-ups enter the existing text batcher, so a rapidly split response can reach the agent together without repeating the tag on every part. No special sender protocol or part markers are required.
 
 For example, bot A sends `<@BOT_B_ID> Here is the review …`, followed immediately by two untagged text chunks in the same thread. Bot B admits those chunks during the continuation window and batches them with the tagged text. After the window expires, an untagged message or reply ping cannot start another handoff under the default policy. Explicit reciprocal tags remain supported; this prevents accidental reply-metadata loops, not intentionally continued conversations.
 
@@ -422,7 +423,7 @@ group_sessions_per_user: true     # Isolate sessions per user in shared channels
 
 **Type:** boolean — **Default:** `true`
 
-When enabled, the bot only responds in server channels when directly `@mentioned`. DMs always get a response regardless of this setting.
+When enabled, the bot only responds in server channels when directly `@mentioned`. DMs always get a response regardless of this setting, and so do messages in [free-response channels](#discordfree_response_channels) and the [home server outbox](#home-server-outbox).
 
 #### `discord.thread_require_mention`
 
@@ -462,6 +463,16 @@ Free-response channels also **skip auto-threading** by default — the bot repli
 
 To opt in to threading for free-response channels, set `discord.free_response_auto_thread: true` (or `DISCORD_FREE_RESPONSE_AUTO_THREAD=true`). In that mode each new top-level message in a free channel still gets its own thread, but the channel remains @mention-free. Requires `discord.auto_thread: true`.
 
+##### Home server outbox
+
+The `outbox` channel created by `/sethomeserver` needs no `@mention`, and each message there gets its own thread. There is nothing to configure, and it works as soon as the home server is set up, without a restart.
+
+- It applies to the channel Mesmer created, not to other channels named `outbox`. Each profile's bot answers only in its own home server's outbox.
+- It applies to people. Messages from other bots follow the [bot handoff rules](#bot-to-bot-handoffs-tag-once-collect-the-burst) and still need a mention.
+- Mesmer keeps replying in the threads it opened, unless `thread_require_mention` is on. In a thread someone else starts under the outbox, mention it once first.
+- Your own settings win. List the channel in `free_response_channels` to get inline replies, or in `no_thread_channels` to turn off its threads. `ignored_channels`, `allowed_channels`, `auto_thread: false` and the user and role allowlists work there as in any other channel.
+- If you had a home server before this became the default, your bot says so in the `outbox` once after the update, unless your settings mean it does not apply. The record is `home_server/outbox_notice.json` in the profile's Mesmer home.
+
 #### `discord.free_response_auto_thread`
 
 **Type:** boolean — **Default:** `false`
@@ -489,6 +500,7 @@ An opt-in judge for *ambient* traffic — messages that ping no one. In the chan
 ```yaml
 discord:
   response_gate:
+    enabled: true             # default; false keeps the block but turns the gate off
     provider: jev             # only provider; anything else refuses to load
     channels:                 # explicit opt-in list — no "*"
       - 1234567890
@@ -500,16 +512,18 @@ discord:
     timeout_seconds: 3.0      # per-request budget; over budget means deny
     context_messages: 10      # recent same-channel messages sent as evidence
     context_chars: 8000       # total character budget for that evidence block
-    model: jev-1.14.0  # judge model; fixed default, no fallback chain
+    model: jev-preview  # judge model; moving alias (see below), no fallback chain
     # bot_name: Huhn            # optional judge-facing name; default: connected bot identity
     threads_require_membership: true  # threads stay silent until the bot has participated (default)
 ```
 
 **Bot identity.** The optional `bot_name` is a non-empty string used for the judge's assistant identity and its address examples; surrounding whitespace is trimmed. When it is unset or `null`, the gate uses the connected Discord bot's display name, then its username/name, then `assistant`. Automatic identity is refreshed on every Discord READY before message processing resumes, keeping question examples and judge state aligned across reconnects; a configured `bot_name` remains fixed.
 
+**Judge model.** The default, `jev-preview`, is a moving alias: the latest preview when one exists, otherwise the same model as `jev-latest`. Verdicts can therefore shift without a config change or a Mesmer update. To pin the gate, set `model` to a versioned ID such as `jev-1.16.0`; use the bare name, because a `typesafe/` prefix is rejected.
+
 **Modes.** `shadow` runs the judge and logs the verdict but never changes behavior — use it to see what the gate *would* have done before trusting it. `enforce` makes the verdict binding: an approved ambient message wakes the bot normally, and every other message in the gated channels stays silent.
 
-**The decision.** Each candidate is judged in one bounded request that asks three `noul` questions (each scored `0..1`): `addresses_bot` — does the message speak directly to the bot by name; `continues_bot_thread` — does it follow up on a conversation the bot was recently part of; `noise` — is it conversational noise with nothing to answer. The verdict is composed from the three components: **allow when `addresses_bot > addresses_bot_min`, or when `continues_bot_thread > continues_bot_thread_min` and `noise < noise_max`** — a direct address always admits, and a genuine thread follow-up admits unless the message is noise. The three cutoffs default to `0.5`, `0.6` and `0.4` (the historical fixed values, so an existing config behaves exactly as before) and each is settable per profile — for example `addresses_bot_min: 0.85`, `continues_bot_thread_min: 0.90`, `noise_max: 0.20` admits only much more confident candidates. Each must be a finite number in `0..1`; anything else refuses to load. The comparisons stay strict, so a score exactly on a cutoff never admits through that branch. Changes apply on the next gateway restart — unlike the reaction gate, this block has no live reload. A missing or invalid component fails closed (deny). The `threshold` key is still accepted and validated so existing configs keep loading, but it no longer influences the verdict.
+**The decision.** Each candidate is judged in one bounded request that asks four `noul` questions (each scored `0..1`): `addresses_bot` — does the message speak directly to the bot by name; `continues_bot_thread` — does it follow up on a conversation the bot was recently part of; `joins_bot_thread` — is someone else joining an exchange the bot is part of and asking for its answer; `noise` — is it conversational noise with nothing to answer. The verdict is composed from the four components: **allow when `addresses_bot > addresses_bot_min`, or when `noise < noise_max` and either `continues_bot_thread` or `joins_bot_thread` is above `continues_bot_thread_min`** — a direct address always admits, and a genuine thread follow-up admits unless the message is noise. The three cutoffs default to `0.5`, `0.6` and `0.4` (the historical fixed values, so an existing config behaves exactly as before) and each is settable per profile — for example `addresses_bot_min: 0.85`, `continues_bot_thread_min: 0.90`, `noise_max: 0.20` admits only much more confident candidates. Each must be a finite number in `0..1`; anything else refuses to load. The comparisons stay strict, so a score exactly on a cutoff never admits through that branch. A missing or invalid component fails closed (deny). The `threshold` key is still accepted and validated so existing configs keep loading, but it no longer influences the verdict.
 
 **Explicit triggers never consult it.** `@mentions`, replies to the bot, `mention_patterns` wake words, slash commands, and DMs all keep their existing paths with no judge round-trip. Only unprompted text is judged, and text that pings another human is judged rather than preempted — it may be meant for someone else and still be worth answering.
 
@@ -518,6 +532,8 @@ discord:
 **Evidence.** The judge sees the candidate message plus a bounded window of recent messages from the same channel or thread — up to `context_messages` messages and `context_chars` characters. Nothing from other channels, and nothing beyond that window.
 
 **Fail-closed.** A timeout, a malformed answer, or a missing `LITELLM_API_KEY` (a litellm virtual key) means a silent deny in `enforce`; the gate never admits on failure. Because a silent deny is easy to miss, `enforce` without a usable key also logs one loud warning at startup — `shadow` does not. The key is read once at connect time from the profile environment, so it must be set before the gateway starts; it is not a `config.yaml` key.
+
+**Live reload.** Edits to this block apply within a few seconds, with no restart; the rules are the ones under **Live reload** in [`reaction_gate`](#discordreaction_gate). The gate keeps the recent messages it has already seen across an edit, so follow-ups are still recognized.
 
 Values outside the documented ranges (threshold or any of the three cutoffs outside `0..1`, `timeout_seconds` above `30`, oversized context bounds) refuse to load rather than quietly degrading into "admit everything".
 
@@ -547,11 +563,13 @@ discord:
     timeout_seconds: 3.0       # per-request budget; over budget means no reaction
     context_messages: 10       # recent same-channel messages sent as evidence
     context_chars: 8000        # total character budget for that evidence block
-    model: jev-1.14.0  # judge model; fixed default, no fallback chain
+    model: jev-preview  # judge model; moving alias (see below), no fallback chain
     decision_formula: 'abstain < 0.5 or (emoji_count >= 2 and top > 5 * second)'  # the default rule, spelled out
     include_threads: true            # a listed parent channel id also selects its threads (default)
     threads_require_membership: true  # in-scope threads stay silent until the bot has participated (default)
 ```
+
+**Judge model.** `model` defaults to the moving alias `jev-preview` and can be pinned to a versioned ID, exactly as in [`response_gate`](#discordresponse_gate). Each gate has its own `model`, so pin both if both should stay fixed.
 
 **The decision rule.** The judge returns a probability for every offered option. The bot reacts with the highest-probability whitelisted emoji when **either** `P(None) + P(Other)` is **strictly below `0.5`**, **or** the top emoji's probability is **strictly greater than `5`×** the second-highest emoji's (`None` and `Other` are ignored for that ratio; exactly `5`× does not fire). At `0.5` or above it does nothing unless the runaway-winner branch fires; the reaction is still the argmax emoji. An abstention option is allowed to top the distribution on its own under the first branch: with `None = 0.30`, `Other = 0.19` and `👍 = 0.31` the sum is `0.49`, so the bot reacts with 👍. Under the second branch, with `None = 0.74`, `Other = 0.03`, `👍 = 0.20` and `❤️ = 0.03` the sum is `0.77`, yet the bot reacts with 👍 because `0.20 > 5 × 0.03`. An exact tie between emojis resolves to the one listed first in `emojis`.
 
@@ -573,9 +591,9 @@ discord:
 
 **Fail-closed.** A missing `LITELLM_API_KEY` (a litellm virtual key), timeout, transport error, malformed answer, unknown option, or an incoherent probability distribution means *no reaction* — never a fallback emoji and never a text reply. Like the speaking gate, the key is read once at connect time from the profile environment, not from `config.yaml`.
 
-**Live reload.** Edits to the `reaction_gate` block in `config.yaml` are picked up by the running adapter within a few seconds — no restart needed. The reload resolves the block exactly like startup does (including the [managed-scope](/user-guide/managed-scope) overlay and the nested `gateway.platforms.discord` / `platforms.discord` / `gateway.discord` spellings), so a live edit has the same effect as a restart, and administrator-pinned values cannot be bypassed by editing the user file. An invalid edit — broken YAML, a non-mapping document (including an empty file mid-save), or a block that fails validation — keeps the active gate; removing the block from an otherwise valid file, or setting `enabled: false`, turns it off. That includes `decision_formula`: changing thresholds or flipping `or` to `and` applies on the next decision after the reload, with no restart or reconnect.
+**Live reload.** Edits to the `reaction_gate` and [`response_gate`](#discordresponse_gate) blocks in `config.yaml` are picked up by the running adapter within a few seconds — no restart needed. The reload resolves each block exactly like startup does (including the [managed-scope](/user-guide/managed-scope) overlay and the nested `gateway.platforms.discord` / `platforms.discord` / `gateway.discord` spellings), so a live edit has the same effect as a restart, and administrator-pinned values cannot be bypassed by editing the user file. An invalid edit — broken YAML, a non-mapping document (including an empty file mid-save), or a block that fails validation — keeps the active gate; removing the block from an otherwise valid file, or setting `enabled: false`, turns it off, and adding a block turns its gate on. That includes `decision_formula`: changing thresholds or flipping `or` to `and` applies on the next decision after the reload, with no restart or reconnect. The two blocks are applied separately, so a mistake in one never holds back or disables the other gate. A message already being judged finishes under the settings it started with, and the judge key is never re-read.
 
-**Shared-hub reconnects.** When profiles share one Discord bot token, the hub keeps one transport but lets a named profile adopt a default-owned reaction-gate watcher. The adoption refreshes the watcher’s config path, managed overlay, and reaction-judge credential. A later default or unscoped reconnect cannot overwrite that named profile’s watcher; a same-profile reconnect refreshes it.
+**Shared-hub reconnects.** When profiles share one Discord bot token, the hub keeps one transport but lets a named profile adopt a default-owned gate watcher, which serves both gates. The adoption refreshes the watcher’s config path, managed overlay, and judge credential. A later default or unscoped reconnect cannot overwrite that named profile’s watcher; a same-profile reconnect refreshes it.
 
 Values outside the documented ranges (`timeout_seconds` above `30`, more than `32` emojis, emojis longer than `32` characters, criteria text above `500` characters, oversized context bounds, a `None`/`Other` entry in `emojis` — those two options are fixed — or an invalid `decision_formula`) refuse to load or leave the gate off rather than quietly degrading.
 
@@ -587,7 +605,7 @@ When enabled, every `@mention` in a regular text channel automatically creates a
 
 Messages sent in existing threads or DMs are unaffected by this setting. Channels listed in `discord.no_thread_channels`, and channels listed in `discord.free_response_channels` unless [`discord.free_response_auto_thread`](#discordfree_response_auto_thread) is `true`, also bypass auto-threading and get inline replies instead — except free-response channels that are also listed in `discord.thread_free_response_channels`, which do auto-thread. Quote-replies (`discord.MessageType.reply`) are auto-threaded like any other admitted message unless [`discord.auto_thread_replies`](#discordauto_thread_replies) is `false`.
 
-Discord allows exactly one thread per message. When several Hermes bots share a server and one message `@mention`s more than one of them, the first bot creates the thread and the others adopt it: they answer in the shared thread instead of failing with a "could not create a Discord thread" notice or spinning off a second thread nobody is watching. An adopted thread keeps the name its creator chose — the adopting bot never applies its own session-title rename to it.
+Discord allows exactly one thread per message. When several Mesmer bots share a server and one message `@mention`s more than one of them, the first bot creates the thread and the others adopt it: they answer in the shared thread instead of failing with a "could not create a Discord thread" notice or spinning off a second thread nobody is watching. An adopted thread keeps the name its creator chose — the adopting bot never applies its own session-title rename to it.
 
 #### `discord.auto_thread_replies`
 
@@ -684,7 +702,7 @@ discord:
 
 Behavior:
 - Exact thread/channel ID matches win.
-- If a message arrives inside a thread or forum post and that thread has no explicit entry, Hermes falls back to the parent channel/forum ID.
+- If a message arrives inside a thread or forum post and that thread has no explicit entry, Mesmer falls back to the parent channel/forum ID.
 - Prompts are applied ephemerally at runtime, so changing them affects future turns immediately without rewriting past session history.
 
 #### `discord.history_backfill`
@@ -732,7 +750,7 @@ discord:
 
 **Type:** object — **Default:** disabled
 
-Discord's WebSocket resume window can expire during a restart or network outage. Messages sent during that gap are not delivered as live gateway events. When this option is enabled, Hermes scans a bounded set of configured channel and thread histories after Discord reconnects, then sends still-unhandled messages through the same authorization, mention, channel, deduplication, and dispatch path as live events.
+Discord's WebSocket resume window can expire during a restart or network outage. Messages sent during that gap are not delivered as live gateway events. When this option is enabled, Mesmer scans a bounded set of configured channel and thread histories after Discord reconnects, then sends still-unhandled messages through the same authorization, mention, channel, deduplication, and dispatch path as live events.
 
 ```yaml
 discord:
@@ -745,7 +763,7 @@ discord:
     max_attempts: 3
 ```
 
-If `channels` is empty, Hermes uses `discord.free_response_channels`. Set it to `"*"` only when the bot should inspect every reachable server text channel. The recovery ledger is stored per profile under `gateway/discord_message_recovery.db`, preventing a successfully answered message from being replayed again after a later restart. A message counts as answered once its turn delivered a final reply, whether or not that reply carried a Discord reply reference (`reply_to_mode: "off"`, streamed replies and media-only replies included).
+If `channels` is empty, Mesmer uses `discord.free_response_channels` and the [home server outbox](#home-server-outbox). Set it to `"*"` only when the bot should inspect every reachable server text channel. The recovery ledger is stored per profile under `gateway/discord_message_recovery.db`, preventing a successfully answered message from being replayed again after a later restart. A message counts as answered once its turn delivered a final reply, whether or not that reply carried a Discord reply reference (`reply_to_mode: "off"`, streamed replies and media-only replies included).
 
 `max_dispatches` caps one scan; `max_attempts` (default 3) caps how many times a single message can ever be re-dispatched, so a message whose turn keeps failing is not re-run on every reconnect. `window_seconds` is always honoured: the per-channel scan cursor can narrow a scan but never reaches further back than the window.
 
@@ -755,7 +773,7 @@ If `channels` is empty, Hermes uses `discord.free_response_channels`. Set it to 
 
 This is a global gateway setting (not Discord-specific) that controls whether users in the same channel get isolated session histories.
 
-When `true`: Alice and Bob talking in `#research` each have their own separate conversation with Hermes. When `false`: the entire channel shares one conversation transcript and one running-agent slot.
+When `true`: Alice and Bob talking in `#research` each have their own separate conversation with Mesmer. When `false`: the entire channel shares one conversation transcript and one running-agent slot.
 
 ```yaml
 group_sessions_per_user: true
@@ -778,7 +796,7 @@ display:
 - `new` — only show the first tool call per turn
 - `all` — show all tool calls (truncated to 40 characters in gateway messages)
 - `verbose` — show full tool call details (can produce long messages)
-- `describe` — one short line saying what each tool call is for (the call's own description), instead of the raw command/code
+- `describe` — one short line saying what each tool call is for (the call's own description), instead of the raw command/code. MCP tools take an optional description too; it is shown here and not sent to the MCP server. A call without one shows the server and tool, e.g. `Using browse: execute`
 
 When a `delegate_agent(backend="claude")` call reports live progress, Discord posts a Claude-branded embed with a **Watch live session** hyperlink into the local viewer instead of dumping the raw URL.
 
@@ -850,7 +868,7 @@ Use `/whoami` to see the active scope, your tier (admin / user / unrestricted), 
 
 ## Native Slash Commands for Skills
 
-Hermes automatically registers installed skills as **native Discord Application Commands**. This means skills appear in Discord's autocomplete `/` menu alongside built-in commands.
+Mesmer automatically registers installed skills as **native Discord Application Commands**. This means skills appear in Discord's autocomplete `/` menu alongside built-in commands.
 
 - Each skill becomes a Discord slash command (e.g., `/code-review`, `/ascii-art`)
 - Skills accept an optional `args` string parameter
@@ -861,7 +879,7 @@ No extra configuration is needed — any skill installed via `hermes skills inst
 
 ### Disabling Slash Command Registration
 
-If you run multiple Hermes gateways against the same Discord application (e.g. staging + production), only one of them should own the global slash-command registration — otherwise the last startup wins and the registrations flap. Turn slash registration off on the "follower" gateway:
+If you run multiple Mesmer gateways against the same Discord application (e.g. staging + production), only one of them should own the global slash-command registration — otherwise the last startup wins and the registrations flap. Turn slash registration off on the "follower" gateway:
 
 ```yaml
 gateway:
@@ -885,7 +903,7 @@ The Discord adapter supports native file uploads for every common media type via
 | Audio / Voice | `send_voice` — native voice message when possible, file attachment otherwise |
 | Documents (PDF/ZIP/docx/etc.) | `send_document` — native attachment with download button |
 
-Discord's per-upload size limit depends on the server's boost tier (25 MB free, up to 500 MB). If Hermes gets an HTTP 413, the adapter falls back to a link pointing at the local cache path rather than failing silently.
+Discord's per-upload size limit depends on the server's boost tier (25 MB free, up to 500 MB). If Mesmer gets an HTTP 413, the adapter falls back to a link pointing at the local cache path rather than failing silently.
 
 ## Receiving Arbitrary File Types
 
@@ -941,7 +959,7 @@ Discord voice messages arrive as regular audio file attachments. The agent can l
 
 ## Forum Channels
 
-Discord forum channels (type 15) don't accept direct messages — every post in a forum must be a thread. Hermes auto-detects forum channels and creates a new thread post whenever it needs to send there, so text replies, images, audio files, and file attachments all work without special handling from the agent.
+Discord forum channels (type 15) don't accept direct messages — every post in a forum must be a thread. Mesmer auto-detects forum channels and creates a new thread post whenever it needs to send there, so text replies, images, audio files, and file attachments all work without special handling from the agent.
 
 - **Thread name** is derived from the first line of the message (markdown heading prefix stripped, capped at 100 chars). When the message is attachment-only, the filename is used as the fallback thread name.
 - **Attachments** ride along on the starter message of the new thread — no separate upload step, no partial sends.
@@ -981,11 +999,11 @@ If the gateway log says Discord is connected and REST API checks work, but every
 No Discord access policy configured; inbound Discord messages will be denied by default.
 ```
 
-Hermes 0.18 intentionally fails closed on externally reachable adapters. A Discord bot with no `DISCORD_ALLOWED_USERS`, no `DISCORD_ALLOWED_ROLES`, no `DISCORD_ALLOWED_CHANNELS`, and no explicit allow-all flag will connect successfully but deny inbound users before normal message handling.
+Mesmer 0.18 intentionally fails closed on externally reachable adapters. A Discord bot with no `DISCORD_ALLOWED_USERS`, no `DISCORD_ALLOWED_ROLES`, no `DISCORD_ALLOWED_CHANNELS`, and no explicit allow-all flag will connect successfully but deny inbound users before normal message handling.
 
 ### "Privileged intents" / `PrivilegedIntentsRequired` error on startup
 
-**Cause**: Hermes requests privileged Gateway Intents that are not enabled for your bot in the Developer Portal. Discord then rejects the WebSocket connection. Hermes always requests **Message Content Intent**. It also requests **Server Members Intent** when your allowlist uses usernames (not numeric IDs) or when `DISCORD_ALLOWED_ROLES` is set. Presence Intent is not required.
+**Cause**: Mesmer requests privileged Gateway Intents that are not enabled for your bot in the Developer Portal. Discord then rejects the WebSocket connection. Mesmer always requests **Message Content Intent**. It also requests **Server Members Intent** when your allowlist uses usernames (not numeric IDs) or when `DISCORD_ALLOWED_ROLES` is set. Presence Intent is not required.
 
 **Fix**:
 
@@ -993,7 +1011,7 @@ Hermes 0.18 intentionally fails closed on externally reachable adapters. A Disco
 2. Enable **Message Content Intent** (required). Enable **Server Members Intent** if you use usernames or role allowlists.
 3. Click **Save Changes**, then restart the gateway (`hermes gateway restart`).
 
-The gateway log should name the exact intent(s) Hermes requested. Until they are enabled, Discord will keep rejecting the connection — this is a portal configuration error, not a flaky network issue.
+The gateway log should name the exact intent(s) Mesmer requested. Until they are enabled, Discord will keep rejecting the connection — this is a portal configuration error, not a flaky network issue.
 
 ### Bot can't see messages in a specific channel
 
@@ -1009,7 +1027,7 @@ The gateway log should name the exact intent(s) Hermes requested. Until they are
 
 ### Bot is offline
 
-**Cause**: The Hermes gateway isn't running, or the token is incorrect.
+**Cause**: The Mesmer gateway isn't running, or the token is incorrect.
 
 **Fix**: Check that `hermes gateway` is running. Verify `DISCORD_BOT_TOKEN` in your `.env` file. If you recently reset the token, update it.
 
@@ -1057,7 +1075,7 @@ This is the preferred pattern when the moderation team churns — new moderators
 
 ### Mention Control
 
-By default, Hermes blocks the bot from pinging `@everyone`, `@here`, and role mentions, even if its reply contains those tokens. This prevents a poorly-worded prompt or echoed user content from spamming a whole server. Individual `@user` pings and reply-reference pings (the little "replying to…" chip) stay enabled so normal conversation still works.
+By default, Mesmer blocks the bot from pinging `@everyone`, `@here`, and role mentions, even if its reply contains those tokens. This prevents a poorly-worded prompt or echoed user content from spamming a whole server. Individual `@user` pings and reply-reference pings (the little "replying to…" chip) stay enabled so normal conversation still works.
 
 You can relax these defaults via either env vars or `config.yaml`:
 
@@ -1083,6 +1101,6 @@ DISCORD_ALLOW_MENTION_REPLIED_USER=true
 Leave `everyone` and `roles` at `false` unless you know exactly why you need them. It is very easy for an LLM to produce the string `@everyone` inside a normal-looking response; without this protection, that would notify every member of your server.
 :::
 
-For more information on securing your Hermes Agent deployment, see the [Security Guide](../security.md).
+For more information on securing your Mesmer deployment, see the [Security Guide](../security.md).
 
 

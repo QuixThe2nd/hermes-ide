@@ -38,7 +38,7 @@ delegation:
     ui_dev:
       models:
         - openai/gpt-5.2
-        - anthropic/claude-sonnet-5-5
+        - anthropic/claude-sonnet-5-6
     reverse_engineer:
       mcp: ~/secrets/static-analysis-mcp.json
 ```

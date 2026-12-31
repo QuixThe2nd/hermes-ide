@@ -173,21 +173,13 @@ def test_goal_command_not_user_facing():
 def test_goal_machinery_remains_importable():
     """The goal loop and dispatch machinery survive the /goal registry removal."""
     from hermes_cli.goal_command import dispatch_goal_command  # noqa: F401
-    from hermes_cli.goals import GoalManager, extract_done_when  # noqa: F401
+    from hermes_cli.goals import GoalManager  # noqa: F401
     from hermes_cli.commands import COMMANDS, COMMANDS_BY_CATEGORY
 
     assert "/goal" not in COMMANDS
     assert "/goal" not in COMMANDS_BY_CATEGORY.get("Session", {})
     assert "/subgoal" in COMMANDS  # sibling command remains registered
 
-
-def test_extract_done_when_takes_first_line_verbatim():
-    from hermes_cli.goals import extract_done_when
-
-    assert extract_done_when("fix the cert\nDone when: cert valid AND reloaded") == "cert valid AND reloaded"
-    assert extract_done_when("DONE WHEN: zero public routes") == "zero public routes"
-    assert extract_done_when("done when:") == ""
-    assert extract_done_when("nothing to see here") == ""
 
 # ──────────────────────────────────────────────────────────────────────
 # Auto-pause on consecutive judge parse failures
@@ -269,6 +261,55 @@ class TestJudgeParseFailureAutoPause:
             assert "\n" not in d2["message"]
             assert "deepseek" not in d2["message"].lower()
             assert "errors.log" in d2["message"]
+
+
+class TestJudgeRateLimitFailures:
+    """A rate-limited goal judge fails open without pausing the goal: the
+    provider answered and asked us to wait, so a 429 is not the
+    broken-judge-config signal the transport auto-pause exists for.
+    Auth/DNS/other transport failures keep pausing after 2."""
+
+    @staticmethod
+    def _http_error(status_code, message):
+        class _HttpError(Exception):
+            pass
+
+        err = _HttpError(message)
+        err.status_code = status_code
+        return err
+
+    def test_rate_limited_judge_failures_leave_the_goal_active(self, hermes_home):
+        from hermes_cli.goals import GoalManager
+
+        mgr = GoalManager(session_id="rl-judge-sid-1", default_max_turns=20)
+        mgr.set("do a thing")
+        with patch(
+            "agent.auxiliary_client.call_llm",
+            side_effect=self._http_error(429, "rate limit exceeded"),
+        ):
+            d1 = mgr.evaluate_after_turn("step 1")
+            d2 = mgr.evaluate_after_turn("step 2")
+
+        assert d1["should_continue"] is True
+        assert d2["should_continue"] is True
+        assert mgr.state.status == "active"
+        assert mgr.state.consecutive_transport_failures == 0
+
+    def test_auth_judge_failures_still_pause_the_goal(self, hermes_home):
+        from hermes_cli.goals import GoalManager
+
+        mgr = GoalManager(session_id="auth-judge-sid-1", default_max_turns=20)
+        mgr.set("do a thing")
+        with patch(
+            "agent.auxiliary_client.call_llm",
+            side_effect=self._http_error(401, "invalid api key"),
+        ):
+            d1 = mgr.evaluate_after_turn("step 1")
+            d2 = mgr.evaluate_after_turn("step 2")
+
+        assert d1["should_continue"] is True
+        assert d2["status"] == "paused"
+        assert mgr.state.consecutive_transport_failures == 2
 
 
 
@@ -669,6 +710,46 @@ class TestJudgeDrivenWait:
             proc.terminate()
             proc.wait(timeout=10)
 
+
+    @pytest.mark.parametrize("change", ["clear", "pause", "replace"])
+    @pytest.mark.parametrize("slow", ["judge", "gate"])
+    def test_user_control_during_evaluation_wins(self, hermes_home, change, slow):
+        """The judge or a gate runs for seconds to minutes; its result must not revive the goal."""
+        from hermes_cli import goals
+
+        mgr = goals.GoalManager(session_id="jw-race")
+        mgr.set("ship")
+        if slow == "gate":
+            mgr.add_gate("make test")
+
+        def control(*_args, **_kwargs):
+            user = goals.GoalManager(session_id="jw-race")
+            {"clear": user.clear, "pause": user.pause, "replace": lambda: user.set("other")}[change]()
+            control.saved = goals.load_goal("jw-race")
+            return ("wait", "CI", False, {"seconds": 60}, False) if slow == "judge" else (False, 1, "red")
+
+        with patch.object(goals, "judge_goal", control), patch.object(goals, "run_gate", control):
+            decision = mgr.evaluate_after_turn("pushed")
+        assert decision["should_continue"] is False and decision["message"] == ""
+        assert goals.load_goal("jw-race") == control.saved == mgr.state
+
+    def test_criteria_added_during_evaluation_are_kept(self, hermes_home):
+        from hermes_cli import goals
+
+        mgr = goals.GoalManager(session_id="jw-criteria")
+        mgr.set("ship")
+
+        def judge(*_args, **_kwargs):
+            user = goals.GoalManager(session_id="jw-criteria")
+            user.add_subgoal("update the docs")
+            user.add_gate("make lint")
+            return "continue", "not yet", False, None, False
+
+        with patch.object(goals, "judge_goal", judge):
+            decision = mgr.evaluate_after_turn("pushed")
+        stored = goals.load_goal("jw-criteria")
+        assert stored.subgoals == ["update the docs"] and [g.command for g in stored.gates] == ["make lint"]
+        assert stored.turns_used == 1 and "update the docs" in decision["continuation_prompt"]
 
     def test_time_barrier_clears_after_deadline(self, hermes_home):
         from hermes_cli.goals import GoalManager

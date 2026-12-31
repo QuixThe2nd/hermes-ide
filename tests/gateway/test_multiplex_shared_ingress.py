@@ -7,7 +7,6 @@ without an adapter for the path is a 404 rather than the default's adapter; a sh
 adapter binds no port of its own.
 """
 from __future__ import annotations
-import base64
 import hashlib
 import hmac
 from pathlib import Path
@@ -18,8 +17,8 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 
-def _line_sig(body: bytes, secret: str) -> str:
-    return base64.b64encode(hmac.new(secret.encode(), body, hashlib.sha256).digest()).decode()
+def _wa_sig(body: bytes, secret: str) -> str:
+    return "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
 
 class _Runner:
     """Just enough GatewayRunner for shared_ingress: the served-profile adapter map."""
@@ -29,21 +28,30 @@ class _Runner:
         self._profile_adapters = adapters
         self.adapters: dict = {}
 
-async def _publish_line(adapter, runner) -> list[tuple[str, Path]]:
-    """Wire the LINE webhook app the way ``connect()`` does, without the LINE API or a bind, and
-    record the HERMES_HOME the handler ran under."""
+def _wa_adapter(secret: str, profile: str):
+    from gateway.platforms.whatsapp_cloud import WhatsAppCloudAdapter
+    adapter = WhatsAppCloudAdapter(PlatformConfig(enabled=True, extra={
+        "phone_number_id": f"pn-{profile}", "access_token": f"tok-{profile}",
+        "app_secret": secret, "verify_token": f"vt-{profile}", "webhook_port": 1}))
+    adapter._shared_listener_profile = profile
+    adapter.set_owner_profile(profile)
+    return adapter
+
+async def _publish_whatsapp(adapter, runner) -> list[tuple[str, Path]]:
+    """Wire the WhatsApp Cloud webhook app the way ``connect()`` does, without the Graph API or a
+    bind, and record the HERMES_HOME the handler ran under."""
     from gateway.platforms.shared_ingress import bind_listener
     from hermes_constants import get_hermes_home
     seen: list[tuple[str, Path]] = []
     adapter.gateway_runner = runner
 
-    async def dispatch(event):
-        seen.append((event.get('type'), Path(get_hermes_home())))
-    adapter._dispatch_event = dispatch
+    async def dispatch(payload):
+        seen.append((payload.get('object'), Path(get_hermes_home())))
+    adapter._dispatch_payload = dispatch
     app = web.Application(client_max_size=1024)
-    app.router.add_post(adapter.webhook_path, adapter._handle_webhook)
-    bound = await bind_listener(adapter, app, '127.0.0.1', 1, adapter.webhook_path)
-    assert bound is None
+    app.router.add_post(adapter._webhook_path, adapter._handle_webhook)
+    bound = await bind_listener(adapter, app, '127.0.0.1', 1, adapter._webhook_path)
+    assert bound is None  # shared-listener mode never binds
     return seen
 
 @pytest.fixture
@@ -51,7 +59,6 @@ def mux_home(tmp_path, monkeypatch):
     root = tmp_path / 'hermes'
     for name in ('coder', 'ops'):
         (root / 'profiles' / name).mkdir(parents=True)
-        (root / 'profiles' / name / '.env').write_text(f'LINE_CHANNEL_SECRET=secret-{name}\n')
     monkeypatch.setenv('HERMES_HOME', str(root))
     import hermes_constants
     monkeypatch.setattr(hermes_constants, '_default_hermes_root_memo', None)
@@ -73,21 +80,21 @@ async def _shared_listener(runner) -> TestClient:
     return TestClient(TestServer(app))
 
 @pytest.mark.asyncio
-async def test_prefixed_line_webhook_is_verified_by_the_named_profiles_secret_under_its_scope(mux_home):
-    coder, ops = (_line_adapter('secret-coder', 'coder'), _line_adapter('secret-ops', 'ops'))
-    runner = _Runner({'coder': {Platform('line'): coder}, 'ops': {Platform('line'): ops}})
-    coder_seen, ops_seen = (await _publish_line(coder, runner), await _publish_line(ops, runner))
-    body = b'{"events":[{"type":"probe"}]}'
+async def test_prefixed_whatsapp_webhook_is_verified_by_the_named_profiles_secret_under_its_scope(mux_home):
+    coder, ops = (_wa_adapter('secret-coder', 'coder'), _wa_adapter('secret-ops', 'ops'))
+    runner = _Runner({'coder': {Platform.WHATSAPP_CLOUD: coder}, 'ops': {Platform.WHATSAPP_CLOUD: ops}})
+    coder_seen, ops_seen = (await _publish_whatsapp(coder, runner), await _publish_whatsapp(ops, runner))
+    body = b'{"object":"probe"}'
     async with await _shared_listener(runner) as client:
-        ok = await client.post('/p/coder/line/webhook', data=body, headers={'X-Line-Signature': _line_sig(body, 'secret-coder')})
+        ok = await client.post('/p/coder/whatsapp/webhook', data=body, headers={'X-Hub-Signature-256': _wa_sig(body, 'secret-coder')})
         assert ok.status == 200
-        wrong = await client.post('/p/coder/line/webhook', data=body, headers={'X-Line-Signature': _line_sig(body, 'secret-ops')})
+        wrong = await client.post('/p/coder/whatsapp/webhook', data=body, headers={'X-Hub-Signature-256': _wa_sig(body, 'secret-ops')})
         assert wrong.status == 401
-        bare = await client.post('/line/webhook', data=body, headers={'X-Line-Signature': _line_sig(body, 'secret-coder')})
+        bare = await client.post('/whatsapp/webhook', data=body, headers={'X-Hub-Signature-256': _wa_sig(body, 'secret-coder')})
         assert bare.status == 404
-        assert (await client.post('/p/nope/line/webhook', data=body)).status == 404
+        assert (await client.post('/p/nope/whatsapp/webhook', data=body)).status == 404
         runner._profile_adapters['ops'] = {}
-        assert (await client.post('/p/ops/line/webhook', data=body, headers={'X-Line-Signature': _line_sig(body, 'secret-ops')})).status == 404
+        assert (await client.post('/p/ops/whatsapp/webhook', data=body, headers={'X-Hub-Signature-256': _wa_sig(body, 'secret-ops')})).status == 404
     assert [t for t, _ in coder_seen] == ['probe'] and ops_seen == []
     assert coder_seen[0][1] == mux_home / 'profiles' / 'coder'
 
@@ -96,11 +103,10 @@ async def test_shared_listener_adapter_records_its_public_ingress_url(mux_home, 
     """Runtime status carries the /p/<profile>/ URL so `gateway status` / the dashboard can show it."""
     writes: list[dict] = []
     monkeypatch.setattr('gateway.status.write_runtime_status', lambda **kw: writes.append(kw))
-    coder = _line_adapter('secret-coder', 'coder')
-    coder._runtime_status_platform_key = 'coder:line'
-    runner = _Runner({'coder': {Platform('line'): coder}})
+    coder = _wa_adapter('secret-coder', 'coder')
+    coder._runtime_status_platform_key = 'coder:whatsapp_cloud'
+    runner = _Runner({'coder': {Platform.WHATSAPP_CLOUD: coder}})
     runner.adapters = {Platform.API_SERVER: type('L', (), {'_host': '0.0.0.0', '_port': 8642})()}
-    await _publish_line(coder, runner)
-    assert coder._shared_ingress_url == 'http://127.0.0.1:8642/p/coder/line/webhook'
-    assert {'platform': 'coder:line', 'ingress_url': coder._shared_ingress_url} == {k: v for k, v in writes[-1].items() if k in ('platform', 'ingress_url')}
-    assert coder._media_url('tok', 'a.png').startswith('http://127.0.0.1:8642/p/coder/line/media/')
+    await _publish_whatsapp(coder, runner)
+    assert coder._shared_ingress_url == 'http://127.0.0.1:8642/p/coder/whatsapp/webhook'
+    assert {'platform': 'coder:whatsapp_cloud', 'ingress_url': coder._shared_ingress_url} == {k: v for k, v in writes[-1].items() if k in ('platform', 'ingress_url')}

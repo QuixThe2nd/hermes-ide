@@ -28,6 +28,7 @@ from agent.message_sanitization import (
     _sanitize_surrogates,
 )
 from agent.turn_finalizer import finalize_turn
+from tests.agent.test_tool_call_incremental_persistence import _make_agent, _mock_response
 from tests.agent.test_turn_finalizer_final_response_persistence import FakeAgent
 
 LONE_HIGH = "\ud83d"  # unpaired high surrogate (half of an emoji pair)
@@ -169,24 +170,21 @@ def test_api_kwargs_walk_makes_tool_descriptions_json_safe():
     assert _sanitize_structure_surrogates(api_kwargs) is False
 
 
-def test_conversation_loop_sanitizes_api_kwargs_after_build():
-    """Wiring pin: the structure walk runs on the fully-built api_kwargs
-    (after _build_api_kwargs, before any transport/provider sees it).
+def test_conversation_loop_scrubs_the_request_body_before_the_provider_call(monkeypatch):
+    """Tool descriptions reach the provider call already encodable, on the first attempt."""
+    monkeypatch.setattr("agent.title_generator.maybe_auto_title", lambda *_a, **_kw: None)
+    agent = _make_agent()
+    agent.tools[0]["function"]["description"] = f"±5 message window {LONE_HIGH}"
+    sent = []
 
-    The request build lives in ``agent.turn_api_request.build_api_request`` and the
-    provider call in ``agent.turn_api_call.perform_api_call``; the loop calls them in
-    that order, so the sanitize step provably precedes the call."""
-    import inspect
+    def answer(api_kwargs):
+        sent.append(api_kwargs["tools"][0]["function"]["description"])
+        return _mock_response(content="done")
 
-    import agent.conversation_loop as cl
-    import agent.turn_api_request as rq
+    agent._interruptible_api_call = answer
+    agent.run_conversation("q")
 
-    src = inspect.getsource(rq.build_api_request)
-    build_idx = src.index("api_kwargs = agent._build_api_kwargs(api_messages)")
-    sanitize_idx = src.index("sanitize_outbound_kwargs(agent, api_kwargs)")
-    assert build_idx < sanitize_idx
-    loop_src = inspect.getsource(cl._run_api_retry_loop)
-    assert loop_src.index("build_api_request,") < loop_src.index("perform_api_call,")
+    assert sent == ["±5 message window \ufffd"]
 
 
 # ---------------------------------------------------------------------------

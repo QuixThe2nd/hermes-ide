@@ -14,6 +14,7 @@ posture (fail-closed for the authorization gate, fail-open for rendering).
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import shutil
@@ -21,7 +22,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Any, Dict, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +32,14 @@ _BUILD_TIMEOUT_SECONDS = 300
 # a gateway restart, while a permanently broken environment does not
 # re-attempt a 300 s build per message.
 RETRY_COOLDOWN_SECONDS = 300.0
+
+
+def ask(binary: str, request: Dict[str, Any], *args: str, timeout: float = 60) -> Dict[str, Any]:
+    """One JSON request to a helper. Raises when it fails, times out or answers something else."""
+    done = subprocess.run([binary, *args], input=json.dumps(request), capture_output=True, text=True, timeout=timeout)
+    if done.returncode != 0:
+        raise RuntimeError(done.stderr.strip() or f"helper exited {done.returncode}")
+    return json.loads(done.stdout)
 
 
 class HelperBinary:

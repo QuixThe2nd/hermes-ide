@@ -16,8 +16,10 @@ side fails BOTH suites unless the table — and therefore both twins — moves.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -25,6 +27,7 @@ from unittest.mock import patch
 import pytest
 
 import gateway.serving_identity as si
+import hermes_cli.version_info as vi
 
 _REPO = Path(__file__).resolve().parents[2]
 _TABLE = _REPO / "internal" / "servingidentity" / "testdata" / "serving_cases.json"
@@ -76,7 +79,7 @@ def _table_runner(snap: dict):
 # line list. The Go binary prints them differently: the scalar ops print a
 # bare value, the ack-rewrite op prints JSON.
 _VALUE_OPS = ("note", "transition", "record", "owner_guard", "owner_refusal",
-              "ack_rewrite", "code_delta_decision", "code_delta_note")
+              "ack_rewrite", "code_delta_decision", "code_delta_note", "note_eligibility")
 
 # The ack-rewrite op prints JSON (its value is a dict), not a bare scalar.
 _BARE_OUTPUT_OPS = tuple(o for o in _VALUE_OPS if o != "ack_rewrite")
@@ -90,6 +93,47 @@ def _parse_stored_record(stored):
     except ValueError:
         return None
     return parsed
+
+
+def _code_identity_lines(request: dict) -> list[str]:
+    """Ask the real module each step's question, with that step's stamp and HEAD on disk."""
+    lines = []
+    with tempfile.TemporaryDirectory() as root, \
+            patch.object(vi, "__version__", request["version"]), \
+            patch.object(vi, "_run_git", lambda *args: None), \
+            patch.object(vi, "_cached_version_info", None), \
+            patch.object(vi, "_cached_identity", None):
+        head, stamp = Path(root, ".git", "HEAD"), Path(root, "install-stamp.json")
+        head.parent.mkdir()
+        for step in request["steps"]:
+            head.write_text(step["head"] or "", encoding="utf-8")
+            stamp.write_text(json.dumps(step.get("stamp")), encoding="utf-8")
+            repo_dir = Path(root) if step["head"] else None
+            with patch.object(vi, "_resolve_repo_dir", lambda: repo_dir), \
+                    patch.object(vi, "_resolve_stamp_file", lambda: stamp):
+                if step["ask"] == "identity":
+                    got = vi.get_code_identity(refresh=step.get("refresh", False))
+                    answer = (got["source"], got["sha"], got["short_sha"], got["version"])
+                else:
+                    info = vi.get_version_info()
+                    answer = (info.source, info.commit, (info.commit or "")[:8], info.base_version)
+            lines.append(" ".join(part or "none" for part in answer))
+    return lines
+
+
+def _laid_out(case: dict, root: Path) -> dict:
+    """A note_eligibility case with its homes and links made real under *root*."""
+    if case["op"] != "note_eligibility":
+        return case
+    request = case["input"]
+    for link, target in sorted(request.get("links", {}).items()):
+        for directory in ((root / link).parent, root / target):
+            directory.mkdir(parents=True, exist_ok=True)
+        (root / link).symlink_to(root / target, target_is_directory=True)
+    paths = {key: request[key] and str(root / request[key]) for key in ("profiles_root", "home")}
+    for path in filter(None, paths.values()):
+        Path(path).mkdir(parents=True, exist_ok=True)
+    return {**case, "input": paths}
 
 
 def _python_render(case: dict):
@@ -112,6 +156,13 @@ def _python_render(case: dict):
         return ("write" if _record_write_needed(
             request["stored"], request["record"]["pid"],
             request["record"]["start_time"], request.get("note")) else "skip")
+    if case["op"] == "note_eligibility":
+        from gateway.serving_transition import active_profile_gets_serving_notes
+        home, main = case["input"]["home"], Path(case["input"]["profiles_root"]).parent
+        lookup = {"side_effect": OSError} if home is None else {"return_value": Path(home)}
+        with patch.dict(os.environ, {"HERMES_HOME": str(main)}), \
+                patch("hermes_constants.get_hermes_home", **lookup):
+            return "stage" if active_profile_gets_serving_notes() else "skip"
     if case["op"] == "code_delta_decision":
         from gateway.serving_codedelta import code_delta_decision
         request = case["input"]
@@ -153,6 +204,8 @@ def _python_render(case: dict):
             runtime, transition = si.serving_turn_notes(
                 None, json.loads(request["stored"]) if request["stored"] else None)
         return [note for note in (runtime, transition) if note]
+    if case["op"] == "code_identity":
+        return _code_identity_lines(case["input"])
     request = case["input"]
     identify = request.get("identify")
     state = request.get("state") or {}
@@ -172,7 +225,8 @@ def _python_render(case: dict):
 
 
 @pytest.mark.parametrize("case", _shared_cases(), ids=lambda case: case["name"])
-def test_python_module_matches_the_shared_table(case):
+def test_python_module_matches_the_shared_table(case, tmp_path):
+    case = _laid_out(case, tmp_path)
     if case["op"] in _VALUE_OPS:
         assert _python_render(case) == case["expect"]
     else:
@@ -180,7 +234,7 @@ def test_python_module_matches_the_shared_table(case):
 
 
 @pytest.mark.parametrize("case", _shared_cases(), ids=lambda case: case["name"])
-def test_python_module_matches_the_running_go_binary(case, go_servingidentity):
+def test_python_module_matches_the_running_go_binary(case, go_servingidentity, tmp_path):
     """The real Go binary renders the same record: Python module == Go output.
 
     Skipped only where no Go toolchain exists (CI builds it; the Go tests run
@@ -188,6 +242,7 @@ def test_python_module_matches_the_running_go_binary(case, go_servingidentity):
     """
     if go_servingidentity is None:
         pytest.skip("no Go toolchain available")
+    case = _laid_out(case, tmp_path)
     run = subprocess.run(
         [go_servingidentity], input=json.dumps({"op": case["op"], **case["input"]}),
         capture_output=True, text=True, timeout=30,
@@ -236,6 +291,14 @@ def test_shared_table_covers_the_honesty_contract():
         "record_same_process_skip",
         "record_process_change_write",
         "record_invalid_session_skip",
+        # serving notes go only to the main install; a failed lookup is main
+        "note_eligibility_default_profile",
+        "note_eligibility_custom_home",
+        "note_eligibility_lookup_failed",
+        "note_eligibility_named_profile",
+        "note_eligibility_profile_named_custom",
+        "note_eligibility_symlinked_profile",
+        "note_eligibility_symlinked_main",
         # CONTRACT CHANGE: the record durably remembers the exact note the
         # session saw; an unchanged note is a skip, a wording change writes,
         # and the turn composition suppresses the proven-seen note
@@ -280,5 +343,12 @@ def test_shared_table_covers_the_honesty_contract():
         "code_delta_note_previous_not_recorded",
         "code_delta_note_previous_unreadable",
         "code_delta_note_capped_head_tail_with_marker",
+        # code identity: one resolution order, fixed until a refresh, and
+        # never at odds with the full version info
+        "code_identity_stamp_wins_over_git",
+        "code_identity_malformed_stamp_falls_through",
+        "code_identity_unreadable_head_has_no_commit",
+        "code_identity_fixed_until_refresh",
+        "code_identity_agrees_with_earlier_version_info",
     ):
         assert required in names, f"shared table lost the {required} case"

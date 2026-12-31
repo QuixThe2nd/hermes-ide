@@ -61,7 +61,7 @@ def test_surface_goal_state_matches_cli(surface, command, monkeypatch):
     snapshots = []
     for name in ('cli', surface):
         mgr = goals.GoalManager(session_id=name + '-parity-' + surface)
-        mgr.set('original objective')
+        original_id = mgr.set('original objective').goal_id
         mgr.add_gate('original gate')
         mgr.wait_on(os.getpid(), reason='existing barrier')
         result = _surface(name, mgr, monkeypatch)(command)
@@ -71,6 +71,8 @@ def test_surface_goal_state_matches_cli(surface, command, monkeypatch):
         if state:
             from dataclasses import asdict
             state = asdict(state)
+            assert state['goal_id']
+            state['goal_id'] = state['goal_id'] == original_id  # compare identity preservation, not random UUIDs
             for key in ('created_at', 'updated_at', 'waiting_since'):
                 state.pop(key, None)
         snapshots.append(state)

@@ -503,7 +503,7 @@ async def test_rename_thread_edits_only_when_current_name_matches(adapter):
     assert result is True
     thread.edit.assert_awaited_once_with(
         name="Semantic Session Title",
-        reason="Hermes semantic session title",
+        reason="Mesmer semantic session title",
     )
 
 
@@ -683,7 +683,7 @@ def test_build_slash_event_routes_guild_profile_like_messages(adapter, monkeypat
     )
     monkeypatch.setattr(gateway_run, "_multiplex_profile_homes", lambda _cfg: [("work", None)])
     adapter.gateway_runner = runner
-    user = SimpleNamespace(display_name="Jezza", id=42)
+    user = SimpleNamespace(display_name="Jezza", name="jezza", id=42)
 
     channel_event = adapter._build_slash_event(
         SimpleNamespace(channel=SimpleNamespace(id=200, name="general", guild=SimpleNamespace(id=1, name="G"), topic=None),

@@ -167,7 +167,7 @@ class TestThreadStarterDedup:
         thread_id = 55555  # thread.id == starter-message.id on Discord
         fake_thread = _Thread(thread_id=thread_id, parent=channel)
 
-        async def fake_auto_create_thread(message):
+        async def fake_auto_create_thread(message, *, mention_source=None):
             return fake_thread
 
         monkeypatch.setattr(adapter, "_auto_create_thread", fake_auto_create_thread)
@@ -218,7 +218,7 @@ class TestThreadStarterDedup:
         channel.send = AsyncMock()
         phantom_thread_id = 55555
 
-        async def fake_auto_create_thread_fail(message):
+        async def fake_auto_create_thread_fail(message, *, mention_source=None):
             return None  # thread creation failed
 
         monkeypatch.setattr(
@@ -327,7 +327,7 @@ class TestDedupCacheIntegrity:
         thread_id = 22222
         fake_thread = _Thread(thread_id=thread_id, parent=channel)
 
-        async def fake_auto_create_thread(message):
+        async def fake_auto_create_thread(message, *, mention_source=None):
             return fake_thread
 
         monkeypatch.setattr(adapter, "_auto_create_thread", fake_auto_create_thread)

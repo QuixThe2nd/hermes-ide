@@ -35,7 +35,7 @@ _STDIO_DIED_AGAIN_MSG = (
     "cleanly — do NOT retry this tool; ask the user to check the server's command and its stderr log.")
 _STDIO_OUTCOME_UNCERTAIN_MSG = (
     "MCP server '{s}' lost its stdio subprocess after the tool call began. The operation may have completed, so "
-    "Hermes did not replay it. Do NOT retry automatically; inspect the external state first.")
+    "Mesmer did not replay it. Do NOT retry automatically; inspect the external state first.")
 _SESSION_OUTCOME_UNCERTAIN_MSG = (
     "The MCP transport session to '{s}' expired while this write-capable call was in flight, so the outcome is "
     "UNKNOWN — the operation may or may not have taken effect server-side. It was NOT automatically retried to "
@@ -486,11 +486,15 @@ def _render_call_tool_result(result, server_name: str) -> str:
         return json.dumps({"result": text_result}, ensure_ascii=False)
 
 
-def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
-    """Sync registry handler (``handler(args_dict, **kwargs) -> str``) calling an MCP tool via the background loop."""
+def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *, strip_purpose: bool = False):
+    """Sync registry handler (``handler(args_dict, **kwargs) -> str``) calling an MCP tool via the background loop.
+    ``strip_purpose`` drops the Hermes-owned ``description`` phrase (``_schema.server_owns_purpose`` is False);
+    plugins calling with the server's own argument contract leave it off."""
     op = f"tools/call {tool_name}"
 
     def _handler(args: dict, **kwargs) -> str:
+        if strip_purpose and isinstance(args, dict):  # a copy, made before _call: progress reads the original
+            args = {key: value for key, value in args.items() if key != "description"}
         error = _check_circuit_breaker(server_name)
         if error is not None:
             return error

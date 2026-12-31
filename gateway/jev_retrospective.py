@@ -1,20 +1,22 @@
 """Profile-scoped Python boundary for the Go retrospective Jev classifier.
 
-Classification, recovery policy, and notice formatting live in
+Classification, verdict formatting, and the (removed) recovery policy live in
 ``internal/jevnotices``. This module only transports one exchange over stdin,
-validates the structured result, and fails closed without an LLM fallback.
+validates the structured result, and fails closed without an LLM fallback. A
+result carrying ``recover: true`` is rejected outright: the verdict is
+audit-only and may never start or modify a goal.
 When the Go process itself cannot return a result, a fixed local failure notice
 keeps the required status visible without attempting classification.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import math
 import re
-import subprocess
 from typing import Any, Dict
+
+from gateway.jev_friction import _run_bridge
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +39,12 @@ def _bridge_failure(error: str) -> Dict[str, Any]:
 def _valid_result(
     result: Any, *, initial_label: str, initial_confidence: float
 ) -> Dict[str, Any] | None:
+    """Sanitize one bridge result; ``None`` means reject (the caller fails closed).
+
+    ``recover`` must be ``False``. The field stays in the JSON contract for
+    compatibility, but no verdict may request recovery, whatever the Go side
+    says — a stale or mismatched binary cannot re-enable the removed arm.
+    """
     if not isinstance(result, dict):
         return None
     label = result.get("label")
@@ -63,12 +71,12 @@ def _valid_result(
         return None
     if not error and (label == "unknown" or not notice):
         return None
-    if recover and not (
-        initial_label in {"chat", "unknown"}
-        and label == "task"
-        and confidence >= 0.6
-        and initial_confidence >= 0
-    ):
+    if recover:
+        # Recovery was removed (never a correct goal on real traffic; its
+        # drafted contracts could instruct credential extraction). A bridge
+        # that still asks for it is stale or mismatched, so the whole result
+        # is rejected and the caller sees a visible fail-closed verdict rather
+        # than a verdict it might be tempted to act on.
         return None
     return {
         "label": label,
@@ -89,35 +97,26 @@ def classify_retrospective(
 ) -> Dict[str, Any]:
     """Classify one completed exchange through the real Go binary; never raises."""
     try:
-        from gateway.jev_notice import go_formatter_binary
         from hermes_cli.goal_intent import _litellm_credential
 
-        binary = go_formatter_binary()
-        if binary is None:
-            return _bridge_failure("bridge_unavailable")
-        request = {
+        credential = _litellm_credential()
+    except Exception as exc:
+        logger.debug("retrospective classifier credential failed: %s", type(exc).__name__)
+        return _bridge_failure("bridge_error")
+    decoded, failure = _run_bridge(
+        {
             "op": "classify_retrospective",
             "message": str(message_text or ""),
             "final_response": str(final_response or ""),
             "initial_label": str(initial_label or "unknown"),
             "initial_confidence": float(initial_confidence),
             # The scoped key crosses only over stdin, never argv or logs.
-            "credential": _litellm_credential(),
-        }
-        completed = subprocess.run(
-            [binary],
-            input=json.dumps(request, ensure_ascii=False),
-            capture_output=True,
-            text=True,
-            timeout=40,
-        )
-        if completed.returncode != 0:
-            logger.debug("retrospective classifier exited %s", completed.returncode)
-            return _bridge_failure("bridge_exit")
-        decoded = json.loads(completed.stdout)
-    except Exception as exc:
-        logger.debug("retrospective classifier bridge failed: %s", type(exc).__name__)
-        return _bridge_failure("bridge_error")
+            "credential": credential,
+        },
+        timeout=40,
+    )
+    if failure is not None:
+        return _bridge_failure(failure)
     result = _valid_result(
         decoded,
         initial_label=str(initial_label or "unknown").strip().lower(),

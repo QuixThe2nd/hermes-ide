@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared runner for external coding-agent CLIs (claude-glm / claude-kimi).
+"""Shared runner for external coding-agent CLIs (claude-glm).
 
 One implementation of spawn / stream-to-log / watchdog used by
 ``delegate_claude_agent`` and the dev-pipeline
@@ -55,14 +55,20 @@ def _clamp_timeout_seconds(
     minimum: int,
     maximum: int,
 ) -> int:
-    """Clamp a caller's wall-clock limit using that agent's own bounds."""
+    """Clamp a caller's wall-clock limit using that agent's own bounds.
+
+    ``maximum <= 0`` means the agent has no ceiling: any positive value
+    past the minimum is honored as given.
+    """
     try:
         value = int(timeout_seconds)
     except (TypeError, ValueError):
         value = default
     if value <= 0:
         return 0  # unbounded: no wall-clock limit and no stall kill
-    return max(minimum, min(maximum, value))
+    if maximum > 0:
+        value = min(maximum, value)
+    return max(minimum, value)
 
 
 def _signal_process_group(proc: subprocess.Popen, sig: signal.Signals) -> bool:

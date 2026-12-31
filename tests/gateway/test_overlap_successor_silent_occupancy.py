@@ -90,7 +90,7 @@ async def test_overlap_successor_inbound_silent_while_predecessor_holds_lease(mo
         result = await runner._handle_message(event)
 
     assert result is None
-    assert "This chat is open in another Hermes window/terminal" not in str(result or "")
+    assert "This chat is open in another Mesmer window/terminal" not in str(result or "")
     adapter.handoff_event.assert_awaited_once_with(
         event, session_key, target_pid=predecessor_pid
     )
@@ -220,7 +220,7 @@ async def test_overlap_successor_posts_occupancy_when_unrelated_owner_holds_leas
         result = await runner._handle_message(event)
 
     assert result is not None
-    assert "This chat is open in another Hermes window/terminal" in str(result)
+    assert "This chat is open in another Mesmer window/terminal" in str(result)
 
     held = active_session_registry_snapshot()
     assert len(held) == 1

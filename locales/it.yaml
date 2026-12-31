@@ -27,7 +27,7 @@ gateway:
     set_global_save_failed:    "🧠 ✓ Sforzo di reasoning impostato su `{effort}` (solo per questa sessione — salvataggio della configurazione non riuscito)\n_(verrà applicato al prossimo messaggio)_"
     set_session:               "🧠 ✓ Sforzo di reasoning impostato su `{effort}` (solo per questa sessione — aggiungi `--global` per renderlo permanente)\n_(verrà applicato al prossimo messaggio)_"
 
-  draining:         "⏳ Chiedo a {count} agente/i attivo/i di mettersi in pausa, poi riavvio..."
+  draining:         "♻ Riavvio del gateway..."
   goal_cleared:     "✓ Obiettivo cancellato."
   no_active_goal:   "Nessun obiettivo attivo."
   config_read_failed: "⚠️ Impossibile leggere config.yaml: {error}"
@@ -92,7 +92,7 @@ gateway:
     header:                "**Report di debug caricato:**"
     auto_delete:           "⏱ I paste verranno eliminati automaticamente tra 6 ore."
     full_logs_hint:        "Per il caricamento dei log completi, usa `hermes debug share` dalla CLI."
-    share_hint:            "Condividi questi link con il team Hermes per ricevere supporto."
+    share_hint:            "Condividi questi link con il team Mesmer per ricevere supporto."
 
   goal:
     unavailable:           "Gli obiettivi non sono disponibili in questa sessione."
@@ -104,7 +104,7 @@ gateway:
     set:                   "⊙ Obiettivo impostato (budget di {budget} turni): {goal}\nContinuerò a lavorare finché l'obiettivo non sarà completato, lo metterai in pausa/lo cancellerai, oppure il budget sarà esaurito.\nControlli: /goal status · /goal pause · /goal resume · /goal clear"
 
   help:
-    header:                "📖 **Comandi Hermes**\n"
+    header:                "📖 **Comandi Mesmer**\n"
     skill_header:          "\n⚡ **Comandi skill** ({count} attivi):"
     more_use_commands:     "\n... e altri {count}. Usa `/commands` per la lista paginata completa."
 
@@ -146,9 +146,16 @@ gateway:
     title_empty_untitled:  "\n⚠️ Il titolo è vuoto dopo la pulizia — sessione avviata senza titolo."
     tip:                   "\n✦ Suggerimento: {tip}"
 
+  incognito:
+    status_on:             "🕵️ Questa sessione è in incognito: il richiamo della memoria esterna, il prefetch in coda, la retention dei turni completati e il backfill illimitato della cronologia sono disattivati."
+    status_off:            "Questa sessione non è in incognito. Usa /incognito per avviare una nuova sessione in incognito."
+    note:                  "🕵️ Sessione in incognito: nessuna memoria esterna, nessuna cronologia precedente. /new avvia una sessione normale."
+    write_failed:          "⚠️ Nuova sessione avviata, ma non è stato possibile salvare il flag incognito — questa sessione NON è in incognito. Riprova."
+
   restart:
     in_progress:           "⏳ Riavvio del gateway già in corso..."
     restarting:            "♻ Riavvio del gateway. Se non ricevi una notifica entro 60 secondi, riavvia dalla console con `hermes gateway restart`."
+    forwarded:            "♻ Riavvio del gateway inoltrato alla generazione più recente (PID {pid})..."
 
   resume:
     db_unavailable:        "Database delle sessioni non disponibile."
@@ -156,7 +163,7 @@ gateway:
 Use quotes around titles with spaces, for example: `/resume \"Project A Plan\"`."
     matrix_no_named_sessions: "No named sessions found for this Matrix room.
 Use `/title My Session` to name the current room session, `/resume --all` to list all Matrix sessions, or `/resume --cross-room <session name>` to explicitly cross room boundaries."
-    matrix_blocked_no_origin: "⚠️ Matrix /resume blocked: this named session has no recorded room origin, so Hermes will not resume it inside the current room by default. Use `/resume --cross-room {name}` if you intentionally want to cross room boundaries."
+    matrix_blocked_no_origin: "⚠️ Matrix /resume blocked: this named session has no recorded room origin, so Mesmer will not resume it inside the current room by default. Use `/resume --cross-room {name}` if you intentionally want to cross room boundaries."
     matrix_blocked_other_room: "⚠️ Matrix /resume blocked: that session belongs to a different Matrix room ({room}). Use `/resume --cross-room {name}` if you intentionally want to resume it here."
     matrix_cross_room_success: "⚠️ Cross-room resume: resumed **{title}** inside Matrix room **{room}**.
 Future messages in this room will use that transcript until `/reset` or another `/resume`.{msg_part}"
@@ -212,6 +219,15 @@ Esegui `/sethomeserver confirm` per spostarlo sulla guild `{guild_id}`. Nulla vi
 **Moduli attivati:** {modules_count}/5
 I canali di notifica esistenti non vengono mai sovrascritti.
 Le risincronizzazioni vengono eseguite automaticamente al massimo una volta all'ora."
+
+  set_notify:
+    save_failed:           "Impossibile salvare il canale di notifica: {error}"
+    success:               "✅ Notifiche del ciclo di vita del gateway impostate su **{name}** (ID: {chat_id}).\nGli annunci di arresto/avvio del gateway verranno consegnati qui."
+
+  clear_notify:
+    failed:                "Impossibile rimuovere il canale di notifica: {error}"
+    success:               "✅ Canale di notifica rimosso.\nGli annunci del ciclo di vita del gateway vengono saltati finché non viene impostato un canale di notifica."
+
   context:
     header:                "🧠 **Context Window**"
     model:                 "Model: `{model}`"
@@ -232,7 +248,7 @@ Le risincronizzazioni vengono eseguite automaticamente al massimo una volta all'
     no_data:               "No context data available yet. Send a message to start a session."
 
   status:
-    header:                "📊 **Stato del Gateway Hermes**"
+    header:                "📊 **Stato del Gateway Mesmer**"
     matrix_scope_header:   "**Matrix scope:**"
     matrix_scope_room:     "  room: {room}"
     matrix_scope_room_id:  "  room_id: {room_id}"
@@ -278,9 +294,9 @@ Le risincronizzazioni vengono eseguite automaticamente al massimo una volta all'
   update:
     platform_not_messaging:  "✗ /update è disponibile solo dalle piattaforme di messaggistica. Esegui `hermes update` dal terminale."
     not_git_repo:            "✗ Non è un repository git — impossibile aggiornare."
-    hermes_cmd_not_found:    "✗ Impossibile localizzare il comando `hermes`. Hermes è in esecuzione, ma il comando di aggiornamento non ha trovato l'eseguibile nel PATH o tramite l'interprete Python attuale. Prova a eseguire `hermes update` manualmente nel terminale."
+    hermes_cmd_not_found:    "✗ Impossibile localizzare il comando `hermes`. Mesmer è in esecuzione, ma il comando di aggiornamento non ha trovato l'eseguibile nel PATH o tramite l'interprete Python attuale. Prova a eseguire `hermes update` manualmente nel terminale."
     start_failed:            "✗ Avvio dell'aggiornamento non riuscito: {error}"
-    starting:                "☤ Avvio dell'aggiornamento di Hermes… mostrerò qui i progressi in streaming."
+    starting:                "☤ Avvio dell'aggiornamento di Mesmer… mostrerò qui i progressi in streaming."
 
   verbose:
     not_enabled:           "Il comando `/verbose` non è abilitato per le piattaforme di messaggistica.\n\nAbilitalo in `config.yaml`:\n```yaml\ndisplay:\n  tool_progress_command: true\n```"
@@ -289,6 +305,8 @@ Le risincronizzazioni vengono eseguite automaticamente al massimo una volta all'
     mode_all:              "⚙️ Progresso strumenti: **ALL** — ogni chiamata a uno strumento viene mostrata (lunghezza anteprima: `display.tool_preview_length`, predefinito 40)."
     mode_verbose:          "⚙️ Progresso strumenti: **VERBOSE** — ogni chiamata a uno strumento con argomenti completi."
     mode_log:              "⚙️ Progresso strumenti: **LOG** — silenzioso in chat; le chiamate agli strumenti vengono scritte in ~/.hermes/logs/tool_calls.log."
+    mode_compact:          "⚙️ Progresso strumenti: **COMPACT** — una riga per strumento: `name({full JSON args})`."
+    mode_describe:         "⚙️ Progresso strumenti: **DESCRIBE** — una breve riga che dice a cosa serve ogni chiamata a uno strumento, invece del comando/codice grezzo."
     saved_suffix:          "_(salvato per **{platform}** — verrà applicato al prossimo messaggio)_"
     save_failed:           "_(impossibile salvare nella configurazione: {error})_"
 

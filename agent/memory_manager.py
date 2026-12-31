@@ -304,6 +304,33 @@ def extract_injected_memory_lines(messages: Iterable[Mapping[str, Any]]) -> Set[
                         seen.add(stripped)
     return seen
 
+# Fixed neutral marker synced in place of a goal-loop continuation prompt:
+# the loop's template text is model-assembled instructions, not the user's
+# words, so storing it under user authorship teaches the memory store facts
+# the user never stated. Mirrors GoalContinuationMarker in the Go twin
+# (internal/memorysync); testdata/sync_cases.json pins both byte-for-byte.
+GOAL_CONTINUATION_MEMORY_MARKER = "[Automatic goal-loop continuation prompt; not written by the user.]"
+
+
+def goal_continuation_memory_user_content(clean_user_content: str) -> str:
+    """Substitute the fixed neutral marker when a completed turn's user
+    content is a goal-loop continuation prompt.
+
+    Classification reuses the shared goal/skill anchor
+    (``classify_user_message_injection``), so Discord-anchored and
+    sender-wrapped continuations map alike. Any other content — typed
+    messages, mid-text mentions of the goal phrase — passes through
+    byte-for-byte. Only the sync path applies this; prefetch paths keep
+    their existing behavior, and the caller's assistant content is
+    untouched.
+    """
+    # Lazy import — the label contract lives in the gateway package, whose
+    # __init__ chain imports this module (same seam as agent/turn_context.py).
+    from gateway.context_injection_labels import classify_user_message_injection
+
+    kind, _ = classify_user_message_injection(clean_user_content)
+    return GOAL_CONTINUATION_MEMORY_MARKER if kind == "goal" else clean_user_content
+
 
 def dedup_memory_context_lines(
     raw_context: str, messages: Iterable[Mapping[str, Any]]
@@ -612,6 +639,10 @@ class MemoryManager:
         clean_user_content = self._strip_skill_scaffolding(user_content) if providers else None
         if not clean_user_content or self._incognito_check():
             return
+        # Goal-loop continuation prompts are model-assembled, not typed:
+        # sync the neutral marker instead of the template so providers
+        # never store drafted instructions under user authorship.
+        clean_user_content = goal_continuation_memory_user_content(clean_user_content)
         optional_kwargs = {"messages": messages, "turn_author": turn_author}
 
         def _sync(provider: MemoryProvider) -> None:

@@ -1,5 +1,6 @@
 """Contract tests for the public plugin subagent lifecycle API."""
 
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -99,10 +100,39 @@ def test_cancel_uses_explicit_hard_interrupt(lifecycle):
     lifecycle.wait(handle, timeout_seconds=1)
 
 
+def test_every_launch_runs_at_once(lifecycle, monkeypatch):
+    all_running = threading.Barrier(25)
+
+    def run(*_args):
+        all_running.wait(10)
+        return {"status": "completed"}
+
+    monkeypatch.setattr("tools.delegate_tool._run_single_child", run)
+    handles = [lifecycle.launch(SubagentLaunchRequest(goal="x")) for _ in range(25)]
+    states = {lifecycle.wait(handle, timeout_seconds=20).state for handle in handles}
+    assert states == {SubagentState.SUCCEEDED}
 
 
+def test_refused_thread_leaves_no_launch_behind(lifecycle, monkeypatch):
+    children, start = [], threading.Thread.start
 
+    def build_child(**_kwargs):
+        children.append(FakeChild(f"sa-refused-{len(children)}"))
+        children[-1].close = Mock()
+        return children[-1]
 
+    def refuse(_thread):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr("tools.delegate_tool._build_child_agent", build_child)
+    monkeypatch.setattr(threading.Thread, "start", refuse)
+    with pytest.raises(SubagentLifecycleError, match="can't start new thread"):
+        lifecycle.launch(SubagentLaunchRequest(goal="x", correlation_id="job"))
+    children[0].close.assert_called_once()
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    handle = lifecycle.launch(SubagentLaunchRequest(goal="x", correlation_id="job"))
+    assert lifecycle.wait(handle, timeout_seconds=5).state is SubagentState.SUCCEEDED
 
 
 def test_public_lifecycle_runs_host_aggregation(monkeypatch):

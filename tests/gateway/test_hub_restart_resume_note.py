@@ -13,6 +13,8 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
+
 from gateway.config import PlatformConfig, Platform
 from gateway.platforms.event import MessageEvent
 from gateway.run_agent_cache import GatewayAgentCacheMixin
@@ -138,7 +140,7 @@ def test_restart_note_composed_from_event_info():
     note = _note(event)
     assert note is not None
     assert note.startswith(
-        "[System note: Hermes restarted since your last message in this chat —"
+        "[System note: Mesmer restarted since your last message in this chat —"
     )
     assert "new gateway instance" in note
     assert "pid 4242" in note
@@ -150,3 +152,37 @@ def test_no_restart_info_yields_no_note():
     assert _note(SimpleNamespace()) is None
     assert _note(SimpleNamespace(_hub_generation_restart=None)) is None
     assert _note(SimpleNamespace(_hub_generation_restart="junk")) is None
+
+
+@pytest.mark.parametrize("owner, bot", [
+    ("default", "default"), ("default", "coder"), ("coder", "coder"),
+    ("coder", "default"), ("custom", "default"), ("linked", "default")])
+def test_only_a_turn_the_main_profile_owns_is_told_of_the_hub_restart(
+        tmp_path, monkeypatch, owner, bot):
+    from tests.gateway.test_duplicate_user_message import _bootstrap
+    from tests.gateway.test_serving_transition import _profile_home, _seam_ctx, _wire
+
+    for profile in {owner, bot}:
+        _profile_home(tmp_path, profile)
+    runner = _bootstrap(monkeypatch, tmp_path)
+    runner.config.multiplex_profiles = True
+    entry = runner.session_store.get_or_create_session.return_value
+    entry.was_auto_reset, entry.auto_reset_reason = True, "idle"
+    agents = []
+
+    async def run_agent(*_args, session_key, **_turn):
+        ctx = _seam_ctx("sess")
+        ctx.session_key = session_key
+        agents.append(await runner._run_in_executor_with_context(_wire, runner, ctx))
+        return {"final_response": "ok", "messages": [], "history_offset": 0, "api_calls": 1}
+
+    runner._run_agent_inner = run_agent
+    source = SessionSource(Platform.DISCORD, "-1", chat_type="group", user_id="1", profile=owner)
+    event = MessageEvent(text="hi", message_id="m1", source=source)
+    event._hub_generation_restart = {"pid": 4242}
+    # The handler runs in the scope of the bot that received the message, not of the turn's owner.
+    run(runner._make_profile_message_handler(bot)(event))
+    is_main = owner == "default"
+    assert agents[0]._gateway_turn_note_kinds == (
+        ["session_reset", "restart", "process"] if is_main else ["session_reset"])
+    assert ("pid 4242" in agents[0]._gateway_turn_context_notes) is is_main

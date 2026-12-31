@@ -6,6 +6,7 @@ from toolsets import (
     TOOLSETS,
     get_toolset,
     resolve_toolset,
+    toolsets_riding_with,
     get_all_toolsets,
     get_toolset_names,
     validate_toolset,
@@ -232,7 +233,9 @@ class TestToolsetConsistency:
         on hermes-discord, gated on DISCORD_BOT_TOKEN) are allowed on top —
         the invariant is that the core set is identical across platforms.
         """
-        platforms = ["hermes-cli", "hermes-discord", "hermes-whatsapp", "hermes-slack", "hermes-signal", "hermes-homeassistant"]
+        # hermes-webhook is deliberately excluded: it pins the restricted
+        # _HERMES_WEBHOOK_SAFE_TOOLS set, not the shared core.
+        platforms = ["hermes-cli", "hermes-discord", "hermes-whatsapp", "hermes-matrix"]
         tool_sets = [set(TOOLSETS[p]["tools"]) for p in platforms]
         # All platforms must contain the shared core; platform-specific
         # extras are OK (subset check, not equality).
@@ -540,3 +543,32 @@ class TestResolveToolsetMemo:
         assert first == second
         assert first  # non-empty sanity
 
+
+class TestRidingToolsets:
+    """`rides_with` couples a rider toolset to a parent it is deliberately NOT a member of: the
+    rider's tools reach a session only through the core composite, so the model-tools disable path
+    strips them together with the parent (browser_vault → browser: `disabled_toolsets: [browser]`
+    must remove the whole browser family) while naming the parent never resolves the rider's tools
+    (least privilege for `-t web,browser`)."""
+
+    def test_browser_vault_rides_with_browser(self):
+        assert toolsets_riding_with("browser") == ["browser_vault"]
+
+    def test_every_rides_with_target_exists(self):
+        for name, spec in TOOLSETS.items():
+            for parent in spec.get("rides_with") or ():
+                assert parent in TOOLSETS, f"{name} rides with unknown toolset {parent}"
+
+    def test_rider_never_resolves_inside_its_parent(self):
+        """A rider must be absent from the toolset it rides — sharing a tool would let naming the
+        parent carry the rider capability in."""
+        for name, spec in TOOLSETS.items():
+            for parent in spec.get("rides_with") or ():
+                rider_tools = set(resolve_toolset(name, include_registry=False))
+                parent_tools = set(resolve_toolset(parent, include_registry=False))
+                shared = rider_tools & parent_tools
+                assert not shared, f"{name} rides {parent} but shares {sorted(shared)}"
+
+    def test_named_browser_surface_never_resolves_vault_tools(self):
+        resolved = set(resolve_toolset("browser", include_registry=False))
+        assert not any(t.startswith("browser_vault_") for t in resolved)

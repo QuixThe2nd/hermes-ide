@@ -582,10 +582,12 @@ class SessionTranscriptMixin:
 
     def rewind_session(
         self, session_id: str, n: int = 1, *, require_retryable_composite: bool = False,
+        target_row: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
         """Back up ``n`` user turns via soft-delete (``active=0``), mirroring CLI ``/undo [N]``.
-        Returns ``{"rewound_count", "turns_undone", "target_text"}`` or ``None`` (no DB / no rewindable
-        turn / persistence failure); ``n`` clamps to the oldest user turn. ``require_retryable_composite``
+        ``target_row`` names the oldest turn to remove by its row id instead.
+        Returns ``{"rewound_count", "turns_undone", "target_text", "message_ids"}`` or ``None`` (no DB / no
+        rewindable turn / persistence failure); ``n`` clamps to the oldest user turn. ``require_retryable_composite``
         is the gateway ``/retry`` guard: the selected turn must be a composite carrier whose live payload
         is losslessly replayable as text — that replay-policy ``ValueError`` propagates so /retry can
         explain why the carrier is unsafe."""
@@ -597,7 +599,7 @@ class SessionTranscriptMixin:
             try:
                 outcome = db.rewind_user_turn(
                     session_id, -max(n, 1), require_retryable=require_retryable_composite,
-                    require_composite=require_retryable_composite)
+                    require_composite=require_retryable_composite, target_row=target_row)
             except RewindTargetUnavailableError as e:
                 logger.debug("rewind_session: %s", e)
                 return None
@@ -608,4 +610,4 @@ class SessionTranscriptMixin:
                 return None
             self._clear_dirty_transcript(session_id)
             return {"rewound_count": outcome.rewound_count, "turns_undone": outcome.turns_undone,
-                    "target_text": outcome.live_text}
+                    "target_text": outcome.live_text, "message_ids": outcome.message_ids}

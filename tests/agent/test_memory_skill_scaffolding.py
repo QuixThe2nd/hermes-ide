@@ -10,9 +10,26 @@ See: agent.skill_commands.extract_user_instruction_from_skill_message and
 MemoryManager._strip_skill_scaffolding.
 """
 
-from agent.memory_manager import MemoryManager
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from agent.memory_manager import (
+    GOAL_CONTINUATION_MEMORY_MARKER,
+    MemoryManager,
+    goal_continuation_memory_user_content,
+)
 from agent.memory_provider import MemoryProvider
 from agent.skill_commands import extract_user_instruction_from_skill_message
+from gateway.context_injection_labels import classify_user_message_injection
+from hermes_cli.goals import (
+    CONTINUATION_PROMPT_GATE_FAILED_TEMPLATE,
+    CONTINUATION_PROMPT_TEMPLATE,
+    CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE,
+)
 
 
 _SINGLE_SKILL_TURN = (
@@ -39,6 +56,17 @@ _BARE_SKILL_TURN = (
     "you to follow its instructions. The full skill content is loaded below.]\n\n"
     "# Skill Creator\n\n"
     "Large skill body, no user instruction."
+)
+
+_BARE_GOAL_TURN = CONTINUATION_PROMPT_TEMPLATE.format(goal="ship it")
+
+_CONTRACT_GOAL_TURN = CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE.format(
+    goal="ship it", contract_block="- Outcome: done"
+)
+
+_GATE_FAILED_GOAL_TURN = CONTINUATION_PROMPT_GATE_FAILED_TEMPLATE.format(
+    goal="ship it", command="make test", exit_code=1,
+    attempt=1, max_retries=3, output="boom",
 )
 
 
@@ -73,7 +101,7 @@ class _RecordingProvider(MemoryProvider):
         self.queued.append(query)
 
     def sync_turn(self, user_content, assistant_content, *, session_id: str = "", messages=None) -> None:
-        self.synced.append(user_content)
+        self.synced.append((user_content, assistant_content))
 
     def get_tool_schemas(self):
         return []
@@ -132,7 +160,7 @@ _DISCORD_BLOCK = (
 )
 
 
-def _discord_sender_wrap(body: str, msg_id: str = "123456", name: str = "parsayazdani") -> str:
+def _discord_sender_wrap(body: str, msg_id: str = "123456", name: str = "bob") -> str:
     return _DISCORD_BLOCK.format(msg_id=msg_id) + f"[{name}] {body}"
 
 
@@ -158,7 +186,7 @@ class TestMemoryManagerGatewayThenSkillComposition:
         query = "what did we decide about the postgres migration?"
         mgr.sync_all(_discord_sender_wrap(query), "We decided to defer.")
         mgr.flush_pending(timeout=5.0)
-        assert provider.synced == [query]
+        assert provider.synced == [(query, "We decided to defer.")]
 
     def test_standalone_bare_label_skill_turn_preserves_label(self):
         # No trusted anchor: the bare label is preserved byte-for-byte, and
@@ -169,8 +197,83 @@ class TestMemoryManagerGatewayThenSkillComposition:
         # first, so extraction works where the scaffolding is provenance-
         # trusted.
         mgr, provider = _manager_with_recorder()
-        text = "[parsayazdani] " + _SINGLE_SKILL_TURN
+        text = "[bob] " + _SINGLE_SKILL_TURN
         mgr.sync_all(text, "Done.")
         mgr.flush_pending(timeout=5.0)
-        assert provider.synced == [text]
+        assert provider.synced == [(text, "Done.")]
+
+class TestMemoryManagerGoalContinuationMarker:
+    """Goal-loop continuation prompts must not reach memory providers as the
+    user's words: sync_all substitutes a fixed neutral marker for the whole
+    template, leaves the assistant content alone, and never rewrites typed
+    messages — including ones that merely mention the goal phrase mid-text."""
+
+    def test_sync_all_marks_bare_continuation_template(self):
+        mgr, provider = _manager_with_recorder()
+        mgr.sync_all(_BARE_GOAL_TURN, "Done.")
+        mgr.flush_pending(timeout=5.0)
+        assert provider.synced == [(GOAL_CONTINUATION_MEMORY_MARKER, "Done.")]
+
+    def test_sync_all_marks_sender_wrapped_contract_template(self):
+        # Shared multi-user session without the Discord triggering block: the
+        # sender wrapper survives strip_gateway_scaffolding, and the goal
+        # anchor tolerates exactly one leading "[label] " wrapper.
+        mgr, provider = _manager_with_recorder()
+        mgr.sync_all(f"[bob] {_CONTRACT_GOAL_TURN}", "Done.")
+        mgr.flush_pending(timeout=5.0)
+        assert provider.synced == [(GOAL_CONTINUATION_MEMORY_MARKER, "Done.")]
+
+    def test_sync_all_marks_gate_failed_template(self):
+        mgr, provider = _manager_with_recorder()
+        mgr.sync_all(_GATE_FAILED_GOAL_TURN, "Retrying.")
+        mgr.flush_pending(timeout=5.0)
+        assert provider.synced == [(GOAL_CONTINUATION_MEMORY_MARKER, "Retrying.")]
+
+    def test_sync_all_keeps_mid_text_goal_mention_verbatim(self):
+        mgr, provider = _manager_with_recorder()
+        text = "todos: pick up [Continuing toward your standing goal] items tomorrow"
+        mgr.sync_all(text, "Sure.")
+        mgr.flush_pending(timeout=5.0)
+        assert provider.synced == [(text, "Sure.")]
+
+
+_SYNC_TABLE = Path(__file__).resolve().parents[2] / "internal" / "memorysync" / "testdata" / "sync_cases.json"
+
+
+def _sync_table():
+    return json.loads(_SYNC_TABLE.read_text(encoding="utf-8"))
+
+
+class TestGoalContinuationMarkerGoContract:
+    """The memory-boundary substitution is pinned against the shared table
+    (internal/memorysync/testdata/sync_cases.json) from BOTH sides: the
+    Python decision and — when a Go toolchain exists — the built
+    cmd/memorysync binary. Production Python never shells out to the binary."""
+
+    def test_marker_matches_shared_table(self):
+        assert GOAL_CONTINUATION_MEMORY_MARKER == _sync_table()["marker"]
+
+    @pytest.mark.parametrize("case", _sync_table()["cases"], ids=lambda c: c["name"])
+    def test_python_decision_matches_shared_table(self, case):
+        kind, _ = classify_user_message_injection(case["text"])
+        assert kind == (case["kind"] or None)
+        assert goal_continuation_memory_user_content(case["text"]) == case["expect"]
+
+    def test_go_binary_replays_shared_table(self, tmp_path):
+        if shutil.which("go") is None:
+            pytest.skip("no Go toolchain")
+        binary = tmp_path / "memorysync"
+        build = subprocess.run(
+            ["go", "build", "-o", str(binary), "./cmd/memorysync"],
+            cwd=_SYNC_TABLE.parent.parent, capture_output=True, text=True, timeout=300,
+        )
+        assert build.returncode == 0, build.stderr
+        for case in _sync_table()["cases"]:
+            run = subprocess.run(
+                [str(binary)],
+                input=json.dumps({"op": "sync_user_content", "text": case["text"], "kind": case["kind"]}),
+                capture_output=True, text=True, timeout=60,
+            )
+            assert run.returncode == 0, run.stderr
+            assert json.loads(run.stdout) == {"user_content": case["expect"]}, case["name"]
 

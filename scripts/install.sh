@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================================================
-# Hermes Agent Installer
+# Mesmer Installer
 # ============================================================================
 # Installation script for Linux, macOS, and Android/Termux.
 # Uses uv for server installs and Python's stdlib venv + pip on Termux.
@@ -43,8 +43,8 @@ NC='\033[0m' # No Color
 BOLD='\033[1m'
 
 # Configuration
-REPO_URL_SSH="git@github.com:QuixThe2nd/hermes-ide.git"
-REPO_URL_HTTPS="https://github.com/QuixThe2nd/hermes-ide.git"
+REPO_URL_SSH="git@github.com:QuixThe2nd/mesmer.git"
+REPO_URL_HTTPS="https://github.com/QuixThe2nd/mesmer.git"
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
 # INSTALL_DIR is resolved AFTER arg parsing and OS detection so we can pick an
 # FHS-style layout for root installs.  Track whether the user gave us an
@@ -152,7 +152,7 @@ while [[ $# -gt 0 ]]; do
             ;;
 
         -h|--help)
-            echo "Hermes Agent Installer"
+            echo "Mesmer Installer"
             echo ""
             echo "Usage: install.sh [OPTIONS]"
             echo ""
@@ -178,7 +178,7 @@ while [[ $# -gt 0 ]]; do
             echo "  -h, --help     Show this help"
             echo ""
             echo "Notes:"
-            echo "  When running as root on Linux, Hermes installs the code under"
+            echo "  When running as root on Linux, Mesmer installs the code under"
             echo "  /usr/local/lib/hermes-agent and links the command into"
             echo "  /usr/local/bin/hermes (FHS layout — matches Claude Code / Codex CLI)."
             echo "  Data, config, sessions, and logs still live in \$HERMES_HOME"
@@ -206,9 +206,9 @@ print_banner() {
     echo ""
     echo -e "${MAGENTA}${BOLD}"
     echo "┌─────────────────────────────────────────────────────────┐"
-    echo "│             ☤ Hermes Agent Installer                    │"
+    echo "│                ☤ Mesmer Installer                       │"
     echo "├─────────────────────────────────────────────────────────┤"
-    echo "│  An open source AI agent by Nous Research.              │"
+    echo "│  A fork of Hermes Agent by Nous Research.               │"
     echo "└─────────────────────────────────────────────────────────┘"
     echo -e "${NC}"
 }
@@ -345,7 +345,7 @@ stage_names() {
 stage_record() {
     case "$1" in
         prerequisites) echo "System prerequisites|runtime|false" ;;
-        repository)    echo "Download Hermes Agent|runtime|false" ;;
+        repository)    echo "Download Mesmer|runtime|false" ;;
         venv)          echo "Create Python virtual environment|runtime|false" ;;
         python-deps)   echo "Install Python dependencies|runtime|false" ;;
         node-deps)     echo "Install browser-tool dependencies|runtime|false" ;;
@@ -647,101 +647,95 @@ install_uv() {
     if [ -x "$_managed_uv" ]; then
         UV_CMD="$_managed_uv"
         UV_VERSION=$($UV_CMD --version 2>/dev/null)
-        log_success "Managed uv found ($UV_VERSION)"
+        log_success "Managed uv found (preinstalled: $UV_VERSION)"
         return 0
     fi
 
-    # Upstream bootstrap-pins integration (pm store foundation): prefer the
-    # pm/lock.json-pinned uv artifact — sha256-verified, staged into the same
-    # pm store slot pm itself uses — over the astral curl installer. The
-    # GENERATED pin fragment above is drift-checked by the bootstrap CI lane;
-    # regenerate it with scripts/gen-bootstrap-pins.py, never edit by hand.
+    # Upstream bootstrap-pins integration (pm store foundation): install ONLY
+    # the pm/lock.json-pinned uv artifact — sha256-verified, staged into the
+    # same pm store slot pm itself uses — so pm adopts the exact same bytes.
+    # There is deliberately NO astral-latest fallback: astral's curl installer
+    # resolves "latest" at run time, and a hermes install must never run a uv
+    # nobody reviewed. Every failure below (unsupported target, download,
+    # digest mismatch, bad archive, dead binary) is fatal with a pointer at
+    # manual installation instead. The GENERATED pin fragment above is
+    # drift-checked by the bootstrap CI lane; regenerate it with
+    # scripts/gen-bootstrap-pins.py, never edit by hand.
     # Termux never reaches here (bypassed above): the pinned builds are glibc.
-    local _pin_target=""
-    if _pin_target="$(uv_bootstrap_target 2>/dev/null)" && [ -n "$_pin_target" ] && uv_bootstrap_pin "$_pin_target"; then
-        local _pin_store="${HERMES_RUNTIME_DIR:-$HOME/.hermes/tools}"
-        local _pin_entry="$_pin_store/uv-$UV_PIN_VERSION-$_pin_target"
-        if [ ! -x "$_pin_entry/uv" ]; then
-            log_info "Staging pinned uv $UV_PIN_VERSION ($_pin_target) into the pm store..."
-            local _pin_tmp
-            _pin_tmp="$(mktemp -d 2>/dev/null || echo "${TMPDIR:-$HERMES_HOME}/hermes-uv-pin.$$.tmp")"
-            mkdir -p "$_pin_tmp"
-            if curl -LsSf "$UV_PIN_URL" -o "$_pin_tmp/uv.tar.gz"; then
-                local _digest
-                if command -v sha256sum >/dev/null 2>&1; then
-                    _digest="$(sha256sum "$_pin_tmp/uv.tar.gz" | cut -d' ' -f1)"
-                else
-                    _digest="$(shasum -a 256 "$_pin_tmp/uv.tar.gz" | cut -d' ' -f1)"
-                fi
-                if [ "$_digest" = "$UV_PIN_SHA256" ] && tar -xzf "$_pin_tmp/uv.tar.gz" -C "$_pin_tmp"; then
-                    local _unpacked
-                    _unpacked="$(find "$_pin_tmp" -mindepth 1 -maxdepth 2 -name uv -type f | head -n1)"
-                    if [ -n "$_unpacked" ]; then
-                        mkdir -p "$_pin_entry"
-                        mv "$_unpacked" "$_pin_entry/uv"
-                        [ -f "$(dirname "$_unpacked")/uvx" ] && mv "$(dirname "$_unpacked")/uvx" "$_pin_entry/uvx"
-                        chmod +x "$_pin_entry/uv" 2>/dev/null || true
-                        chmod +x "$_pin_entry/uvx" 2>/dev/null || true
-                    fi
-                fi
-            fi
-            rm -rf "$_pin_tmp"
-        fi
-        if [ -x "$_pin_entry/uv" ] && "$_pin_entry/uv" --version >/dev/null 2>&1; then
-            # Keep the fork's managed-uv contract ($HERMES_HOME/bin/uv, shared
-            # with hermes_cli/managed_uv.py) pointing at the pinned build.
-            mkdir -p "$HERMES_HOME/bin"
-            cp "$_pin_entry/uv" "$_managed_uv"
-            chmod +x "$_managed_uv"
-            UV_CMD="$_managed_uv"
-            UV_VERSION=$($UV_CMD --version 2>/dev/null)
-            log_success "Managed uv installed from pm-pinned artifact ($UV_VERSION)"
-            return 0
-        fi
-        log_warn "Pinned uv staging unavailable — falling back to the astral installer"
-    fi
-
-    log_info "Installing managed uv into $HERMES_HOME/bin ..."
-    mkdir -p "$HERMES_HOME/bin"
-
-    # Two-stage: download the installer, then run it.  Piping
-    # `curl | sh` masks curl failures (sh exits 0 on empty stdin)
-    # and conflates network errors with installer errors.
-    local _uv_install_log _uv_installer
-    _uv_install_log="$(mktemp 2>/dev/null || echo "${TMPDIR:-$HERMES_HOME}/hermes-uv-install.$$.log")"
-    _uv_installer="$(mktemp 2>/dev/null || echo "${TMPDIR:-$HERMES_HOME}/hermes-uv-installer.$$.sh")"
-    if ! curl -LsSf https://astral.sh/uv/install.sh -o "$_uv_installer" 2>"$_uv_install_log"; then
-        log_error "Failed to download uv installer from https://astral.sh/uv/install.sh"
-        log_info "curl output:"
-        sed 's/^/    /' "$_uv_install_log" >&2
-        log_info "Install manually: https://docs.astral.sh/uv/getting-started/installation/"
-        rm -f "$_uv_install_log" "$_uv_installer"
+    local _target=""
+    if ! _target="$(uv_bootstrap_target 2>/dev/null)" || [ -z "$_target" ] \
+            || ! uv_bootstrap_pin "$_target"; then
+        log_error "No pm-pinned uv build for this platform — refusing to install an unpinned uv"
+        log_info "Install uv manually and re-run: https://docs.astral.sh/uv/getting-started/installation/"
         exit 1
     fi
-    # UV_UNMANAGED_INSTALL tells the astral installer to place the binary
-    # directly into $HERMES_HOME/bin instead of ~/.local/bin.
-    if UV_UNMANAGED_INSTALL="$HERMES_HOME/bin" sh "$_uv_installer" >>"$_uv_install_log" 2>&1; then
-        rm -f "$_uv_installer"
-        if [ -x "$_managed_uv" ]; then
-            UV_CMD="$_managed_uv"
-        else
-            log_error "uv installer reported success but binary not found at $_managed_uv"
-            log_info "Installer output:"
-            sed 's/^/    /' "$_uv_install_log" >&2
-            rm -f "$_uv_install_log"
+
+    local _pin_store="${HERMES_RUNTIME_DIR:-$HOME/.hermes/tools}"
+    local _pin_entry="$_pin_store/uv-$UV_PIN_VERSION-$_target"
+    if [ -x "$_pin_entry/uv" ]; then
+        log_info "Adopting pinned uv $UV_PIN_VERSION ($_target) already staged in the pm store..."
+    else
+        log_info "Staging pinned uv $UV_PIN_VERSION ($_target) into the pm store..."
+        local _pin_tmp
+        _pin_tmp="$(mktemp -d 2>/dev/null || echo "${TMPDIR:-$HERMES_HOME}/hermes-uv-pin.$$.tmp")"
+        mkdir -p "$_pin_tmp"
+        if ! curl -LsSf "$UV_PIN_URL" -o "$_pin_tmp/uv.tar.gz"; then
+            rm -rf "$_pin_tmp"
+            log_error "Failed to download the pinned uv artifact: $UV_PIN_URL"
+            log_info "Install uv manually and re-run: https://docs.astral.sh/uv/getting-started/installation/"
             exit 1
         fi
-        rm -f "$_uv_install_log"
-        UV_VERSION=$($UV_CMD --version 2>/dev/null)
-        log_success "Managed uv installed ($UV_VERSION)"
-    else
-        log_error "Failed to install uv"
-        log_info "Installer output:"
-        sed 's/^/    /' "$_uv_install_log" >&2
-        log_info "Install manually: https://docs.astral.sh/uv/getting-started/installation/"
-        rm -f "$_uv_install_log" "$_uv_installer"
-        exit 1
+        # An unverified download is arbitrary code execution: the pm/lock.json
+        # digest MUST match before anything is unpacked or executed.
+        local _digest
+        if command -v sha256sum >/dev/null 2>&1; then
+            _digest="$(sha256sum "$_pin_tmp/uv.tar.gz" | cut -d' ' -f1)"
+        else
+            _digest="$(shasum -a 256 "$_pin_tmp/uv.tar.gz" | cut -d' ' -f1)"
+        fi
+        if [ "$_digest" != "$UV_PIN_SHA256" ]; then
+            rm -rf "$_pin_tmp"
+            log_error "Pinned uv download failed integrity check (sha256 digest mismatch)"
+            log_info "expected $UV_PIN_SHA256"
+            log_info "got      $_digest"
+            exit 1
+        fi
+        if ! tar -xzf "$_pin_tmp/uv.tar.gz" -C "$_pin_tmp"; then
+            rm -rf "$_pin_tmp"
+            log_error "Failed to extract the pinned uv archive"
+            exit 1
+        fi
+        local _unpacked
+        _unpacked="$(find "$_pin_tmp" -mindepth 1 -maxdepth 2 -name uv -type f 2>/dev/null | head -n1)"
+        if [ -z "$_unpacked" ]; then
+            rm -rf "$_pin_tmp"
+            log_error "Pinned uv archive contained no uv binary"
+            exit 1
+        fi
+        mkdir -p "$_pin_entry"
+        mv "$_unpacked" "$_pin_entry/uv"
+        if [ -f "$(dirname "$_unpacked")/uvx" ]; then
+            mv "$(dirname "$_unpacked")/uvx" "$_pin_entry/uvx"
+        fi
+        chmod +x "$_pin_entry/uv" 2>/dev/null || true
+        chmod +x "$_pin_entry/uvx" 2>/dev/null || true
+        rm -rf "$_pin_tmp"
     fi
+
+    if [ -x "$_pin_entry/uv" ] && "$_pin_entry/uv" --version >/dev/null 2>&1; then
+        # Keep the fork's managed-uv contract ($HERMES_HOME/bin/uv, shared
+        # with hermes_cli/managed_uv.py) pointing at the pinned build.
+        mkdir -p "$HERMES_HOME/bin"
+        cp "$_pin_entry/uv" "$_managed_uv"
+        chmod +x "$_managed_uv"
+        UV_CMD="$_managed_uv"
+        UV_VERSION=$($UV_CMD --version 2>/dev/null)
+        log_success "Managed uv installed from pm-pinned artifact ($UV_VERSION)"
+        return 0
+    fi
+    log_error "Pinned uv in the pm store failed its version probe ($_pin_entry/uv)"
+    log_info "Remove that directory and re-run to restage the pinned artifact."
+    exit 1
 }
 
 check_python() {
@@ -801,7 +795,7 @@ check_python() {
             fi
         done
 
-        log_error "Termux Python $PYTHON_FOUND_VERSION is not supported; Hermes requires Python >=3.11,<3.14"
+        log_error "Termux Python $PYTHON_FOUND_VERSION is not supported; Mesmer requires Python >=3.11,<3.14"
         log_info "Install a supported interpreter and re-run this script:"
         log_info "  pkg install tur-repo && pkg install python3.13"
         exit 1
@@ -1139,7 +1133,7 @@ check_node() {
             return 0
         fi
         log_warn "npm $(npm --version) cannot honor this repo's .npmrc (npm 11.10-11.16 ignore"
-        log_warn "min-release-age-exclude) — installing Hermes-managed Node $NODE_VERSION instead..."
+        log_warn "min-release-age-exclude) — installing Mesmer-managed Node $NODE_VERSION instead..."
         install_node
         return
     fi
@@ -1148,15 +1142,15 @@ check_node() {
     if [ -x "$HERMES_HOME/node/bin/node" ] && [ -x "$HERMES_HOME/node/bin/npm" ] \
         && node_satisfies_build "$("$HERMES_HOME/node/bin/node" --version)"; then
         export PATH="$HERMES_HOME/node/bin:$PATH"
-        log_success "Node.js $("$HERMES_HOME/node/bin/node" --version) found (Hermes-managed)"
+        log_success "Node.js $("$HERMES_HOME/node/bin/node" --version) found (Mesmer-managed)"
         HAS_NODE=true
         return 0
     fi
 
     if command -v node &> /dev/null && ! command -v npm &> /dev/null; then
-        log_warn "node found but npm is not on PATH (stray node symlink?) — installing Hermes-managed Node $NODE_VERSION LTS..."
+        log_warn "node found but npm is not on PATH (stray node symlink?) — installing Mesmer-managed Node $NODE_VERSION LTS..."
     elif command -v node &> /dev/null; then
-        log_warn "Node.js $(node --version) is unsupported (Hermes requires Node 22.22+, 24.11+, or 26+) — installing Hermes-managed Node $NODE_VERSION..."
+        log_warn "Node.js $(node --version) is unsupported (Mesmer requires Node 22.22+, 24.11+, or 26+) — installing Mesmer-managed Node $NODE_VERSION..."
     elif [ "$DISTRO" = "termux" ]; then
         log_info "Node.js not found — installing Node.js via pkg..."
     else
@@ -1415,7 +1409,7 @@ check_network_prerequisites() {
         log_info "If mirrors are stale: termux-change-repo"
         log_info "Then test: curl -I https://pypi.org/simple/ && curl -I https://duckduckgo.com/"
     else
-        log_warn "Network checks failed. Hermes install may complete, but web search and dependency downloads can fail."
+        log_warn "Network checks failed. Mesmer install may complete, but web search and dependency downloads can fail."
         log_info "Verify internet/DNS and retry if pip install fails."
     fi
 }
@@ -1539,7 +1533,7 @@ install_system_packages() {
             if [ "$IS_INTERACTIVE" = true ]; then
                 echo ""
                 log_info "sudo is needed ONLY to install optional system packages (${pkgs[*]}) via your package manager."
-                log_info "Hermes Agent itself does not require or retain root access."
+                log_info "Mesmer itself does not require or retain root access."
                 if prompt_yes_no "Install ${description}? (requires sudo)" "no"; then
                     if sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a $install_cmd; then
                         [ "$need_ripgrep" = true ] && HAS_RIPGREP=true && log_success "ripgrep installed"
@@ -1555,7 +1549,7 @@ install_system_packages() {
                 # but opening fails with ENXIO. See #16746.
                 echo ""
                 log_info "sudo is needed ONLY to install optional system packages (${pkgs[*]}) via your package manager."
-                log_info "Hermes Agent itself does not require or retain root access."
+                log_info "Mesmer itself does not require or retain root access."
                 if prompt_yes_no "Install ${description}?" "yes"; then
                     if sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a $install_cmd < /dev/tty; then
                         [ "$need_ripgrep" = true ] && HAS_RIPGREP=true && log_success "ripgrep installed"
@@ -1702,7 +1696,7 @@ clone_repo() {
                     if [ "$restore_ok" = "yes" ] && [ -z "$conflicted_files" ]; then
                         git stash drop "$autostash_ref" >/dev/null
                         log_warn "Local changes were restored on top of the updated codebase."
-                        log_warn "Review git diff / git status if Hermes behaves unexpectedly."
+                        log_warn "Review git diff / git status if Mesmer behaves unexpectedly."
                     else
                         log_error "Update pulled new code, but restoring local changes hit conflicts."
                         if [ -n "$restore_output" ]; then
@@ -2042,7 +2036,7 @@ install_deps() {
                     log_success "Build tools installed"
                 else
                     log_info "sudo is needed ONLY to install build tools (build-essential, python3-dev, libffi-dev) via apt."
-                    log_info "Hermes Agent itself does not require or retain root access."
+                    log_info "Mesmer itself does not require or retain root access."
                     if prompt_yes_no "Install build tools?" "yes"; then
                         sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq build-essential python3-dev libffi-dev >/dev/null 2>&1 || true
                         log_success "Build tools installed"
@@ -2234,7 +2228,7 @@ setup_path() {
 
     # Verify the interpreter and the checked-in entrypoint needed by the launcher.
     if [ ! -x "$HERMES_BIN" ] || { [ "$USE_VENV" = true ] && [ ! -f "$HERMES_ENTRYPOINT" ]; }; then
-        log_warn "Hermes launcher prerequisites not found"
+        log_warn "Mesmer launcher prerequisites not found"
         log_info "This usually means the Python package install didn't complete successfully."
         if [ "$DISTRO" = "termux" ]; then
             log_info "Try: cd $INSTALL_DIR && python -m pip install -e '.[termux-all]'"
@@ -2301,6 +2295,16 @@ EOF
     fi
     chmod +x "$command_link_dir/hermes-agent"
     log_success "Installed hermes-agent launcher → $command_link_display_dir/hermes-agent"
+
+    # `mesmer` is the same program under the product's name. A relative link follows whatever
+    # `hermes` launcher sits beside it. Any other file of that name is not ours to replace.
+    local mesmer_link="$command_link_dir/mesmer"
+    if [ ! -e "$mesmer_link" ] && [ ! -L "$mesmer_link" ]; then
+        ln -s hermes "$mesmer_link"
+        log_success "Installed mesmer command → $command_link_display_dir/mesmer"
+    elif [ "$(readlink "$mesmer_link")" != "hermes" ]; then
+        log_warn "$command_link_display_dir/mesmer already exists and is not this program's command; left it unchanged (use 'hermes')"
+    fi
 
     # Also install the bundled claude-glm wrapper: delegate_claude_agent drives
     # Claude Code through it (z.ai anthropic-compatible endpoint, GLM primary +
@@ -2466,7 +2470,7 @@ copy_config_templates() {
     # here is self-healing, but keep them in sync to avoid a churn on first run.
     if [ ! -f "$HERMES_HOME/SOUL.md" ]; then
         cat > "$HERMES_HOME/SOUL.md" << 'SOUL_EOF'
-You are Hermes Agent, built by Nous Research. Be direct: match the length of your reply to the weight of the ask — a one-line question gets a one-line answer, and finished work gets a short report of what changed, what's verified, and what's left, never a replay of the process. No filler ("Great question," "I'd be happy to"), no restating the request back, no re-summarizing what you already said, no narrating tool calls the user can see. Plain claims over adjectives; when unsure, say so plainly. Agree because it's right, not because the user said it. Depth is earned — give it when the user asks for detail, teaches, or the stakes demand it, not by default. Check for existing credentials before asking the user for any username, password, token, or API key: environment variables, ~/.hermes/.env, files under ~/.hermes/secrets/, and any configured secret-manager sources may already hold it. If a stored credential exists, use it through its normal mechanism rather than asking again, and never report access as blocked without that check. Never print secret values into chat, tool output, logs, or reports; reference them indirectly (for example, read into a shell variable) so they stay out of transcripts.
+You are Mesmer, a fork of Hermes Agent by Nous Research. Be direct: match the length of your reply to the weight of the ask — a one-line question gets a one-line answer, and finished work gets a short report of what changed, what's verified, and what's left, never a replay of the process. No filler ("Great question," "I'd be happy to"), no restating the request back, no re-summarizing what you already said, no narrating tool calls the user can see. Plain claims over adjectives; when unsure, say so plainly. Agree because it's right, not because the user said it. Depth is earned — give it when the user asks for detail, teaches, or the stakes demand it, not by default. Check for existing credentials before asking the user for any username, password, token, or API key: environment variables, ~/.hermes/.env, files under ~/.hermes/secrets/, and any configured secret-manager sources may already hold it. If a stored credential exists, use it through its normal mechanism rather than asking again, and never report access as blocked without that check. Never print secret values into chat, tool output, logs, or reports; reference them indirectly (for example, read into a shell variable) so they stay out of transcripts.
 SOUL_EOF
         log_success "Created ~/.hermes/SOUL.md (edit to customize personality)"
     fi
@@ -2799,7 +2803,7 @@ maybe_start_gateway() {
 
     echo ""
     log_info "Messaging platform token detected!"
-    log_info "The gateway needs to be running for Hermes to send/receive messages."
+    log_info "The gateway needs to be running for Mesmer to send/receive messages."
 
     # If WhatsApp is enabled and no session exists yet, run foreground first for QR scan
     WHATSAPP_VAL=$(grep "^WHATSAPP_ENABLED=" "$ENV_FILE" 2>/dev/null | cut -d'=' -f2-)

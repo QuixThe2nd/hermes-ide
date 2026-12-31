@@ -27,7 +27,7 @@ gateway:
     set_global_save_failed:    "🧠 ✓ Redenering-inspanning gestel op `{effort}` (slegs sessie — konfigurasie-stoor het misluk)\n_(neem effek by die volgende boodskap)_"
     set_session:               "🧠 ✓ Redenering-inspanning gestel op `{effort}` (slegs sessie — voeg `--global` by om permanent te stoor)\n_(neem effek by die volgende boodskap)_"
 
-  draining:         "⏳ Vra {count} aktiewe agent(e) om te parkeer, dan herbegin..."
+  draining:         "♻ Herbegin van gateway..."
   goal_cleared:     "✓ Doelwit verwyder."
   no_active_goal:   "Geen aktiewe doelwit nie."
   config_read_failed: "⚠️ Kon nie config.yaml lees nie: {error}"
@@ -92,7 +92,7 @@ gateway:
     header:                "**Ontfoutverslag opgelaai:**"
     auto_delete:           "⏱ Plakke sal outomaties oor 6 uur uitgevee word."
     full_logs_hint:        "Vir volledige loglae, gebruik `hermes debug share` vanaf die CLI."
-    share_hint:            "Deel hierdie skakels met die Hermes-span vir ondersteuning."
+    share_hint:            "Deel hierdie skakels met die Mesmer-span vir ondersteuning."
 
   goal:
     unavailable:           "Doelwitte is nie beskikbaar in hierdie sessie nie."
@@ -104,7 +104,7 @@ gateway:
     set:                   "⊙ Doelwit gestel ({budget}-beurt-begroting): {goal}\nEk sal aanhou werk totdat die doelwit klaar is, jy dit pouseer/verwyder, of die begroting opgebruik is.\nBeheer: /goal status · /goal pause · /goal resume · /goal clear"
 
   help:
-    header:                "📖 **Hermes-opdragte**\n"
+    header:                "📖 **Mesmer-opdragte**\n"
     skill_header:          "\n⚡ **Vaardigheidsopdragte** ({count} aktief):"
     more_use_commands:     "\n... en nog {count}. Gebruik `/commands` vir die volledige bladsy-lys."
 
@@ -146,9 +146,16 @@ gateway:
     title_empty_untitled:  "\n⚠️ Titel is leeg na opruiming — sessie sonder titel begin."
     tip:                   "\n✦ Wenk: {tip}"
 
+  incognito:
+    status_on:             "🕵️ Hierdie sessie is inkognito: eksterne geheue-terugroep, wagry-prefetch, behoud van voltooide beurte en onbeperkte geskiedenis-terugvul word onderdruk."
+    status_off:            "Hierdie sessie is nie inkognito nie. Gebruik /incognito om 'n nuwe inkognito-sessie te begin."
+    note:                  "🕵️ Inkognito-sessie: geen eksterne geheue, geen vorige geskiedenis. /new begin 'n normale sessie."
+    write_failed:          "⚠️ 'n Nuwe sessie is begin, maar die inkognito-vlag kon nie gestoor word nie — hierdie sessie is NIE inkognito nie. Probeer asseblief weer."
+
   restart:
     in_progress:           "⏳ Gateway-herbegin reeds aan die gang..."
     restarting:            "♻ Herbegin van gateway. As jy nie binne 60 sekondes in kennis gestel word nie, herbegin vanaf die konsole met `hermes gateway restart`."
+    forwarded:            "♻ Gateway-herbegin is aan die nuutste generasie deurgegee (PID {pid})..."
 
   resume:
     db_unavailable:        "Sessie-databasis is nie beskikbaar nie."
@@ -156,7 +163,7 @@ gateway:
 Use quotes around titles with spaces, for example: `/resume \"Project A Plan\"`."
     matrix_no_named_sessions: "No named sessions found for this Matrix room.
 Use `/title My Session` to name the current room session, `/resume --all` to list all Matrix sessions, or `/resume --cross-room <session name>` to explicitly cross room boundaries."
-    matrix_blocked_no_origin: "⚠️ Matrix /resume blocked: this named session has no recorded room origin, so Hermes will not resume it inside the current room by default. Use `/resume --cross-room {name}` if you intentionally want to cross room boundaries."
+    matrix_blocked_no_origin: "⚠️ Matrix /resume blocked: this named session has no recorded room origin, so Mesmer will not resume it inside the current room by default. Use `/resume --cross-room {name}` if you intentionally want to cross room boundaries."
     matrix_blocked_other_room: "⚠️ Matrix /resume blocked: that session belongs to a different Matrix room ({room}). Use `/resume --cross-room {name}` if you intentionally want to resume it here."
     matrix_cross_room_success: "⚠️ Cross-room resume: resumed **{title}** inside Matrix room **{room}**.
 Future messages in this room will use that transcript until `/reset` or another `/resume`.{msg_part}"
@@ -212,6 +219,15 @@ Voer `/sethomeserver confirm` uit om dit na gild `{guild_id}` te skuif. Niks wor
 **Geaktiveerde modules:** {modules_count}/5
 Bestaande kennisgewingskanale word nooit oorskryf nie.
 Hersinchronisasie loop outomaties hoogstens een keer per uur."
+
+  set_notify:
+    save_failed:           "Kennisgewingskanaal kon nie gestoor word nie: {error}"
+    success:               "✅ Gateway-lewenssiklus-kennisgewings is op **{name}** gestel (ID: {chat_id}).\nGateway-afskakel/aanskakel-uitsendings sal hier afgelewer word."
+
+  clear_notify:
+    failed:                "Kennisgewingskanaal kon nie geskrap word nie: {error}"
+    success:               "✅ Kennisgewingskanaal geskrap.\nGateway-lewenssiklus-uitsendings word oorgeslaan totdat 'n kennisgewingskanaal gestel is."
+
   context:
     header:                "🧠 **Context Window**"
     model:                 "Model: `{model}`"
@@ -232,7 +248,7 @@ Hersinchronisasie loop outomaties hoogstens een keer per uur."
     no_data:               "No context data available yet. Send a message to start a session."
 
   status:
-    header:                "📊 **Hermes Gateway Status**"
+    header:                "📊 **Mesmer Gateway Status**"
     matrix_scope_header:   "**Matrix scope:**"
     matrix_scope_room:     "  room: {room}"
     matrix_scope_room_id:  "  room_id: {room_id}"
@@ -278,9 +294,9 @@ Hersinchronisasie loop outomaties hoogstens een keer per uur."
   update:
     platform_not_messaging:  "✗ /update is slegs beskikbaar vanaf boodskapplatforms. Voer `hermes update` vanaf die terminale uit."
     not_git_repo:            "✗ Nie 'n git-bewaarplek nie — kan nie opdateer nie."
-    hermes_cmd_not_found:    "✗ Kon nie die `hermes`-opdrag vind nie. Hermes loop, maar die opdateeropdrag kon nie die uitvoerbare lêer op PATH of via die huidige Python-vertolker vind nie. Probeer `hermes update` met die hand in jou terminale uitvoer."
+    hermes_cmd_not_found:    "✗ Kon nie die `hermes`-opdrag vind nie. Mesmer loop, maar die opdateeropdrag kon nie die uitvoerbare lêer op PATH of via die huidige Python-vertolker vind nie. Probeer `hermes update` met die hand in jou terminale uitvoer."
     start_failed:            "✗ Kon nie opdatering begin nie: {error}"
-    starting:                "☤ Begin Hermes-opdatering… Ek sal vordering hier stroom."
+    starting:                "☤ Begin Mesmer-opdatering… Ek sal vordering hier stroom."
 
   verbose:
     not_enabled:           "Die `/verbose`-opdrag is nie vir boodskapplatforms geaktiveer nie.\n\nAktiveer dit in `config.yaml`:\n```yaml\ndisplay:\n  tool_progress_command: true\n```"
@@ -289,6 +305,8 @@ Hersinchronisasie loop outomaties hoogstens een keer per uur."
     mode_all:              "⚙️ Gereedskap-vordering: **ALMAL** — elke gereedskaps-oproep vertoon (voorskoulengte: `display.tool_preview_length`, verstek 40)."
     mode_verbose:          "⚙️ Gereedskap-vordering: **OMSLAGTIG** — elke gereedskaps-oproep met volle argumente."
     mode_log:              "⚙️ Gereedskap-vordering: **LOG** — stil in die klets; gereedskaps-oproepe word na ~/.hermes/logs/tool_calls.log geskryf."
+    mode_compact:          "⚙️ Gereedskap-vordering: **KOMPAK** — een reël per gereedskap: `name({full JSON args})`."
+    mode_describe:         "⚙️ Gereedskap-vordering: **BESKRYF** — een kort reël wat sê waarvoor elke gereedskaps-oproep is, in plaas van die rou bevel/kode."
     saved_suffix:          "_(gestoor vir **{platform}** — neem effek by die volgende boodskap)_"
     save_failed:           "_(kon nie in konfigurasie stoor nie: {error})_"
 

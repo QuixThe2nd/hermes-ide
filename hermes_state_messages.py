@@ -313,11 +313,12 @@ class SessionMessagesMixin:
         message dict, so the update cannot drift onto a neighbouring row that
         merely carries the same text.
 
-        Used by the turn prologue whenever the current turn's user row was
-        already materialized before the sidecar could be composed (in-place
-        preflight compaction, a close/early flush that raced the prologue).
-        The crash persist then marker-skips that message, so this is the only
-        way the stamped bytes reach the store.
+        Used when the row was already materialized before the sidecar could be
+        composed: the current turn's user row (in-place preflight compaction,
+        a close/early flush that raced the prologue), and a tool result, which
+        is flushed on its own before its batch is complete. Later flushes
+        marker-skip that message, so this is the only way the stamped bytes
+        reach the store.
 
         ``active = 1`` and the ``content`` match stay as defensive guards: a
         row the compaction archived, or one a racing rewrite changed, is left
@@ -327,7 +328,7 @@ class SessionMessagesMixin:
             return 0
         return self._write_rowcount(
             "UPDATE messages SET api_content = ? WHERE id = ? AND session_id = ? "
-            "AND role = 'user' AND active = 1 AND content IS ?",
+            "AND role IN ('user', 'tool') AND active = 1 AND content IS ?",
             (_scrub_surrogates(api_content), row_id, session_id, self._encode_content(content)))
 
     def set_user_message_content(self, session_id: str, row_id: int, content: Any) -> int:
@@ -351,7 +352,10 @@ class SessionMessagesMixin:
                 "display_metadata": self._decode_display_metadata(row["display_metadata"])})
             if handoff is not None and live_view is not None:
                 dedupe_content = self._encode_content(live_view.get("content"))
-        return (row["role"], dedupe_content, row["timestamp"],
+        # ``+ 0.0`` folds IEEE ``-0.0`` onto ``+0.0``: SQLite stores both REALs as one
+        # value, so the durable identity must not distinguish them (insert-time keys
+        # are built from in-memory floats, backfill keys from the stored column).
+        return (row["role"], dedupe_content, row["timestamp"] + 0.0,
                 row["tool_call_id"], row["tool_calls"], row["tool_name"])
 
     @staticmethod

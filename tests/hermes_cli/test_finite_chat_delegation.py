@@ -42,14 +42,23 @@ def test_finite_chat_joins_parallel_children_before_final_response(tmp_path, mod
                 if not messages:
                     self.send_error(404)
                     return
+                # Conversation identity is the stable original first user row (the
+                # explicit child goal / parent query), never the mutable last row:
+                # a child's post-answer follow-up (e.g. the pre_turn_end continuation
+                # nudge) carries neither marker nor tool rows.
                 users = [str(m.get("content", "")) for m in messages if m["role"] == "user"]
-                worker = next((w for w in workers if w in users[-1]), None)
+                worker = next((w for w in workers if w in users[0]), None)
                 results = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
+                established_child = worker and any(m["role"] == "assistant" for m in messages)
                 message: dict[str, Any]
-                if worker:
+                if worker and not established_child:
                     with lock:
                         children.append(worker)
                     barrier.wait(timeout=20)
+                    message = {"role": "assistant", "content": worker + "_COMPLETE"}
+                elif worker:
+                    # An established child's follow-up gets its own fixture token
+                    # again: not a second arrival, never holds the barrier.
                     message = {"role": "assistant", "content": worker + "_COMPLETE"}
                 elif results:
                     with lock:
@@ -106,7 +115,7 @@ def test_finite_chat_joins_parallel_children_before_final_response(tmp_path, mod
         f"model:\n  provider: custom\n  base_url: {url}\n  api_mode: chat_completions\n"
         "memory:\n  memory_enabled: false\n  user_profile_enabled: false\n"
         "terminal:\n  env: local\n  oneshot_completion_wait_seconds: 1\n"
-        f"delegation:\n  max_concurrent_children: 2\n  base_url: {url}\n"
+        f"delegation:\n  base_url: {url}\n"
         "  api_key: local-test-only\n  model: test-model\n",
         encoding="utf-8",
     )
@@ -169,7 +178,7 @@ def test_tty_seeded_chat_keeps_background_delegation(monkeypatch, query, image):
     })
     dispatched = []
 
-    def dispatch(unit, unit_id, slot_key, routing):
+    def dispatch(unit, unit_id, routing):
         dispatched.append(unit)
         return {"status": "dispatched", "delegation_id": "interactive-delegation"}
 

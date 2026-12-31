@@ -6,7 +6,7 @@
 
 discord_home_server:
   # Empty string = feature disabled. Set by /sethomeserver (or by hand) to the
-  # Discord guild (server) ID that Hermes should treat as the home server.
+  # Discord guild (server) ID that Mesmer should treat as the home server.
   # Moving to a different guild requires an explicit `/sethomeserver confirm`.
   guild_id: ""
 
@@ -19,5 +19,5 @@ discord_home_server:
     notifications: true # Category "Notifications": text channels model-fallback, gateway-restarts, other
     chat: true          # Category "Lounges": text channels inbox, outbox
     memory: true        # Category "Memories": text channels explicit-facts, deductions, patterns, contradictions (renames legacy "Honcho Memory"/"Honcho Memories" in place)
-    quotas: true        # Category "Models": voice channels Codex, Kimi, z.ai, Grok
+    quotas: true        # Category "Providers": voice channels Codex, Kimi, z.ai, Grok (renames legacy "Models"/"Quotas" in place)
     speeds: true        # Category "Speeds": voice channels qBittorrent, SABnzbd, slskd

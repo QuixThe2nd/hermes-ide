@@ -45,7 +45,7 @@ GEMINI_DEFAULT_MAX_OUTPUT_TOKENS = 65535
 
 _FREE_TIER_GUIDANCE = (
     "\n\nYour Google API key is on the free tier (a few hundred requests/day for Gemini Flash models). "
-    "Hermes typically makes 3-10 API calls per user turn, so the free tier is exhausted in a handful of "
+    "Mesmer typically makes 3-10 API calls per user turn, so the free tier is exhausted in a handful of "
     "messages and cannot sustain an agent session. Enable billing on your Google Cloud project and "
     "regenerate the key in a billing-enabled project: https://aistudio.google.com/apikey"
 )
@@ -525,9 +525,11 @@ def _dump_call_args(fc: Dict[str, Any], **kwargs: Any) -> str:
 
 def _usage_from_metadata(usage_meta: Dict[str, Any]) -> SimpleNamespace:
     count = lambda key: int(usage_meta.get(key) or 0)  # noqa: E731
+    # None, not 0, when Gemini sent no cache counter: 0 would read as a measured miss.
+    cached = None if usage_meta.get("cachedContentTokenCount") is None else count("cachedContentTokenCount")
     return SimpleNamespace(
         prompt_tokens=count("promptTokenCount"), completion_tokens=count("candidatesTokenCount"),
-        total_tokens=count("totalTokenCount"), prompt_tokens_details=SimpleNamespace(cached_tokens=count("cachedContentTokenCount")),
+        total_tokens=count("totalTokenCount"), prompt_tokens_details=SimpleNamespace(cached_tokens=cached),
     )
 
 

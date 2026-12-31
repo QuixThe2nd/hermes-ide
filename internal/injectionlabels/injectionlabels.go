@@ -50,10 +50,6 @@ const GenericLabel = "🧠 Injecting context"
 // heading rather than a table label. Mirrors KIND_MEMORY.
 const KindMemory = "memory"
 
-// SpilloverContinuationLabel distinguishes later chunks of one persisted-output
-// card from a separate card. Mirrors CONTEXT_INJECTION_SPILLOVER_CONTINUATION_LABEL.
-const SpilloverContinuationLabel = "📄 Large tool result saved to disk (continued)"
-
 // KindLabels maps a known injection kind to its heading line. Mirrors
 // CONTEXT_INJECTION_KIND_LABELS; a kind absent from the table renders
 // GenericLabel. The kinds split by surface:
@@ -63,12 +59,15 @@ const SpilloverContinuationLabel = "📄 Large tool result saved to disk (contin
 //     clean user message;
 //   - session — the once-per-session inventory of what the system prompt
 //     carries (identity, context files, skills index, workspace, …);
+//   - saved_notes — the standing MEMORY / USER PROFILE blocks the system
+//     prompt carries; never counted, because a recall count describes the
+//     memories recalled for one turn, which ride the memory kind;
 //   - goal / skill — the current user message was assembled by the
 //     standing-goal loop or a skill slash command, not typed by the user;
 //   - compaction — a conversation summary replaced pruned history;
 //   - steer — a mid-turn user steering row landed after a tool result;
-//   - subdirectory / spillover — context appended inside a tool result
-//     (directory AGENTS.md hints, persisted-output stubs).
+//   - subdirectory — a directory AGENTS.md hint appended inside a tool
+//     result.
 var KindLabels = map[string]string{
 	"message_id":     "📎 Injecting message id",
 	"restart":        "🔁 Injecting restart notice",
@@ -79,12 +78,12 @@ var KindLabels = map[string]string{
 	"process":        "🖥️ Injecting process info",
 	"code_delta":     "📝 Injecting code delta",
 	"session":        "🗺️ Injecting session context",
+	"saved_notes":    "📌 Injecting saved notes",
 	"goal":           "🎯 Injecting standing goal",
 	"skill":          "📚 Injecting skill",
 	"compaction":     "🗜️ Injecting conversation summary",
 	"steer":          "🧭 Injecting steering update",
 	"subdirectory":   "🗂️ Injecting directory context",
-	"spillover":      "📦 Large tool result saved to disk",
 }
 
 // KindDetailTemplates maps a kind to the heading template used when its meta
@@ -114,6 +113,110 @@ func MemoryHeading(recalledCount int) string {
 	}
 }
 
+// RecallStartLabel is the line emitted the moment the memory recall
+// lookup BEGINS. The prefetch blocks the first model call of the turn for
+// seconds; this line makes that wait legible on chat platforms. When
+// TextQueueGate opens it is the first row of the turn's progress box, above
+// the injection rows the lookup leads to; otherwise it is a plain status
+// message. It is display-only: no prompt bytes, message ordering, or the
+// recall call itself change. Mirrors CONTEXT_INJECTION_RECALL_START_LABEL
+// in gateway/context_injection_labels.py; the shared table
+// (testdata/labels.json, "recall_start_label") pins both byte-for-byte.
+const RecallStartLabel = "🧠 Initiating memory recall"
+
+// RecallStartGate decides whether the recall-start line fires for a turn.
+// It mirrors the guard sequence the Python turn prologue
+// (agent/turn_context.py, _memory_turn_start_and_prefetch) applies before
+// the prefetch: the line fires exactly when the recall will actually run —
+// a memory manager is wired, the turn is not incognito (a start line would
+// leak that recall happens at all), not a transparent continuation (no new
+// user text to query with), and the prompt is not trivial. The gates are
+// independent: any closed gate silences the line, and an open turn fires
+// it exactly once (the prologue runs once per turn, never per model call).
+func RecallStartGate(hasManager, incognito, continuation, trivial bool) bool {
+	return hasManager && !incognito && !continuation && !trivial
+}
+
+// TextQueueGate decides whether a status line may ride the turn's text
+// progress queue, keeping its place among the tool and injection rows,
+// instead of being sent as a message of its own. A closed gate means the
+// queued line would never be shown, so the caller must send it directly:
+//
+//   - toolProgress off: the session asked for no progress rows. A queue can
+//     still exist then, for thinking text alone.
+//   - hasQueue false: nothing consumes rows this turn.
+//   - nativeCards: the consumer renders Slack task cards and drops text.
+//   - canEdit false: the consumer drains once at turn start and drops text
+//     rows, because each one would become a separate message.
+//
+// Mirrors text_queue_gate in the Python twin; the shared table
+// (testdata/labels.json, "text_queue_gate_cases") pins both.
+func TextQueueGate(toolProgress, hasQueue, nativeCards, canEdit bool) bool {
+	return toolProgress && hasQueue && !nativeCards && canEdit
+}
+
+// LLMCallLabel is the progress line announcing one real model API call whose
+// model is unknown: the agent's turn loop emits it once per provider request —
+// every iteration and every retry of a failed call — and the gateway renders
+// it through the same progress card as the tool-progress and
+// context-injection lines. Display-only: no request bytes, message
+// ordering, or prompt content change. Auxiliary/side LLM calls
+// (compression, titles, memory) never pass the emit site. Mirrors
+// LLM_CALL_LABEL in gateway/context_injection_labels.py; the shared table
+// (testdata/labels.json, "llm_call_label") pins both byte-for-byte.
+const LLMCallLabel = "📤 Sending to LLM provider"
+
+// LLMCallHeading renders the per-call progress line: the model's display name
+// in place of the generic "LLM provider", with " (retry N)" appended when the
+// call is a retry. Attempt ≤ 1 is the first try and carries no marker; a
+// blank model renders the bare label, and its retries still number. Mirrors
+// llm_call_heading in the Python twin; the shared table ("llm_call_cases")
+// pins both.
+func LLMCallHeading(model string, attempt int) string {
+	heading := LLMCallLabel
+	if name := DisplayModelName(model); name != "" {
+		heading = "📤 Sending to " + name
+	}
+	if attempt > 1 {
+		heading += fmt.Sprintf(" (retry %d)", attempt)
+	}
+	return heading
+}
+
+// LLMCallGate decides whether the per-call line renders: tool progress is
+// on for the session (display.tool_progress), the owning run is still
+// current (a superseded turn never speaks), and the user has not stopped
+// the agent (a late event from a pre-stop iteration must not appear after
+// the stop lands). Payload validity (a dict of model/attempt) is checked
+// separately by the caller — it is shape, not a display gate. Mirrors
+// llm_call_gate in the Python twin; the shared table
+// (testdata/labels.json, "llm_call_gate_cases") pins both.
+func LLMCallGate(toolProgress, runCurrent, interrupted bool) bool {
+	return toolProgress && runCurrent && !interrupted
+}
+
+// LLMCallRetryAttempt continues the per-call row numbering across a
+// transport-level retry INSIDE one announced call (a stream reconnect on
+// the codex or chat-completions wire): the retry must belong to the
+// request the outer row announced (same, non-empty request id) and be a
+// genuine re-send (extra >= 1 — the announced first pass is extra 0), and
+// the attempt keeps counting from the outer row so one real HTTP request
+// maps to one progress row, never zero and never two. emit is false when
+// no row should render: an auxiliary call never pins a base, and a stale
+// base from an earlier request (or a cleared one at the turn boundary)
+// never speaks. Mirrors llm_call_retry_attempt in
+// agent/context_injection_cards.py; the shared table
+// (testdata/labels.json, "llm_call_retry_cases") pins both.
+func LLMCallRetryAttempt(baseRequestID, currentRequestID string, baseAttempt, extra int) (attempt int, emit bool) {
+	if baseAttempt < 1 || extra < 1 {
+		return 0, false
+	}
+	if baseRequestID == "" || baseRequestID != currentRequestID {
+		return 0, false
+	}
+	return baseAttempt + extra, true
+}
+
 // FormatHeading renders one table label with its optional meta detail:
 // "label (detail)". Blank detail renders the bare label, so a producer
 // without a name never renders empty parentheses.
@@ -134,16 +237,6 @@ func FormatKindHeading(kind, label, detail string) string {
 		return strings.Replace(template, "{detail}", detail, 1)
 	}
 	return FormatHeading(label, detail)
-}
-
-// ContinuationHeading labels later chunks of a lone spillover card without
-// making them look like separate injections. Metadata details belong to the
-// primary heading; every other kind shape retains its existing heading.
-func ContinuationHeading(kinds []string, meta map[string]string, defaultHeading string) string {
-	if len(kinds) == 1 && kinds[0] == "spillover" {
-		return SpilloverContinuationLabel
-	}
-	return defaultHeading
 }
 
 // HeadingLines renders the ordered heading lines for an injection payload's
@@ -199,13 +292,39 @@ const (
 	skillInvocationOpen    = `[IMPORTANT: The user has invoked the "`
 )
 
+// splitSenderWrapper peels ONE leading "[label] " sender wrapper — the
+// shared-session attribution prefix the gateway prepends when no trusted
+// Discord block anchors the strip. It mirrors _SENDER_WRAPPER_RE in
+// gateway/context_injection_labels.py and agent/memory_provider.py
+// (^\[[^\]\n]+\] ): the label is non-empty and holds no ']' or newline,
+// and a single space follows the closing bracket.
+func splitSenderWrapper(text string) (string, bool) {
+	if text == "" || text[0] != '[' {
+		return text, false
+	}
+	end := strings.IndexByte(text, ']')
+	if end < 2 || end+1 >= len(text) || text[end+1] != ' ' || strings.Contains(text[:end], "\n") {
+		return text, false
+	}
+	return text[end+2:], true
+}
+
 // ClassifyUserMessage anchors a clean user message to the subsystem that
 // assembled it. Returns ("goal", ""), ("skill", "<skill name>"), or ("", "")
 // for a message the user typed themselves. Goal beats skill ordering: the
 // goal-continuation templates never embed the skill note, so the prefix
-// check is unambiguous. Mirrors classify_user_message_injection.
+// check is unambiguous. The goal anchor matches at the start of the text,
+// or right after exactly ONE leading "[label] " sender wrapper — the
+// shared-session prefix the goal loop's queued continuation picks up. A
+// second wrapper already fails closed: after one peel the remainder must
+// open with the goal prefix itself, so a user's own bracket tags can
+// never misattribute typed text to the goal loop. Mirrors
+// classify_user_message_injection.
 func ClassifyUserMessage(text string) (kind, detail string) {
 	if strings.HasPrefix(text, goalContinuationPrefix) {
+		return "goal", ""
+	}
+	if rest, ok := splitSenderWrapper(text); ok && strings.HasPrefix(rest, goalContinuationPrefix) {
 		return "goal", ""
 	}
 	if i := strings.Index(text, skillInvocationOpen); i >= 0 {

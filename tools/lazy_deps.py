@@ -536,8 +536,8 @@ def ensure(feature: str, *, prompt: bool = True, explicit_update: bool = False) 
             raise FeatureUnavailable(
                 feature, missing,
                 f"unsupported on {managed_by}-managed installs: this build's packages come from {managed_by}, "
-                f"so Hermes cannot install them at runtime. Add the dependencies for {feature!r} via "
-                f"{managed_by} (or run a pip/uv install of Hermes instead).")
+                f"so Mesmer cannot install them at runtime. Add the dependencies for {feature!r} via "
+                f"{managed_by} (or run a pip/uv install of Mesmer instead).")
     for spec in missing:  # belt and braces on top of the allowlist
         if not _spec_is_safe(spec):
             raise FeatureUnavailable(feature, missing, f"refusing to install unsafe spec {spec!r}")
@@ -640,7 +640,8 @@ def refresh_active_features(*, prompt: bool = False) -> dict[str, str]:
 
 
 def restore_features(features: list[str]) -> dict[str, str]:
-    """Restore features captured before a managed-runtime rebuild; opt-out -> "skipped"."""
+    """Restore features captured before a managed-runtime rebuild. A blocked restore reports
+    "failed", not "skipped": a silent skip would drop the user's features after the rebuild."""
     return _refresh_features(features, prompt=False, restoring=True)
 
 

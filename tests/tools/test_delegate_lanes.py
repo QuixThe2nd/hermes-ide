@@ -26,6 +26,14 @@ def workdir(tmp_path):
     directory.mkdir()
     return directory
 
+@pytest.fixture(autouse=True)
+def _finite_session(monkeypatch):
+    """These tests exercise the inline lane chain; the detached dispatch
+    contract lives in test_delegate_work_start_nonblocking.py."""
+    monkeypatch.setattr(
+        "tools.async_delegation._omitted_default_delivery_supported", lambda: False
+    )
+
 
 def _configure(monkeypatch, lanes, omp_config=None, **delegation):
     # Pin the omp binary so the harness probe is host-independent; dispatch
@@ -56,6 +64,26 @@ def test_config_can_override_one_field_without_losing_lane_defaults():
     assert overridden["reviewer"] == "UI reviewer"
     assert overridden["models"] == default["models"]
     assert overridden["soul"] == default["soul"]
+
+
+@pytest.mark.parametrize("text", [
+    "Check every boundary twice. " * 20 + "\nThen report.",
+    "Check every boundary twice. " * 20,
+    "Check inputs and/or outputs. " + "Check every boundary twice. " * 20,
+    "Check inputs and/or outputs. " * 200,
+], ids=["multi-line", "single-line", "slash-near-start", "longer-than-any-path"])
+def test_long_literal_soul_is_returned_unchanged(text):
+    assert specs.soul_path(text) is None
+    assert specs.read_soul(text) == text
+
+
+@pytest.mark.parametrize("missing", [
+    "souls/missing.md",
+    "/".join(["nested" * 10] * 6) + "/missing.md",
+], ids=["short", "long-path-of-valid-names"])
+def test_missing_soul_file_is_an_error(missing):
+    with pytest.raises(FileNotFoundError, match="lane soul file does not exist"):
+        specs.read_soul(missing)
 
 
 @pytest.mark.parametrize("lane_name", LANE_NAMES)
@@ -142,6 +170,7 @@ def test_omp_argv_has_required_flags_model_soul_and_tools(tmp_path):
     assert restored[restored.index("--append-system-prompt") + 1] == "soul.md"
     assert restored[restored.index("--tools") + 1] == "read,grep"
     assert "test-key" not in " ".join(restored)
+    assert "--wait-async" in argv and "--wait-async" in restored
 
 
 def test_omp_run_loads_secret_and_stages_only_declared_mcp(monkeypatch, tmp_path, workdir):
@@ -181,7 +210,11 @@ def test_omp_run_loads_secret_and_stages_only_declared_mcp(monkeypatch, tmp_path
         encoding="utf-8"
     )
     assert not (plain_workdir / ".omp" / "mcp.json").exists()
-    argv, kwargs = invocations[0]
+    # subprocess.run is patched globally here, so ancillary calls (e.g. the
+    # tailscale viewer-URL probe) are recorded too - pick the omp invocation.
+    omp_calls = [(a, k) for a, k in invocations if a and a[0] == "omp"]
+    assert omp_calls, invocations
+    argv, kwargs = omp_calls[0]
     assert "--append-system-prompt" in argv
     assert kwargs["cwd"] == str(workdir)
     assert kwargs["env"]["LITELLM_API_KEY"] == "test-key"
@@ -442,7 +475,7 @@ def _write_profile_config(body):
 
 @pytest.mark.parametrize("config_body", [
     None,
-    "delegation:\n  max_concurrent_children: 3\n",
+    "delegation:\n  max_spawn_depth: 1\n",
     "delegation:\n  lanes: {}\n",
     "delegation:\n  lanes: false\n",
 ], ids=["absent", "delegation-without-lanes", "empty-mapping", "false"])
@@ -547,6 +580,7 @@ def test_existing_harnesses_use_shared_dispatch_and_inject_prompt_material(
 
     def _dispatch(args, **kwargs):
         captured.update(args)
+        captured["_kw"] = kwargs
         # The lane deletes the claude soul temp file once the run returns, so
         # its content must be captured here, at dispatch time.
         if args.get("system_prompt_file"):
@@ -560,7 +594,10 @@ def test_existing_harnesses_use_shared_dispatch_and_inject_prompt_material(
     assert result["success"] is True
     assert captured["backend"] == harness
     assert captured["model"] == "provider/model"
-    assert captured["background"] is False
+    assert "background" not in captured  # not a model-visible arg anymore
+    # The lane pins its inline-receipt contract through the trusted kw
+    # channel, never through model-visible args.
+    assert captured["_kw"]["background"] is False
     assert captured.get("allowed_tools") == (",".join(tools) if tools else None)
     # Soul material is pinned at the harness level via a system prompt
     # file (deleted after the run), not concatenated into the goal.
@@ -1070,6 +1107,10 @@ def test_omp_lane_restores_session_when_log_reports_connection_closed(monkeypatc
     calls = []
 
     def _run(argv, **kwargs):
+        if not argv or argv[0] != config["binary"]:
+            # Ancillary probes (e.g. the tailscale viewer-URL lookup) share the
+            # patched subprocess.run; they are not lane invocations.
+            return _completed(argv, 0)
         calls.append(list(argv))
         live = json.loads((workdir / ".hermes-lane" / "live.json").read_text(encoding="utf-8"))
         session_dir = Path(live["session_dir"])
@@ -1122,6 +1163,10 @@ def test_omp_cooldown_log_does_not_restore_and_still_advances_model_chain(monkey
     calls = []
 
     def _run(argv, **kwargs):
+        if not argv or argv[0] != config["binary"]:
+            # Ancillary probes (e.g. the tailscale viewer-URL lookup) share the
+            # patched subprocess.run; they are not lane invocations.
+            return _completed(argv, 0)
         calls.append(list(argv))
         model = argv[argv.index("--model") + 1]
         if not model.endswith("limited"):

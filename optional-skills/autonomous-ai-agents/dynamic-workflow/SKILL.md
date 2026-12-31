@@ -39,10 +39,8 @@ for serial chains. For a refactor or fix campaign on hermes-agent itself, load
 
 ## Prerequisites
 
-- `delegate_task` available and `delegation.max_concurrent_children` sized for
-  the wave (default 10; the runtime rejects a `tasks=[]` larger than that with a
-  clear error rather than queueing). `delegation.max_spawn_depth >= 2` only if
-  children must fan out themselves.
+- `delegate_task` available. `delegation.max_spawn_depth >= 2` only if children
+  must fan out themselves.
 <!-- no-tmp: ok — explains why a literal /tmp is wrong -->
 - A writable run directory resolved from the terminal environment's temp dir (`$TMPDIR`, else the platform temp dir). Never a literal `/tmp`:
   Termux has no such directory. Use `<tmp>/wf_<name>_<uuid>/`, unique per
@@ -59,7 +57,7 @@ Two layers, split by a real capability boundary:
 | Use for | DETERMINISTIC work: fetch N URLs, parse N files, run N commands, template N outputs, build manifests, merge outputs | LLM-JUDGMENT work: classify, review, decide, write, refute, refactor one unit |
 | Holds | loop, branching, intermediate variables | nothing; one call with `tasks=[...]`, each task its own isolated agent |
 | Tools | the sandbox set above; it can NOT call `delegate_task` | the parent's toolsets, inherited unchanged (no per-task narrowing); children lose `delegate_task`, `clarify`, `memory`, `send_message`, `cronjob_manage` |
-| Concurrency | yours (`ThreadPoolExecutor`, batches) | bounded by `delegation.max_concurrent_children` |
+| Concurrency | yours (`ThreadPoolExecutor`, batches) | every task of the batch at once |
 | Cost | tool calls only | one full agent tree per task; multiplies linearly |
 
 Do the deterministic part in Layer A first, fan out only the irreducibly-LLM
@@ -92,8 +90,8 @@ orchestrator subagent (depth > 0) is synchronous.
 
 1. Decompose into independent units.
 2. Layer A pre-pass writes the manifest.
-3. Size chunks against the limits above; for more tasks than
-   `max_concurrent_children`, issue bounded waves yourself.
+3. Size chunks against the limits above. Every task starts at once, so issue
+   waves yourself when the provider's rate limit or the budget calls for it.
 4. Layer B: one `delegate_task(tasks=[...])`; each task reads its slice, writes
    `<run>/out_<i>.csv`, prints a status word, stops.
 5. End the turn. As result messages arrive, read the files, verify, merge; the
