@@ -45,6 +45,7 @@ _EXCLUDED_DIR_NAMES = SEARCH_PRUNE_DIR_NAMES
 
 _HINT_HEADER = "[Subdirectory context discovered: "
 _LINE_NUMBER = re.compile(r"^\d+\|", re.M)
+_FILE_TEXT_KEYS = {"read_file": "content", "terminal": "output"}  # where a tool's JSON result shows a file's text
 
 
 def _ends(items: Sequence[Any]) -> List[Any]:
@@ -55,16 +56,20 @@ def _ends(items: Sequence[Any]) -> List[Any]:
 
 def _guide_text(content: str, tool_name: Optional[str]) -> str:
     """The guide text one tool result shows the model, normalised for ``Guide.render``; "" when it has none.
-    A ``read_file`` result counts too: the list of skipped sections tells the agent to open them that way."""
+    A guide the agent opened itself counts too: the list of skipped sections tells it to."""
+    shown = ""
+    if key := _FILE_TEXT_KEYS.get(tool_name or ""):
+        try:
+            result, end = json.JSONDecoder().raw_decode(content)
+            shown = result[key].replace("\r", "").removeprefix("\ufeff")
+            content = content[end:]  # a hint appended to this result
+        except (ValueError, KeyError, TypeError, AttributeError):
+            pass
+    if tool_name == "read_file":
+        shown = _LINE_NUMBER.sub("", shown)
     if _HINT_HEADER in content:
-        return f"\n{strip_markers(content)}\n"
-    if tool_name != "read_file" or not re.search(r"\|#{1,6} ", content):
-        return ""
-    try:
-        result, _ = json.JSONDecoder().raw_decode(content)
-        return f"\n{strip_markers(_LINE_NUMBER.sub('', result['content']))}\n"
-    except (ValueError, KeyError, TypeError):
-        return ""
+        shown += f"\n{content}"
+    return f"\n{strip_markers(shown)}\n" if shown else ""
 
 
 _NAV_COMMANDS = frozenset({"cd", "pushd"})

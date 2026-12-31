@@ -310,6 +310,28 @@ def test_section_opened_with_read_file_is_not_loaded_again(workspace, monkeypatc
     assert "CLIENT-RULE" not in chat.read(workspace / "repo/web/app.tsx")
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize("tool", ["read_file", "terminal"])
+def test_opening_the_guide_itself_repeats_none_of_it(workspace, monkeypatch, tool, newline):
+    """The result that shows the guide counts for its own call and, with a hint of another guide behind it, later."""
+    from tools.file_tools import read_file_tool
+    from tools.terminal_tool import terminal_tool
+
+    (workspace / "repo/AGENTS.md").write_text("# Rules\n\nOUTER-RULE\n", encoding="utf-8")
+    area = make_checkout(workspace / "repo/area", "")
+    (area / "AGENTS.md").write_text("\ufeff" + MARKED, encoding="utf-8", newline=newline)
+    run, args = {
+        "read_file": (read_file_tool, {"path": str(area / "AGENTS.md")}),
+        "terminal": (terminal_tool, {"command": f"cat {area}/AGENTS.md"}),
+    }[tool]
+    chat = Chat(workspace, monkeypatch)
+    added = chat.call(tool, args, run(**args))
+    assert "OUTER-RULE" in added and "area/AGENTS.md" not in added
+    assert chat.read(area / "gateway/run.py") == ""
+    chat.fresh_agent()
+    assert chat.read(area / "web/app.tsx") == ""
+
+
 def test_parallel_calls_touching_one_guide_load_it_once(workspace, monkeypatch):
     from tests.agent.test_start_order_gate import _FakeAssistantMsg, _FakeToolCall, _make_agent
 
