@@ -229,32 +229,49 @@ func countAddedLines(ctx context.Context, repo, base, head string) (lineCounts, 
 	if err != nil {
 		return lineCounts{}, fmt.Errorf("no merge-base between %s and %s: %w", base, head, err)
 	}
-	numstat, err := gitOut(ctx, repo, "diff", "--numstat", "--find-renames", mergeBase, headSha)
+	numstat, err := gitOut(ctx, repo, "diff", "--numstat", "-z", "--find-renames", mergeBase, headSha)
 	if err != nil {
 		return lineCounts{}, err
 	}
 	counts := lineCounts{Base: mergeBase, Head: headSha}
-	counts.addNumstat(numstat)
+	if err := counts.addNumstat(numstat); err != nil {
+		return lineCounts{}, err
+	}
 	return counts, nil
 }
 
-// addNumstat accumulates `git diff --numstat` output. Each line is
-// "added<TAB>deleted<TAB>path"; binary files render "-<TAB>-<TAB>path".
-func (c *lineCounts) addNumstat(out string) {
-	for _, line := range strings.Split(out, "\n") {
-		fields := strings.Split(line, "\t")
-		if len(fields) < 3 || fields[0] == "-" {
+// addNumstat accumulates `git diff --numstat -z` output. Each record is
+// "added<TAB>deleted<TAB>path<NUL>", or for a rename
+// "added<TAB>deleted<TAB><NUL>old<NUL>new<NUL>"; binary files render both
+// counts as "-". -z is required: without it git C-quotes unusual paths, so a
+// non-ASCII .py file would end in `.py"` and escape the count.
+func (c *lineCounts) addNumstat(out string) error {
+	records := strings.Split(out, "\x00")
+	for i := 0; i < len(records) && records[i] != ""; i++ {
+		record := records[i]
+		fields := strings.SplitN(record, "\t", 3)
+		if len(fields) != 3 {
+			return fmt.Errorf("unexpected numstat record %q", record)
+		}
+		path := fields[2]
+		if path == "" { // rename: the old and new paths follow
+			if i+2 >= len(records) {
+				return fmt.Errorf("truncated numstat rename record %q", record)
+			}
+			path = records[i+2]
+			i += 2
+		}
+		if fields[0] == "-" {
 			continue // binary diff
 		}
 		n, err := strconv.Atoi(fields[0])
 		if err != nil {
-			continue
+			return fmt.Errorf("unexpected numstat record %q", record)
 		}
 		d, err := strconv.Atoi(fields[1])
 		if err != nil {
-			continue
+			return fmt.Errorf("unexpected numstat record %q", record)
 		}
-		path := bPath(fields[2])
 		if prefix := exemptPrefix(path); prefix != "" {
 			c.ExemptFiles++
 			c.ExemptLines += n
@@ -272,22 +289,7 @@ func (c *lineCounts) addNumstat(out string) {
 			c.Go += n
 		}
 	}
-}
-
-// bPath returns the post-image path of a --numstat path column, which git
-// renders as "old => new" or "{old => new}tail" when renames are detected.
-func bPath(p string) string {
-	const arrow = " => "
-	i := strings.Index(p, arrow)
-	if i < 0 {
-		return p
-	}
-	if open := strings.LastIndex(p[:i], "{"); open >= 0 {
-		if j := strings.Index(p[i:], "}"); j > len(arrow) {
-			return p[:open] + p[i+len(arrow):i+j] + p[i+j+1:]
-		}
-	}
-	return p[i+len(arrow):]
+	return nil
 }
 
 // defaultBaseRef picks the ref the diff is taken against when --base is
