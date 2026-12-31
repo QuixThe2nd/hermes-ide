@@ -36,7 +36,15 @@ def adapter_supports_push(adapter: Any) -> bool:
 
 
 class WakeNotAccepted(RuntimeError):
-    """No adapter admission: retry without treating a healthy chat as dead."""
+    """No adapter admission: retry without treating a healthy chat as dead.
+
+    ``settle_as`` is what the ledger claim of a background result gets: ``defer`` keeps its attempt (not
+    possible yet), ``release`` spends it (maybe never possible, so the attempts bound it), ``drop`` ends it.
+    """
+
+    def __init__(self, reason: str, settle_as: str = "defer"):
+        super().__init__(reason)
+        self.settle_as = settle_as
 
 
 def session_owned_by_profile(config: Any, profile: Optional[str], session_id: Any) -> bool:
@@ -82,8 +90,10 @@ async def admit_internal_event(adapter: Any, event: Any) -> None:
     The public handler return stays unchanged. This receipt means scheduled/queued,
     not model execution, authorization of a later turn, or successful outbound delivery.
     """
-    event._gateway_accepted = False
+    event._gateway_accepted = event._gateway_misrouted = False
     await adapter.handle_message(event)
+    if event._gateway_misrouted:
+        raise WakeNotAccepted("its session key does not match the chat it resolves to", "release")
     if event._gateway_accepted is not True:
         raise WakeNotAccepted("internal wake not accepted by adapter")
 

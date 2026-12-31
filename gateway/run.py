@@ -5125,6 +5125,7 @@ def _parse_session_key(session_key: str) -> "dict | None":
     For group/channel sessions the suffix may be a user_id, not a thread_id, so ``thread_id``
     is omitted. Named profiles are reported as ``profile``; ``main`` keys keep their historical
     shape exactly (no ``profile`` key) so equality assertions on parsed dicts stay stable.
+    Webhook chat ids contain ``:`` themselves, so their whole tail is read (``split_session_key_tail``).
     """
     parts = session_key.split(":")
     if (
@@ -5137,6 +5138,11 @@ def _parse_session_key(session_key: str) -> "dict | None":
             result["profile"] = profile_from_session_key_namespace(parts[1])
         if len(parts) > 5 and parts[3] in {"dm", "thread"}:
             result["thread_id"] = parts[5]
+        if parts[2] == parts[3] == parts[4] == "webhook":
+            from gateway.platforms.webhook import split_session_key_tail
+            result["chat_id"], user_id = split_session_key_tail(":".join(parts[4:]))
+            if user_id:
+                result["user_id"] = user_id
         return result
     return None
 
