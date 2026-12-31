@@ -84,7 +84,8 @@ The idle completion watcher also drains `watch_match` / `watch_disabled`; no use
 required. Notify-off drains these without waking. Transport failures are retried; unavailable
 durable completion owners/transports do not spend delivery attempts. A result whose source derives
 another session key than its row names does: it is offered again until its attempts are used up, then
-dropped. Each drop logs one warning with the delegation id (`WakeNotAccepted.settle_as`).
+dropped. One whose `agent:` key cannot be parsed is dropped at once. Each drop logs one warning with
+the delegation id (`WakeNotAccepted.settle_as`).
 A restored webhook session is known by its key alone, so `_parse_session_key` keeps the whole
 `webhook:{route}:{delivery}` chat id and `WebhookAdapter.prime_routing_cache` rebuilds the reply
 destination from the route configuration before the turn starts. A destination that was rendered from

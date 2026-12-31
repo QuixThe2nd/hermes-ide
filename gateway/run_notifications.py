@@ -1234,6 +1234,8 @@ class GatewayNotificationsMixin:
                     raw_sid,
                 )
                 return False
+            if raise_not_accepted:
+                raise WakeNotAccepted("it has no routing metadata", "drop")
             logger.warning(
                 "Dropping watch notification with no routing metadata for process %s",
                 evt.get("session_id", "unknown"),
@@ -1437,7 +1439,10 @@ class GatewayNotificationsMixin:
             if adapter is not None and adapter_supports_push(adapter):
                 return False
         if adapter is None:
-            return False
+            # Malformed for good, not an unavailable owner: go on, so that the injection ends it.
+            from gateway.run import _parse_session_key
+            session_key = str(evt.get("session_key") or "")
+            return source is None and session_key.startswith("agent:") and _parse_session_key(session_key) is None
         if not adapter_supports_push(adapter):
             ensure = getattr(adapter, "_ensure_session_db", None)
             try:

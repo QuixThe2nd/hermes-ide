@@ -124,6 +124,17 @@ async def test_unavailable_raw_route_is_quiet_without_hiding_invalid_routes(tmp_
 
 
 @pytest.mark.asyncio
+async def test_result_with_a_broken_session_key_ends_with_one_warning(caplog):
+    runner = GatewayRunner(GatewayConfig())
+    runner.adapters = {}
+    evt = pending("agent:broken", "broken-key")
+    assert await runner._deliver_async_delegation_group([evt]) is None
+    assert await runner._deliver_async_delegation_group([evt]) is None
+    assert delegation.get_durable_delegation("broken-key")["delivery_state"] == "dropped"
+    assert len([r for r in caplog.records if r.levelno >= logging.WARNING and "broken-key" in r.getMessage()]) == 1
+
+
+@pytest.mark.asyncio
 async def test_misrouted_result_spends_its_attempts_and_its_interim_notice_ends_at_once():
     """The key names a participant that nothing else records, so its source derives the shared chat."""
     runner = GatewayRunner(GatewayConfig())
