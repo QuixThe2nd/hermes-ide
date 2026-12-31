@@ -20,6 +20,7 @@ from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import (
     MessageEvent, ProcessingOutcome, awaits_turn, is_pending_edit, settle_replay_completion, turn_constraint)
+from gateway.session_route import is_routed
 from hermes_constants import get_default_hermes_root, get_hermes_home
 from plugins.platforms.discord.hub import default_socket_path
 
@@ -110,7 +111,7 @@ class HubControlClientMixin:
 
 class HubOverlapClientMixin(HubControlClientMixin):
     """Client half of the instant-overlap hub protocol, shared by hub-attached
-    adapters (Discord, browser sidebar).
+    adapters (Discord, Matrix, browser sidebar).
 
     Owns the session-ownership release fence, hub-parked event handoff, hub
     event admission, and the overlap-successor lifecycle (spawn, readiness
@@ -146,6 +147,7 @@ class HubOverlapClientMixin(HubControlClientMixin):
             # keys on it so a stale session-version cache cannot wedge routing.
             event._hub_version = int(version) if version is not None else None
             event._hub_delivered = True
+            event._hub_session_key = session_key
             event._hub_handoffs = list(record.get(self._hub_version_handoff_field) or [])
             # Restart-resume (router-set, owner-change turn only): the gateway
             # turns this into an ephemeral per-turn system note.
@@ -159,8 +161,10 @@ class HubOverlapClientMixin(HubControlClientMixin):
             self._decorate_hub_event(event, record)
             await self.handle_message(event)
             accepted = bool(getattr(event, "_gateway_accepted", False))
-            if is_pending_edit(event):  # no turn took the delivery, so nothing else releases the session
+            if is_pending_edit(event):  # no turn took the delivery, so nothing else releases its sessions
                 self._release_if_idle(session_key)
+                if is_routed(event.source):
+                    self._release_if_idle(self._event_session_key(event))
         except Exception:
             logger.exception("[%s] Could not admit %s event", self.name, self._hub_label)
         # Admission is the receipt: once this generation has durably taken the
@@ -173,19 +177,44 @@ class HubOverlapClientMixin(HubControlClientMixin):
     def _decorate_hub_event(self, event: MessageEvent, record: Dict[str, Any]) -> None:
         """Stamp platform-specific metadata onto a hub-delivered event."""
 
+    async def _route_event(self, event: MessageEvent) -> bool:
+        """Tell the hub which session a routed event runs in.
+
+        The hub delivers by the chat of an event, so it cannot know that. Claiming the session makes
+        every chat of it meet in the gateway that runs it: an event that landed elsewhere goes there.
+        """
+        delivered = getattr(event, "_hub_session_key", "") or self._event_session_key(event)
+        await super()._route_event(event)
+        session_key = self._event_session_key(event)
+        if not is_routed(event.source) or session_key == delivered:
+            return True
+        try:
+            claim = await self._call("register", {"session_key": session_key})
+        except (ConnectionError, OSError, RuntimeError) as exc:
+            # Still ours to run: the session's lease keeps a second gateway out.
+            logger.warning("[%s] %s did not register %s: %s", self.name, self._hub_label, session_key, exc)
+            return True
+        owner = claim["owner"]
+        if owner == self._generation_id:
+            self._session_versions[session_key] = int(claim["version"])
+        elif callable(getattr(event, "_gateway_replay_completion", None)):
+            return False  # process-local: its durable owner keeps the claim
+        # An owner that already handed the event on is closing; the lease makes this turn wait for it.
+        elif owner not in (getattr(event, "_hub_handoffs", None) or ()) and await self.handoff_event(event, delivered):
+            return False
+        self._release_if_idle(delivered)
+        return True
+
+    def _release_if_idle(self, session_key: str) -> None:
+        if not any(session_key in held for held in (
+                self._active_sessions, self._pending_messages, self._session_tasks)):
+            self._schedule_ownership_release(session_key)
+
     def _schedule_ownership_release(self, session_key: str) -> None:
         version = self._session_versions.get(session_key, 0)
         task = asyncio.create_task(self._release_ownership(session_key, version))
         self._release_tasks.add(task)
         task.add_done_callback(self._release_tasks.discard)
-
-    def _release_if_idle(self, session_key: str) -> None:
-        if (
-            session_key not in self._active_sessions
-            and session_key not in self._pending_messages
-            and session_key not in self._session_tasks
-        ):
-            self._schedule_ownership_release(session_key)
 
     async def claim_session(self, session_key: str) -> bool:
         """Own the session before starting work in it that no delivery carried."""
@@ -240,6 +269,8 @@ class HubOverlapClientMixin(HubControlClientMixin):
             return False
 
         try:
+            # The hub knows the event by the key it delivered it under, not by the session it runs in.
+            session_key = getattr(event, "_hub_session_key", "") or session_key
             record = serialize_drain_event(session_key, event)
             handoffs = list(getattr(event, "_hub_handoffs", None) or [])
             if handoffs:
@@ -372,18 +403,14 @@ class HubOverlapClientMixin(HubControlClientMixin):
         return pid
 
 
-class DiscordHubClientAdapter(HubOverlapClientMixin, BasePlatformAdapter):
-    """Attach to Discord's shared hub; never open a token websocket locally."""
+class HubSocketClientMixin(HubOverlapClientMixin):
+    """The connection of a gateway generation to the installation hub, shared by the Discord and
+    Matrix clients: requests and their replies, what the hub sends unasked, and claiming the turns
+    that start here. The browser sidebar brings its own socket and uses only the parent class.
+    """
 
-    MAX_MESSAGE_LENGTH = 2000
-    _SPLIT_THRESHOLD = 1900
-    MAX_SPLIT_MESSAGES = 8
-    supports_code_blocks = True
-    splits_long_messages = True
-    _delegation_typing_enabled = True
-
-    def __init__(self, config: PlatformConfig):
-        super().__init__(config, Platform.DISCORD)
+    def __init__(self, *args: Any, **kwargs: Any):
+        super().__init__(*args, **kwargs)
         self._reader: Optional[asyncio.StreamReader] = None
         self._writer: Optional[asyncio.StreamWriter] = None
         self._read_task: Optional[asyncio.Task] = None
@@ -397,11 +424,6 @@ class DiscordHubClientAdapter(HubOverlapClientMixin, BasePlatformAdapter):
         self._inbound_tasks: set[asyncio.Task] = set()
         self._overlap_successor_ready = False
         self._session_versions: Dict[str, int] = {}
-        self._picker_callbacks: Dict[str, Any] = {}
-
-    def format_message(self, content: str) -> str:
-        from gateway.platforms.helpers import convert_table_to_bullets
-        return convert_table_to_bullets(content) if content else content
 
     async def _open_socket(self) -> None:
         try:
@@ -464,6 +486,200 @@ class DiscordHubClientAdapter(HubOverlapClientMixin, BasePlatformAdapter):
             await asyncio.sleep(0.1)
         logger.error("Discord hub did not create %s", self._socket_path)
         return False
+
+    async def disconnect(self) -> None:
+        self._running = False
+        self._overlap_successor_ready = False
+        if self._release_tasks:
+            await asyncio.gather(*list(self._release_tasks), return_exceptions=True)
+        await self._close_socket()
+        logger.info("[%s] Detached from %s", self.name, self._hub_label)
+
+    async def _close_socket(self) -> None:
+        task, self._read_task = self._read_task, None
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        writer, self._writer = self._writer, None
+        self._reader = None
+        if writer is not None:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+        for future in self._requests.values():
+            if not future.done():
+                future.set_exception(ConnectionError(f"{self._hub_label} connection closed"))
+        self._requests.clear()
+
+    async def _call(self, method: str, params: Optional[Dict[str, Any]] = None) -> Any:
+        if self._writer is None:
+            raise ConnectionError(f"{self._hub_label} is not attached")
+        request_id = uuid.uuid4().hex
+        future = asyncio.get_running_loop().create_future()
+        self._requests[request_id] = future
+        payload = {"id": request_id, "method": method, "params": params or {}}
+        try:
+            async with self._write_lock:
+                self._writer.write((json.dumps(payload, separators=(",", ":")) + "\n").encode())
+                await self._writer.drain()
+            return await future
+        finally:
+            self._requests.pop(request_id, None)
+
+    async def _read_loop(self) -> None:
+        try:
+            while self._reader is not None:
+                line = await self._reader.readline()
+                if not line:
+                    break
+                message = json.loads(line)
+                request_id = message.get("id")
+                if request_id in self._requests:
+                    future = self._requests[request_id]
+                    if not future.done():
+                        if message.get("error"):
+                            future.set_exception(RuntimeError(message["error"]))
+                        else:
+                            future.set_result(message.get("result"))
+                elif message.get("type") in ("event", "edit"):  # an older gateway drops an edit instead of running it
+                    task = asyncio.create_task(self._receive_event(message))
+                    self._inbound_tasks.add(task)
+                    task.add_done_callback(self._inbound_tasks.discard)
+                elif message.get("type") == "control":
+                    task = asyncio.create_task(self._receive_control(message))
+                    self._inbound_tasks.add(task)
+                    task.add_done_callback(self._inbound_tasks.discard)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if self._running:
+                logger.error("[%s] %s receive loop failed: %s", self.name, self._hub_label, exc)
+        finally:
+            unexpected = self._running
+            self._running = False
+            self._overlap_successor_ready = False
+            self._on_hub_connection_lost()
+            if unexpected:
+                self._set_fatal_error(
+                    f"{self.platform.value}_hub_disconnected", f"{self._hub_label} connection closed",
+                    retryable=True)
+                try:
+                    await self._notify_fatal_error()
+                except Exception:
+                    logger.exception("[%s] Could not report %s disconnect", self.name, self._hub_label)
+
+    def _on_hub_connection_lost(self) -> None:
+        """Drop what only worked over the connection that just ended."""
+
+    async def handle_message(self, event: MessageEvent) -> None:
+        """Claim locally-started turns through the same hub routing path as inbound events."""
+        if getattr(event, "_hub_delivered", False) is True:
+            await super().handle_message(event)
+            return
+        from gateway.run_drain_queue import serialize_drain_event
+
+        event._gateway_accepted = False
+        try:
+            session_key = self._event_session_key(event)
+            registration = await self._call("register", {"session_key": session_key})
+            if not isinstance(registration, dict):
+                return
+            owner = registration.get("owner")
+            if owner != self._generation_id:
+                # A replay's completion callback never crosses the hub: the routing receipt settles
+                # it here. Without one the event is declined and its durable owner keeps the claim.
+                # A background result goes only from a stopping gateway to its successor, never back.
+                if owner and not turn_constraint(event, "local_only") and (
+                        not awaits_turn(event) or getattr(self.gateway_runner, "_draining", False)):
+                    record = serialize_drain_event(session_key, event)
+                    generation = await self._call("route", {
+                        "session_key": session_key,
+                        "record": record,
+                    })
+                    event._gateway_accepted = generation is not None
+                    if event._gateway_accepted:
+                        settle_replay_completion(event, ProcessingOutcome.SUCCESS)
+                return
+            version = registration.get("version")
+            if version is None:
+                return
+            self._session_versions[session_key] = int(version)
+            await super().handle_message(event)
+            if (
+                not event._gateway_accepted
+                and session_key not in self._active_sessions
+                and session_key not in self._pending_messages
+                and session_key not in self._session_tasks
+            ):
+                await self._release_ownership(session_key, int(version))
+        except (ConnectionError, OSError, RuntimeError, ValueError) as exc:
+            logger.error(
+                "[%s] Could not route locally-started %s turn: %s",
+                self.name, self._hub_label, exc,
+            )
+
+    async def _rpc(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        return await self._call("rpc", {
+            "token_key": self._token_key,
+            "method": method, "args": list(args), "kwargs": kwargs,
+        })
+
+    @staticmethod
+    def _value(data: Any) -> Any:
+        return data.get("value") if isinstance(data, dict) and set(data) == {"value"} else data
+
+    def _sync_rpc(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        """Answer a synchronous adapter query without driving the attached event loop reentrantly."""
+        payload = {
+            "id": uuid.uuid4().hex,
+            "method": "sync_rpc",
+            "params": {
+                "token_key": self._token_key,
+                "method": method,
+                "platform": self.platform.value,
+                "args": list(args),
+                "kwargs": kwargs,
+            },
+        }
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(5.0)
+            connection.connect(str(self._socket_path))
+            connection.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode())
+            with connection.makefile("rb") as reader:
+                line = reader.readline()
+        if not line:
+            raise ConnectionError(f"{self._hub_label} closed the synchronous RPC connection")
+        response = json.loads(line)
+        if response.get("error"):
+            raise RuntimeError(response["error"])
+        return response.get("result")
+
+    @staticmethod
+    def _send_result(data: Dict[str, Any]) -> SendResult:
+        values = dict(data)
+        if "continuation_message_ids" in values:
+            values["continuation_message_ids"] = tuple(values["continuation_message_ids"] or ())
+        return SendResult(**values)
+
+
+class DiscordHubClientAdapter(HubSocketClientMixin, BasePlatformAdapter):
+    """Attach to Discord's shared hub; never open a token websocket locally."""
+
+    MAX_MESSAGE_LENGTH = 2000
+    _SPLIT_THRESHOLD = 1900
+    MAX_SPLIT_MESSAGES = 8
+    supports_code_blocks = True
+    splits_long_messages = True
+    _delegation_typing_enabled = True
+
+    def __init__(self, config: PlatformConfig):
+        super().__init__(config, Platform.DISCORD)
+        self._picker_callbacks: Dict[str, Any] = {}
+
+    def format_message(self, content: str) -> str:
+        from gateway.platforms.helpers import convert_table_to_bullets
+        return convert_table_to_bullets(content) if content else content
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         self._overlap_successor_ready = False
@@ -533,133 +749,8 @@ class DiscordHubClientAdapter(HubOverlapClientMixin, BasePlatformAdapter):
             await self._close_socket()
             return False
 
-    async def disconnect(self) -> None:
-        self._running = False
-        self._overlap_successor_ready = False
-        if self._release_tasks:
-            await asyncio.gather(*list(self._release_tasks), return_exceptions=True)
-        await self._close_socket()
-        logger.info("[%s] Detached from Discord hub", self.name)
-
-    async def _close_socket(self) -> None:
-        task, self._read_task = self._read_task, None
-        if task is not None and task is not asyncio.current_task():
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
-        writer, self._writer = self._writer, None
-        self._reader = None
-        if writer is not None:
-            writer.close()
-            with contextlib.suppress(Exception):
-                await writer.wait_closed()
-        for future in self._requests.values():
-            if not future.done():
-                future.set_exception(ConnectionError("Discord hub connection closed"))
-        self._requests.clear()
-
-    async def _call(self, method: str, params: Optional[Dict[str, Any]] = None) -> Any:
-        if self._writer is None:
-            raise ConnectionError("Discord hub is not attached")
-        request_id = uuid.uuid4().hex
-        future = asyncio.get_running_loop().create_future()
-        self._requests[request_id] = future
-        payload = {"id": request_id, "method": method, "params": params or {}}
-        try:
-            async with self._write_lock:
-                self._writer.write((json.dumps(payload, separators=(",", ":")) + "\n").encode())
-                await self._writer.drain()
-            return await future
-        finally:
-            self._requests.pop(request_id, None)
-
-    async def _read_loop(self) -> None:
-        try:
-            while self._reader is not None:
-                line = await self._reader.readline()
-                if not line:
-                    break
-                message = json.loads(line)
-                request_id = message.get("id")
-                if request_id in self._requests:
-                    future = self._requests[request_id]
-                    if not future.done():
-                        if message.get("error"):
-                            future.set_exception(RuntimeError(message["error"]))
-                        else:
-                            future.set_result(message.get("result"))
-                elif message.get("type") in ("event", "edit"):  # an older gateway drops an edit instead of running it
-                    task = asyncio.create_task(self._receive_event(message))
-                    self._inbound_tasks.add(task)
-                    task.add_done_callback(self._inbound_tasks.discard)
-                elif message.get("type") == "control":
-                    task = asyncio.create_task(self._receive_control(message))
-                    self._inbound_tasks.add(task)
-                    task.add_done_callback(self._inbound_tasks.discard)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            if self._running:
-                logger.error("[%s] Discord hub receive loop failed: %s", self.name, exc)
-        finally:
-            unexpected = self._running
-            self._running = False
-            self._overlap_successor_ready = False
-            self._picker_callbacks.clear()
-            if unexpected:
-                self._set_fatal_error(
-                    "discord_hub_disconnected", "Discord hub connection closed", retryable=True)
-                try:
-                    await self._notify_fatal_error()
-                except Exception:
-                    logger.exception("[%s] Could not report Discord hub disconnect", self.name)
-
-    async def handle_message(self, event: MessageEvent) -> None:
-        """Claim locally-started turns through the same hub routing path as inbound events."""
-        if getattr(event, "_hub_delivered", False) is True:
-            await super().handle_message(event)
-            return
-        from gateway.run_drain_queue import serialize_drain_event
-
-        event._gateway_accepted = False
-        try:
-            session_key = self._event_session_key(event)
-            registration = await self._call("register", {"session_key": session_key})
-            if not isinstance(registration, dict):
-                return
-            owner = registration.get("owner")
-            if owner != self._generation_id:
-                # A replay's completion callback never crosses the hub: the routing receipt settles
-                # it here. Without one the event is declined and its durable owner keeps the claim.
-                # A background result goes only from a stopping gateway to its successor, never back.
-                if owner and not turn_constraint(event, "local_only") and (
-                        not awaits_turn(event) or getattr(self.gateway_runner, "_draining", False)):
-                    record = serialize_drain_event(session_key, event)
-                    generation = await self._call("route", {
-                        "session_key": session_key,
-                        "record": record,
-                    })
-                    event._gateway_accepted = generation is not None
-                    if event._gateway_accepted:
-                        settle_replay_completion(event, ProcessingOutcome.SUCCESS)
-                return
-            version = registration.get("version")
-            if version is None:
-                return
-            self._session_versions[session_key] = int(version)
-            await super().handle_message(event)
-            if (
-                not event._gateway_accepted
-                and session_key not in self._active_sessions
-                and session_key not in self._pending_messages
-                and session_key not in self._session_tasks
-            ):
-                await self._release_ownership(session_key, int(version))
-        except (ConnectionError, OSError, RuntimeError, ValueError) as exc:
-            logger.error(
-                "[%s] Could not route locally-started Discord turn: %s",
-                self.name, exc,
-            )
+    def _on_hub_connection_lost(self) -> None:
+        self._picker_callbacks.clear()
 
     def _decorate_hub_event(self, event: MessageEvent, record: Dict[str, Any]) -> None:
         event.raw_message = {
@@ -682,42 +773,6 @@ class DiscordHubClientAdapter(HubOverlapClientMixin, BasePlatformAdapter):
             raise RuntimeError("Discord picker is no longer available")
         result = callback(*(params.get("args") or []))
         return await result if inspect.isawaitable(result) else result
-
-    async def _rpc(self, method: str, *args: Any, **kwargs: Any) -> Any:
-        return await self._call("rpc", {
-            "token_key": self._token_key,
-            "method": method, "args": list(args), "kwargs": kwargs,
-        })
-
-    @staticmethod
-    def _value(data: Any) -> Any:
-        return data.get("value") if isinstance(data, dict) and set(data) == {"value"} else data
-
-    def _sync_rpc(self, method: str, *args: Any, platform: str = "discord", **kwargs: Any) -> Any:
-        """Answer a synchronous adapter query without driving the attached event loop reentrantly."""
-        payload = {
-            "id": uuid.uuid4().hex,
-            "method": "sync_rpc",
-            "params": {
-                "token_key": self._token_key,
-                "method": method,
-                "platform": platform,
-                "args": list(args),
-                "kwargs": kwargs,
-            },
-        }
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-            connection.settimeout(5.0)
-            connection.connect(str(self._socket_path))
-            connection.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode())
-            with connection.makefile("rb") as reader:
-                line = reader.readline()
-        if not line:
-            raise ConnectionError("Discord hub closed the synchronous RPC connection")
-        response = json.loads(line)
-        if response.get("error"):
-            raise RuntimeError(response["error"])
-        return response.get("result")
 
     def get_bot_display_name(self, *, chat_id: Optional[str] = None,
                              guild_id: Optional[str] = None) -> Optional[str]:
@@ -745,13 +800,6 @@ class DiscordHubClientAdapter(HubOverlapClientMixin, BasePlatformAdapter):
     def claim_startup_resume_inbound(self, message_id: str, source) -> None:
         source_data = source.to_dict() if hasattr(source, "to_dict") else source
         self._sync_rpc("claim_startup_resume_inbound", str(message_id), source_data)
-
-    @staticmethod
-    def _send_result(data: Dict[str, Any]) -> SendResult:
-        values = dict(data)
-        if "continuation_message_ids" in values:
-            values["continuation_message_ids"] = tuple(values["continuation_message_ids"] or ())
-        return SendResult(**values)
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
                    metadata: Optional[Dict[str, Any]] = None) -> SendResult:

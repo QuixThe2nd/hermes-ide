@@ -213,7 +213,12 @@ verify a fleet.
   `authz_mixin.py::_restored_source`, which re-pins a `RoutingIdentity(transport=None)` via
   `session_identity.restore_identity`; `_delivery_adapter_for` then delivers through that bot's
   adapter or nothing (never the default bot by heuristic). Rows without the column (pre-PR-5)
-  keep the `_is_shared_bot_satellite` fallback. The durable comeback markers carry the same
+  keep the `_is_shared_bot_satellite` fallback until a message whose receiving bot is known arrives
+  in that chat: `get_or_create_session` then records the bot in the entry, unless the session's own
+  `sessions` row names another (`session_identity.transport_to_learn`). `session_route.py` hands a
+  message to another chat's session only if every bot the entry and the row name is the one that
+  received it; if they name none it is unknown and refused, never derived from `origin.profile` or
+  the key namespace. The durable comeback markers carry the same
   contract across the process boundary: `.restart_notify.json` and the `.shutdown_notify.json`
   warn/comeback pair persist the receiving bot as `transport_profile` next to the runtime
   `profile` (the ⚠️ pass warns and dedupes per `(platform, chat, thread, transport_profile)`),

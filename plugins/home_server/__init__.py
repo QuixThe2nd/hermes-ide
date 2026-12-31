@@ -1,15 +1,17 @@
-"""Home Server plugin — Discord Home Server provisioning and sync.
+"""Home Server plugin — Discord Home Server provisioning, sync, tracked tasks.
 
-Deliberately registers no model tool and no plugin slash command: provisioning
-is driven by the gateway's ``/sethomeserver`` (see
-``gateway/slash_commands.py``) and re-sync by ``sync_if_due`` below, reachable
-from gateway connect or cron via ``run.py``. Adding a core tool for this would
-put a rarely-used schema on every API call for no benefit.
+Provisioning is driven by the gateway's ``/sethomeserver`` (see
+``gateway/slash_commands.py``) and re-sync by ``sync_if_due`` below. The
+plugin also registers the ``track_task`` tool (schema cost is paid only on
+sessions where the plugin toolset is enabled), the background tasks tick on
+``on_gateway_start``, and a system-prompt section pointing the model at
+``track_task`` when a tasks channel exists.
 """
 
 from __future__ import annotations
 
-from plugins.fallback_watch import register
+from typing import Any
+
 from plugins.home_server.core import (  # noqa: F401  (re-exported entry points)
     HomeServerError,
     is_configured,
@@ -17,3 +19,9 @@ from plugins.home_server.core import (  # noqa: F401  (re-exported entry points)
     should_sync,
     sync_if_due,
 )
+
+
+def register(ctx: Any) -> None:
+    from plugins.home_server import tasks as _tasks
+
+    _tasks.register(ctx)

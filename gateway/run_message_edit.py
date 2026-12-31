@@ -11,11 +11,13 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from gateway.edit_rollback import (
-    CONFIRM_TITLE, Edit, Row, Running, author_of, changed_text, confirm_text, decide, explain_text, failed_text,
-    hands_over, newer, refuses, removed, replace_waiting, retried, rollback, stored_row, take, undone,
+    CONFIRM_TITLE, Decision, Edit, Row, Running, author_of, changed_text, confirm_text, decide, explain_text,
+    failed_text, hands_over, newer, refuses, removed, replace_waiting, retried, rollback, stored_row, take, undone,
 )
 from gateway.platforms.event import MessageEvent
 from gateway.run_shutdown import _log_suppressed
+from gateway.session_identity import transport_profile_of
+from gateway.session_route import runs_elsewhere
 
 logger = logging.getLogger(__name__)
 
@@ -69,9 +71,12 @@ def _row(message: Dict[str, Any], active: bool) -> Row:
 
 
 def _read_rows(store: Any, session_id: str) -> Tuple[str, List[Row]]:
-    """The conversation's rows, oldest first, with those a summary replaced; rewound rows are gone."""
     session_id = store._follow_reroutes(session_id)
-    db = store._db_for_session_id(session_id)
+    return _rows_in(store._db_for_session_id(session_id), session_id)
+
+
+def _rows_in(db: Any, session_id: str) -> Tuple[str, List[Row]]:
+    """The conversation's rows, oldest first, with those a summary replaced; rewound rows are gone."""
     tip = db.get_compression_tip(session_id) or session_id
     return tip, [
         _row(message, bool(message["active"]) and part == tip)
@@ -105,10 +110,9 @@ class _EditedSession:
 
     def running(self) -> Tuple[Optional[Running], str]:
         """The reply in progress and a name for its turn; None and "" when the session is idle."""
-        turn, guard = self.state.turn, self.adapter._active_sessions.get(self.key)
+        turn, guard, event = self.state.turn, self.adapter._active_sessions.get(self.key), self.turn_event()
         if turn.agent is None and guard is None:
             return None, ""
-        event = turn.event or getattr(guard, "event", None)
         tools = bool(getattr(turn.agent, "_current_tool", None))
         if event is None or event.internal:
             resumed = event.ledger_message_id if event and self.event.edit_recovered else None
@@ -116,16 +120,26 @@ class _EditedSession:
         return Running(str(event.message_id or ""), message_digests(event), dict(turn.steered_messages),
                        author_of(event), tools), str(event.edit_id or event.message_id or event.timestamp)
 
+    def turn_event(self) -> Optional[MessageEvent]:
+        return self.state.turn.event or getattr(self.adapter._active_sessions.get(self.key), "event", None)
+
     def replying(self) -> bool:
         """Whether only this process can stop the session's reply."""
         return self.state.turn.agent is not None or any(
             not worker.finished() for worker in self.state.persistent.turn_workers)
 
     def replace_queued(self) -> Optional[bool]:
-        for waiting in (self.adapter._pending_messages.get(self.key), *self.state.conversation.queued_events):
-            replaced = replace_waiting(waiting, self.event) if waiting else None
-            if replaced is not None:
-                return replaced
+        """Swap the text where it waits, which can be the queue of the session another chat is routed to."""
+        pending, states, receiver = (
+            self.adapter._pending_messages, self.runner._sessions_map(), transport_profile_of(self.event.source))
+        for lane in dict.fromkeys((self.key, *pending, *states)):
+            queued = states[lane].conversation.queued_events if lane in states else ()
+            for waiting in (pending.get(lane), *queued):
+                if waiting is None or lane != self.key and transport_profile_of(waiting.source) != receiver:
+                    continue
+                replaced = replace_waiting(waiting, self.event)
+                if replaced is not None:
+                    return replaced
         return None
 
     async def load(self) -> List[Row]:
@@ -235,8 +249,6 @@ class _EditedSession:
 
     async def _hand_back(self) -> None:
         if await self._reply_ended(float("inf")):
-            if head := self.adapter._pending_messages.get(self.key):
-                head._gateway_queue_head = True
             await self.adapter._drain_pending_after_session_command(self.key, self.guard)
 
     def spawn(self, work: Any) -> None:
@@ -300,18 +312,21 @@ class GatewayMessageEditMixin:
         if replaced is not None:
             return None if replaced else await session.say(explain_text("merged"))
         unanswered = event.edit_recovered and not await session.adapter.message_answered(event.message_id)
-        entry = self.session_store.lookup_by_session_key(key)
-        rows = await session.load() if entry and not entry.suspended else None
-        if rows is None or self.session_store._is_session_ended_in_db(session.tip):
-            return await session.run_as_message() if unanswered else None
         edit = Edit(event.message_id, event.source.user_id or "", event.message_parts[0][1], event.text, unanswered)
+        entry = self.session_store.lookup_by_session_key(key)
+        rows = await session.load() if entry and not entry.suspended else []
+        gone = not entry or entry.suspended or self.session_store._is_session_ended_in_db(session.tip)
+        if gone and unanswered:
+            return await session.run_as_message()
         running, session.turn = session.running()
-        decision = decide(edit, rows, running)
+        decision = Decision("ignore") if gone else decide(edit, rows, running)
         if confirmed is not None and (session.state.persistent.edits[event.message_id] != event.edit_id
                                       or confirmed.changed(rows, decision, session.turn)):
             return await session.say(changed_text(False))
         if decision.action == "ignore":
-            return None
+            if not await self._taken_elsewhere(edit, session, rows, running):
+                return None
+            decision = Decision("explain", "elsewhere")
         if decision.action == "run":
             return await session.run_as_message()
         if event.edit_recovered and decision.action in ("explain", "confirm"):
@@ -339,6 +354,33 @@ class GatewayMessageEditMixin:
             message=confirm_text(decision.later, decision.tools), user_id=event.source.user_id)
         if unsent:
             await session.say(unsent)
+
+    async def _taken_elsewhere(
+            self, edit: Edit, session: _EditedSession, rows: List[Row], running: Optional[Running]) -> bool:
+        """Whether another session took the message, and the edit would have counted there. A message in a
+        thread can go to another chat's session, and where it goes can change before it is edited."""
+        source, message_id = session.event.source, edit.message_id
+        if not source.thread_id or running and running.holds(message_id) or any(
+                row.holds(message_id) or message_id in row.steered for row in rows):
+            return False
+        receiver = transport_profile_of(source)  # another bot in the thread sees the same message ids
+        for lane in self._sessions_map().keys() - {session.key}:
+            other = _EditedSession(self, session.event, lane)
+            turn = other.turn_event()
+            if (turn and transport_profile_of(turn.source) == receiver
+                    and decide(edit, [], other.running()[0]).action != "ignore"):
+                return True
+        db = self.session_store._db_for_key(session.key)
+
+        def stored() -> bool:
+            for found in db.sessions_with_platform_message_id(message_id):
+                # An earlier session of this same chat took it: the author has left that one behind.
+                left_behind = found["session_key"] == session.key and not runs_elsewhere(source)
+                if not left_behind and (not receiver or found["transport_profile"] in (None, receiver)):
+                    return decide(edit, _rows_in(db, found["id"])[1], None).action != "ignore"
+            return False
+
+        return await asyncio.to_thread(stored)
 
     async def _run_confirmed_edit(self, event: MessageEvent, session: _EditedSession, answering: Any) -> None:
         if answering is session.adapter._session_tasks.get(session.key):

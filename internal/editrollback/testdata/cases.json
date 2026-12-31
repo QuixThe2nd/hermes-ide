@@ -720,6 +720,7 @@
   "explain_texts": [
     {"reason": "compacted", "text": "Your edit was not applied: that message is now part of a summary, so the conversation cannot be rolled back to it. Nothing was changed."},
     {"reason": "merged", "text": "Your edit was not applied: that message was handled together with others, so the conversation cannot be rolled back to it. Nothing was changed."},
-    {"reason": "steered", "text": "Your edit was not applied: that message was added to a reply already in progress, so the conversation cannot be rolled back to it. Nothing was changed."}
+    {"reason": "steered", "text": "Your edit was not applied: that message was added to a reply already in progress, so the conversation cannot be rolled back to it. Nothing was changed."},
+    {"reason": "elsewhere", "text": "Your edit was not applied: that message was handled by another session, so the conversation cannot be rolled back to it. Nothing was changed."}
   ]
 }

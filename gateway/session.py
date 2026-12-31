@@ -41,7 +41,8 @@ from .whatsapp_identity import (
     canonical_whatsapp_identifier,
     normalize_whatsapp_identifier,  # noqa: F401 - re-exported for gateway.session callers
 )
-from gateway.session_identity import transport_profile_of
+from gateway.session_identity import transport_profile_of, transport_to_learn
+from gateway.session_route import SessionRoute, home_source, runs_elsewhere
 from utils import atomic_replace
 
 # Session keys/ids flow into filesystem paths downstream (e.g.
@@ -190,6 +191,12 @@ class SessionSource:
     # forge it across the wire or have it restored from persistence.
     delivered_via_upstream_relay: bool = False
 
+    # The message is handled by a session of its sender's own in a shared thread
+    # (gateway/session_route.py). Persisted, so the thread's other participants stay out of it.
+    participant_session: bool = False
+    # Which session handles this message, when a plugin decided that. Never persisted.
+    route: Optional[SessionRoute] = field(default=None, repr=False, compare=False)
+
     def __post_init__(self) -> None:
         # D-Q2.5 dual-field reconciliation: `scope_id` is canonical, `guild_id`
         # is the deprecated alias. Mirror whichever was provided onto the other
@@ -258,6 +265,8 @@ class SessionSource:
             d["prospective_thread_id"] = self.prospective_thread_id
         if self.bot_display_name:
             d["bot_display_name"] = self.bot_display_name
+        if self.participant_session:
+            d["participant_session"] = True
         return d
 
     @classmethod
@@ -283,6 +292,7 @@ class SessionSource:
             auto_thread_initial_name=data.get("auto_thread_initial_name"),
             prospective_thread_id=data.get("prospective_thread_id"),
             bot_display_name=data.get("bot_display_name"),
+            participant_session=bool(data.get("participant_session", False)),
         )
     
 
@@ -1007,6 +1017,20 @@ def build_channel_continuity_note(
     )
 
 
+def has_participant_session(source: Any) -> bool:
+    """Whether *source* names a participant's own session in a thread that also has a shared one."""
+    return getattr(source, "participant_session", False) is True
+
+
+def recorded_origin(row: Dict[str, Any]) -> Dict[str, Any]:
+    """The origin stored with a session row; empty when there is none or it cannot be read."""
+    try:
+        origin = json.loads(row.get("origin_json") or "")
+    except (TypeError, ValueError):
+        return {}
+    return origin if isinstance(origin, dict) else {}
+
+
 def is_shared_multi_user_session(
     source: SessionSource,
     *,
@@ -1021,7 +1045,8 @@ def is_shared_multi_user_session(
       - Non-thread group/channel sessions are shared unless
         ``group_sessions_per_user`` is True (default: True = isolated).
     """
-    if source.chat_type == "dm":
+    source = home_source(source)
+    if source.chat_type == "dm" or has_participant_session(source):
         return False
     if source.thread_id:
         return not thread_sessions_per_user
@@ -1086,6 +1111,8 @@ def build_session_key(
         shared session per chat.
       - Without identifiers, messages fall back to one session per platform/chat_type.
     """
+    if runs_elsewhere(source):
+        return source.route.session_key
     ns = _session_key_namespace(profile)
     platform = source.platform.value
     slack_scope_id = (
@@ -1164,7 +1191,7 @@ def build_session_key(
     # via thread_sessions_per_user, or when there is no thread (regular group).
     isolate_user = group_sessions_per_user
     if effective_thread_id and not thread_sessions_per_user:
-        isolate_user = False
+        isolate_user = has_participant_session(source)
 
     # WhatsApp group missions (missions plugin): while a goal-bound mission is
     # active for this exact group chat, every member shares ONE assistant
@@ -2317,7 +2344,10 @@ class SessionStore(SessionTranscriptMixin):
     def _recovered_row_matches_source_scope(
         recovered: Dict[str, Any], source: SessionSource
     ) -> bool:
-        """Reject recovered rows whose recorded origin belongs to another workspace.
+        """Reject recovered rows whose recorded origin belongs to someone else.
+
+        A participant's own session in a shared thread and the thread's shared
+        one have the same peer, so neither may adopt the other's row.
 
         Slack group/channel rows recorded with an origin_json carry the
         workspace (scope_id) they were created under. A workspace-scoped
@@ -2327,18 +2357,15 @@ class SessionStore(SessionTranscriptMixin):
         sources: an unattributable transcript is precisely the ambiguity
         this guard exists to avoid.
         """
+        origin = recorded_origin(recovered)
+        if bool(origin.get("participant_session")) != has_participant_session(source):
+            return False
         if (
             source.platform != Platform.SLACK
             or source.chat_type == "dm"
             or not source.scope_id
         ):
             return True
-        try:
-            origin = json.loads(recovered.get("origin_json") or "")
-        except (TypeError, ValueError):
-            return False
-        if not isinstance(origin, dict):
-            return False
         return origin.get("scope_id", origin.get("guild_id")) == source.scope_id
 
     def _create_entry_from_recovered_row(
@@ -2561,6 +2588,7 @@ class SessionStore(SessionTranscriptMixin):
         """Persist the routing peer for an existing gateway session row. ``transport_profile`` is the
         entry's persisted receiving-bot profile; when the caller has no entry it is read off the
         source's pinned identity (None = unknown, the column keeps whatever an earlier writer set)."""
+        source = home_source(source)
         if not self._db_for_key(session_key) or not source:
             return
         recorder = getattr(self._db_for_key(session_key), "record_gateway_session_peer", None)
@@ -2793,6 +2821,7 @@ class SessionStore(SessionTranscriptMixin):
         ``touch_activity=False`` still evaluates reset policy but preserves the
         prior user-activity clock when an internal/system event reuses a session.
         """
+        source = home_source(source)
         session_key = self._generate_session_key(source)
         inflight_lock = getattr(self, "_inflight_lock", None)
         if inflight_lock is None:
@@ -2929,6 +2958,7 @@ class SessionStore(SessionTranscriptMixin):
         # ---- Phase 1b: no-lock I/O -- stale check + reset policy ----
         _is_stale = False
         _reset_reason = None
+        _learned_transport = None
         if _entry_for_checks is not None and _stale_session_id is not None:
             _is_stale = self._is_session_ended_in_db(_stale_session_id)
             # Only explicit suspension replaces a routed conversation; time
@@ -2939,6 +2969,10 @@ class SessionStore(SessionTranscriptMixin):
             # (``gateway/run.py``), not routing.
             if _entry_for_checks.suspended:
                 _reset_reason = "suspended"
+            # An entry that names its receiving bot costs no read here.
+            if not _entry_for_checks.transport_profile:
+                _learned_transport = transport_to_learn(
+                    source, self._db_for_key(session_key), canonical_existing_session_id)
 
         # ---- Phase 2: lock write -- apply decisions to _entries ----
         _needs_save = False
@@ -3017,6 +3051,12 @@ class SessionStore(SessionTranscriptMixin):
                             entry.updated_at = now
                         _needs_save = touch_activity or _healed
                         _metadata_only_save = touch_activity and not _healed
+
+                if (_learned_transport and entry is not None and not entry.transport_profile
+                        and entry.session_id == canonical_existing_session_id):
+                    entry.transport_profile = _learned_transport
+                    if not _needs_save:
+                        _needs_save = _metadata_only_save = True
             else:
                 if not force_new:
                     _needs_recover = True

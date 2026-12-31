@@ -100,6 +100,18 @@ async def test_forwarded_restart_requeues_through_hub_control_client(_isolated_h
     assert result["status"] == "restarting"
 
 
+@pytest.mark.asyncio
+async def test_forwarded_restart_reaches_the_gateway_over_the_matrix_hub():
+    from gateway.config import PlatformConfig
+    from plugins.platforms.matrix.hub_client import MatrixHubClientAdapter
+
+    client = MatrixHubClientAdapter(PlatformConfig(token="fake"))
+    client._writer = MagicMock(drain=AsyncMock())
+    client.set_restart_request_handler(AsyncMock(return_value={"status": "restarting"}))
+    await client._receive_control({"id": "1", "method": "restart_request", "params": {}})
+    assert json.loads(client._writer.write.call_args.args[0])["result"] == {"status": "restarting"}
+
+
 def test_runner_wires_forwarded_restart_handler_on_hub_adapters():
     """`_wire_adapter_handlers` installs the runner entry on adapters exposing the setter."""
     from gateway.platforms.base import Platform

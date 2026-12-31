@@ -111,6 +111,22 @@ def transport_profile_of(source: Any) -> Optional[str]:
     return identity.transport_profile if identity is not None and identity.multiplexed else None
 
 
+def transport_to_learn(source: Any, db: Any, session_id: Optional[str]) -> Optional[str]:
+    """The receiving bot to record in a routing entry that names none (written before the field
+    existed): the one *source* is known to have come through, unless the row of *session_id* names
+    another or cannot be read. An inferred transport is a guess and never recorded."""
+    identity = identity_of(source)
+    if db is None or identity is None or not identity.multiplexed or identity.transport_inferred:
+        return None
+    try:
+        row = db.get_session(session_id) or {}
+    except Exception:
+        logger.debug("could not read the transport of session %s", session_id, exc_info=True)
+        return None
+    return identity.transport_profile if row.get("transport_profile") in (
+        None, "", identity.transport_profile) else None
+
+
 def replace_source(source: "SessionSource", **changes: Any) -> "SessionSource":
     """:func:`dataclasses.replace` that keeps the wire-invisible provenance (transport ref,
     authorization home, identity). A plain ``replace`` silently produces a source the runner

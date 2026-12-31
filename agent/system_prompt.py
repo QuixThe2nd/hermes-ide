@@ -83,14 +83,16 @@ def _tui_embedded_pane_clarifier(hint: str) -> str:
     return hint + _TUI_EMBEDDED_PANE_CLARIFIER
 
 
-def _plugin_session_info(agent: Any) -> Dict[str, str]:
-    """Return immutable-at-render-time metadata exposed to prompt sections."""
+def _plugin_session_info(agent: Any) -> Dict[str, Any]:
+    """Return immutable-at-render-time metadata exposed to prompt sections. ``tool_names`` is the
+    session's resolved tool surface, so a section can match the tools the model is really given."""
     try:
         cwd = str(resolve_context_cwd() or "")
     except Exception:
         cwd = ""
-    info = {k: str(getattr(agent, k, None) or "") for k in ("session_id", "model", "provider", "platform")}
-    info.update(profile_name=_active_profile_name(agent, _ambient_plugin_profile_name), cwd=cwd)
+    info: Dict[str, Any] = {k: str(getattr(agent, k, None) or "") for k in ("session_id", "model", "provider", "platform")}
+    info.update(profile_name=_active_profile_name(agent, _ambient_plugin_profile_name), cwd=cwd,
+                tool_names=tuple(sorted(getattr(agent, "valid_tool_names", None) or ())))
     return info
 
 

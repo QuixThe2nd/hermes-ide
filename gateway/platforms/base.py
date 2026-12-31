@@ -1466,12 +1466,22 @@ def _lazy_attr(obj: Any, name: str, factory: Callable[[], Any]) -> Any:
 _strip_media_directives = _strip_media_tag_directives
 
 
+class _CommandGuard(asyncio.Event):
+    """Holds a session while /stop, /new or /reset runs; the command then starts what is waiting."""
+
+    def __init__(self):
+        super().__init__()
+        self.command = asyncio.current_task()
+
+
 class BasePlatformAdapter(ABC):
     """Base class for platform adapters: connect/auth, receive, send, handle media."""
 
     # ``format_message`` renders ``` fences as real code blocks (tool-progress then sends a bare
     # fenced terminal command; plain-text platforms get the preview).
     supports_code_blocks: bool = False
+    # Set by the runner (``set_session_router``).
+    _session_router: Optional[Callable[[MessageEvent], Awaitable[None]]] = None
     # Typing indicator renders TEXT (status line); the gateway then feeds set_status_text().
     supports_status_text: bool = False
     # Opt-in async-delegation typing supervisor.  Discord enables this so the
@@ -1871,6 +1881,10 @@ class BasePlatformAdapter(ABC):
     def set_busy_session_handler(self, handler: Optional[Callable[[MessageEvent, str], Awaitable[bool]]]) -> None:
         """Set an optional handler for messages arriving during active sessions."""
         self._busy_session_handler = handler
+
+    def set_session_router(self, router: Optional[Callable[[MessageEvent], Awaitable[None]]]) -> None:
+        """Set the callback that may give an event's source a ``route`` before its session key is derived."""
+        self._session_router = router
 
     def set_reaction_handler(self, handler: Optional[Callable[[Dict[str, Any]], Awaitable[None]]]) -> None:
         """Set the handler for platform-native emoji-reaction events: a normalised dict
@@ -3235,9 +3249,17 @@ class BasePlatformAdapter(ABC):
             return
         del self._active_sessions[session_key]
 
+    def _held_by_another(self, session_key: str, guard: asyncio.Event) -> bool:
+        """Whether a newer turn or command holds the session. It starts the waiting messages."""
+        return self._active_sessions.get(session_key, guard) is not guard
+
     def _session_task_is_stale(self, session_key: str) -> bool:
-        """True if the recorded owner task for ``session_key`` has exited. No owner task at all is
-        NOT stale (guards installed outside handle_message, as tests do, must not be healed)."""
+        """True if the recorded owner task for ``session_key`` has exited and no command holds the
+        session. No owner task at all is NOT stale (guards installed outside handle_message, as tests
+        do, must not be healed)."""
+        command = getattr(self._active_sessions.get(session_key), "command", None)
+        if command is not None and not command.done():
+            return False
         done = getattr(self._session_tasks.get(session_key), "done", None)
         return bool(done and done())
 
@@ -3261,7 +3283,7 @@ class BasePlatformAdapter(ABC):
         guard = interrupt_event or asyncio.Event()
         self._active_sessions[session_key] = guard
         guard.event = event  # what this session is answering, before its turn has claimed the slot
-        task = asyncio.create_task(self._process_message_background(event, session_key))
+        task = asyncio.create_task(self._process_message_background(event, session_key, guard))
         if not self._track_session_task(session_key, task):
             self._session_tasks.pop(session_key, None)
             self._release_session_guard(session_key, guard=guard)
@@ -3312,9 +3334,12 @@ class BasePlatformAdapter(ABC):
         self, session_key: str, command_guard: asyncio.Event) -> None:
         """Tail of /stop, /new, /reset: release the command-scoped guard, then
         spawn a fresh processing task for any follow-up queued meanwhile."""
+        if self._held_by_another(session_key, command_guard):
+            return
         pending_event = self._pending_messages.pop(session_key, None)
         self._release_session_guard(session_key, guard=command_guard)
         if pending_event is not None:
+            pending_event._gateway_queue_head = True  # it runs next, ahead of the messages queued behind it
             self._start_session_processing(pending_event, session_key)
 
     async def _dispatch_active_session_command(self, event: MessageEvent, session_key: str, cmd: str) -> None:
@@ -3322,28 +3347,34 @@ class BasePlatformAdapter(ABC):
         the runner handles it (follow-ups stay queued), cancel the old task AFTER the response,
         drain once."""
         logger.debug("[%s] Command '/%s' bypassing active-session guard for %s", self.name, cmd, session_key)
-        current_guard = self._active_sessions.get(session_key)
-        command_guard = asyncio.Event()
-        self._active_sessions[session_key] = command_guard
-        if current_guard is not None:
-            current_guard.taken_over = True  # an edit being applied must give way, see gateway/edit_rollback.py
-        if (waiting := self._pending_messages.get(session_key)) is not None:
-            waiting._gateway_queue_head = True  # it runs next, ahead of the messages queued behind it
+        turn, turn_guard = self._session_tasks.get(session_key), self._active_sessions.get(session_key)
+        command_guard = self._active_sessions[session_key] = _CommandGuard()
+        if turn_guard is not None:
+            turn_guard.taken_over = True  # an edit being applied must give way, see gateway/edit_rollback.py
         try:
             # Send BEFORE cancelling so cancellation side effects can't drop the "/new"
             # confirmation.
             await self._dispatch_inline_reply(event, log_cmd=cmd)
-            await self.cancel_session_processing(session_key, release_guard=False, discard_pending=False)
+            # Another command may have finished meanwhile and started the next turn.
+            if self._session_tasks.get(session_key) is turn:
+                await self.cancel_session_processing(session_key, release_guard=False, discard_pending=False)
         except Exception:
             # On failure restore the original guard so the session isn't left half-reset.
             if self._active_sessions.get(session_key) is command_guard:
-                if session_key in self._session_tasks and current_guard is not None:
-                    self._active_sessions[session_key] = current_guard
-                    current_guard.taken_over = False
+                if turn is not None and not turn.done() and turn_guard is not None:
+                    self._active_sessions[session_key] = turn_guard
+                    turn_guard.taken_over = False
                 else:
+                    self._session_tasks.pop(session_key, None)
                     await self._drain_pending_after_session_command(session_key, command_guard)
             raise
         await self._drain_pending_after_session_command(session_key, command_guard)
+
+    async def _route_event(self, event: MessageEvent) -> bool:
+        """Settle which session *event* belongs to; False when another process has taken it over."""
+        if self._session_router is not None:
+            await self._session_router(event)
+        return True
 
     async def handle_message(self, event: MessageEvent) -> None:
         """Process an incoming message; returns quickly by spawning a background
@@ -3368,6 +3399,8 @@ class BasePlatformAdapter(ABC):
         if self._drop_unresolved(event):
             return
         expected_session_key = str((event.metadata or {}).get("gateway_session_key") or "").strip()
+        if not expected_session_key and not await self._route_event(event):
+            return
         session_key = self._event_session_key(event)
         if expected_session_key and session_key != expected_session_key:
             logger.warning("Dropping internally routed event: expected session=%s derived=%s",
@@ -3730,15 +3763,17 @@ class BasePlatformAdapter(ABC):
 
     def _finish_session_task(self, session_key: str, interrupt_event: asyncio.Event) -> None:
         """End-of-task guard/ownership reconciliation. A late ``_pending_messages`` arrival must not
-        drop: re-queue it if somebody else already owns the session, else spawn the drain task and
-        leave it the guard. Nothing pending: release the guard only if we still own it."""
+        drop: re-queue it if another task already owns the session (drain handoff), else spawn the
+        drain task and leave it the guard. Nothing pending: release the guard only if we still own
+        it. Under a newer guard (/stop, an edit) everything stays: its holder starts what waits, and
+        a dead holder can still be healed (#48300)."""
+        if self._held_by_another(session_key, interrupt_event):
+            return
         late_pending = self._pending_messages.pop(session_key, None)
         current_task = asyncio.current_task()
         if late_pending is not None:
-            existing_task, guard = self._session_tasks.get(session_key), self._active_sessions.get(session_key)
-            # No owner, but another guard: what cancelled this task (/stop, an edit) drains when it is done.
-            taken_over = guard not in (None, interrupt_event) if existing_task is None else existing_task is not current_task
-            if taken_over:
+            existing_task = self._session_tasks.get(session_key)
+            if existing_task is not None and existing_task is not current_task:
                 # The in-band drain (or an earlier late-arrival drain) already spawned a follow-up task that
                 # owns this session. Re-queue the late-arrival event so that task picks it up — avoids
                 # spawning two concurrent _process_message_background tasks for the same key (#17758
@@ -3753,8 +3788,10 @@ class BasePlatformAdapter(ABC):
         elif current_task is not None and self._session_tasks.get(session_key) is current_task:
             self._cleanup_finished_session_task(session_key, interrupt_event)
 
-    async def _process_message_background(self, event: MessageEvent, session_key: str) -> None:
-        """Background task that actually processes the message."""
+    async def _process_message_background(
+            self, event: MessageEvent, session_key: str, interrupt_event: Optional[asyncio.Event] = None) -> None:
+        """Background task that actually processes the message. ``interrupt_event`` is the guard it
+        was started under: by its first step a command may hold the session."""
         delivery_attempted = delivery_succeeded = False  # feeds the processing-complete hook
 
         def _record_delivery(result):
@@ -3763,9 +3800,8 @@ class BasePlatformAdapter(ABC):
                 delivery_attempted = True
                 delivery_succeeded = delivery_succeeded or bool(getattr(result, "success", False))
 
-        # Reuse the interrupt event handle_message() installed; new Event only if removed externally.
-        interrupt_event = self._active_sessions.get(session_key) or asyncio.Event()
-        self._active_sessions[session_key] = interrupt_event
+        interrupt_event = interrupt_event or self._active_sessions.get(session_key) or asyncio.Event()
+        self._active_sessions.setdefault(session_key, interrupt_event)
         _thread_metadata = _thread_metadata_for_event(event)
         typing_task = None
         try:
@@ -3821,12 +3857,15 @@ class BasePlatformAdapter(ABC):
             if refused or not is_deferred_response:  # a requeued event settles with its own turn
                 settle_finished_event(event, outcome)
             # Clear the Event BEFORE the stop-typing await so concurrent inbound sees a live guard.
-            if session_key in self._pending_messages:
-                pending_event = self._pending_messages.pop(session_key)
+            if session_key in self._pending_messages and not self._held_by_another(session_key, interrupt_event):
                 logger.debug("[%s] Processing queued follow-up message", self.name)
                 self._clear_session_guard(session_key)
                 await self._stop_typing_refresh(event.source.chat_id, typing_task, metadata=_thread_metadata)
-                self._spawn_drain_task(pending_event, session_key)
+                # Taken only now: a command that came meanwhile decides about the message.
+                if not self._held_by_another(session_key, interrupt_event):
+                    pending_event = self._pending_messages.pop(session_key, None)
+                    if pending_event is not None:
+                        self._spawn_drain_task(pending_event, session_key)
                 return  # Drain task owns the session now.
         except asyncio.CancelledError:
             expected = asyncio.current_task() in self._expected_cancelled_tasks
@@ -3872,11 +3911,11 @@ class BasePlatformAdapter(ABC):
         live for concurrent inbound; ownership moves so stale-lock detection works."""
         pending_event._gateway_queue_head = True
         self._clear_session_guard(session_key)
-        if (guard := self._active_sessions.get(session_key)) is not None:
+        guard = self._active_sessions.get(session_key)
+        if guard is not None:
             guard.event = pending_event
-        self._track_session_task(
-            session_key,
-            asyncio.create_task(self._process_message_background(pending_event, session_key)))
+        self._track_session_task(session_key, asyncio.create_task(
+            self._process_message_background(pending_event, session_key, guard)))
 
     def _clear_session_guard(self, session_key: str) -> None:
         """Clear (not delete) the session's interrupt Event so the guard stays live for inbound."""

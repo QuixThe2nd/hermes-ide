@@ -124,3 +124,26 @@ def test_sync_if_due_runs_inside_debounce_when_fingerprint_is_stale(
 
     result = sync_if_due(http_fn=discord, now_fn=lambda: 1100.0)
     assert result["synced"] is True
+
+
+def test_sync_respects_deleted_tasks_channel(hermes, make_discord, state):
+    discord = make_discord()
+    reconcile(http_fn=discord, now_fn=lambda: 1000)
+    original = state()["channel_meta"]["tasks"]
+    del discord.channels[original["id"]]
+    for now in (5000, 9000):
+        assert sync_if_due(http_fn=discord, now_fn=lambda: now)["synced"]
+        assert not any(c["name"] == "tasks" for c in discord.channels.values())
+        assert state()["channel_meta"]["tasks"] == original
+    reconcile(http_fn=discord)
+    assert state()["channel_meta"]["tasks"]["id"] in discord.channels
+
+
+def test_sync_provisions_pre_tasks_install(hermes, make_discord, state):
+    discord = make_discord()
+    reconcile(http_fn=discord, now_fn=lambda: 1000)
+    del discord.channels[state()["channel_meta"]["tasks"]["id"]]
+    _rewrite_state(hermes, lambda s: s.pop("channel_meta"))
+    _rewrite_state(hermes, lambda s: s["channels"]["chat"].pop("tasks"))
+    sync_if_due(http_fn=discord, now_fn=lambda: 5000)
+    assert state()["channel_meta"]["tasks"]["id"] in discord.channels

@@ -20,7 +20,7 @@ import pytest
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import SendResult
-from gateway.platforms.event import MessageEvent, ProcessingOutcome
+from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.run_drain_queue import serialize_drain_event
 from gateway.session import SessionSource, build_session_key
 from plugins.platforms.discord.adapter import DiscordAdapter
@@ -62,9 +62,9 @@ class Hub:
             add_reaction=add_reaction, remove_reaction=AsyncMock())
         self.adapter._seed_discord_inbound_row(MESSAGE_ID, SOURCE, status="processing")
 
-    async def receive(self, text):
+    async def receive(self, text, **sent):
         await self.server.router.route(KEY, serialize_drain_event(
-            KEY, MessageEvent(text=text, source=SOURCE, message_id=MESSAGE_ID)))
+            KEY, MessageEvent(text=text, source=SOURCE, message_id=MESSAGE_ID, **sent)))
 
     def recovery_row(self):
         return self.adapter._with_discord_recovery_db(lambda conn: tuple(conn.execute(
@@ -407,6 +407,25 @@ async def test_command_parked_during_startup_restore_finishes_when_answered(worl
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("answered_in", [None, ("77", "77")], ids=["own-turn", "routed-turn"])
+async def test_photo_joining_a_waiting_one_is_not_reported_as_answered(world, answered_in):
+    """An album behind a running turn, whichever chat that turn answers in."""
+    new = world.generation("new").attach()
+    new.hold_running_turn()
+    new.runner._session_state(KEY).turn.routed_from = answered_in
+    photo = {"message_type": MessageType.PHOTO, "media_types": ["image/png"]}
+    waiting = MessageEvent(text="", source=SOURCE, message_id="1000", media_urls=["/album/1.png"], **photo)
+    new.adapter._pending_messages[KEY] = waiting
+
+    await world.hub.receive("", media_urls=["/album/2.png"], **photo)
+    await new.settle()
+
+    assert waiting.media_urls == ["/album/1.png", "/album/2.png"]
+    assert set(new.outcomes) == {ProcessingOutcome.DEFERRED}
+    assert (world.hub.reactions, world.hub.recovery_row()) == ([], ("processing", 0))
+
+
+@pytest.mark.asyncio
 async def test_message_queued_behind_an_auto_resume_is_not_reported_as_answered(world):
     new = world.generation("new").attach().resume_interrupted_session_during_next_admission()
     await world.hub.receive("ship the release")
@@ -442,18 +461,25 @@ async def test_message_queued_behind_an_auto_resume_is_classified_once(world):
 
 @pytest.mark.asyncio
 async def test_messages_keep_their_order_behind_an_auto_resume(world):
+    """Also when one more arrives during a turn, while the last of them is not next in line yet."""
     new = world.generation("new").attach().resume_interrupted_session_during_next_admission()
     complete, later = new.adapter.on_processing_complete, MessageEvent(text="and the notes", source=SOURCE)
-    waiting = new.runner._session_state(KEY).conversation.queued_events
+    waiting, turn = new.runner._session_state(KEY).conversation.queued_events, new.runner._handle_message_with_agent
 
     async def on_complete(event, outcome):
         await complete(event, outcome)
         if [queued.text for queued in waiting] == [""]:  # the resume waits, and so does the first message
             new.runner._enqueue_fifo(KEY, later, new.adapter)
 
+    async def one_more_arrives(event, *args):
+        if event.text == "ship the release":
+            await new.adapter.handle_message(MessageEvent(text="then rest", source=SOURCE, message_id="1003"))
+        return await turn(event, *args)
+
     new.adapter.on_processing_complete = on_complete
+    new.runner._handle_message_with_agent = one_more_arrives
     await world.hub.receive("ship the release")
     await new.settle()
 
-    assert [turn.text for turn in world.turns] == ["", "ship the release"]
-    assert waiting == [later]
+    assert [turn.text for turn in world.turns] == ["", "ship the release", "and the notes", "then rest"]
+    assert waiting == []

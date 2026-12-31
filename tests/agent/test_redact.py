@@ -711,6 +711,21 @@ class TestStrictUrlCredentialRedaction:
                 "NET_SECRET",
                 "//user:***@x.test/path",
             ),
+            (
+                "404 for https://api.telegram.test/bot12345:PATH_SECRET_aaaaaaaaaaaaaaa/sendMessage",
+                "PATH_SECRET",
+                "404 for https://api.telegram.test/bot12345:***/sendMessage",
+            ),
+            (
+                "https://discord.test/api/webhooks/12345/PATH-SECRET_aaaaaaaaaaaa?wait=true",
+                "PATH-SECRET",
+                "https://discord.test/api/webhooks/12345/***?wait=true",
+            ),
+            (
+                "https://hooks.slack.test/services/T0FAKE/B0FAKE/PATHSECRETaaaaaaaaaaaa",
+                "PATHSECRET",
+                "https://hooks.slack.test/services/T0FAKE/B0FAKE/***",
+            ),
         ],
     )
     def test_masks_all_url_reference_forms_only_when_opted_in(
