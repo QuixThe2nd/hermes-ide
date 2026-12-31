@@ -332,6 +332,19 @@ def test_opening_the_guide_itself_repeats_none_of_it(workspace, monkeypatch, too
     assert chat.read(area / "web/app.tsx") == ""
 
 
+def test_guide_edited_during_the_chat_serves_its_current_text(workspace):
+    tracker, guide = SubdirectoryHintTracker(working_dir=str(workspace)), workspace / "repo/AGENTS.md"
+    touch(tracker, workspace / "repo/gateway/run.py")
+    guide.write_text("Added line.\n\n" + MARKED.replace("CLIENT-RULE", "EDITED-RULE"), encoding="utf-8")
+    text = touch(tracker, workspace / "repo/web/app.tsx")
+    assert "EDITED-RULE" in text and "CLIENT-RULE" not in text
+    assert "OWNERSHIP-RULE" not in text, "unchanged sections are still in the chat"
+    guide.unlink()
+    assert touch(tracker, workspace / "repo/themes/dark.yaml") == ""
+    guide.write_text("# New guide\n\nNEW-RULE\n", encoding="utf-8")
+    assert "NEW-RULE" in touch(tracker, workspace / "repo/themes/dark.yaml")
+
+
 def test_parallel_calls_touching_one_guide_load_it_once(workspace, monkeypatch):
     from tests.agent.test_start_order_gate import _FakeAssistantMsg, _FakeToolCall, _make_agent
 

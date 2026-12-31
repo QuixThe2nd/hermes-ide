@@ -18,6 +18,7 @@ from agent.message_content import flatten_message_text
 from agent.prompt_builder import _read_text_with_timeout, _scan_context_content
 from agent.search_policy import SEARCH_PRUNE_DIR_NAMES
 from agent.tool_dispatch_helpers import _extract_file_mutation_targets
+from utils import file_signature
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +53,14 @@ def _ends(items: Sequence[Any]) -> List[Any]:
     """At most ``_MAX_COMMAND_PATHS`` items, from both ends: a command's arguments stand before and after a heredoc body."""
     half = _MAX_COMMAND_PATHS // 2
     return [*items[:half], *items[-half:]] if len(items) > _MAX_COMMAND_PATHS else list(items)
+
+
+def _file_state(path: Path) -> Optional[Tuple[int, ...]]:
+    """Differs after every edit or replacement of the file; None when there is none to read."""
+    try:
+        return file_signature(path.stat())
+    except OSError:
+        return None
 
 
 def _guide_text(content: str, tool_name: Optional[str]) -> str:
@@ -119,7 +128,7 @@ class SubdirectoryHintTracker:
         self.working_dir = Path(working_dir or os.getcwd()).resolve()
         self.transcript: Optional[Tuple[Sequence[Dict[str, Any]], Optional[str]]] = None
         self.last_loaded_paths: List[str] = []
-        self._guides: Dict[Path, Optional[Guide]] = {}  # each directory is read once; None = no guide
+        self._guides: Dict[Path, Tuple[Any, Optional[Guide]]] = {}  # directory -> (state of its hint files, guide)
         self._shown: Dict[str, str] = {}  # tool result -> its guide text, for the rows of the live transcript
         self._returned: List[str] = []
         # The working dir's own guide is startup context (a copy of it elsewhere must not repeat it).
@@ -141,7 +150,7 @@ class SubdirectoryHintTracker:
             return None
         touched = self._touched_paths(tool_name, tool_args)
         directories = {d for path in touched for d in self._guide_directories(path)}
-        directories = [d for d in directories if self._guides.get(d, True) is not None]
+        directories = [d for d in directories if self._guide(d)]
         if not directories:
             return None
         visible, words, hints = self._visible_guide_text(), self._task_words(tool_args), []
@@ -237,7 +246,7 @@ class SubdirectoryHintTracker:
         for candidate in (directory, *directory.parents)[:_MAX_ANCESTOR_WALK]:
             if candidate == self.working_dir:
                 break
-            if candidate in self._guides or self._is_valid_subdir(candidate):
+            if self._is_valid_subdir(candidate):
                 found.append(candidate)
         return found
 
@@ -277,9 +286,7 @@ class SubdirectoryHintTracker:
         visible: Sequence[str] = (),
     ) -> Optional[str]:
         """What the guide in *directory* adds to the *visible* text for a call that touched *touched*, or None."""
-        if directory not in self._guides:
-            self._guides[directory] = self._read_guide(directory)
-        guide = self._guides[directory]
+        guide = self._guide(directory)
         if guide is None:
             return None
         below = [path.relative_to(directory).as_posix() for path in touched if path.is_relative_to(directory)]
@@ -288,6 +295,13 @@ class SubdirectoryHintTracker:
             self.last_loaded_paths.append(guide.path)
             logger.debug("Loaded subdirectory hints from %s", guide.path)
         return text
+
+    def _guide(self, directory: Path) -> Optional[Guide]:
+        """The guide in *directory*, read again only when one of its hint files changed."""
+        state = [_file_state(directory / filename) for filename in _HINT_FILENAMES]
+        if directory not in self._guides or self._guides[directory][0] != state:
+            self._guides[directory] = (state, self._read_guide(directory))
+        return self._guides[directory][1]
 
     def _read_guide(self, directory: Path) -> Optional[Guide]:
         """Parse the first non-empty hint file in *directory* (first match wins per directory)."""
