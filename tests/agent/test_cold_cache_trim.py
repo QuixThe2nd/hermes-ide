@@ -90,9 +90,18 @@ def _sql(env, statement: str, *params) -> None:
 
 
 def _age(env, seconds: float) -> None:
-    # A note names its original by the time that row was stored, so the recorded time ages with the rows.
-    _sql(env, "UPDATE messages SET timestamp = timestamp - ?1, display_metadata = json_replace(display_metadata, "
-              "'$.trimmed_timestamp', json_extract(display_metadata, '$.trimmed_timestamp') - ?1)", seconds)
+    # A note names its original by the time that row was stored, so the recorded time ages with the rows. Python writes
+    # it, as the trim does: json_replace() of SQLite 3.50 keeps 15 digits, and the note then names another time.
+    def age(conn):
+        conn.execute("UPDATE messages SET timestamp = timestamp - ?", (seconds,))
+        notes = conn.execute("SELECT id, display_metadata FROM messages "
+                             "WHERE json_extract(display_metadata, '$.trimmed_timestamp') IS NOT NULL").fetchall()
+        for row_id, stored in notes:
+            metadata = json.loads(stored)
+            metadata["trimmed_timestamp"] -= seconds
+            conn.execute("UPDATE messages SET display_metadata = ? WHERE id = ?", (json.dumps(metadata), row_id))
+
+    env[2]._execute_write(age)
     if env[2]._read_one("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'last_model_send_at'"):
         _sql(env, "UPDATE sessions SET last_model_send_at = last_model_send_at - ? WHERE id = ?", seconds, env[3])
 
