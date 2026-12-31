@@ -121,3 +121,28 @@ async def test_unavailable_raw_route_is_quiet_without_hiding_invalid_routes(tmp_
         assert not api._background_tasks and not caplog.records
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_misrouted_result_spends_its_attempts_and_its_interim_notice_ends_at_once():
+    """The key names a participant that nothing else records, so its source derives the shared chat."""
+    runner = GatewayRunner(GatewayConfig())
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, typing_indicator=False))
+    adapter.set_message_handler(runner._handle_message)
+    runner.adapters = {Platform.DISCORD: adapter}
+    evt = pending("agent:main:discord:channel:42:someone", "misrouted")
+    notice = dict(evt, task_failure_notice=True, task_index=0)
+
+    def outcome():
+        row = delegation.get_durable_delegation("misrouted")
+        return row["delivery_state"], row["delivery_attempts"]
+
+    assert await runner._deliver_async_delegation_group([notice]) is None
+    assert outcome() == ("pending", 0)
+    for attempt in range(1, delegation._MAX_DELIVERY_ATTEMPTS):
+        assert await runner._deliver_async_delegation_group([evt]) is False
+        assert outcome() == ("pending", attempt)
+    await runner._deliver_async_delegation_group([evt])
+    assert outcome()[0] == "dropped"
+    assert await runner._deliver_async_delegation_group([evt]) is None
+    assert not adapter._background_tasks

@@ -102,6 +102,8 @@ class MessageEvent:
 
     # Process-local admission receipt, never routing metadata or execution acknowledgement.
     _gateway_accepted: bool = field(default=False, init=False, repr=False, compare=False)
+    # Refused because its source derives another session key than the one it was stored with.
+    _gateway_misrouted: bool = field(default=False, init=False, repr=False, compare=False)
     # A queued/deferred handler result is not a delivered answer. Execution admission clears this.
     _gateway_processing_deferred: bool = field(default=False, init=False, repr=False, compare=False)
     # First in its session's queue when it was started: only an internal event may still go before it.

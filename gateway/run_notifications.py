@@ -1084,7 +1084,8 @@ class GatewayNotificationsMixin:
             )
         return SessionSource(
             platform=platform, chat_id=chat_id, chat_type=chat_type, thread_id=_opt("thread_id"),
-            user_id=_opt("user_id"), user_name=_opt("user_name"), scope_id=scope_id, profile=profile,
+            user_id=_opt("user_id") or derived.get("user_id"), user_name=_opt("user_name"),
+            scope_id=scope_id, profile=profile,
         )
 
     async def _drain_watch_notifications(self, completion_queue) -> None:
@@ -1293,21 +1294,25 @@ class GatewayNotificationsMixin:
             if evt.get("type") == "async_delegation":
                 from tools.process_registry_notifications import delegation_receipt
                 synth_event._goal_results = [delegation_receipt(evt), *evt.get("_sibling_receipts", ())]
+            # Post-restart routing caches are cold (they warm only on inbound). Relay: replies would egress
+            # without tenant discriminators and be declined by the connector. Webhook: the reply would have no
+            # destination, so this refuses the event when none can be found.
+            _prime = getattr(adapter, "prime_routing_cache", None)
+            if callable(_prime):
+                _prime(synth_event)
             logger.info(
                 "Watch pattern notification — injecting for %s chat=%s thread=%s",
                 platform_name, source.chat_id, source.thread_id,
             )
-            # Relay egress priming: post-restart routing caches are cold (they warm only on inbound), so
-            # replies would egress without tenant discriminators and be declined by the connector.
-            _prime = getattr(adapter, "prime_routing_cache", None)
-            if callable(_prime):
-                _prime(synth_event)
             await admit_internal_event(adapter, synth_event)
             return True
-        except WakeNotAccepted:
-            # Durable callers refund the claim; ordinary watch callers just requeue.
+        except WakeNotAccepted as exc:
+            # Durable callers settle the claim; ordinary watch callers just requeue.
             if raise_not_accepted:
                 raise
+            if exc.settle_as == "drop":
+                logger.warning("Dropping watch notification for process %s: %s", evt.get("session_id", "unknown"), exc)
+                return None
             return False
         except Exception as e:
             logger.error("Watch notification injection error: %s", e)
@@ -1574,9 +1579,17 @@ class GatewayNotificationsMixin:
             # An accepted event took the settlement along and closes it when its turn starts.
             operation = None if settlement.claims and "_settlement" not in evt else "complete"
             return True
-        except WakeNotAccepted:
-            operation = "defer"
-            return False
+        except WakeNotAccepted as exc:
+            operation = exc.settle_as
+            # Something has to end the retries of a wrong route: the attempts of a claimed row do, and so does
+            # the registry when it forgets a finished process. An interim notice has neither.
+            if operation == "defer" or (
+                    operation == "release" and (settlement.claims or evt.get("type") == "completion")):
+                return False
+            names = ", ".join(unit for unit, _claim_id in settlement.claims)
+            logger.warning("Dropping background result %s: %s (it remains queryable).",
+                           names or evt.get("delegation_id") or evt.get("session_id") or "<unknown>", exc)
+            return None
         finally:
             if operation:
                 settlement.close(operation)

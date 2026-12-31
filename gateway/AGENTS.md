@@ -82,8 +82,15 @@ receipt (the agent's next turn is the report) unless the launching turn is still
 
 The idle completion watcher also drains `watch_match` / `watch_disabled`; no user follow-up is
 required. Notify-off drains these without waking. Transport failures are retried; unavailable
-durable completion owners/transports do not spend delivery attempts. Profile-namespaced process
-events keep their owning adapter, including raw progress/final notices. Adapter acceptance only
+durable completion owners/transports do not spend delivery attempts. A result whose source derives
+another session key than its row names does: it is offered again until its attempts are used up, then
+dropped. Each drop logs one warning with the delegation id (`WakeNotAccepted.settle_as`).
+A restored webhook session is known by its key alone, so `_parse_session_key` keeps the whole
+`webhook:{route}:{delivery}` chat id and `WebhookAdapter.prime_routing_cache` rebuilds the reply
+destination from the route configuration before the turn starts. A destination that was rendered from
+the payload is stored nowhere: its result is dropped, never answered into the log.
+Profile-namespaced process events keep their owning adapter, including raw progress/final notices.
+Adapter acceptance only
 schedules a turn, so it never acknowledges a durable result. The event carries its settlement
 (`completion_settlement.py`) as `_gateway_replay_completion`. Only three places deliver the row: the
 launch of the agent run that receives the text (`run_turn_runner.py`, or the proxy's accepted
@@ -112,7 +119,8 @@ restored): a return ends the hold but keeps that start for the next acceptance
 model or the final outbound reply completed. Internal events never interrupt, steer, merge or answer a
 prompt. API-server async completions remain durable delivery rows, never autonomous new model turns.
 Require the `admit_internal_event` receipt for completion/watch injection: a handler returning None is
-not acceptance. Refused admission refunds every claimed batch sibling without spending an attempt;
+not acceptance. Refused admission refunds every claimed batch sibling without spending an attempt,
+except for a session key mismatch;
 actual delivery errors keep their bounded retry policy. Recognized raw API routes resolve after
 persisted messaging origins and defer quietly when unavailable; malformed routes still warn.
 
