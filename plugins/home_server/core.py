@@ -353,8 +353,12 @@ def state_lock():
 
 @contextmanager
 def file_lock(path: Path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as handle:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = path.open("a+b")
+    except OSError as exc:
+        raise HomeServerError(f"cannot write {path}: {exc}") from exc
+    with handle:
         if os.name == "nt":
             import msvcrt
 

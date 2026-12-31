@@ -238,6 +238,18 @@ def test_an_outbox_is_not_saved_when_the_notice_record_cannot_be(hermes, make_di
     assert not (hermes / "home_server" / "state.json").exists()
 
 
+def test_a_blocked_state_directory_is_reported_before_discord_changes(hermes, make_discord):
+    from plugins.home_server.core import HomeServerError
+
+    blocked = hermes / "home_server"
+    blocked.write_text("in the way", encoding="utf-8")
+    discord = make_discord()
+    with pytest.raises(HomeServerError, match=str(blocked)):
+        reconcile(http_fn=discord)
+    assert discord.mutations == []
+
+
+
 def test_existing_channels_are_discovered_not_recreated(
     hermes, guild, make_discord, state
 ):
