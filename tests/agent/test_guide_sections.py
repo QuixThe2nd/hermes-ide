@@ -6,6 +6,7 @@ Every case drives the tracker (or the tool-result commit that owns it), never th
 import json
 import re
 import subprocess
+import time
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -399,6 +400,35 @@ CONTACT-RULE
     assert set(listed(first)) == {"Database migrations", "TypeScript", "Incident contacts"}
     assert "MIGRATION-RULE" in touch(tracker, workspace / "repo/backend/migrations/0001.sql")
     assert "CLIENT-RULE" in touch(tracker, workspace / "repo/web/app.ts")
+
+
+@pytest.mark.parametrize("mention, touched, other", [
+    ("api.py", "backend/api.py", "backend/my_api.py"),
+    ("backend/api.py", "services/backend/api.py", "backend/db.py"),
+    ("backend/", "backend/db/models.py", "web/backend.html"),
+    ("backend/*.py", "backend/db/models.py", "backend.py"),
+    ("test_*.py", "tests/test_api.py", "tests/api_test.py"),
+    ("back*/db/", "backend/db/models.py", "backend/api.py"),
+])
+def test_an_unmarked_section_loads_for_the_paths_it_mentions(workspace, mention, touched, other):
+    guide = f"# Service\n\nIntro.\n\n## Placement\n\nPLACEMENT-RULE: see `{mention}`, not ../ or /* this */.\n{FILLER * 4}"
+    (workspace / "repo/AGENTS.md").write_text(guide, encoding="utf-8")
+    for path in (touched, other):
+        (workspace / "repo" / path).parent.mkdir(parents=True, exist_ok=True)
+    tracker = SubdirectoryHintTracker(working_dir=str(workspace))
+    assert "Placement" in listed(touch(tracker, workspace / "repo" / other))
+    assert "PLACEMENT-RULE" in touch(tracker, workspace / "repo" / touched)
+
+
+@pytest.mark.parametrize("line", [
+    "a" * 60_000, "a." * 30_000, "<!-- guide: paths=" + " " * 60_000, "# " + " " * 60_000,
+], ids=["word", "dots", "marker", "heading"])
+def test_a_long_line_does_not_stall_the_call(workspace, line):
+    (workspace / "repo/AGENTS.md").write_text(f"# Service\n\n## Data\n\n{line}\n", encoding="utf-8")
+    started = time.monotonic()
+    assert "Data" in listed(touch(SubdirectoryHintTracker(working_dir=str(workspace)), workspace / "repo/x.py"))
+    assert time.monotonic() - started < 5
+
 
 
 # ── Splitting and size ─────────────────────────────────────────────────────

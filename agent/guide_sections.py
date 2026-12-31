@@ -18,7 +18,7 @@ import hashlib
 import math
 import re
 from dataclasses import dataclass, field
-from fnmatch import fnmatchcase
+from fnmatch import translate
 from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Tuple
 
 from agent.prompt_builder import _truncate_content
@@ -31,10 +31,11 @@ _PROBE_CHARS = 500        # how much of each end of such a cut must still stand 
 _HEADING_MATCH = 0.7      # share of a heading's (rarity-weighted) words the task must name
 _MAX_HEADING_MATCHES = 3  # best headings per call, so a long task text cannot pull in the whole guide
 
-_MARKER = re.compile(r"^[ \t]*<!--[ \t]*guide:[ \t]*(?:(core)|paths=([^\n>]+?))[ \t]*-->[ \t]*(?:\n|\Z)", re.M)
-_HEADING = re.compile(r" {0,3}(#{1,6})[ \t]+(.*\S)")
+# Guides come from any checkout: each pattern stays linear on a long line that almost matches.
+_MARKER = re.compile(r"^[ \t]*<!--[ \t]*guide:[ \t]*(?:(core)[ \t]*|paths=([^\n>]+))-->[ \t]*(?:\n|\Z)", re.M)
+_HEADING = re.compile(r" {0,3}(#{1,6})[ \t]+\S")
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
-_PATH_LIKE = re.compile(r"(?:[\w.*-]+/)+[\w.*-]*|[\w*-]+\.\w+")
+_PATH_LIKE = re.compile(r"(?<![\w.*-])(?:[\w.*-]+/)+[\w.*-]*|(?<![\w*-])[\w*-]+\.\w+")
 _STOP_WORDS = frozenset(
     "about after all also and any are because been before but can could does don each every for from get had has have how "
     "into its just may more most must never new not now one only other our out over same should some such than that the "
@@ -130,11 +131,30 @@ def _split(text: str) -> List[Section]:
     return sections
 
 
-def _names(mention: str, target: str) -> bool:
-    """Whether a path written in a guide means *target*: the file, a directory above it, or a glob."""
-    mention = mention.removeprefix("./").rstrip(".")
-    return (fnmatchcase(target, mention) or fnmatchcase(target, f"*/{mention}")
-            or "/" in mention and fnmatchcase(target, mention.rstrip("*/") + "/*"))
+def _mentions(text: str) -> Tuple[FrozenSet[str], Tuple[str, ...]]:
+    """``(names, globs)`` of the paths a guide section writes. A name is a file, the end of its path, or a directory
+    above it (``dir/``): the forms ``_path_names`` gives a touched path, so matching is a lookup."""
+    names, globs = set(), set()
+    for mention in set(_PATH_LIKE.findall(text)):
+        mention = mention.removeprefix("./").rstrip(".")
+        if not re.search(r"\w", mention):
+            continue  # "../" or the end of a comment points at nothing
+        folder = [mention.rstrip("*/") + "/"] if "/" in mention else []
+        if "*" in mention:
+            globs.update([mention, f"*/{mention}", *(f"{f}*" for f in folder)])
+        else:
+            names.update([mention, *folder])
+    return frozenset(names), tuple(sorted(globs))
+
+
+def _path_names(paths: Iterable[str]) -> FrozenSet[str]:
+    names = set()
+    for path in paths:
+        parts = path.split("/")
+        for i in range(len(parts)):
+            tail = "/".join(parts[i:])
+            names |= {tail, f"{tail}/", "/".join(parts[:i + 1]) + "/"}
+    return frozenset(names)
 
 
 class Guide:
@@ -150,7 +170,8 @@ class Guide:
         title = self._sections[0].heading
         self._title_words = task_words(title) if title.startswith("# ") else frozenset()
         self._heading_words: Dict[int, Dict[str, float]] = {}  # section index -> word -> rarity
-        self._mentions: Dict[int, FrozenSet[str]] = {}
+        self._names: List[FrozenSet[str]] = []  # per section: the paths its text writes, in a guide without markers
+        self._globs: List[Optional[re.Pattern]] = []  # per section: its marker, or the globs its text writes
         if self._whole:
             return
         texts = [task_words(s.text) for s in self._sections]
@@ -159,8 +180,9 @@ class Guide:
                 word: math.log(1 + len(texts) / sum(word in t for t in texts))
                 for word in sorted(task_words(strip_markers(section.heading)) & texts[index])
             }
-            if not self._marked:
-                self._mentions[index] = frozenset(_PATH_LIKE.findall(section.text))
+            names, globs = (frozenset(), section.paths) if self._marked else _mentions(section.text)
+            self._names.append(names)
+            self._globs.append(re.compile("|".join(map(translate, globs))) if globs else None)
 
     def _wanted(self, touched: Sequence[str], words: FrozenSet[str]) -> List[int]:
         """Section indexes this call needs, most important first: core, touched paths, heading words."""
@@ -169,10 +191,10 @@ class Guide:
             return list(everything)
         # A touched directory matches ``dir/*`` as well.
         targets = [t for path in touched for t in (path, path + "/")]
+        names = _path_names(touched)
         by_path = [
             i for i in everything
-            if any(fnmatchcase(t, glob) for glob in self._sections[i].paths for t in targets)
-            or any(_names(mention, t) for mention in self._mentions.get(i, ()) for t in targets)
+            if not names.isdisjoint(self._names[i]) or (globs := self._globs[i]) and any(map(globs.match, targets))
         ]
         path_words = task_words(" ".join(
             f"{path} {_SUFFIX_WORDS.get(path.rpartition('.')[2], '')}" for path in touched))
