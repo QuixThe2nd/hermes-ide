@@ -33,31 +33,85 @@ def caller_killed_service_cgroup() -> Optional[str]:
     return path if path.endswith(".service") else None
 
 
-def _systemctl_show(unit: str, prop: str) -> str:
-    for prefix in ([], ["--user"]):
-        try:
-            result = subprocess.run(
-                ["systemctl", *prefix, "show", unit, "-p", prop, "--value"],
-                capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL,
-                encoding="utf-8", errors="replace",
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            continue
-        value = (result.stdout or "").strip()
-        if result.returncode == 0 and value:
-            return value
-    return ""
+class UnitStateUnknown(RuntimeError):
+    """No manager could say whether a unit still runs. The unit may be healthy: ask again."""
 
 
-def active_service_main_pid(unit: str) -> Optional[int]:
-    """Main pid of a still-running transient service, or None."""
-    if not unit or _systemctl_show(unit, "ActiveState") not in ("active", "activating"):
+_QUERY_TIMEOUT_SECONDS = 10.0
+_ENDED_STATES = ("inactive", "failed")
+_UNIT_PROPERTIES = "LoadState,ActiveState,MainPID,ExecMainPID,ExecMainStatus"
+
+# Units this process started on the system manager. No other manager can own them, so an
+# unreachable user manager must not keep a finished one looking undecided forever.
+_system_units: set[str] = set()
+
+
+def _query_manager(prefix: list[str], unit: str, env: Mapping[str, str], timeout: float) -> Optional[dict]:
+    """One manager's view of unit, or None when it did not answer."""
+    try:
+        result = subprocess.run(
+            ["systemctl", *prefix, "show", unit, "-p", _UNIT_PROPERTIES],
+            capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
+            encoding="utf-8", errors="replace", env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    props = dict(line.split("=", 1) for line in (result.stdout or "").splitlines() if "=" in line)
+    return props if result.returncode == 0 and props.get("ActiveState") else None
+
+
+def _unit_properties(unit: str, budget: float = 2 * _QUERY_TIMEOUT_SECONDS) -> dict:
+    """State of unit from the manager that owns it, spending at most ``budget`` seconds.
+
+    A manager without the unit answers not-found/inactive, which says nothing about the other
+    manager's units. So the unit has ended only if its owner says so or every manager answered
+    not-found (``--collect`` removes finished units). Raises UnitStateUnknown otherwise. A host
+    without any user bus has no user manager to ask.
+    """
+    from tools.process_registry import has_user_bus, systemd_user_bus_env
+
+    env = systemd_user_bus_env()
+    managers: list[list[str]] = [[]]
+    if unit not in _system_units and has_user_bus(env):
+        managers.append(["--user"])
+    timeout = min(_QUERY_TIMEOUT_SECONDS, budget / len(managers))
+    answers = []
+    for prefix in managers:
+        props = _query_manager(prefix, unit, env, timeout)
+        if props and (props.get("LoadState") != "not-found" or props["ActiveState"] != "inactive"):
+            return props
+        answers.append(props)
+    if not all(answers):
+        raise UnitStateUnknown(f"could not read the state of {unit}")
+    return answers[0]
+
+
+def active_service_main_pid(unit: str, budget: float = 2 * _QUERY_TIMEOUT_SECONDS) -> Optional[int]:
+    """Main pid of a still-running transient service, None once it ended.
+
+    Raises UnitStateUnknown when that could not be determined.
+    """
+    if not unit:
+        return None
+    props = _unit_properties(unit, budget)
+    if props["ActiveState"] not in ("active", "activating"):
         return None
     try:
-        pid = int(_systemctl_show(unit, "MainPID") or "0")
+        return int(props.get("MainPID") or "0") or None
     except ValueError:
         return None
-    return pid or None
+
+
+def recorded_exit_code(code_path: Optional[Path]) -> Optional[int]:
+    """Exit code the detached wrapper wrote, or None while it has not (fully) written one."""
+    try:
+        raw = code_path.read_text(encoding="utf-8-sig").strip() if code_path else ""
+    except OSError:
+        return None
+    try:
+        return int(raw) if raw else None
+    except ValueError:
+        return 1
 
 
 def launch_detached_service(
@@ -106,21 +160,26 @@ def launch_detached_service(
     cmd.extend(str(part) for part in argv)
     subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
                    timeout=30)
+    _system_units.add(unit_name)
     deadline = time.time() + 15
     pid = None
+    settled = False  # the unit may end, or its state stay unknown, without ever showing a main pid
     while time.time() < deadline:
-        pid = active_service_main_pid(unit_name)
-        if pid:
-            break
-        state = _systemctl_show(unit_name, "ActiveState")
-        if state in ("inactive", "failed"):
-            raw = _systemctl_show(unit_name, "ExecMainPID") or "0"
-            pid = int(raw) if raw.isdigit() and int(raw) else None
-            break
+        try:
+            pid = active_service_main_pid(unit_name)
+            if pid:
+                break
+            props = _unit_properties(unit_name)
+        except UnitStateUnknown:
+            settled = True
+        else:
+            settled = props["ActiveState"] in _ENDED_STATES
+            if settled:
+                raw = props.get("ExecMainPID") or "0"
+                pid = int(raw) if raw.isdigit() and int(raw) else None
+                break
         time.sleep(0.1)
-    else:
-        state = ""
-    if pid is None and state not in ("inactive", "failed"):
+    if pid is None and not settled:
         raise RuntimeError(f"harness unit {unit_name} did not report a main pid")
     try:
         cgroup = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8-sig").strip()
@@ -136,22 +195,32 @@ def launch_detached_service(
     }
 
 
-def wait_service(unit: str, timeout_seconds: int = 0) -> int:
-    """Block until unit leaves the running state. Stop it if timeout_seconds elapses."""
-    started = time.monotonic()
+def wait_service(unit: str, timeout_seconds: float = 0, code_path: Optional[Path] = None) -> int:
+    """Block until unit leaves the running state. Stop it if timeout_seconds elapses.
+
+    An exit code recorded at ``code_path`` proves the end even while no manager answers.
+    """
+    deadline = time.monotonic() + timeout_seconds if timeout_seconds else None
     while True:
-        state = _systemctl_show(unit, "ActiveState")
-        if state in ("inactive", "failed"):
-            raw = _systemctl_show(unit, "ExecMainStatus") or "0"
-            try:
-                return int(raw)
-            except ValueError:
-                return 1
-        if state == "" and (time.monotonic() - started) > 2:
-            return 0
-        if timeout_seconds and (time.monotonic() - started) > timeout_seconds:
-            subprocess.run(["systemctl", "stop", unit], check=False, timeout=20, stdin=subprocess.DEVNULL)
-            raise subprocess.TimeoutExpired(unit, timeout_seconds)
+        code = recorded_exit_code(code_path)
+        if code is not None:
+            return code
+        budget = 2 * _QUERY_TIMEOUT_SECONDS
+        if deadline is not None:
+            budget = min(budget, deadline - time.monotonic())
+            if budget <= 0:
+                from tools.process_registry import _stop_systemd_unit
+                _stop_systemd_unit(unit)
+                raise subprocess.TimeoutExpired(unit, timeout_seconds)
+        try:
+            props = _unit_properties(unit, budget)
+        except UnitStateUnknown:
+            pass
+        else:
+            if props["ActiveState"] in _ENDED_STATES:
+                # The wrapper may have recorded its code after the read above.
+                code = recorded_exit_code(code_path)
+                return int(props.get("ExecMainStatus") or "0") if code is None else code
         time.sleep(0.5)
 
 

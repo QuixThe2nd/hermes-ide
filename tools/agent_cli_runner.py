@@ -77,7 +77,7 @@ def _signal_process_group(proc: subprocess.Popen, sig: signal.Signals) -> bool:
     try:
         os.killpg(os.getpgid(proc.pid), sig)
         return True
-    except (OSError, ProcessLookupError, AttributeError):
+    except (OSError, ProcessLookupError, AttributeError, TypeError):  # TypeError: pid is None
         return False
 
 
@@ -167,69 +167,74 @@ def _default_subprocess_env() -> dict:
 
 
 class _ServiceStdout:
-    """Blocking binary tail. An empty read means the service has exited, not that the file is idle."""
+    """Blocking binary tail. An empty read means ``proc`` was seen to end, not that the file is idle."""
 
-    def __init__(self, path: Path, unit: str) -> None:
+    def __init__(self, path: Path, proc: "_ServiceProc") -> None:
         self._fh = open(path, "rb")
-        self._unit = unit
+        self._proc = proc
 
     def read1(self, size: int = -1) -> bytes:
-        import time
-        from tools.harness_persist import active_service_main_pid
+        size = size if size and size > 0 else 4096
         while True:
-            chunk = self._fh.read(size if size and size > 0 else 4096)
-            if chunk:
+            ended = self._proc.returncode is not None
+            chunk = self._fh.read(size)
+            if chunk or ended:
                 return chunk
-            if not active_service_main_pid(self._unit):
-                return self._fh.read(size if size and size > 0 else 4096) or b""
-            time.sleep(0.2)
+            time.sleep(0.1)
 
     def close(self) -> None:
         self._fh.close()
 
 
 class _ServiceProc:
-    """Popen-shaped handle for a harness that lives outside the caller cgroup."""
+    """Popen-shaped handle for a harness that lives outside the caller cgroup.
 
-    def __init__(self, pid: int, unit: str, stdout_path: Path) -> None:
+    ``poll`` alone decides that the run ended, and the stdout tail follows ``returncode``. A
+    state query that fails leaves the run alive: the next poll asks again.
+    """
+
+    # Short, because the caller checks its timeout and interrupt between polls.
+    _POLL_BUDGET_SECONDS = 2.0
+
+    def __init__(self, pid: Optional[int], unit: str, stdout_path: Path) -> None:
         self.pid = pid
         self.unit = unit
         self.returncode = None
-        self.stdout = _ServiceStdout(stdout_path, unit)
+        self._code_path = Path(str(stdout_path) + ".code")
+        self.stdout = _ServiceStdout(stdout_path, self)
 
     def terminate(self) -> None:
         self.kill()
 
-    def _recorded_code(self):
-        path = Path(str(self.stdout._fh.name) + ".code")
-        if not path.exists():
-            return None
-        raw = path.read_text(encoding="utf-8-sig").strip()
-        try:
-            return int(raw)
-        except ValueError:
-            return 1
-
     def poll(self):
-        recorded = self._recorded_code()
-        if recorded is not None:
-            self.returncode = recorded
-            return recorded
-        from tools.harness_persist import active_service_main_pid
-        if active_service_main_pid(self.unit):
-            return None
-        self.returncode = 1
+        from tools.harness_persist import UnitStateUnknown, active_service_main_pid, recorded_exit_code
+        if self.returncode is not None:
+            return self.returncode
+        code = recorded_exit_code(self._code_path)
+        if code is None:
+            try:
+                if active_service_main_pid(self.unit, self._POLL_BUDGET_SECONDS):
+                    return None
+            except UnitStateUnknown:
+                return None
+            # The wrapper may have recorded its code after the read above.
+            code = recorded_exit_code(self._code_path)
+        self.returncode = 1 if code is None else code
         return self.returncode
 
     def wait(self, timeout=None):
-        from tools.harness_persist import wait_service
-        self.returncode = wait_service(self.unit, timeout_seconds=int(timeout or 0))
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while self.poll() is None:
+            if deadline is not None and time.monotonic() >= deadline:
+                self.kill()
+                raise subprocess.TimeoutExpired(self.unit, timeout)
+            time.sleep(0.1)
         return self.returncode
 
     def kill(self):
         from tools.process_registry import _stop_systemd_unit
-        _stop_systemd_unit(self.unit)
-        self.returncode = -15
+        if _stop_systemd_unit(self.unit) and self.returncode is None:
+            self.returncode = -15
 
 
 def _spawn_agent_cli(cmd, *, workdir, env, log_path):
