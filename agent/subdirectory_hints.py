@@ -108,8 +108,10 @@ def _nav_targets(cmd: str) -> List[str]:
             operand_next = False
         elif kind == "word":
             if operand_next and not word.startswith("-"):
+                lexer = shlex.shlex(word, posix=True, punctuation_chars="<>")  # `cd repo>/dev/null` is one word here
+                lexer.whitespace_split, lexer.commenters = True, ""
                 try:
-                    targets.extend(filter(None, shlex.split(word)))
+                    targets.extend(filter(None, [lexer.get_token()]))
                 except ValueError:
                     pass  # its quote never closes
                 operand_next = False
