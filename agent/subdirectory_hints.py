@@ -143,7 +143,10 @@ class SubdirectoryHintTracker:
         if not self.enabled:
             return None
         touched = self._touched_paths(tool_name, tool_args)
-        folders = {path.parent if path.suffix or os.path.isfile(path) else path for path in touched}
+        # A name with a dot is a file that may be gone by now, unless a directory has that name.
+        folders = {
+            path.parent if os.path.isfile(path) or path.suffix and not os.path.isdir(path) else path for path in touched
+        }
         directories = {d for folder in folders for d in self._guide_directories(folder)}
         directories = [d for d in directories if self._guide(d)]
         if not directories:

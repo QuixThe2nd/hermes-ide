@@ -190,6 +190,12 @@ def test_every_directory_a_command_changes_to_counts(workspace, command):
     assert "OWNERSHIP-RULE" in text and "OTHER-RULE" in text
 
 
+@pytest.mark.parametrize("tool, args", [("terminal", {"command": "cd api-v1.2 && ls"}), ("search_files", {"path": "api-v1.2"})])
+def test_a_directory_with_a_dot_in_its_name_is_not_a_file(workspace, tool, args):
+    make_checkout(workspace / "api-v1.2", "# Versioned\n\nVERSION-RULE\n")
+    assert "VERSION-RULE" in (SubdirectoryHintTracker(working_dir=str(workspace)).check_tool_call(tool, args) or "")
+
+
 def test_a_file_name_after_two_cds_counts_only_where_the_file_is(workspace):
     make_checkout(workspace / "other", MARKED.replace("-RULE", "-OTHER"))
     (workspace / "repo/app.tsx").write_text("", encoding="utf-8")
