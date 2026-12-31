@@ -629,6 +629,31 @@ def test_parse_session_key_rejects_invalid_namespace():
     assert _parse_session_key("raw-session-id") is None
 
 
+@pytest.mark.parametrize("profile, tail, chat_id, user_id", [
+    ("main", "webhook:ci:d-1", "webhook:ci:d-1", None),
+    ("main", "webhook:ci:d-1:webhook:ci", "webhook:ci:d-1", "webhook:ci"),
+    ("work", "webhook:ci:d-1:webhook:ci", "webhook:ci:d-1", "webhook:ci"),
+    ("main", "webhook:a:b:d:1:webhook:a:b", "webhook:a:b:d:1", "webhook:a:b"),
+    ("main", "webhook:webhook:d-1:webhook:webhook", "webhook:webhook:d-1", "webhook:webhook"),
+    ("main", "webhook:ci:x:webhook:other", "webhook:ci:x:webhook:other", None),
+])
+def test_parse_session_key_keeps_the_whole_webhook_chat(profile, tail, chat_id, user_id):
+    """The ids of a webhook session contain ``:``; a cut one names no session and no destination."""
+    parsed = _parse_session_key(f"agent:{profile}:webhook:webhook:{tail}")
+    assert (parsed["chat_id"], parsed.get("user_id"), parsed.get("profile", "main")) == (chat_id, user_id, profile)
+    assert "thread_id" not in parsed
+
+
+@pytest.mark.parametrize("key, expected", [
+    ("agent:main:discord:thread:100:42", {"platform": "discord", "chat_type": "thread", "chat_id": "100", "thread_id": "42"}),
+    ("agent:main:matrix:group:!room:example.org:@u:example.org",
+     {"platform": "matrix", "chat_type": "group", "chat_id": "!room"}),
+    ("agent:main:api_server:webhook:webhook:a:b", {"platform": "api_server", "chat_type": "webhook", "chat_id": "webhook"}),
+])
+def test_parse_session_key_other_platforms_unchanged(key, expected):
+    assert _parse_session_key(key) == expected
+
+
 def test_build_process_event_source_named_profile_key(monkeypatch, tmp_path):
     """A synthetic event keyed by a named-profile session resolves platform/chat and keeps
     the profile, instead of being unresolvable and dropped with a warning."""

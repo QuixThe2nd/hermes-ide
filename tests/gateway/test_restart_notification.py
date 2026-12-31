@@ -390,6 +390,20 @@ async def test_shutdown_warning_persists_notified_targets(tmp_path, monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_shutdown_warns_every_webhook_session_known_only_by_its_key(tmp_path, monkeypatch):
+    """Two runs whose store entry is gone are two targets, each with its own whole chat id."""
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    runner, adapter = make_restart_runner(platform=Platform.WEBHOOK)
+    for delivery in ("d-1", "d-2"):
+        runner._running_agents[f"agent:main:webhook:webhook:webhook:ci:{delivery}:webhook:ci"] = object()
+    adapter.send = AsyncMock(return_value=SendResult(success=True))
+
+    await runner._notify_active_sessions_of_shutdown()
+
+    assert [call.args[0] for call in adapter.send.await_args_list] == ["webhook:ci:d-1", "webhook:ci:d-2"]
+
+
+@pytest.mark.asyncio
 async def test_shutdown_marker_skips_targets_whose_warning_failed(tmp_path, monkeypatch):
     """SendResult(success=False) means the chat never saw the ⚠️ — no marker."""
     source = make_restart_source(chat_id="active-42", chat_type="group")

@@ -3372,6 +3372,7 @@ class BasePlatformAdapter(ABC):
         if expected_session_key and session_key != expected_session_key:
             logger.warning("Dropping internally routed event: expected session=%s derived=%s",
                            expected_session_key, session_key)
+            event._gateway_misrouted = True
             return
         if is_pending_edit(event):  # runs beside the session it rolls back: a guard would make it wait for itself
             event._gateway_accepted = True

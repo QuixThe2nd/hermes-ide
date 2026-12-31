@@ -120,6 +120,20 @@ def _peek_session_id(store, session_key: str):
     return getattr(entry, "session_id", None) if entry else None
 
 
+def split_session_key_tail(tail: str) -> "tuple[str, Optional[str]]":
+    """``(chat_id, user_id)`` of ``webhook:{route}:{delivery}[:webhook:{route}]``, what a session key holds
+    after its chat type. The suffix is there when sessions are kept per user. Route and delivery id may
+    contain ``:``, so it only counts as one when the chat id starts with the same route."""
+    mark = ":webhook:"
+    at = tail.rfind(mark)
+    while at > 0:
+        user_id = tail[at + 1:]
+        if tail.startswith(f"{user_id}:") and at > len(user_id) + 1:
+            return tail[:at], user_id
+        at = tail.rfind(mark, 0, at + len(mark) - 1)  # marks may share a ``:``
+    return tail, None
+
+
 def check_webhook_requirements() -> bool:
     """Check if webhook adapter dependencies are available."""
     return AIOHTTP_AVAILABLE
@@ -356,6 +370,54 @@ class WebhookAdapter(BasePlatformAdapter):
         if not isinstance(toolsets, list):
             return None
         return [str(t).strip() for t in toolsets if str(t).strip()] or None
+
+    def prime_routing_cache(self, event) -> None:
+        """Rebuild the destination of a session whose ``_delivery_info`` entry a restart or the TTL took, before a
+        background result starts a turn there: ``send`` would log the reply and call it delivered. Raises
+        ``WakeNotAccepted`` when the result has to wait for the destination, or can never reach it."""
+        source = event.source
+        if source.chat_id in self._delivery_info:
+            return
+        # By ``user_id``, never by a split of ``chat_id``: see ``toolsets_for_source``.
+        route_name = str(source.user_id or "").removeprefix("webhook:")
+        delivery = self._recover_delivery(route_name, self._routes.get(route_name), source.profile)
+        self._remember_delivery(source.chat_id, delivery, time.time())
+
+    def _recover_delivery(self, route_name: str, route_config: Any, profile: Optional[str]) -> dict:
+        """The destination the route configuration alone still names; its payload is not stored anywhere."""
+        from gateway.wake import WakeNotAccepted
+
+        def lost(reason: str) -> WakeNotAccepted:
+            return WakeNotAccepted(f"webhook route {route_name!r} {reason}", "drop")
+
+        if not isinstance(route_config, dict):
+            raise lost("is no longer configured")
+        primary = getattr(self.gateway_runner, "_primary_profile_name", None)
+        if not (self._route_allows_profile(route_config, profile)
+                or profile == primary and self._route_allows_profile(route_config, None)):
+            raise lost(f"does not serve profile {profile or 'default'!r}")
+        deliver, extra = route_config.get("deliver", "log"), route_config.get("deliver_extra") or {}
+        if deliver == "github_comment":
+            required = ("repo", "pr_number")
+        elif deliver == "log":
+            required = ()
+        elif _is_known_platform(deliver):
+            required = ("chat_id",)
+        else:
+            raise lost(f"has the unknown deliver type {deliver!r}")
+        if required and any(isinstance(value, str) and _TEMPLATE_KEY_RE.search(value) for value in extra.values()):
+            raise lost("takes its destination from the webhook payload, which is not kept")
+        if missing := [key for key in required if not extra.get(key)]:
+            raise lost(f"has no {' or '.join(missing)} to deliver to")
+        if required == ("chat_id",) and not self._find_adapter(Platform(deliver), profile):
+            raise WakeNotAccepted(f"{deliver} is not connected")
+        return {"deliver": deliver, "profile": profile, "deliver_extra": extra}
+
+    def _remember_delivery(self, session_chat_id: str, delivery: dict, now: float) -> None:
+        self._delivery_info[session_chat_id] = delivery
+        self._delivery_info_created[session_chat_id] = now
+        self._delivery_info_order.append((now, session_chat_id))
+        self._prune_delivery_info(now)
 
     # --- HTTP handlers ---
 
@@ -665,12 +727,9 @@ class WebhookAdapter(BasePlatformAdapter):
         session_chat_id = f"webhook:{route_name}:{delivery_id}"
         # ``profile`` rides along so the reply leg (``send`` → ``_deliver_cross_platform``) egresses through
         # THIS profile's adapter, home channel and secrets — not the first profile that has the platform.
-        self._delivery_info[session_chat_id] = {
+        self._remember_delivery(session_chat_id, {
             "deliver": route_config.get("deliver", "log"), "profile": profile,
-            "deliver_extra": self._render_delivery_extra(route_config.get("deliver_extra", {}), payload)}
-        self._delivery_info_created[session_chat_id] = now
-        self._delivery_info_order.append((now, session_chat_id))
-        self._prune_delivery_info(now)
+            "deliver_extra": self._render_delivery_extra(route_config.get("deliver_extra", {}), payload)}, now)
         source = self.build_source(chat_id=session_chat_id, chat_name=f"webhook/{route_name}", chat_type="webhook",
                                    user_id=f"webhook:{route_name}", user_name=route_name)
         if profile and isinstance(profile, str):
