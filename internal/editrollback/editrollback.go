@@ -66,6 +66,7 @@ const (
 	Compacted = "compacted"
 	Merged    = "merged"
 	Steered   = "steered"
+	Elsewhere = "elsewhere" // chosen by the gateway, which alone sees the other sessions
 )
 
 // digestLength is the number of hex characters kept of a text digest.

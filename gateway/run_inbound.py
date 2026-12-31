@@ -489,6 +489,14 @@ class GatewayInboundMixin:
         "cancel": "cancel", "nevermind": "cancel", "no": "cancel",
     }
 
+    def _slash_confirm_choice(self, event: "MessageEvent") -> Optional[str]:
+        # Accept bang-prefixed replies (`!always`, `!cancel`) verbatim: Slack/Matrix show the `!`
+        # prefix (typed `/` is blocked in Slack threads) and adapters only rewrite
+        # `!<known-command>` — confirm keywords aren't commands, so the `!` survives to here.
+        _norm_reply = (event.text or "").strip().lstrip("!/").lower()
+        return (self._SLASH_CONFIRM_CMD_CHOICES.get(event.get_command())
+                or self._SLASH_CONFIRM_TEXT_CHOICES.get(_norm_reply))
+
     async def _hm_slash_confirm_reply(self, event: "MessageEvent", _quick_key: str) -> Optional[str]:
         """Resolve a reply (/approve, /always, /cancel + aliases) to a pending slash-confirm prompt;
         None when it falls through — a stale pending confirm does NOT block other commands."""
@@ -497,14 +505,7 @@ class GatewayInboundMixin:
         if (not _pending_confirm or _pending_confirm["user_id"] not in (None, event.source.user_id)
                 or runs_elsewhere(event.source)):  # it was asked in the session's own chat, not in this one
             return None
-        # Accept bang-prefixed replies (`!always`, `!cancel`) verbatim: Slack/Matrix show the `!`
-        # prefix (typed `/` is blocked in Slack threads) and adapters only rewrite
-        # `!<known-command>` — confirm keywords aren't commands, so the `!` survives to here.
-        _norm_reply = (event.text or "").strip().lstrip("!/").lower()
-        _confirm_choice = (
-            self._SLASH_CONFIRM_CMD_CHOICES.get(event.get_command())
-            or self._SLASH_CONFIRM_TEXT_CHOICES.get(_norm_reply)
-        )
+        _confirm_choice = self._slash_confirm_choice(event)
         if _confirm_choice is not None:
             _resolved = await _slash_confirm_mod.resolve(
                 _quick_key, _pending_confirm.get("confirm_id"), _confirm_choice,

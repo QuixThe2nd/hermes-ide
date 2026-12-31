@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig
-from gateway.edit_rollback import digest, done_text, taken_text
+from gateway.edit_rollback import changed_text, confirm_text, digest, done_text, explain_text, taken_text
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
@@ -133,6 +133,12 @@ class _Gateway:
         self.model.held[message] = threading.Event()
         await self.say(message, **where, wait=False)
         assert await asyncio.to_thread(self.model.held[message].wait, 20)
+
+    async def beside(self, message, bot="default", **where):
+        """Say something while another turn runs, and return once what it started is done."""
+        running = set(self.bots[bot]._background_tasks)
+        await self.say(message, bot=bot, **where, wait=False)
+        await asyncio.wait_for(asyncio.gather(*(self.bots[bot]._background_tasks - running)), 30)
 
     def replies_wait_for_the_turn(self, entry):
         """From now on a chat gets nothing before the running turn is over, as when sending is slow."""
@@ -681,6 +687,81 @@ async def test_nobody_else_can_resume_the_owners_session_in_the_thread(gateway, 
 # -- the owner edits a reply ---------------------------------------------------
 
 
+def _held(gateway, entry, session_id):
+    return gateway.store._db_for_key(entry.session_key).get_messages(session_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bot", ["default", "work"])
+async def test_an_edited_reply_rolls_back_the_creating_session(gateway, bot):
+    task, origin = await gateway.task(bot)
+    session = origin.session_id
+    await gateway.ask("msg-reply", chat=task["thread_id"], bot=bot)
+    await gateway.say("msg-edited", chat=task["thread_id"], bot=bot, edits=gateway.last_id)
+
+    call, = gateway.model.about("msg-edited")
+    assert SECRET in _text(call) and WHAT in json.dumps(call["input"][-1]) and "msg-reply" not in _text(call)
+    assert gateway.answers("msg-edited", bot) == [task["thread_id"]]
+    assert gateway.entry(DM).session_id == session and gateway.entry(task["thread_id"]) is None
+    after = _text(await gateway.ask("msg-dm", bot=bot))
+    assert "msg-edited" in after and "msg-reply" not in after
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["new", "suspended", "left", "unnamed", "command"])
+async def test_an_edit_that_no_longer_reaches_the_creating_session_is_explained(gateway, monkeypatch, change):
+    from hermes_cli import lifecycle
+
+    task, origin = await gateway.task()
+    session, thread = origin.session_id, task["thread_id"]
+    await gateway.ask("msg-reply", chat=thread)
+    reply = gateway.last_id
+    if change == "new":
+        await gateway.say("/new")
+    elif change == "suspended":
+        gateway.store.suspend_session(origin.session_key)
+    elif change == "left":
+        await gateway.say("/new", chat=thread)
+    elif change == "unnamed":
+        invoke = lifecycle.invoke_hook
+        monkeypatch.setattr(lifecycle, "invoke_hook", lambda hook, **event: (
+            [] if hook == "resolve_session_route" else invoke(hook, **event)))
+    held, row = _held(gateway, origin, session), gateway.row(origin, session)
+    calls, sent, current = len(gateway.model.calls), len(gateway.bots["default"].sent), gateway.entry(DM).session_id
+    await gateway.say("/new" if change == "command" else "msg-edited", chat=thread, edits=reply)
+
+    assert _held(gateway, origin, session) == held and gateway.row(origin, session) == row
+    assert len(gateway.model.calls) == calls and gateway.entry(DM).session_id == current
+    assert gateway.bots["default"].sent[sent:] == [(thread, explain_text("elsewhere"))]
+
+
+@pytest.mark.asyncio
+async def test_an_edit_leaves_a_reply_running_in_the_creating_session_alone(gateway):
+    task, _ = await gateway.task()
+    await gateway.busy("msg-reply", chat=task["thread_id"])
+    reply = gateway.last_id
+    await gateway.beside("/new", chat=task["thread_id"])
+    await gateway.say("msg-edited", chat=task["thread_id"], edits=reply, wait=False)
+    assert gateway.bots["default"].sent[-1] == (task["thread_id"], explain_text("elsewhere"))
+    await gateway.free()
+    assert gateway.answers("msg-reply") == [task["thread_id"]] and not gateway.model.about("msg-edited")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("left", [False, True])
+async def test_an_edit_updates_a_reply_that_still_waits(gateway, left):
+    task, _ = await gateway.task()
+    await gateway.busy("msg-running")
+    await gateway.say("msg-reply", chat=task["thread_id"], wait=False)
+    reply = gateway.last_id
+    if left:
+        await gateway.beside("/new", chat=task["thread_id"])
+    await gateway.say("msg-edited", chat=task["thread_id"], edits=reply, wait=False)
+    await gateway.free()
+    assert gateway.answers("msg-edited") == [task["thread_id"]] and gateway.answers("msg-running") == [DM]
+    assert not gateway.model.about("msg-reply") and SECRET in _text(gateway.model.about("msg-edited")[0])
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command", ["/stop", "/new"])
 async def test_a_command_during_a_rollback_keeps_the_waiting_replies_in_order(gateway, command):
@@ -732,3 +813,57 @@ async def test_a_message_sent_as_a_waiting_reply_starts_runs_after_the_other_rep
     await gateway.free()
     assert [c["about"] for c in gateway.model.calls if c["about"]] == [
         "msg-create", "msg-running", "msg-one", "msg-two", "msg-three"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closed", [False, True])
+@pytest.mark.parametrize("who", [{"user": OTHER}, {"bot": "work"}])
+async def test_nobody_else_edits_the_owners_reply(gateway, who, closed):
+    task, origin = await gateway.task()
+    session = origin.session_id
+    await gateway.ask("msg-reply", chat=task["thread_id"])
+    reply = gateway.last_id
+    if closed:
+        await gateway.say("/new")
+    held, calls = _held(gateway, origin, session), len(gateway.model.calls)
+    sent = [list(bot.sent) for bot in gateway.bots.values()]
+    await gateway.say("msg-edited", chat=task["thread_id"], edits=reply, **who)
+    assert _held(gateway, origin, session) == held and len(gateway.model.calls) == calls
+    assert [bot.sent for bot in gateway.bots.values()] == sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["approve", "/approve"])
+async def test_the_edit_of_an_older_reply_is_confirmed_in_the_thread(gateway, answer):
+    task, origin = await gateway.task()
+    session, thread = origin.session_id, task["thread_id"]
+    await gateway.ask("msg-reply", chat=thread)
+    reply = gateway.last_id
+    await gateway.ask("msg-later")
+    await gateway.say("msg-edited", chat=thread, edits=reply)
+    chat, prompt = gateway.bots["default"].sent[-1]
+    assert chat == thread and confirm_text(1, False) in prompt
+    assert "msg-later" in json.dumps(_held(gateway, origin, session))
+
+    await gateway.say(answer, chat=thread)
+    call, = gateway.model.about("msg-edited")
+    assert SECRET in _text(call) and "msg-reply" not in _text(call) and "msg-later" not in _text(call)
+    assert gateway.answers("msg-edited") == [thread] and gateway.entry(DM).session_id == session
+
+
+@pytest.mark.asyncio
+async def test_an_open_confirmation_does_not_hold_up_the_next_reply(gateway):
+    task, origin = await gateway.task()
+    thread = task["thread_id"]
+    await gateway.ask("msg-reply", chat=thread)
+    reply = gateway.last_id
+    await gateway.ask("msg-later")
+    await gateway.say("msg-edited", chat=thread, edits=reply)
+    said = _text(await gateway.ask("msg-next", chat=thread))
+    assert SECRET in said and "msg-later" in said
+
+    # The conversation went on, so the answer no longer fits what the author was asked.
+    await gateway.say("approve", chat=thread)
+    assert gateway.bots["default"].sent[-1] == (thread, changed_text(False))
+    held = json.dumps(_held(gateway, origin, origin.session_id))
+    assert all(message in held for message in ("msg-reply", "msg-later", "msg-next"))

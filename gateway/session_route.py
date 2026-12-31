@@ -68,6 +68,15 @@ def home_source(source: Any) -> Any:
     return route.home or replace_source(source, route=None)
 
 
+def _participant_source(source: Any) -> Any:
+    return replace_source(source, route=None, participant_session=True)
+
+
+def own_session_source(source: Any) -> Any:
+    """*source* as the sender's own session in its chat has it, when another chat's session handles it."""
+    return _participant_source(source) if runs_elsewhere(source) else source
+
+
 def _surface(source: Any) -> Tuple[str, str]:
     return str(source.chat_id or ""), str(source.thread_id or "")
 
@@ -122,7 +131,7 @@ class GatewaySessionRouteMixin:
         if user_id != str(source.user_id or ""):
             _log_refusal(key, source, "the sender is not the user it was named for")
             return replace_source(source, route=SessionRoute(note))
-        own = replace_source(source, participant_session=True)
+        own = _participant_source(source)
         own_key = self._session_key_for_source(own)
         detached = self.session_store.get_session_metadata(own_key, _DETACHED, False)
         command = event.get_command()
@@ -130,7 +139,7 @@ class GatewaySessionRouteMixin:
             home = None
             if detached:
                 refusal = "the sender chose another session for this thread"
-            elif self._awaits_input(own_key):
+            elif self._awaits_input(own_key, event):
                 refusal = "the sender's own session in this thread awaits the message"
             else:
                 home, refusal = self._route_home(source, key, session_id)
@@ -139,15 +148,16 @@ class GatewaySessionRouteMixin:
             _log_refusal(key, source, refusal)
         return replace_source(own, route=SessionRoute(note, history_id="" if detached else session_id))
 
-    def _awaits_input(self, session_key: str) -> bool:
-        """Whether that session is in the middle of something the next message is meant for."""
+    def _awaits_input(self, session_key: str, event: Any) -> bool:
+        """Whether that session is in the middle of something *event* is meant for."""
         from tools import clarify_gateway, slash_confirm
 
         state = self._peek_session_state(session_key)
+        slash_confirm.clear_if_stale(session_key)
         return bool(
             state and (state.turn.agent or state.persistent.update_prompt_pending)
             or clarify_gateway.get_pending_for_session(session_key, include_choice_prompts=True)
-            or slash_confirm.get_pending(session_key))
+            or slash_confirm.get_pending(session_key) and self._slash_confirm_choice(event))
 
     def _tip_row(self, session_key: str, session_id: str) -> Optional[dict]:
         """The database row of the session that *session_id* goes on in after its compressions."""

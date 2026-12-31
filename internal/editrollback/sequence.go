@@ -132,6 +132,7 @@ var explanations = map[string]string{
 	Compacted: "that message is now part of a summary",
 	Merged:    "that message was handled together with others",
 	Steered:   "that message was added to a reply already in progress",
+	Elsewhere: "that message was handled by another session",
 }
 
 // ExplainText says why an edit was not applied.

@@ -23,7 +23,7 @@ from gateway.platforms.base import EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, settle_replay_completion
 from gateway.run_message_edit import message_digests
 from gateway.session import SessionSource
-from gateway.session_route import is_routed
+from gateway.session_route import is_routed, own_session_source
 from gateway.whatsapp_identity import canonical_whatsapp_identifier
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -1582,7 +1582,7 @@ class GatewayBusySessionMixin:
         only that person can answer."""
         from tools import slash_confirm as _slash_confirm_mod
         source = event.source
-        session_key = self._session_key_for_source(source)
+        session_key = self._session_key_for_source(own_session_source(source))
         # object.__new__ test runners lack the counter; fall back to a local one.
         counter = getattr(self, "_slash_confirm_counter", None)
         if counter is None:

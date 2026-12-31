@@ -583,3 +583,16 @@ class SessionMessagesMixin:
             "AND CASE WHEN json_valid(display_metadata) "
             "THEN json_extract(display_metadata, '$.gateway_input_owner') END = ? LIMIT 1",
             (session_id, owner)) is not None
+
+    def sessions_with_platform_message_id(self, platform_message_id: str) -> List[Dict[str, Any]]:
+        """The sessions whose conversation holds this platform message, the last to store it first.
+
+        Selecting ids first keeps SQLite on idx_messages_platform_msg_id: asked for more columns at
+        once, it scans the whole table.
+        """
+        with self._read_ctx() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT s.id, s.session_key, s.transport_profile "
+                "FROM messages found JOIN messages m ON m.id = found.id JOIN sessions s ON s.id = m.session_id "
+                "WHERE found.platform_message_id = ? AND (m.active = 1 OR m.compacted = 1) ORDER BY m.id DESC",
+                (platform_message_id,))]
