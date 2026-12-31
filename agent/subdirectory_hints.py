@@ -75,29 +75,46 @@ def _guide_text(content: str, tool_name: Optional[str]) -> str:
 
 
 _NAV_COMMANDS = ("cd", "pushd")
-_SHELL_OPERATOR = re.compile(r"[();&|]+")  # the lexer returns a run such as `);` as one token
+_HEREDOC = re.compile(r"""(?<!<)<<(?!<)-?[ \t]*\\?(['"]?)([^\s'"<>;&|()\\]+)\1""")
+_SHELL_TOKEN = re.compile(r"""
+    (?<![^\s;&|()<>])\#[^\n]*                                                  # a comment
+  | (?P<word>(?:[^\s;&|()<>'"\\]++|\\.|'[^']*+'|"(?:[^"\\]++|\\.)*+")++)
+  | (?P<operator>[\n;&|()])
+""", re.S | re.X)
+
+
+def _without_heredoc_bodies(cmd: str) -> str:
+    """Their text is data, and a stray quote in it would swallow the commands behind it."""
+    lines = cmd.split("\n")
+    last = {line.strip("\t\r"): index for index, line in enumerate(lines)}
+    kept, end = [], -1
+    for index, line in enumerate(lines):
+        if index <= end:
+            continue
+        kept.append(line)
+        end = index
+        for _quote, word in _HEREDOC.findall(line):
+            if last.get(word, -1) > end:
+                end = next(i for i in range(end + 1, len(lines)) if lines[i].strip("\t\r") == word)
+    return "\n".join(kept)
 
 
 def _nav_targets(cmd: str) -> List[str]:
     """Operands of `cd` / `pushd` that begin a shell segment. `cd -` and bare `cd` yield nothing."""
-    targets = []
-    for line in cmd.replace("\\\n", " ").splitlines():
-        if not any(command in line for command in _NAV_COMMANDS):
-            continue
-        lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
-        lexer.whitespace_split = True
-        tokens = []
-        try:
-            tokens.extend(lexer)
-        except ValueError:
-            pass  # an unbalanced quote does not undo the `cd` before it
-        segment_start = True
-        for idx, token in enumerate(tokens):
-            if segment_start and token in _NAV_COMMANDS:
-                operand = next((t for t in tokens[idx + 1:] if not t.startswith("-")), None)
-                if operand and not _SHELL_OPERATOR.fullmatch(operand):
-                    targets.append(operand)
-            segment_start = bool(_SHELL_OPERATOR.fullmatch(token))
+    cmd = _without_heredoc_bodies(cmd).replace("\\\n", " ")
+    if not any(command in cmd for command in _NAV_COMMANDS):
+        return []
+    targets, segment_start, operand_next = [], True, False
+    # A quote that never closes matches no token and is passed over: it does not undo the `cd` around it.
+    for token in _SHELL_TOKEN.finditer(cmd):
+        if token["operator"]:
+            segment_start, operand_next = True, False
+        elif word := token["word"]:
+            if operand_next and not word.startswith("-"):
+                targets.extend(filter(None, shlex.split(word)))
+                operand_next = False
+            operand_next = operand_next or segment_start and word in _NAV_COMMANDS
+            segment_start = False
     return targets
 
 

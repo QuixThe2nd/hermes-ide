@@ -183,11 +183,26 @@ def test_paths_around_a_huge_heredoc_still_count_and_its_body_does_not_stall_the
     "cd repo/web && ls; cd ../gateway; cd ../../other && ls",
     "(cd repo && ls); cd other && ls",
     "ls repo/web\ncd other\nls",
+    "ls repo/web && git commit -m \"one\ntwo\" && cd other && ls",
+    "(cd repo && awk '{\nprint $1\n}' f); (cd other && ls)",
+    "ls repo/web; cat > n.txt <<'E'\nit's\nE\ncd other && ls",
+    "ls repo/web; git commit -m \"$(cat <<'E'\nit's \"done\nE\n)\" && cd other",
+    "ls repo/web # don't stop here\ncd other",
 ])
 def test_every_directory_a_command_changes_to_counts(workspace, command):
     make_checkout(workspace / "other", "# Other\n\nOTHER-RULE\n")
     text = SubdirectoryHintTracker(working_dir=str(workspace)).check_tool_call("terminal", {"command": command})
     assert "OWNERSHIP-RULE" in text and "OTHER-RULE" in text
+
+
+@pytest.mark.parametrize("command", [
+    "git commit -m \"one\ncd other\ntwo\"",
+    "cat > n.txt <<E\ncd other\nE",
+    "ls # then; cd other",
+])
+def test_a_cd_in_quoted_text_a_heredoc_or_a_comment_is_not_a_command(workspace, command):
+    make_checkout(workspace / "other", "# Other\n\nOTHER-RULE\n")
+    assert not SubdirectoryHintTracker(working_dir=str(workspace)).check_tool_call("terminal", {"command": command})
 
 
 @pytest.mark.parametrize("tool, args", [("terminal", {"command": "cd api-v1.2 && ls"}), ("search_files", {"path": "api-v1.2"})])
