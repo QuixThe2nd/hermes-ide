@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig
+from gateway.edit_rollback import digest, done_text, taken_text
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
@@ -91,10 +92,14 @@ class _Model:
 class _Gateway:
     def __init__(self, runner, bots, model, tasks, home, start):
         self.runner, self.bots, self.model, self.tasks, self.home = runner, bots, model, tasks, home
-        self.store, self.ids, self.start = runner.session_store, 0, start
+        self.store, self.ids, self.edit_time, self.start = runner.session_store, 0, 0, start
 
-    async def say(self, text, chat=DM, user=OWNER, bot="default", wait=True, file=None, **source):
-        self.ids += 1
+    @property
+    def last_id(self):
+        """The id of the newest message; an edit does not add one."""
+        return f"in{self.ids}"
+
+    async def say(self, text, chat=DM, user=OWNER, bot="default", wait=True, file=None, edits=None, **source):
         thread = None if chat == DM else chat
         source = SessionSource(platform=Platform.DISCORD, chat_id=chat, user_id=user, user_name=f"u{user}",
                                chat_type="thread" if thread else "dm", thread_id=thread,
@@ -103,8 +108,12 @@ class _Gateway:
         sent = {} if not file else {
             "media_urls": [str(file)], "media_types": ["image/png" if photo else "text/plain"],
             "message_type": MessageType.PHOTO if photo else MessageType.DOCUMENT}
-        await self.bots[bot].handle_message(
-            MessageEvent(text=text, source=source, message_id=f"in{self.ids}", **sent))
+        self.ids += edits is None
+        message_id = edits or self.last_id
+        self.edit_time += edits is not None
+        await self.bots[bot].handle_message(MessageEvent(
+            text=text, source=source, message_id=message_id, message_parts=[[message_id, digest(text), ""]],
+            edit_id=edits and f"{edits}:{self.edit_time}", **sent))
         if wait:
             await self.settle()
 
@@ -649,3 +658,59 @@ async def test_nobody_else_can_resume_the_owners_session_in_the_thread(gateway, 
         await gateway.say("/new", chat=task["thread_id"])
     await gateway.say(f"/resume {private}", chat=task["thread_id"], user=OTHER)
     assert SECRET not in _text(await gateway.ask("msg-other", chat=task["thread_id"], user=OTHER))
+
+
+# -- the owner edits a reply ---------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["/stop", "/new"])
+async def test_a_command_during_a_rollback_keeps_the_waiting_replies_in_order(gateway, command):
+    task, _ = await gateway.task()
+    thread, bot = task["thread_id"], gateway.bots["default"]
+    send, reached, go = bot.send, asyncio.Event(), asyncio.Event()
+
+    async def send_late(chat_id, content, **kwargs):
+        if content == done_text(False):  # the last step before the edited text would run
+            reached.set()
+            await go.wait()
+        return await send(chat_id, content, **kwargs)
+
+    bot.send = send_late
+    await gateway.busy("msg-reply", chat=thread)
+    reply = gateway.last_id
+    for message in ("msg-one", "msg-two"):
+        await gateway.say(message, chat=thread, wait=False)
+    edit = asyncio.create_task(gateway.say("msg-edited", chat=thread, edits=reply, wait=False))
+    await asyncio.wait_for(reached.wait(), 20)
+    await gateway.say(command, wait=False)
+    go.set()
+    await asyncio.wait_for(edit, 20)
+    await gateway.free()
+
+    assert [c["about"] for c in gateway.model.calls if c["about"]] == ["msg-create", "msg-reply", "msg-one", "msg-two"]
+    assert gateway.answers("msg-one") == gateway.answers("msg-two") == [thread]
+    assert gateway.answers("msg-reply") == [] and (thread, taken_text(True)) in bot.sent
+    later = _text(await gateway.ask("msg-later", chat=thread))
+    assert "msg-two" in later and "msg-reply" not in later
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last_from", ["the creating chat", "the thread"])
+async def test_a_message_sent_as_a_waiting_reply_starts_runs_after_the_other_replies(gateway, last_from):
+    task, _ = await gateway.task()
+    thread, bot = task["thread_id"], gateway.bots["default"]
+    start = bot.on_processing_start
+
+    async def another_arrives(event):
+        if event.text == "msg-one":
+            await gateway.say("msg-three", chat=thread if last_from == "the thread" else DM, wait=False)
+        return await start(event)
+
+    bot.on_processing_start = another_arrives
+    await gateway.busy("msg-running")
+    for message in ("msg-one", "msg-two"):
+        await gateway.say(message, chat=thread, wait=False)
+    await gateway.free()
+    assert [c["about"] for c in gateway.model.calls if c["about"]] == [
+        "msg-create", "msg-running", "msg-one", "msg-two", "msg-three"]

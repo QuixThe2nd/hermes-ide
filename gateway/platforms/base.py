@@ -3339,6 +3339,7 @@ class BasePlatformAdapter(ABC):
         pending_event = self._pending_messages.pop(session_key, None)
         self._release_session_guard(session_key, guard=command_guard)
         if pending_event is not None:
+            pending_event._gateway_queue_head = True  # it runs next, ahead of the messages queued behind it
             self._start_session_processing(pending_event, session_key)
 
     async def _dispatch_active_session_command(self, event: MessageEvent, session_key: str, cmd: str) -> None:
@@ -3350,8 +3351,6 @@ class BasePlatformAdapter(ABC):
         command_guard = self._active_sessions[session_key] = _CommandGuard()
         if turn_guard is not None:
             turn_guard.taken_over = True  # an edit being applied must give way, see gateway/edit_rollback.py
-        if (waiting := self._pending_messages.get(session_key)) is not None:
-            waiting._gateway_queue_head = True  # it runs next, ahead of the messages queued behind it
         try:
             # Send BEFORE cancelling so cancellation side effects can't drop the "/new"
             # confirmation.

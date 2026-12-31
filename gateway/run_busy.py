@@ -279,6 +279,11 @@ class GatewayBusySessionMixin:
                 from gateway.platforms.event import transfer_replay_completion
 
                 return transfer_replay_completion(queued_copy, queued_event)
+        # A wake lets a message of the user go first. What a plugin injected is a message like the user's.
+        if session_key not in pending_slot and any(
+                not getattr(queued, "internal", False) or not getattr(queued, "allow_gateway_control", True)
+                for queued in self._overflow_queue(session_key) or ()):
+            self._fill_queue_slot(session_key, adapter)  # the slot drains first, so the new event would overtake them
         if session_key in pending_slot or (
             getattr(queued_event, "internal", False)
             and not self._is_goal_continuation_event(queued_event)

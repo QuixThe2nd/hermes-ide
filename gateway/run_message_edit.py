@@ -235,8 +235,6 @@ class _EditedSession:
 
     async def _hand_back(self) -> None:
         if await self._reply_ended(float("inf")):
-            if head := self.adapter._pending_messages.get(self.key):
-                head._gateway_queue_head = True
             await self.adapter._drain_pending_after_session_command(self.key, self.guard)
 
     def spawn(self, work: Any) -> None:

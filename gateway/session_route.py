@@ -257,6 +257,7 @@ class GatewaySessionRouteMixin:
             return False
         again = copy.copy(event)
         again._goal_intent_task = None  # classified for the session that ended
+        again._gateway_queue_head = False  # it came off the queue of that session
         event._gateway_processing_deferred = True  # the copy is what gets processed
         await self._intake_adapter_for(source).handle_message(again)
         return False
