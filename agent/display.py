@@ -790,17 +790,8 @@ _CRON_DESCRIBE_ACTIONS = {
     "resnap": "Refreshing model settings for cron jobs",
 }
 
-# Neutral phrases also cover calls with wholly non-dict arguments.
-_DESCRIBE_NEUTRAL_TOOL_PHRASES = {
-    "cronjob_manage": "Managing cron jobs", "cronjob": "Managing cron jobs",
-    "hindsight_retain": "Saving to long-term memory",
-}
-
-
-def _describe_summary_phrase(tool_name: str, args: dict) -> str:
-    label = _DESCRIBE_NEUTRAL_TOOL_PHRASES[tool_name]
-    summary = _describe_arg(args, "description")
-    return f"{label}: {summary}" if summary else label
+# describe-only neutral phrase for cron tools called with wholly non-dict args.
+_CRON_NEUTRAL_TOOL_PHRASES = {"cronjob_manage": "Managing cron jobs", "cronjob": "Managing cron jobs"}
 
 
 def _describe_cronjob_phrase(_tool_name: str, args: dict) -> str | None:
@@ -1205,7 +1196,7 @@ _DESCRIBE_SUBJECT_BUILDERS.update({
     "x_search": _describe_x_search_phrase,
     "terminal": _describe_terminal_phrase,
     "execute_code": _describe_fixed("Running code"),
-    "hindsight_retain": _describe_summary_phrase,
+    "hindsight_retain": _describe_fixed("Saving to long-term memory"),
     "hindsight_recall": _describe_fixed("Searching long-term memory"),
     "hindsight_reflect": _describe_fixed("Reflecting on long-term memory"),
     "image_generate": _describe_fixed("Generating an image"),
@@ -1322,7 +1313,7 @@ def _describe_subject_phrase(tool_name: str, args: dict) -> str | None:
 _DESCRIBE_COMPOSES_TOOL_DESCRIPTION = frozenset({
     "read_file", "search_files",
     "write_file", "patch", "skill_view", "skill_manage", "delegate_agent", "discord", "discord_admin",
-    "session_search", "cronjob_manage", "cronjob", "memory", "hindsight_retain",
+    "session_search", "cronjob_manage", "cronjob", "memory",
     *tuple(_lane_describe_builders()),  # lane phrases carry their own attribution
 })
 
@@ -1353,7 +1344,8 @@ def describe_tool_call(tool_name: str, args: dict | None, max_len: int = DESCRIB
             if derived:
                 return _describe_cap(derived, max_len)
     else:
-        neutral = _DESCRIBE_NEUTRAL_TOOL_PHRASES.get(tool_name)
+        # describe-only neutral fallback: non-dict args (None/list/string/number) for cron tools
+        neutral = _CRON_NEUTRAL_TOOL_PHRASES.get(tool_name)
         if neutral:
             return _describe_cap(neutral, max_len)
     from tools.mcp_tool_schema import mcp_tool_label

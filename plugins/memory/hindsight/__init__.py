@@ -680,9 +680,9 @@ RETAIN_SCHEMA = {
         "properties": {
             "content": {"type": "string", "description": "The information to store."},
             "description": {"type": "string", "description": (
-                "Short plain-English summary of WHAT is being saved, e.g. 'your preference for short replies'. "
-                "Shown to the user as progress only. Never include secrets, private details or raw content; "
-                "omit if you cannot summarize safely."
+                "Write the complete user-facing progress phrase, e.g. "
+                "'Saving to long-term memory: your preference for short replies'. "
+                "Never include raw content, context, tags, secrets or private details. Omit if unsafe."
             )},
             "context": {"type": "string", "description": "Short label (e.g. 'user preference', 'project decision')."},
             "tags": {"type": "array", "items": {"type": "string"},

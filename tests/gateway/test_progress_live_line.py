@@ -106,17 +106,18 @@ def assert_well_formed(frame):
     assert not live or len(rows) == 1 or rows[-2], frame
 
 
-@pytest.mark.parametrize("case", json.loads(
-    (Path(__file__).resolve().parents[2] / "internal/progresscard/testdata/retain.json").read_text("utf-8")
-), ids=lambda case: case["name"])
-def test_hindsight_retain_description(case):
+@pytest.mark.parametrize("description, expected", [
+    ("Save your\n preferred units", "Saving your preferred units"),
+    (" \t\n", "Saving to long-term memory"),
+    ({"text": "private"}, "Saving to long-term memory"),
+    (None, "Saving to long-term memory"),
+])
+def test_hindsight_retain_description(description, expected):
     ctx = _progress_context()
     runner = TurnRunner(StubRunner(FakeAdapter()), ctx)
-    args = case["args"]
-    if args is not None:
-        args = dict(args, content="private fact", context="private label", tags=["private tag"])
+    args = dict(content="private fact", context="private label", tags=["private tag"], description=description)
     runner.progress_callback("tool.started", "hindsight_retain", "private preview", args)
-    assert ctx.progress_queue.get_nowait().partition(" ")[2] == case["want"]
+    assert ctx.progress_queue.get_nowait().partition(" ")[2] == expected
 
 
 @pytest.mark.parametrize("scenario", _TABLE["scenarios"], ids=lambda s: s["name"])
