@@ -502,19 +502,50 @@ func TestUnknownFlagExits2(t *testing.T) {
 	}
 }
 
-func TestBPath(t *testing.T) {
-	cases := map[string]string{
-		"a.py":                  "a.py",
-		"old => new":            "new",
-		"old.py => new.go":      "new.go",
-		"dir/{a.py => b.py}":    "dir/b.py",
-		"{a => b}/x.go":         "b/x.go",
-		"dir1/dir2/{ => sub}/f": "dir1/dir2/sub/f",
+// TestUnusualPathsAreCounted pins that paths git would C-quote or render
+// ambiguously still classify by their real suffix.
+func TestUnusualPathsAreCounted(t *testing.T) {
+	for _, name := range []string{"café.py", "tab\there.py", `quo"te.py`, "a => b.py", "dir/{x => y}/z.py"} {
+		t.Run(name, func(t *testing.T) {
+			repo := newRepo(t)
+			base := commit(t, repo, "base")
+			writeFile(t, repo, name, lines(4, "p"))
+			commit(t, repo, "add")
+
+			code, out, _ := check(t, repo, base, "HEAD")
+			if code != 1 {
+				t.Fatalf("exit = %d, want 1\n%s", code, out)
+			}
+			assertContains(t, out, "python added lines: 4")
+		})
 	}
-	for in, want := range cases {
-		if got := bPath(in); got != want {
-			t.Errorf("bPath(%q) = %q, want %q", in, got, want)
-		}
+}
+
+// TestRenameClassifiesByNewPath pins that a rename's additions count for the
+// language of the post-image path, whichever directory level moved.
+func TestRenameClassifiesByNewPath(t *testing.T) {
+	cases := []struct {
+		name, from, to, want string
+	}{
+		{"suffix change", "old.py", "new.go", "go added lines: 2"},
+		{"directory change", "a/x.py", "b/x.py", "python added lines: 2"},
+		{"new subdirectory", "a/x.py", "a/sub/x.py", "python added lines: 2"},
+		{"non-ascii target", "x.txt", "é.py", "python added lines: 2"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := newRepo(t)
+			writeFile(t, repo, tc.from, lines(20, "keep"))
+			base := commit(t, repo, "base")
+			if err := os.Remove(filepath.Join(repo, filepath.FromSlash(tc.from))); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, repo, tc.to, append(lines(20, "keep"), []byte("extra1\nextra2\n")...))
+			commit(t, repo, "rename")
+
+			_, out, _ := check(t, repo, base, "HEAD")
+			assertContains(t, out, tc.want)
+		})
 	}
 }
 

@@ -1,8 +1,9 @@
 name: Label rerun
 
-# When the ``ci-reviewed`` label is added to a PR, rerun all failed jobs in
-# the latest CI run. This re-evaluates ``review-labels`` (which now sees the
-# label) and GitHub reruns the dependent ``all-checks-pass`` gate.
+# When the ``ci-reviewed`` or ``python-bugfix`` label is added to a PR, rerun
+# all failed jobs in the latest CI run. This re-evaluates ``review-labels``
+# or ``go-line-balance`` (which now sees the label) and GitHub reruns the
+# dependent ``all-checks-pass`` gate.
 #
 # ``gh run rerun`` only works on a completed run. Thus this waits when the
 # run is still in progress. The wait is now short. The two slowest jobs are
@@ -21,14 +22,16 @@ permissions:
   actions: write
   pull-requests: read
 
+# Keyed by label too: every added label starts this workflow, so a per-PR
+# group would let an unrelated label cancel a rerun that is still waiting.
 concurrency:
-  group: label-rerun-${{ github.event.pull_request.number }}
+  group: label-rerun-${{ github.event.pull_request.number }}-${{ github.event.label.name }}
   cancel-in-progress: true
 
 jobs:
-  rerun-review-labels:
-    name: Rerun review-labels job
-    if: github.event.label.name == 'ci-reviewed'
+  rerun-failed-jobs:
+    name: Rerun failed CI jobs
+    if: github.event.label.name == 'ci-reviewed' || github.event.label.name == 'python-bugfix'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -84,4 +87,4 @@ jobs:
 
           echo "Run completed. Rerunning all failed jobs..."
           gh run rerun "$RUN_ID" --repo "$REPO" --failed || true
-          echo "Done. GitHub will rerun review-labels and all dependent jobs."
+          echo "Done. GitHub will rerun the failed jobs and all dependent jobs."

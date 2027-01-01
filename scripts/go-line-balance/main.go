@@ -25,10 +25,18 @@
 // order of magnitude, the change is still net-removal and is not
 // blocked.
 //
+// Last, small bug fixes in existing Python: --python-bugfix-approved says a
+// maintainer judged the change to be a bug fix and not new functionality (in
+// CI, the python-bugfix pull request label). Approval alone passes nothing.
+// The diff must also add at most 50 production Python lines and must not add,
+// rename or retype a production Python path. Python under tests/ is not
+// production, so regression tests never use up that limit.
+//
 // Exit codes:
 //
-//	0  go added lines >= python added lines, or net-deletion exemption
-//	   (python deleted lines >= 10x python added lines)
+//	0  go added lines >= python added lines, net-deletion exemption
+//	   (python deleted lines >= 10x python added lines), or approved
+//	   small python bug fix
 //	1  python added lines > go added lines
 //	2  git or input error
 //
@@ -91,6 +99,7 @@ func run(argv []string, stdout, stderr io.Writer) int {
 	base := fs.String("base", "", "base ref; the diff starts at its merge-base with head (default: origin's default branch)")
 	head := fs.String("head", "HEAD", "head ref of the change")
 	jsonOut := fs.Bool("json", false, "emit a machine-readable JSON report instead of the text summary")
+	bugfixApproved := fs.Bool("python-bugfix-approved", false, "a maintainer approved this change as a bug-only fix to existing Python")
 	if err := fs.Parse(argv); err != nil {
 		return exitError
 	}
@@ -101,18 +110,27 @@ func run(argv []string, stdout, stderr io.Writer) int {
 		return exitError
 	}
 
-	netDeletion := counts.Python > counts.Go && counts.netPythonDeletion()
-	violation := counts.Python > counts.Go && !netDeletion
+	overQuota := counts.Python > counts.Go
+	netDeletion := overQuota && counts.netPythonDeletion()
+	var blockers []string
+	if overQuota && !netDeletion {
+		blockers = counts.bugfixBlockers()
+	}
+	bugfix := overQuota && !netDeletion && *bugfixApproved && len(blockers) == 0
+	violation := overQuota && !netDeletion && !bugfix
 
 	if *jsonOut {
 		report := jsonReport{
-			Base:                 counts.Base,
-			Head:                 counts.Head,
-			PythonAdded:          counts.Python,
-			PythonDeleted:        counts.PythonDeleted,
-			GoAdded:              counts.Go,
-			NetDeletionExemption: netDeletion,
-			Result:               "ok",
+			Base:                  counts.Base,
+			Head:                  counts.Head,
+			PythonAdded:           counts.Python,
+			PythonProductionAdded: counts.PythonProduction,
+			PythonDeleted:         counts.PythonDeleted,
+			GoAdded:               counts.Go,
+			NetDeletionExemption:  netDeletion,
+			PythonBugfixException: bugfix,
+			PythonBugfixBlockers:  blockers,
+			Result:                "ok",
 		}
 		if counts.ExemptFiles > 0 {
 			report.ExemptFiles = counts.ExemptFiles
@@ -130,6 +148,7 @@ func run(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "base: %s\n", counts.Base)
 		fmt.Fprintf(stdout, "head: %s\n", counts.Head)
 		fmt.Fprintf(stdout, "python added lines: %d\n", counts.Python)
+		fmt.Fprintf(stdout, "python added outside tests/: %d\n", counts.PythonProduction)
 		fmt.Fprintf(stdout, "python deleted lines: %d\n", counts.PythonDeleted)
 		fmt.Fprintf(stdout, "go added lines: %d\n", counts.Go)
 		if counts.ExemptFiles > 0 {
@@ -140,39 +159,47 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "net-deletion exemption: python deleted >= %dx added\n", netDeletionFactor)
 			fmt.Fprintf(stdout, "OK: python deleted lines (%d) >= %d x python added lines (%d)\n",
 				counts.PythonDeleted, netDeletionFactor, counts.Python)
+		} else if bugfix {
+			fmt.Fprintf(stdout, "OK: approved python bug fix, lines added outside tests/ (%d) <= %d\n",
+				counts.PythonProduction, maxBugfixLines)
 		} else if violation {
 			fmt.Fprintf(stdout, "FAIL: python added lines (%d) exceed go added lines (%d)\n",
 				counts.Python, counts.Go)
+			for _, b := range blockers {
+				fmt.Fprintf(stdout, "not a small python bug fix: %s\n", b)
+			}
+			if len(blockers) == 0 {
+				fmt.Fprintln(stdout, "small enough for the bug-fix exception, but no maintainer approved it (python-bugfix label)")
+			}
 		} else {
 			fmt.Fprintf(stdout, "OK: go added lines (%d) >= python added lines (%d)\n",
 				counts.Go, counts.Python)
 		}
 	}
 
-	switch {
-	case netDeletion:
-		return exitBalanced
-	case violation:
+	if violation {
 		return exitViolation
-	default:
-		return exitBalanced
 	}
+	return exitBalanced
 }
 
 // jsonReport is the --json output shape. Exempt* fields are omitted when no
 // exempt path appeared in the diff, mirroring the text output's visibility
 // line.
 type jsonReport struct {
-	Base                 string   `json:"base"`
-	Head                 string   `json:"head"`
-	PythonAdded          int      `json:"python_added"`
-	PythonDeleted        int      `json:"python_deleted"`
-	GoAdded              int      `json:"go_added"`
-	ExemptFiles          int      `json:"exempt_files,omitempty"`
-	ExemptLines          int      `json:"exempt_lines,omitempty"`
-	ExemptPrefixes       []string `json:"exempt_prefixes,omitempty"`
-	NetDeletionExemption bool     `json:"net_deletion_exemption"`
-	Result               string   `json:"result"` // "ok" or "fail"
+	Base                  string   `json:"base"`
+	Head                  string   `json:"head"`
+	PythonAdded           int      `json:"python_added"`
+	PythonProductionAdded int      `json:"python_production_added"`
+	PythonDeleted         int      `json:"python_deleted"`
+	GoAdded               int      `json:"go_added"`
+	ExemptFiles           int      `json:"exempt_files,omitempty"`
+	ExemptLines           int      `json:"exempt_lines,omitempty"`
+	ExemptPrefixes        []string `json:"exempt_prefixes,omitempty"`
+	NetDeletionExemption  bool     `json:"net_deletion_exemption"`
+	PythonBugfixException bool     `json:"python_bugfix_exception"`
+	PythonBugfixBlockers  []string `json:"python_bugfix_blockers,omitempty"`
+	Result                string   `json:"result"` // "ok" or "fail"
 }
 
 // lineCounts holds the resolved refs and added-line totals of one diff.
@@ -182,6 +209,11 @@ type lineCounts struct {
 	Python        int
 	PythonDeleted int
 	Go            int
+
+	// PythonProduction is the part of Python outside tests/. pathBlockers
+	// lists the paths that rule out the approved bug-fix exception.
+	PythonProduction int
+	pathBlockers     []string
 
 	// ExemptFiles/ExemptLines count files under exemptPrefixes whose
 	// added lines were excluded from the Python/Go totals; hit tracks
@@ -229,32 +261,59 @@ func countAddedLines(ctx context.Context, repo, base, head string) (lineCounts, 
 	if err != nil {
 		return lineCounts{}, fmt.Errorf("no merge-base between %s and %s: %w", base, head, err)
 	}
-	numstat, err := gitOut(ctx, repo, "diff", "--numstat", "--find-renames", mergeBase, headSha)
+	numstat, err := gitOut(ctx, repo, "diff", "--numstat", "-z", "--find-renames", mergeBase, headSha)
 	if err != nil {
 		return lineCounts{}, err
 	}
 	counts := lineCounts{Base: mergeBase, Head: headSha}
-	counts.addNumstat(numstat)
+	if err := counts.addNumstat(numstat); err != nil {
+		return lineCounts{}, err
+	}
+	nameStatus, err := gitOut(ctx, repo, "diff", "--name-status", "-z", "--find-renames", mergeBase, headSha)
+	if err != nil {
+		return lineCounts{}, err
+	}
+	if err := counts.addNameStatus(nameStatus); err != nil {
+		return lineCounts{}, err
+	}
 	return counts, nil
 }
 
-// addNumstat accumulates `git diff --numstat` output. Each line is
-// "added<TAB>deleted<TAB>path"; binary files render "-<TAB>-<TAB>path".
-func (c *lineCounts) addNumstat(out string) {
-	for _, line := range strings.Split(out, "\n") {
-		fields := strings.Split(line, "\t")
-		if len(fields) < 3 || fields[0] == "-" {
-			continue // binary diff
+// addNumstat accumulates `git diff --numstat -z` output. Each record is
+// "added<TAB>deleted<TAB>path<NUL>", or for a rename
+// "added<TAB>deleted<TAB><NUL>old<NUL>new<NUL>"; binary files render both
+// counts as "-". -z is required: without it git C-quotes unusual paths, so a
+// non-ASCII .py file would end in `.py"` and escape the count.
+func (c *lineCounts) addNumstat(out string) error {
+	records := strings.Split(out, "\x00")
+	for i := 0; i < len(records) && records[i] != ""; i++ {
+		record := records[i]
+		fields := strings.SplitN(record, "\t", 3)
+		if len(fields) != 3 {
+			return fmt.Errorf("unexpected numstat record %q", record)
+		}
+		path := fields[2]
+		if path == "" { // rename: the old and new paths follow
+			if i+2 >= len(records) {
+				return fmt.Errorf("truncated numstat rename record %q", record)
+			}
+			path = records[i+2]
+			i += 2
+		}
+		if fields[0] == "-" { // binary diff
+			if productionPython(path) {
+				c.block("binary production python path %q", path)
+			}
+			continue
 		}
 		n, err := strconv.Atoi(fields[0])
 		if err != nil {
-			continue
+			return fmt.Errorf("unexpected numstat record %q", record)
 		}
 		d, err := strconv.Atoi(fields[1])
 		if err != nil {
-			continue
+			return fmt.Errorf("unexpected numstat record %q", record)
 		}
-		path := bPath(fields[2])
 		if prefix := exemptPrefix(path); prefix != "" {
 			c.ExemptFiles++
 			c.ExemptLines += n
@@ -268,26 +327,14 @@ func (c *lineCounts) addNumstat(out string) {
 		case strings.HasSuffix(path, ".py"):
 			c.Python += n
 			c.PythonDeleted += d
+			if productionPython(path) {
+				c.PythonProduction += n
+			}
 		case strings.HasSuffix(path, ".go"):
 			c.Go += n
 		}
 	}
-}
-
-// bPath returns the post-image path of a --numstat path column, which git
-// renders as "old => new" or "{old => new}tail" when renames are detected.
-func bPath(p string) string {
-	const arrow = " => "
-	i := strings.Index(p, arrow)
-	if i < 0 {
-		return p
-	}
-	if open := strings.LastIndex(p[:i], "{"); open >= 0 {
-		if j := strings.Index(p[i:], "}"); j > len(arrow) {
-			return p[:open] + p[i+len(arrow):i+j] + p[i+j+1:]
-		}
-	}
-	return p[i+len(arrow):]
+	return nil
 }
 
 // defaultBaseRef picks the ref the diff is taken against when --base is
