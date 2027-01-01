@@ -1109,7 +1109,7 @@ def _describe_clarify_phrase(_tool_name: str, _args: dict) -> str | None:
 
 
 # ── describe: fixed action-only labels for opaque/private payloads ──
-# Browser interactions, agent/research delegation, Hindsight, media: subjects
+# Browser interactions, agent/research delegation, Hindsight retain, media: subjects
 # are keystrokes, prompts, credentials or generated content — all payload. The
 # operation itself is the whole useful, safe description.
 
@@ -1144,9 +1144,11 @@ def _describe_terminal_phrase(_tool_name: str, args: dict) -> str | None:
     return f"{phrase} {session_id}" if session_id else phrase
 
 
-def _describe_x_search_phrase(_tool_name: str, args: dict) -> str | None:
-    query = _describe_safe_str(args.get("query"))
-    return f"Searching X for {query}" if query else "Searching X"
+def _describe_query_phrase(label: str, connector: str = " for "):
+    def _build(_tool_name: str, args: dict) -> str | None:
+        query = _describe_safe_str(args.get("query"))
+        return f"{label}{connector}{query}" if query else label
+    return _build
 
 
 def _describe_delegate_lane_phrase(lane_name: str):
@@ -1193,12 +1195,12 @@ _DESCRIBE_SUBJECT_BUILDERS.update({
     "restart": _describe_fixed("Restarting the agent"),
     "papercuts": _describe_papercuts_phrase,
     "start_conversation": _describe_start_conversation_phrase,
-    "x_search": _describe_x_search_phrase,
+    "x_search": _describe_query_phrase("Searching X"),
     "terminal": _describe_terminal_phrase,
     "execute_code": _describe_fixed("Running code"),
     "hindsight_retain": _describe_fixed("Saving to long-term memory"),
-    "hindsight_recall": _describe_fixed("Searching long-term memory"),
-    "hindsight_reflect": _describe_fixed("Reflecting on long-term memory"),
+    "hindsight_recall": _describe_query_phrase("Searching long-term memory"),
+    "hindsight_reflect": _describe_query_phrase("Reflecting on long-term memory", ": "),
     "image_generate": _describe_fixed("Generating an image"),
     "vision_analyze": _describe_fixed("Analyzing an image"),
     "multi_tool_use.parallel": _describe_fixed("Running tools in parallel"),  # orchestration wrapper
