@@ -851,6 +851,40 @@ class TestDescribeToolCallSessionSearchPurpose:
         ) == "Searching past sessions to recall the last deploy discussion"
 
 
+class TestDescribeToolCallMemoryQuery:
+    @pytest.mark.parametrize(
+        ("tool_name", "query", "expected"),
+        [
+            ("hindsight_recall", "restart rules", "Searching long-term memory for restart rules"),
+            (
+                "hindsight_reflect",
+                "What does the user prefer?",
+                "Reflecting on long-term memory: What does the user prefer?",
+            ),
+            ("x_search", "ezEIGEN", "Searching X for ezEIGEN"),
+        ],
+    )
+    def test_names_the_query(self, tool_name, query, expected):
+        assert describe_tool_call(tool_name, {"query": query}) == expected
+
+    @pytest.mark.parametrize("args", [{}, {"query": ""}, {"query": "  \n"}, {"query": None}, {"query": ["a"]}])
+    @pytest.mark.parametrize(
+        ("tool_name", "expected"),
+        [
+            ("hindsight_recall", "Searching long-term memory"),
+            ("hindsight_reflect", "Reflecting on long-term memory"),
+            ("x_search", "Searching X"),
+        ],
+    )
+    def test_unusable_query_keeps_the_plain_label(self, tool_name, expected, args):
+        assert describe_tool_call(tool_name, args) == expected
+
+    def test_retain_content_never_renders(self):
+        assert describe_tool_call(
+            "hindsight_retain", {"content": "private fact"}
+        ) == "Saving to long-term memory"
+
+
 class TestDescribeToolCallCronPurpose:
     @pytest.mark.parametrize("tool_name", ["cronjob_manage", "cronjob"])
     def test_remove_composes_unresolved_id_and_purpose(self, tool_name):
