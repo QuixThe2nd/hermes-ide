@@ -1,6 +1,6 @@
 {
   "comment": [
-    "Shared contract for the model name on the 'Sending to' line, across one agent's provider calls.",
+    "Shared contract for the model name on the 'is thinking' line, across one agent's provider calls.",
     "Asserted by internal/injectionlabels (Go) and by the real emitter and capture code in tests/agent/test_llm_call_progress.py.",
     "send = a request goes out: requested model, base URL, provider, attempt; line = the line it shows.",
     "served = the response to the call-th request (1-based) names its model; line = the corrected line, null = no correction.",
@@ -11,60 +11,60 @@
     {
       "name": "native model shows the requested name without its vendor",
       "steps": [
-        {"send": ["anthropic/claude-opus-5-6", "https://api.example.com/v1", "native", 1], "line": "📤 Sending to claude-opus-5-6"}
+        {"send": ["anthropic/claude-opus-5-6", "https://api.example.com/v1", "native", 1], "line": "💭 claude-opus-5-6 is thinking"}
       ]
     },
     {
       "name": "hermes fallback names the model of the new request",
       "steps": [
-        {"send": ["gpt-5.2", "https://api.example.com/v1", "native", 1], "line": "📤 Sending to gpt-5.2"},
-        {"send": ["zai/glm-5.3-flash", "https://other.example.com/v1", "other", 2], "line": "📤 Sending to glm-5.3-flash (retry 2)"}
+        {"send": ["gpt-5.2", "https://api.example.com/v1", "native", 1], "line": "💭 gpt-5.2 is thinking"},
+        {"send": ["zai/glm-5.3-flash", "https://other.example.com/v1", "other", 2], "line": "💭 glm-5.3-flash is thinking (attempt 2)"}
       ]
     },
     {
       "name": "first call to an alias shows the alias, the next call shows what served it",
       "steps": [
-        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "📤 Sending to hermes"},
-        {"served": "anthropic/claude-opus-5-6", "call": 1, "deployment": true, "line": "📤 Sending to claude-opus-5-6"},
-        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "📤 Sending to claude-opus-5-6"}
+        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "💭 hermes is thinking"},
+        {"served": "anthropic/claude-opus-5-6", "call": 1, "deployment": true, "line": "💭 claude-opus-5-6 is thinking"},
+        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "💭 claude-opus-5-6 is thinking"}
       ]
     },
     {
       "name": "a different pick by the proxy corrects the expected model",
       "steps": [
-        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "📤 Sending to hermes"},
-        {"served": "anthropic/claude-opus-5-6", "call": 1, "deployment": true, "line": "📤 Sending to claude-opus-5-6"},
-        {"send": ["hermes", "http://proxy.example/v1", "custom", 2], "line": "📤 Sending to claude-opus-5-6 (retry 2)"},
-        {"served": "openai/gpt-5.2", "call": 2, "deployment": true, "line": "📤 Sending to gpt-5.2 (retry 2)"},
-        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "📤 Sending to gpt-5.2"}
+        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "💭 hermes is thinking"},
+        {"served": "anthropic/claude-opus-5-6", "call": 1, "deployment": true, "line": "💭 claude-opus-5-6 is thinking"},
+        {"send": ["hermes", "http://proxy.example/v1", "custom", 2], "line": "💭 claude-opus-5-6 is thinking (attempt 2)"},
+        {"served": "openai/gpt-5.2", "call": 2, "deployment": true, "line": "💭 gpt-5.2 is thinking (attempt 2)"},
+        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "💭 gpt-5.2 is thinking"}
       ]
     },
     {
       "name": "a served name never reaches another model, base URL or provider",
       "steps": [
-        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "📤 Sending to hermes"},
-        {"served": "anthropic/claude-opus-5-6", "call": 1, "deployment": true, "line": "📤 Sending to claude-opus-5-6"},
-        {"send": ["hermes-fast", "http://proxy.example/v1", "custom", 1], "line": "📤 Sending to hermes-fast"},
-        {"send": ["hermes", "http://second.example/v1", "custom", 1], "line": "📤 Sending to hermes"},
-        {"send": ["hermes", "http://proxy.example/v1", "other", 1], "line": "📤 Sending to hermes"},
-        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "📤 Sending to claude-opus-5-6"}
+        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "💭 hermes is thinking"},
+        {"served": "anthropic/claude-opus-5-6", "call": 1, "deployment": true, "line": "💭 claude-opus-5-6 is thinking"},
+        {"send": ["hermes-fast", "http://proxy.example/v1", "custom", 1], "line": "💭 hermes-fast is thinking"},
+        {"send": ["hermes", "http://second.example/v1", "custom", 1], "line": "💭 hermes is thinking"},
+        {"send": ["hermes", "http://proxy.example/v1", "other", 1], "line": "💭 hermes is thinking"},
+        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "💭 claude-opus-5-6 is thinking"}
       ]
     },
     {
       "name": "a late response is credited to its own route, not the current one",
       "steps": [
-        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "📤 Sending to hermes"},
-        {"send": ["gpt-5.2", "https://api.example.com/v1", "native", 2], "line": "📤 Sending to gpt-5.2 (retry 2)"},
-        {"served": "anthropic/claude-opus-5-6", "call": 1, "deployment": true, "line": "📤 Sending to claude-opus-5-6"},
-        {"send": ["gpt-5.2", "https://api.example.com/v1", "native", 1], "line": "📤 Sending to gpt-5.2"},
-        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "📤 Sending to claude-opus-5-6"}
+        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "💭 hermes is thinking"},
+        {"send": ["gpt-5.2", "https://api.example.com/v1", "native", 2], "line": "💭 gpt-5.2 is thinking (attempt 2)"},
+        {"served": "anthropic/claude-opus-5-6", "call": 1, "deployment": true, "line": "💭 claude-opus-5-6 is thinking"},
+        {"send": ["gpt-5.2", "https://api.example.com/v1", "native", 1], "line": "💭 gpt-5.2 is thinking"},
+        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "💭 claude-opus-5-6 is thinking"}
       ]
     },
     {
       "name": "the same name again, with or without its vendor, corrects nothing",
       "steps": [
-        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "📤 Sending to hermes"},
-        {"served": "anthropic/claude-opus-5-6", "call": 1, "deployment": true, "line": "📤 Sending to claude-opus-5-6"},
+        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "💭 hermes is thinking"},
+        {"served": "anthropic/claude-opus-5-6", "call": 1, "deployment": true, "line": "💭 claude-opus-5-6 is thinking"},
         {"served": "claude-opus-5-6", "call": 1, "deployment": false, "line": null},
         {"served": "Claude-Opus-5-6", "call": 1, "deployment": false, "line": null}
       ]
@@ -72,46 +72,46 @@
     {
       "name": "an echo of the alias keeps the expected model",
       "steps": [
-        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "📤 Sending to hermes"},
-        {"served": "anthropic/claude-opus-5-6", "call": 1, "deployment": true, "line": "📤 Sending to claude-opus-5-6"},
+        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "💭 hermes is thinking"},
+        {"served": "anthropic/claude-opus-5-6", "call": 1, "deployment": true, "line": "💭 claude-opus-5-6 is thinking"},
         {"served": "hermes", "call": 1, "deployment": false, "line": null},
-        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "📤 Sending to claude-opus-5-6"}
+        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "💭 claude-opus-5-6 is thinking"}
       ]
     },
     {
       "name": "a deployment named like the request replaces a stale expectation",
       "steps": [
-        {"send": ["gpt-5.2", "http://proxy.example/v1", "custom", 1], "line": "📤 Sending to gpt-5.2"},
-        {"served": "anthropic/claude-opus-5-6", "call": 1, "deployment": true, "line": "📤 Sending to claude-opus-5-6"},
-        {"send": ["gpt-5.2", "http://proxy.example/v1", "custom", 1], "line": "📤 Sending to claude-opus-5-6"},
-        {"served": "openai/gpt-5.2", "call": 2, "deployment": true, "line": "📤 Sending to gpt-5.2"},
-        {"send": ["gpt-5.2", "http://proxy.example/v1", "custom", 1], "line": "📤 Sending to gpt-5.2"}
+        {"send": ["gpt-5.2", "http://proxy.example/v1", "custom", 1], "line": "💭 gpt-5.2 is thinking"},
+        {"served": "anthropic/claude-opus-5-6", "call": 1, "deployment": true, "line": "💭 claude-opus-5-6 is thinking"},
+        {"send": ["gpt-5.2", "http://proxy.example/v1", "custom", 1], "line": "💭 claude-opus-5-6 is thinking"},
+        {"served": "openai/gpt-5.2", "call": 2, "deployment": true, "line": "💭 gpt-5.2 is thinking"},
+        {"send": ["gpt-5.2", "http://proxy.example/v1", "custom", 1], "line": "💭 gpt-5.2 is thinking"}
       ]
     },
     {
       "name": "a dated snapshot of the requested model is the requested model",
       "steps": [
-        {"send": ["gpt-5.2", "https://api.example.com/v1", "native", 1], "line": "📤 Sending to gpt-5.2"},
+        {"send": ["gpt-5.2", "https://api.example.com/v1", "native", 1], "line": "💭 gpt-5.2 is thinking"},
         {"served": "gpt-5.2-2025-12-11", "call": 1, "deployment": false, "line": null},
-        {"served": "gpt-5.2-mini", "call": 1, "deployment": false, "line": "📤 Sending to gpt-5.2-mini"},
-        {"served": "gpt-5.2-20251211", "call": 1, "deployment": false, "line": "📤 Sending to gpt-5.2"}
+        {"served": "gpt-5.2-mini", "call": 1, "deployment": false, "line": "💭 gpt-5.2-mini is thinking"},
+        {"served": "gpt-5.2-20251211", "call": 1, "deployment": false, "line": "💭 gpt-5.2 is thinking"}
       ]
     },
     {
       "name": "a dated name for the model on the line changes neither the line nor the next one",
       "steps": [
-        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "📤 Sending to hermes"},
-        {"served": "anthropic/claude-opus-5-6", "call": 1, "deployment": true, "line": "📤 Sending to claude-opus-5-6"},
+        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "💭 hermes is thinking"},
+        {"served": "anthropic/claude-opus-5-6", "call": 1, "deployment": true, "line": "💭 claude-opus-5-6 is thinking"},
         {"served": "claude-opus-5-6-20260115", "call": 1, "deployment": false, "line": null},
-        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "📤 Sending to claude-opus-5-6"}
+        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "💭 claude-opus-5-6 is thinking"}
       ]
     },
     {
       "name": "a response outside an announced call teaches nothing",
       "steps": [
-        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "📤 Sending to hermes"},
+        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "💭 hermes is thinking"},
         {"served": "anthropic/claude-opus-5-6", "call": 0, "deployment": true, "line": null},
-        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "📤 Sending to hermes"}
+        {"send": ["hermes", "http://proxy.example/v1", "custom", 1], "line": "💭 hermes is thinking"}
       ]
     }
   ]

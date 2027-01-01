@@ -325,17 +325,18 @@ func TestLLMCallHeadingMatchSharedTable(t *testing.T) {
 }
 
 // TestLLMCallHeadingAttemptTruthTable exhausts the attempt boundary: any
-// attempt ≤ 1 is the first try (no retry marker), every attempt above
-// numbers the retry, with and without a model.
+// attempt ≤ 1 is the first try (no number), every attempt above is
+// numbered, with and without a model.
 func TestLLMCallHeadingAttemptTruthTable(t *testing.T) {
-	for model, name := range map[string]string{
-		"": "LLM provider", " \t": "LLM provider",
-		"m": "m", "vendor/model": "model", "openrouter/vendor/model": "model",
+	for model, line := range map[string]string{
+		"": "💭 Thinking", " \t": "💭 Thinking",
+		"m": "💭 m is thinking", "vendor/model": "💭 model is thinking",
+		"openrouter/vendor/model": "💭 model is thinking",
 	} {
 		for _, attempt := range []int{-2, -1, 0, 1, 2, 3, 10} {
-			want := "📤 Sending to " + name
+			want := line
 			if attempt > 1 {
-				want += fmt.Sprintf(" (retry %d)", attempt)
+				want += fmt.Sprintf(" (attempt %d)", attempt)
 			}
 			if got := LLMCallHeading(model, attempt); got != want {
 				t.Errorf("LLMCallHeading(%q, %d) = %q, want %q", model, attempt, got, want)
@@ -346,7 +347,7 @@ func TestLLMCallHeadingAttemptTruthTable(t *testing.T) {
 
 // TestLLMCallHeadingSubstitutesVerbatim: the model string is display data,
 // never a format directive — percent signs, braces, and parentheses render
-// as-is, and the retry number always trails the model.
+// as-is, and the attempt number always trails the line.
 func TestLLMCallHeadingSubstitutesVerbatim(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -354,9 +355,9 @@ func TestLLMCallHeadingSubstitutesVerbatim(t *testing.T) {
 		attempt int
 		expect  string
 	}{
-		{"percent_is_not_a_directive", "vendor/100%", 1, "📤 Sending to 100%"},
-		{"braces_render_as_is", "vendor/{model}", 2, "📤 Sending to {model} (retry 2)"},
-		{"parens_render_as_is", "v/m (beta)", 3, "📤 Sending to m (beta) (retry 3)"},
+		{"percent_is_not_a_directive", "vendor/100%", 1, "💭 100% is thinking"},
+		{"braces_render_as_is", "vendor/{model}", 2, "💭 {model} is thinking (attempt 2)"},
+		{"parens_render_as_is", "v/m (beta)", 3, "💭 m (beta) is thinking (attempt 3)"},
 	}
 	for _, c := range cases {
 		if got := LLMCallHeading(c.model, c.attempt); got != c.expect {
@@ -503,14 +504,14 @@ func TestLLMCallRetryAttemptRequiresTheAnnouncedRequest(t *testing.T) {
 
 // TestLLMCallRetryHeadingComposes: an emitted retry attempt feeds straight
 // back into LLMCallHeading — the reconnect row renders with the announced
-// call's model and the counted retry marker, never as a fresh first call.
+// call's model and the counted attempt, never as a fresh first call.
 func TestLLMCallRetryHeadingComposes(t *testing.T) {
 	attempt, emit := LLMCallRetryAttempt("t:api:3", "t:api:3", 2, 1)
 	if !emit {
 		t.Fatal("a same-request resend must emit")
 	}
 	got := LLMCallHeading("gpt-5.2", attempt)
-	want := "📤 Sending to gpt-5.2 (retry 3)"
+	want := "💭 gpt-5.2 is thinking (attempt 3)"
 	if got != want {
 		t.Errorf("LLMCallHeading(gpt-5.2, %d) = %q, want %q", attempt, got, want)
 	}

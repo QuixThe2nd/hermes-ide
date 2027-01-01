@@ -48,17 +48,17 @@ func TestRunDecodesEveryOpShape(t *testing.T) {
 		{
 			"llm_call_heading_first_attempt",
 			`{"op":"llm_call_heading","model":"gpt-5.2","attempt":1}`,
-			`"📤 Sending to gpt-5.2"`,
+			`"💭 gpt-5.2 is thinking"`,
 		},
 		{
 			"llm_call_heading_retry",
 			`{"op":"llm_call_heading","model":"gpt-5.2","attempt":2}`,
-			`"📤 Sending to gpt-5.2 (retry 2)"`,
+			`"💭 gpt-5.2 is thinking (attempt 2)"`,
 		},
 		{
 			"llm_call_heading_bare_label",
 			`{"op":"llm_call_heading"}`,
-			`"📤 Sending to LLM provider"`,
+			`"💭 Thinking"`,
 		},
 		{
 			"llm_call_gate_open",

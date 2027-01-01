@@ -1,6 +1,6 @@
 // Package progresscard states where lines go on an editable tool-progress card.
 //
-// A card shows tool rows plus at most one live line, "📤 Sending to <model>",
+// A card shows tool rows plus at most one live line, "💭 <model> is thinking",
 // which means "a request is out right now". The live line is always last. Rows
 // of the response it announced take its place: the spot it held becomes one
 // blank line, so each response's rows form a visible batch.

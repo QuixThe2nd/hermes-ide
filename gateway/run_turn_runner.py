@@ -738,7 +738,7 @@ class TurnRunner(_TurnRunnerCore):
         # Narration hold opened this box: show the row text, not a (×N) rewrite.
         # A content-bubble ``__reset__`` still uses the counted retry form.
         plain_repeats: bool = False
-        # Live "Sending to <model>" line and the batch it opens (gateway/progress_live_line.py).
+        # Live "<model> is thinking" line and the batch it opens (gateway/progress_live_line.py).
         live_line: Any = None
         new_batch: bool = False
 
