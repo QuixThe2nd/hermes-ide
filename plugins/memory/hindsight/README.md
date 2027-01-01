@@ -148,6 +148,13 @@ Available in `hybrid` and `tools` memory modes:
 | `hindsight_recall` | Multi-strategy search (semantic + entity graph) |
 | `hindsight_reflect` | Cross-memory synthesis (LLM-powered) |
 
+In `describe` mode, `hindsight_retain` uses the optional `description` as the
+whole progress line, for example “Saving to long-term memory: your preference
+for short replies”. Never copy `content`, `context`, `tags` or private details
+into this public phrase. If there’s no safe description, omit it: progress
+defaults to “Saving to long-term memory”. The plugin sends no `description`
+to Hindsight or the retry queue.
+
 ## Environment Variables
 
 | Variable | Description |

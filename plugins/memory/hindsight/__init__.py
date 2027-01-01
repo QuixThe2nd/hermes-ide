@@ -679,6 +679,11 @@ RETAIN_SCHEMA = {
         "type": "object",
         "properties": {
             "content": {"type": "string", "description": "The information to store."},
+            "description": {"type": "string", "description": (
+                "Write the complete user-facing progress phrase, e.g. "
+                "'Saving to long-term memory: your preference for short replies'. "
+                "Never include raw content, context, tags, secrets or private details. Omit if unsafe."
+            )},
             "context": {"type": "string", "description": "Short label (e.g. 'user preference', 'project decision')."},
             "tags": {"type": "array", "items": {"type": "string"},
                      "description": "Optional per-call tags to merge with configured default retain tags."},

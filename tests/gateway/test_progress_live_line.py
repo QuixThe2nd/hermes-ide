@@ -106,6 +106,20 @@ def assert_well_formed(frame):
     assert not live or len(rows) == 1 or rows[-2], frame
 
 
+@pytest.mark.parametrize("description, expected", [
+    ("Save your\n preferred units", "Saving your preferred units"),
+    (" \t\n", "Saving to long-term memory"),
+    ({"text": "private"}, "Saving to long-term memory"),
+    (None, "Saving to long-term memory"),
+])
+def test_hindsight_retain_description(description, expected):
+    ctx = _progress_context()
+    runner = TurnRunner(StubRunner(FakeAdapter()), ctx)
+    args = dict(content="private fact", context="private label", tags=["private tag"], description=description)
+    runner.progress_callback("tool.started", "hindsight_retain", "private preview", args)
+    assert ctx.progress_queue.get_nowait().partition(" ")[2] == expected
+
+
 @pytest.mark.parametrize("scenario", _TABLE["scenarios"], ids=lambda s: s["name"])
 @pytest.mark.asyncio
 async def test_pump_matches_the_shared_scenario(scenario):
