@@ -28,8 +28,8 @@ def test_rows_carry_the_model_and_number_retries():
     runner.progress_callback("llm.calling", "llm", None, FIRST)
     runner.progress_callback("llm.calling", "llm", None, RETRY)
     assert [ctx.progress_queue.get_nowait() for _ in range(2)] == [
-        "📤 Sending to gpt-5.2",
-        "📤 Sending to gpt-5.2 (retry 2)",
+        "💭 gpt-5.2 is thinking",
+        "💭 gpt-5.2 is thinking (attempt 2)",
     ]
 
 
@@ -71,7 +71,7 @@ async def test_rows_join_the_accumulated_fenced_card():
             pass
     # One message total — never a separate send per call, never two call lines.
     assert adapter.sent == ["```\n🖥️ Injecting process info\n"
-                            "📤 Sending to gpt-5.2 (retry 2)\n```"]
+                            "💭 gpt-5.2 is thinking (attempt 2)\n```"]
 
 
 @pytest.mark.asyncio

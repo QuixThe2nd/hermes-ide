@@ -17,7 +17,7 @@ from gateway.run_turn_runner import TurnRunner
 from tests.gateway.test_progress_codebox_lanes import StubRunner, _progress_context
 from tests.gateway.test_progress_live_line import WireAdapter
 
-ALIAS, SERVED = "📤 Sending to hermes", "📤 Sending to claude-opus-5-6"
+ALIAS, SERVED = "💭 hermes is thinking", "💭 claude-opus-5-6 is thinking"
 
 _MESSAGE = {"type": "message", "id": "m", "role": "assistant", "status": "completed",
             "content": [{"type": "output_text", "text": "ok", "annotations": []}]}

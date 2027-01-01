@@ -158,7 +158,7 @@ func ExampleServedModels() {
 	fmt.Println(first.Heading())
 	fmt.Println(memory.Announce(route, 2).Heading())
 	// Output:
-	// 📤 Sending to hermes
-	// 📤 Sending to claude-opus-5-6
-	// 📤 Sending to claude-opus-5-6 (retry 2)
+	// 💭 hermes is thinking
+	// 💭 claude-opus-5-6 is thinking
+	// 💭 claude-opus-5-6 is thinking (attempt 2)
 }

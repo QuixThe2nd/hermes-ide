@@ -1,6 +1,6 @@
 {
   "comment": [
-    "Shared contract for the live 'Sending to <model>' line on an editable tool-progress card.",
+    "Shared contract for the live '<model> is thinking' line on an editable tool-progress card.",
     "Asserted by internal/progresscard (Go) and by the real pump in tests/gateway/test_progress_live_line.py.",
     "steps: 'row X' = tool row X from the producer; 'llm N' = provider call, attempt N;",
     "'served K' = the response to the K-th provider call of the scenario names another model;",
@@ -11,10 +11,10 @@
     "A 'served' step that corrects a delivered line may add one edit, any other 'served' step adds none."
   ],
   "live": {
-    "<llm>": "📤 Sending to gpt-5.2",
-    "<retry>": "📤 Sending to gpt-5.2 (retry 2)",
-    "<served>": "📤 Sending to claude-opus-5-6",
-    "<served retry>": "📤 Sending to claude-opus-5-6 (retry 2)"
+    "<llm>": "💭 gpt-5.2 is thinking",
+    "<retry>": "💭 gpt-5.2 is thinking (attempt 2)",
+    "<served>": "💭 claude-opus-5-6 is thinking",
+    "<served retry>": "💭 claude-opus-5-6 is thinking (attempt 2)"
   },
   "scenarios": [
     {

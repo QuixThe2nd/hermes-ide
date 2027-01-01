@@ -164,21 +164,21 @@ func TextQueueGate(toolProgress, hasQueue, nativeCards, canEdit bool) bool {
 // (compression, titles, memory) never pass the emit site. Mirrors
 // LLM_CALL_LABEL in gateway/context_injection_labels.py; the shared table
 // (testdata/labels.json, "llm_call_label") pins both byte-for-byte.
-const LLMCallLabel = "📤 Sending to LLM provider"
+const LLMCallLabel = "💭 Thinking"
 
-// LLMCallHeading renders the per-call progress line: the model's display name
-// in place of the generic "LLM provider", with " (retry N)" appended when the
-// call is a retry. Attempt ≤ 1 is the first try and carries no marker; a
-// blank model renders the bare label, and its retries still number. Mirrors
+// LLMCallHeading renders the per-call progress line: "<model> is thinking"
+// under the model's display name, with " (attempt N)" appended when the call
+// is a retry. Attempt ≤ 1 is the first try and carries no number; a blank
+// model renders the bare label, and its retries still number. Mirrors
 // llm_call_heading in the Python twin; the shared table ("llm_call_cases")
 // pins both.
 func LLMCallHeading(model string, attempt int) string {
 	heading := LLMCallLabel
 	if name := DisplayModelName(model); name != "" {
-		heading = "📤 Sending to " + name
+		heading = "💭 " + name + " is thinking"
 	}
 	if attempt > 1 {
-		heading += fmt.Sprintf(" (retry %d)", attempt)
+		heading += fmt.Sprintf(" (attempt %d)", attempt)
 	}
 	return heading
 }

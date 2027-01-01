@@ -1,4 +1,4 @@
-"""One live ``📤 Sending to <model>`` line, always last, on the editable card.
+"""One live ``💭 <model> is thinking`` line, always last, on the editable card.
 
 Drives the real ``TurnRunner.send_progress_messages`` pump. The card scenarios
 come from ``internal/progresscard/testdata/card_scenarios.json``, which the Go

@@ -170,3 +170,11 @@ def test_kept_fence_preserves_footer_shaped_line_inside():
     result = _strip_provider_scaffolding(raw)
     assert fence_body in result
     assert REAL_PROSE in result
+
+
+def test_quoted_live_model_line_keeps_itself_and_its_code_block():
+    for line in ("💭 gpt-5.2 is thinking", "💭 gpt-5.2 is thinking (attempt 2)"):
+        raw = f"{line}\n```\nprint('kept')\n```\n```\n{line}\n```"
+        assert _strip_provider_scaffolding(raw) == raw
+    header = "-# 💭 Reasoned about what the user is thinking"
+    assert _strip_provider_scaffolding(f"{header}\n{REAL_PROSE}") == REAL_PROSE

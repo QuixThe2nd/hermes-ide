@@ -24,7 +24,7 @@ func (c *LLMCall) Heading() string {
 	return LLMCallHeading(c.Shown, c.Attempt)
 }
 
-// ServedModels picks the model name for one agent's "Sending to" lines. Behind
+// ServedModels picks the model name for one agent's "is thinking" lines. Behind
 // a routing proxy the requested model is only an alias, and the model that
 // serves it is known once the response starts. So a request is announced under
 // the model that last served its exact route, if any, and its own response
