@@ -4,7 +4,7 @@
 
 # Mesmer ☤
 
-**Mesmer is an opinionated IDE, forked from Hermes Agent by Nous Research.**
+**Mesmer is an opinionated Agent, based off Hermes.**
 
 It started as a fork of [Hermes Agent](https://github.com/NousResearch/hermes-agent). It is no longer tracking it. We are stripping Hermes for parts.
 
