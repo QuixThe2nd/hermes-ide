@@ -118,6 +118,7 @@ class FakeWorld:
         self._next_id = 5000
         self.anthropic_usage = {}  # token -> (status, payload)
         self.anthropic_profiles = {}  # token -> account uuid
+        self.anthropic_orgs = {}  # token -> organization uuid, when not the account's own
         self.kimi_usage = {}  # key -> (status, (pct, reset_secs) or a raw payload)
         self.zai_usage = {}  # key -> (status, payload)
         self.codex_usage = {"rate_limit": {"primary_window": {"used_percent": 5.0, "reset_after_seconds": 3600}}}
@@ -183,7 +184,7 @@ class FakeWorld:
                 return 401, json.dumps({"error": "unknown token"}).encode()
             return 200, json.dumps({
                 "account": {"uuid": uuid, "email": "redacted@example.com"},
-                "organization": {"uuid": "org-" + uuid},
+                "organization": {"uuid": self.anthropic_orgs.get(token, "org-" + uuid)},
             }).encode()
         if path == "/api/oauth/usage":
             status, payload = self.anthropic_usage.get(token, (401, {"error": "invalid"}))
@@ -608,6 +609,39 @@ class TestAnthropicIdentity:
         world.probes.clear()
         run_tick(config, force=True, now_fn=lambda: 1_700_000_000.0 + 60, http_fn=world)
         assert world.probes == []
+
+    def test_second_plan_of_one_account_gets_its_own_row(
+        self, monkeypatch, tmp_path, bridge
+    ):
+        """A Team seat and a personal plan share the account UUID but not the
+        organization: adding the second keeps the first row's channel."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        world = FakeWorld()
+        world.anthropic_usage = {
+            token: (200, {
+                "five_hour": {"utilization_precise": used, "resets_at": _iso(3600)},
+                "seven_day": {"utilization_precise": 0.0, "resets_at": _iso(5 * DAY)},
+            })
+            for token, used in ((ANTHROPIC_TOKEN_ONE, 10.0), (ANTHROPIC_TOKEN_TWO, 70.0))
+        }
+        world.anthropic_profiles = dict.fromkeys(world.anthropic_usage, "uuid-person")
+        world.anthropic_orgs = {ANTHROPIC_TOKEN_ONE: "org-team", ANTHROPIC_TOKEN_TWO: "org-personal"}
+
+        section = _claude_home(tmp_path, second_claude=False, kimi_native=False)
+        run_tick(_config(section), force=True, now_fn=lambda: 1_700_000_000.0, http_fn=world)
+        (team_channel,) = world.channel_names
+        assert world.channel_names[team_channel].startswith("Claude: 90%")
+
+        section = _claude_home(tmp_path, kimi_native=False)
+        for tick in (1, 2):
+            run_tick(
+                _config(section), force=True,
+                now_fn=lambda: 1_700_000_000.0 + 60 * tick, http_fn=world,
+            )
+            (personal_channel,) = set(world.channel_names) - {team_channel}
+            assert world.channel_names[team_channel].startswith("Claude 1: 90%")
+            assert world.channel_names[personal_channel].startswith("Claude 2: 30%")
+        assert world.deletes == []
 
 
 # ---------------------------------------------------------------------------

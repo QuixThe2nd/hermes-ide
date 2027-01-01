@@ -809,8 +809,9 @@ func TestCrossSourceMergePrefersWorkingCredential(t *testing.T) {
 	}
 }
 
-// Two anthropic credentials whose OAuth profiles share an account UUID are
-// the same Claude account wherever the secret is held.
+// Two anthropic credentials whose OAuth profiles share an account UUID, with
+// no organization known, are the same Claude account wherever the secret is
+// held.
 func TestAnthropicIdentityMerge(t *testing.T) {
 	nativeSecret := "sk-ant-oat111"
 	litellmSecret := "sk-ant-oat222"
@@ -842,6 +843,289 @@ func TestAnthropicIdentityMerge(t *testing.T) {
 	}
 	if merged.Credential.Kind != CredKindEnv {
 		t.Fatalf("native credential should win the row, got %+v", merged.Credential)
+	}
+}
+
+// claudeLogin is one Claude OAuth login of the fixture account uuid-person.
+// An empty org is a profile that named no organization.
+type claudeLogin struct {
+	id      string
+	org     string
+	litellm bool
+	dead    bool
+}
+
+const claudeAPIBase = "https://api.anthropic.com"
+
+func (l claudeLogin) secret() string { return "sk-ant-oat-" + l.id }
+
+func (l claudeLogin) fingerprint() string { return SecretFingerprint(l.secret()) }
+
+// key is the row key the login has when nothing else shares its row.
+func (l claudeLogin) key() string {
+	if l.litellm {
+		return "anthropic:" + keyHash("llsecret:"+l.fingerprint()+"|"+hostFamily(claudeAPIBase))
+	}
+	return "anthropic:" + keyHash("pool:anthropic:"+l.id)
+}
+
+func claudeInputs(logins ...claudeLogin) Inputs {
+	var pool, routes []any
+	in := Inputs{Env: map[string]string{}}
+	for _, l := range logins {
+		if l.litellm {
+			routes = append(routes, litellmRow(l.id, map[string]any{
+				"model":    "anthropic/claude-opus-4-5",
+				"api_base": claudeAPIBase,
+				"api_key":  l.secret(),
+			}))
+		} else {
+			entry := map[string]any{"id": l.id, "access_token": l.secret()}
+			if l.dead {
+				entry["last_status"] = deadPoolStatus
+			}
+			pool = append(pool, poolEntry(entry))
+		}
+		in.Identities = append(in.Identities, Identity{
+			Fingerprint:      l.fingerprint(),
+			AccountUUID:      "uuid-person",
+			OrganizationUUID: l.org,
+		})
+	}
+	in.AuthStore = authStore(map[string]any{"anthropic": pool}, nil)
+	in.LiteLLM = LiteLLMInputs{Configured: true, Status: liteLLMStatusOK, ModelInfo: routes}
+	return in
+}
+
+// withRows seeds the state an earlier tick persisted: each owner has a row,
+// numbered in the given order and bound to its own channel.
+func withRows(in Inputs, owners ...claudeLogin) Inputs {
+	in.PriorOrdinals = map[string]int{}
+	in.PriorChannels = map[string]string{}
+	for i, owner := range owners {
+		in.PriorOrdinals[owner.key()] = i + 1
+		in.PriorChannels[owner.key()] = "c-" + owner.id
+	}
+	in.PriorHighWater = map[string]int{"anthropic": len(owners)}
+	return in
+}
+
+// rowHolding returns the one row that carries the login's fingerprint.
+func rowHolding(t *testing.T, out Outputs, l claudeLogin) Account {
+	t.Helper()
+	var found []Account
+	for _, acct := range accountsForProvider(out, "anthropic") {
+		for _, fp := range acct.Fingerprints {
+			if fp == l.fingerprint() {
+				found = append(found, acct)
+			}
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("login %s must be in exactly one row, got %d: %+v", l.id, len(found), out.Accounts)
+	}
+	return found[0]
+}
+
+// readsWith reports whether the row's quota is read with the login's secret.
+func readsWith(row Account, l claudeLogin) bool {
+	return row.Credential.Fingerprint == l.fingerprint()
+}
+
+func loginOrders(logins []claudeLogin) [][]claudeLogin {
+	if len(logins) < 2 {
+		return [][]claudeLogin{logins}
+	}
+	var orders [][]claudeLogin
+	for i := range logins {
+		rest := append(append([]claudeLogin{}, logins[:i]...), logins[i+1:]...)
+		for _, tail := range loginOrders(rest) {
+			orders = append(orders, append([]claudeLogin{logins[i]}, tail...))
+		}
+	}
+	return orders
+}
+
+// A Team seat and a personal plan under one email share the account UUID but
+// not the organization: two plans, two quotas, two rows. The row that was
+// there first keeps its key, number and channel; the other gets new ones.
+func TestAnthropicOrganizationsStaySeparate(t *testing.T) {
+	team := claudeLogin{id: "team", org: "org-team"}
+	personal := claudeLogin{id: "personal", org: "org-personal"}
+	viaLiteLLM := func(l claudeLogin) claudeLogin { l.litellm = true; return l }
+	for name, pair := range map[string][2]claudeLogin{
+		"personal joins team":                 {team, personal},
+		"team joins personal":                 {personal, team},
+		"litellm personal joins native team":  {team, viaLiteLLM(personal)},
+		"native team joins litellm personal":  {viaLiteLLM(personal), team},
+		"litellm personal joins litellm team": {viaLiteLLM(team), viaLiteLLM(personal)},
+		"litellm team joins litellm personal": {viaLiteLLM(personal), viaLiteLLM(team)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			existing, added := pair[0], pair[1]
+			for _, order := range loginOrders([]claudeLogin{existing, added}) {
+				out := Discover(withRows(claudeInputs(order...), existing))
+				if n := len(accountsForProvider(out, "anthropic")); n != 2 {
+					t.Fatalf("two organizations must be two rows, got %d: %+v", n, out.Accounts)
+				}
+				for _, l := range []claudeLogin{existing, added} {
+					row := rowHolding(t, out, l)
+					if row.Key != l.key() || !readsWith(row, l) || len(row.Fingerprints) != 1 {
+						t.Fatalf("login %s must keep its own key, credential and fingerprint, got %+v", l.id, row)
+					}
+				}
+				if n, channel := out.Ordinals[existing.key()], out.Channels[existing.key()]; n != 1 || channel != "c-"+existing.id {
+					t.Fatalf("existing row must keep ordinal 1 and its channel, got %d / %q", n, channel)
+				}
+				if n := out.Ordinals[added.key()]; n != 2 {
+					t.Fatalf("added login must take the next ordinal, got %d", n)
+				}
+				if channel, bound := out.Channels[added.key()]; bound {
+					t.Fatalf("added login must get a new channel, got bound to %q", channel)
+				}
+			}
+		})
+	}
+}
+
+// Inside one organization nothing changes: the native login and the
+// LiteLLM-held one are one row, and a dead native credential yields the
+// reading to the live copy of its own plan, never of the other plan.
+func TestAnthropicSameOrganizationMerges(t *testing.T) {
+	team := claudeLogin{id: "team", org: "org-team"}
+	teamRoute := claudeLogin{id: "team-route", org: "org-team", litellm: true}
+	personal := claudeLogin{id: "personal", org: "org-personal", dead: true}
+	personalRoute := claudeLogin{id: "personal-route", org: "org-personal", litellm: true}
+
+	out := Discover(claudeInputs(team, teamRoute))
+	if n := len(accountsForProvider(out, "anthropic")); n != 1 {
+		t.Fatalf("one organization must be one row, got %d: %+v", n, out.Accounts)
+	}
+
+	out = Discover(claudeInputs(personal, team, personalRoute, teamRoute))
+	if n := len(accountsForProvider(out, "anthropic")); n != 2 {
+		t.Fatalf("two organizations must be two rows, got %d: %+v", n, out.Accounts)
+	}
+	for _, plan := range []struct{ native, route, reads claudeLogin }{
+		{native: team, route: teamRoute, reads: team},
+		{native: personal, route: personalRoute, reads: personalRoute},
+	} {
+		row := rowHolding(t, out, plan.native)
+		if row.Key != plan.native.key() || row.Source != SourceBoth {
+			t.Fatalf("native login must own the merged row, got %+v", row)
+		}
+		if twin := rowHolding(t, out, plan.route); twin.Key != row.Key {
+			t.Fatalf("litellm login must share the native row, got %q and %q", twin.Key, row.Key)
+		}
+		if !readsWith(row, plan.reads) {
+			t.Fatalf("row of %s must read with %s, got %+v", plan.native.id, plan.reads.id, row.Credential)
+		}
+	}
+}
+
+// A login without an organization still merges on the account UUID.
+func TestAnthropicMissingOrganizationKeepsMerging(t *testing.T) {
+	for name, logins := range map[string][]claudeLogin{
+		"no organization known": {{id: "first"}, {id: "second"}, {id: "route", litellm: true}},
+		"one organization known": {
+			{id: "first"}, {id: "team", org: "org-team"}, {id: "route", litellm: true},
+		},
+		"only litellm knows the organization": {{id: "first"}, {id: "route", org: "org-team", litellm: true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, order := range loginOrders(logins) {
+				out := Discover(claudeInputs(order...))
+				if n := len(accountsForProvider(out, "anthropic")); n != 1 {
+					t.Fatalf("%+v: must stay one row, got %d: %+v", order, n, out.Accounts)
+				}
+				for _, l := range logins {
+					rowHolding(t, out, l)
+				}
+			}
+		})
+	}
+}
+
+// Once a second organization appears, a login without an organization leaves
+// the row it shared. The key, ordinal and channel stay with the login that
+// owns the key; every other login gets a new row, never that one.
+func TestAnthropicSecondOrganizationMovesNoKey(t *testing.T) {
+	unknown := claudeLogin{id: "unknown"}
+	team := claudeLogin{id: "team", org: "org-team"}
+	personal := claudeLogin{id: "personal", org: "org-personal"}
+	for _, before := range loginOrders([]claudeLogin{unknown, team}) {
+		owner := before[0]
+		first := Discover(claudeInputs(before...))
+		if rows := accountsForProvider(first, "anthropic"); len(rows) != 1 || rows[0].Key != owner.key() {
+			t.Fatalf("%+v: setup must be one row under the first login's key, got %+v", before, rows)
+		}
+		for _, after := range loginOrders([]claudeLogin{unknown, team, personal}) {
+			in := claudeInputs(after...)
+			in.PriorOrdinals, in.PriorHighWater = first.Ordinals, first.HighWater
+			in.PriorChannels = map[string]string{owner.key(): "c-shared"}
+			out := Discover(in)
+			if n := len(accountsForProvider(out, "anthropic")); n != 3 {
+				t.Fatalf("%+v then %+v: must be three rows, got %d: %+v", before, after, n, out.Accounts)
+			}
+			for _, l := range after {
+				row := rowHolding(t, out, l)
+				if row.Key != l.key() || !readsWith(row, l) {
+					t.Fatalf("%+v then %+v: login %s must keep its own key and credential, got %+v", before, after, l.id, row)
+				}
+				if kept := row.Ordinal == 1 && out.Channels[row.Key] == "c-shared"; kept != (l == owner) {
+					t.Fatalf("%+v then %+v: ordinal 1 and its channel belong to %s, login %s got %d / %q",
+						before, after, owner.id, l.id, row.Ordinal, out.Channels[row.Key])
+				}
+			}
+		}
+	}
+}
+
+// Two logins share a row exactly when both name the same organization. The
+// input order and the surface holding each login change nothing.
+func TestAnthropicGroupingIgnoresInputOrder(t *testing.T) {
+	for surfaces := range 1 << 4 {
+		logins := []claudeLogin{
+			{id: "unknown"},
+			{id: "team-a", org: "org-team"},
+			{id: "team-b", org: "org-team"},
+			{id: "personal", org: "org-personal"},
+		}
+		for i := range logins {
+			logins[i].litellm = surfaces&(1<<i) != 0
+		}
+		for _, order := range loginOrders(logins) {
+			out := Discover(claudeInputs(order...))
+			for _, a := range logins {
+				for _, b := range logins {
+					together := rowHolding(t, out, a).Key == rowHolding(t, out, b).Key
+					if want := a == b || (a.org != "" && a.org == b.org); together != want {
+						t.Fatalf("%+v: %s and %s share a row = %v, want %v", order, a.id, b.id, together, want)
+					}
+				}
+			}
+		}
+	}
+}
+
+// A rejected login whose plan is unknown retires its own row only: both
+// plans stay rendered.
+func TestAnthropicUnknownPlanAuthDeadHidesNoPlan(t *testing.T) {
+	unknown := claudeLogin{id: "unknown"}
+	team := claudeLogin{id: "team", org: "org-team"}
+	personal := claudeLogin{id: "personal", org: "org-personal", litellm: true}
+	for _, order := range loginOrders([]claudeLogin{unknown, team, personal}) {
+		in := withRows(claudeInputs(order...), unknown, personal)
+		in.AccountStatus = map[string]string{
+			unknown.key():  accountStatusAuthDead,
+			personal.key(): accountStatusOK,
+		}
+		out := Discover(in)
+		for _, l := range order {
+			if row := rowHolding(t, out, l); row.Superseded != (l == unknown) {
+				t.Fatalf("%+v: only the rejected login may be superseded, row of %s: %+v", order, l.id, row)
+			}
+		}
 	}
 }
 

@@ -27,7 +27,7 @@ const (
 //  1. cross-source: same (provider, secret fingerprint) in both surfaces →
 //     one account, native key, source "native+litellm";
 //  2. account identity: two accounts proven to be the same upstream account
-//     — Anthropic profile UUID fetched by the adapter, or a JWT account
+//     — Anthropic profile UUIDs fetched by the adapter, or a JWT account
 //     claim (Codex chatgpt account id, xAI account/sub) derived from the
 //     token itself — fold to one account, both fingerprints retained, and a
 //     dead credential never supplies the row's reading while a live twin
@@ -147,28 +147,43 @@ func mergeCrossSource(accounts []Account) []Account {
 }
 
 // mergeAccountIdentities folds accounts proven to be the same upstream
-// account: the Anthropic profile UUID fetched by the adapter, or the
+// account: the Anthropic profile identity fetched by the adapter, or the
 // JWT-claim identity derived from the token itself (Codex chatgpt account
 // id, xAI account/sub — see identity.go). The durable answer to "the store
 // slot and both pool entries are ONE Grok account" and "the native OAuth
 // token and the LiteLLM-held sk-ant-oat... are the same Claude account".
+//
+// An Anthropic account UUID is a person; quota belongs to the organization.
+// While the logins present name at most one organization for an account, the
+// account UUID alone identifies the plan. With several, the organization is
+// part of the identity, and a login that names none has an unknown plan: it
+// is not merged by identity and stays its own account.
 func mergeAccountIdentities(accounts []Account, identities []Identity) []Account {
-	uuidByFP := map[string]string{}
+	profiles := map[string]Identity{} // by fingerprint
 	for _, id := range identities {
 		if id.AccountUUID != "" {
-			uuidByFP[id.Fingerprint] = id.AccountUUID
+			profiles[id.Fingerprint] = id
+		}
+	}
+	organizations := map[string][]string{} // by account UUID, distinct
+	for _, acct := range accounts {
+		if acct.identity == "" {
+			id := profiles[acct.Fingerprint]
+			organizations[id.AccountUUID] = unionStrings(organizations[id.AccountUUID], []string{id.OrganizationUUID})
 		}
 	}
 	identityOf := func(acct Account) string {
 		if acct.identity != "" {
 			return acct.identity
 		}
-		for _, fp := range acct.Fingerprints {
-			if uuid, ok := uuidByFP[fp]; ok {
-				return uuid
-			}
+		id := profiles[acct.Fingerprint]
+		if len(organizations[id.AccountUUID]) < 2 {
+			return id.AccountUUID
 		}
-		return ""
+		if id.OrganizationUUID == "" {
+			return ""
+		}
+		return id.AccountUUID + "\x00" + id.OrganizationUUID
 	}
 	indexByIdentity := map[string]int{}
 	out := make([]Account, 0, len(accounts))
