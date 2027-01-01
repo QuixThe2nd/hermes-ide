@@ -265,6 +265,10 @@ class TestSchemas:
         assert "tags" in RETAIN_SCHEMA["parameters"]["properties"]
         assert "content" in RETAIN_SCHEMA["parameters"]["required"]
 
+    def test_hindsight_retain_description_is_optional(self, provider):
+        params = next(s["parameters"] for s in provider.get_tool_schemas() if s["name"] == "hindsight_retain")
+        assert params["properties"]["description"]["type"] == "string"
+        assert "description" not in params["required"]
 
     def test_get_tool_schemas_returns_three(self, provider):
         schemas = provider.get_tool_schemas()
@@ -656,6 +660,24 @@ class TestToolHandlers:
         # bank_id/retain_async are call-level args, never item keys.
         assert "bank_id" not in item
         assert "retain_async" not in item
+
+    @pytest.mark.parametrize("limited", [False, True])
+    def test_hindsight_retain_description_is_display_only(self, provider, limited, monkeypatch):
+        enqueue = MagicMock()
+        monkeypatch.setattr(provider, "_enqueue_backlog_entry", enqueue)
+        if limited:
+            provider._client.aretain_batch.side_effect = RuntimeError("deferred by provider quota")
+        args = {"content": "private fact", "description": "display-only summary"}
+        result = json.loads(provider.handle_tool_call("hindsight_retain", args))["result"]
+        assert ("queued" in result) == limited
+        sent = provider._client.aretain_batch.call_args.kwargs
+        assert sent["items"][0]["content"] == args["content"]
+        assert enqueue.called == limited
+        if limited:
+            assert enqueue.call_args.args[0]["content"] == args["content"]
+        for call in (provider._client.aretain_batch.call_args, *enqueue.call_args_list):
+            assert "description" not in repr(call)
+            assert args["description"] not in repr(call)
 
     def test_retain_defaults_item_timestamp_when_no_occurred_at(self, provider, monkeypatch):
         event_time = datetime(2026, 8, 24, 9, 30, tzinfo=ZoneInfo("America/Los_Angeles"))

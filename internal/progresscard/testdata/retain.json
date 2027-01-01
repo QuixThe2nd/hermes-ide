@@ -1,0 +1,10 @@
+[
+  {"name":"summary", "args":{"description":" your preference\nfor  short replies "}, "want":"Saving to long-term memory: your preference for short replies"},
+  {"name":"noun not imperative", "args":{"description":"release notes"}, "want":"Saving to long-term memory: release notes"},
+  {"name":"separators", "args":{"description":"team\u001f\u00a0preferences"}, "want":"Saving to long-term memory: team preferences"},
+  {"name":"legacy", "args":{}, "want":"Saving to long-term memory"},
+  {"name":"blank", "args":{"description":" \t\n "}, "want":"Saving to long-term memory"},
+  {"name":"object", "args":{"description":{"text":"private"}}, "want":"Saving to long-term memory"},
+  {"name":"null", "args":{"description":null}, "want":"Saving to long-term memory"},
+  {"name":"no arguments", "args":null, "want":"Saving to long-term memory"}
+]

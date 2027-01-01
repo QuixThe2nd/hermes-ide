@@ -148,6 +148,11 @@ Available in `hybrid` and `tools` memory modes:
 | `hindsight_recall` | Multi-strategy search (semantic + entity graph) |
 | `hindsight_reflect` | Cross-memory synthesis (LLM-powered) |
 
+In `describe` mode, `hindsight_retain` can show a short, public `description`,
+such as “Saving to long-term memory: your preference for short replies”.
+Without a usable summary, progress shows only “Saving to long-term memory”.
+The summary is not sent to Hindsight or included in the retry queue.
+
 ## Environment Variables
 
 | Variable | Description |

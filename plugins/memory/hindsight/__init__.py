@@ -679,6 +679,11 @@ RETAIN_SCHEMA = {
         "type": "object",
         "properties": {
             "content": {"type": "string", "description": "The information to store."},
+            "description": {"type": "string", "description": (
+                "Short plain-English summary of WHAT is being saved, e.g. 'your preference for short replies'. "
+                "Shown to the user as progress only. Never include secrets, private details or raw content; "
+                "omit if you cannot summarize safely."
+            )},
             "context": {"type": "string", "description": "Short label (e.g. 'user preference', 'project decision')."},
             "tags": {"type": "array", "items": {"type": "string"},
                      "description": "Optional per-call tags to merge with configured default retain tags."},
