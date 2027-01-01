@@ -131,7 +131,8 @@ type Account struct {
 }
 
 // Identity is the Anthropic OAuth profile identity for one credential
-// fingerprint, fetched by the adapter from /api/oauth/profile.
+// fingerprint, fetched by the adapter from /api/oauth/profile. The account
+// UUID is the person; the organization UUID is the plan whose quota is read.
 type Identity struct {
 	Fingerprint      string `json:"fingerprint"`
 	AccountUUID      string `json:"account_uuid"`
@@ -195,7 +196,7 @@ type Inputs struct {
 }
 
 // ProbeRequest asks the adapter to fetch an Anthropic OAuth profile for one
-// credential so the next pass can de-duplicate by account UUID.
+// credential so the next pass can de-duplicate by account and organization.
 type ProbeRequest struct {
 	Fingerprint string     `json:"fingerprint"`
 	Provider    string     `json:"provider"`

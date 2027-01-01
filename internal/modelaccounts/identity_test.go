@@ -251,6 +251,50 @@ func TestIdentityMergePrefersUsableCredential(t *testing.T) {
 	}
 }
 
+// A JWT identity alone decides its login's row. The login's profile neither
+// splits that row nor counts toward the organizations of its account.
+func TestJWTIdentityIgnoresProfiles(t *testing.T) {
+	logins := []struct{ id, token, account, org string }{
+		{"a", jwtToken(t, map[string]any{"chatgpt_account_id": "codex-acct-fixture-D", "iat": 1}), "uuid-v", ""},
+		{"b", jwtToken(t, map[string]any{"chatgpt_account_id": "codex-acct-fixture-D", "iat": 2}), "uuid-u", "org-1"},
+		{"c", jwtToken(t, map[string]any{"chatgpt_account_id": "codex-acct-fixture-D", "iat": 3}), "uuid-u", "org-2"},
+		{"d", "codex-plain-token-d", "uuid-u", ""},
+		{"e", "codex-plain-token-e", "uuid-u", ""},
+	}
+	for _, want := range []map[string]string{ // row's first login → all its logins
+		{"a": "abc", "d": "d"},
+		{"a": "abc", "d": "de"},
+	} {
+		var pool []any
+		var identities []Identity
+		names := map[string]string{}
+		for _, l := range logins[:len(want["a"])+len(want["d"])] {
+			fp := SecretFingerprint(l.token)
+			names[fp] = l.id
+			pool = append(pool, poolEntry(map[string]any{"id": l.id, "access_token": l.token}))
+			identities = append(identities, Identity{Fingerprint: fp, AccountUUID: l.account, OrganizationUUID: l.org})
+		}
+		out := Discover(Inputs{
+			AuthStore:  authStore(map[string]any{"openai-codex": pool}, nil),
+			Env:        map[string]string{},
+			Identities: identities,
+		})
+		if len(out.Accounts) != len(want) {
+			t.Fatalf("want rows %v, got %+v", want, out.Accounts)
+		}
+		for _, row := range out.Accounts {
+			got := ""
+			for _, fp := range row.Fingerprints {
+				got += names[fp]
+			}
+			first := row.Credential.EntryID
+			if got != want[first] || row.Key != "codex:"+keyHash("pool:openai-codex:"+first) {
+				t.Fatalf("want rows %v, got %s holding %q: %+v", want, first, got, row)
+			}
+		}
+	}
+}
+
 // --- distinct Anthropic accounts (acceptance guard) --------------------------
 
 // The binding amendment: genuinely different accounts stay separate — three
