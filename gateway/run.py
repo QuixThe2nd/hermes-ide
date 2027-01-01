@@ -943,7 +943,10 @@ _SCAFFOLD_INJECTING_HEADER_RE = re.compile(
     r"^[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U00002300-\U000023FF\U0001F900-\U0001F9FF"
     r"\U0001F3FB-\U0001F3FF\U0000200D\U0000FE0F]+\s*Injecting\b"
 )
-_SCAFFOLD_REASONING_HEADER_RE = re.compile(r"^(?:(?:-#|>)\s*)?_?💭")
+# A reply may quote the live "💭 <model> is thinking" line; that is not a reasoning header.
+_SCAFFOLD_REASONING_HEADER_RE = re.compile(
+    r"^(?:(?:-#|>)\s*)?_?💭(?! \S+ is thinking(?: \(attempt \d+\))?$)"
+)
 _SCAFFOLD_PROGRESS_BULLET_RE = re.compile(
     r"^[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U00002300-\U000023FF\U0001F900-\U0001F9FF"
     r"\U0001F3FB-\U0001F3FF\U0000200D\U0000FE0F]*\s+"
